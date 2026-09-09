@@ -84,7 +84,8 @@ class InitializationTest(unittest.TestCase):
         U1[s] = U
         p0, q0 = utils.factorSub(U, U1, S, V, f, s, 5, 1e-5, np.random.default_rng(41))
         p1, q1 = utils.factorSubStream(G, U, S, V, f, s, 31, 5, 1e-5, np.random.default_rng(41))
-        np.testing.assert_array_equal(p1, p0)
+        # Tiled BLAS products can round differently at float32 precision.
+        np.testing.assert_allclose(p1, p0, atol=2 * np.finfo(np.float32).eps, rtol=0.0)
         np.testing.assert_allclose(q1, q0, atol=3e-6, rtol=0.0)
 
     def test_supervised_initialization_accepts_read_only_genotypes(self):
@@ -127,16 +128,19 @@ class InitializationTest(unittest.TestCase):
         actual_p = utils._alsP(q, x, w)
         np.testing.assert_allclose(actual_p, expected_p, atol=2e-5, rtol=2e-5)
 
-        covariance_p = np.ascontiguousarray(expected_p.T @ expected_p)
-        inverse_p = expected_p @ np.linalg.pinv(covariance_p)
-        expected_q = 0.5 * (v @ (z.T @ inverse_p)) + f @ inverse_p
-        utils.svd.projectQ(expected_q)
         actual_q = utils._alsQ(expected_p, x, w)
-        np.testing.assert_allclose(actual_q, expected_q, atol=2e-5, rtol=2e-5)
-
         fused_p, fused_q = utils._fullALS(q, z, np.ones(rank, dtype=np.float32), w, f)
         np.testing.assert_allclose(fused_p, expected_p, atol=2e-5, rtol=2e-5)
-        np.testing.assert_allclose(fused_q, expected_q, atol=1e-4, rtol=1e-4)
+
+        # Each Q update must use the same P as its reference. The poorly conditioned
+        # P.T @ P amplifies float32 rounding differences between the two P updates.
+        for name, p, result_q in (("augmented", expected_p, actual_q), ("fused", fused_p, fused_q)):
+            with self.subTest(update=name):
+                covariance_p = np.ascontiguousarray(p.T @ p)
+                inverse_p = p @ np.linalg.pinv(covariance_p)
+                expected_q = 0.5 * (v @ (z.T @ inverse_p)) + f @ inverse_p
+                utils.svd.projectQ(expected_q)
+                np.testing.assert_allclose(result_q, expected_q, atol=2e-5, rtol=2e-5)
 
 
 if __name__ == "__main__":
