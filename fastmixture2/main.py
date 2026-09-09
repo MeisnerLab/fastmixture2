@@ -1,0 +1,176 @@
+"""Command-line entry point."""
+
+__author__ = "Jonas Meisner"
+
+import argparse
+import os
+import sys
+
+from fastmixture2 import __version__, defaults
+
+THREAD_ENV = (
+    "OMP_NUM_THREADS",
+    "OMP_THREAD_LIMIT",
+    "MKL_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "GOTO_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "NUMEXPR_MAX_THREADS",
+)
+
+
+### Set every numerical thread limit before importing numerical libraries
+def setThreads(n):
+    if n <= 0:
+        raise ValueError("Please select at least one thread")
+    val = str(n)
+    for key in THREAD_ENV:
+        os.environ[key] = val
+    os.environ["OMP_DYNAMIC"] = "FALSE"
+    os.environ["MKL_DYNAMIC"] = "FALSE"
+    os.environ.pop("MKL_DOMAIN_NUM_THREADS", None)
+
+
+### Build the fastmixture2 command-line parser
+def buildParser():
+    parser = argparse.ArgumentParser(prog="fastmixture2")
+    parser.add_argument("--version", action="version", version=f"fastmixture2 v{__version__}")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument(
+        "-b", "--bfile", metavar="PLINK", help="Prefix for PLINK files (.bed, .bim, .fam)"
+    )
+    inputs.add_argument(
+        "--beagle", metavar="FILE", help="Genotype likelihoods in gzipped ANGSD Beagle format"
+    )
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument(
+        "--gl-cache", metavar="FILE", help="Read or write an explicit likelihood cache"
+    )
+    cache.add_argument(
+        "--save-gl-cache", action="store_true", help="Save and reuse OUTPUT.gl.npy for Beagle input"
+    )
+    parser.add_argument(
+        "-k", "--K", metavar="INT", type=int, required=True, help="Number of ancestral components"
+    )
+    parser.add_argument(
+        "-t", "--threads", metavar="INT", type=int, default=1, help="Number of threads (1)"
+    )
+    parser.add_argument(
+        "-s", "--seed", metavar="INT", type=int, default=42, help="Set random seed (42)"
+    )
+    parser.add_argument(
+        "-o",
+        "--out",
+        metavar="OUTPUT",
+        default="fastmixture2",
+        help="Prefix output name (fastmixture2)",
+    )
+    parser.add_argument(
+        "--iter",
+        metavar="INT",
+        type=int,
+        default=1000,
+        help="Maximum number of final-optimizer iterations (1000)",
+    )
+    parser.add_argument(
+        "--tole",
+        metavar="FLOAT",
+        type=float,
+        default=1e-9,
+        help="Tolerance in scaled log-likelihood units (1e-9)",
+    )
+    parser.add_argument(
+        "--genotype-storage",
+        choices=("auto", "packed", "decoded"),
+        default="auto",
+        help="Genotype representation used by hot kernels (auto)",
+    )
+    parser.add_argument(
+        "--gpu",
+        action="store_true",
+        help="Use the optional auto-scaling CuPy/CUDA ancestry backend",
+    )
+    parser.add_argument("--supervised", metavar="FILE", help="Path to population assignment file")
+    parser.add_argument(
+        "--projection", metavar="FILE", help="Path to ancestral allele frequencies file"
+    )
+    parser.add_argument(
+        "--allow-ambiguous",
+        action="store_true",
+        help="Trust listed allele order for A/T and C/G projection variants",
+    )
+    parser.add_argument(
+        "--cv",
+        metavar="INT",
+        type=int,
+        help="Number of entry-masked CV folds using scalable full-data warm starts",
+    )
+    parser.add_argument(
+        "--cv-tole",
+        metavar="FLOAT",
+        type=float,
+        default=1e-7,
+        help="Optimizer tolerance within each CV fold (1e-7)",
+    )
+    parser.add_argument(
+        "--exact-cv",
+        action="store_true",
+        help="Use leakage-free independent masked SVD/ALS starts for every CV fold",
+    )
+    parser.add_argument(
+        "--bootstrap",
+        nargs="?",
+        const=defaults.BOOT_REPLICATES,
+        type=int,
+        metavar="INT",
+        help=(
+            f"Estimate Q standard errors with moving-block replicates ({defaults.BOOT_REPLICATES})"
+        ),
+    )
+    parser.add_argument(
+        "--bootstrap-block",
+        type=int,
+        metavar="INT",
+        help=(
+            "Bootstrap block length in SNPs "
+            f"(default: average {defaults.BOOT_BLOCK_CM:g} cM from usable BIM map spans)"
+        ),
+    )
+    parser.add_argument(
+        "--checkpoint", metavar="FILE", help="Atomically save resumable accepted estimates"
+    )
+    parser.add_argument("--resume", metavar="FILE", help="Resume from a fastmixture2 checkpoint")
+    parser.add_argument("--no-freqs", action="store_true", help="Do not save P-matrix")
+    parser.add_argument(
+        "--write-info", action="store_true", help="Add sample and variant identifiers to Q/P"
+    )
+    return parser
+
+
+### Parse command-line options and run fastmixture2
+def main(argv=None):
+    parser = buildParser()
+
+    args = sys.argv[1:] if argv is None else argv
+    if not args:
+        parser.print_help()
+        return
+    cfg = parser.parse_args(args)
+    try:
+        setThreads(cfg.threads)
+    except ValueError as err:
+        parser.error(str(err))
+
+    # Keep NumPy, BLAS, OpenMP, and CuPy below the thread setup boundary
+    from fastmixture2 import fastmixture2
+
+    try:
+        fastmixture2.main(cfg)
+    except (MemoryError, OSError, ValueError) as err:
+        parser.error(str(err))
+
+
+if __name__ == "__main__":
+    main()

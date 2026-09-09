@@ -1,0 +1,11 @@
+recursive-include fastmixture2 *.pyx *.pxd
+recursive-include tests *.py
+exclude fastmixture2/*.c
+prune benchmarks
+prune output
+prune releases
+prune tmp
+prune .agents
+prune .codex
+exclude SCALING_REVIEW.md
+global-exclude .DS_Store *.py[cod] *.so *.pyd

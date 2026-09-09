@@ -1,0 +1,80 @@
+[build-system]
+requires = [
+    "setuptools>=77.0.0",
+    "wheel",
+    "cython>=3.0",
+]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fastmixture2"
+dynamic = ["version"]
+description = "Fast and scalable memory-aware maximum-likelihood ancestry estimation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Jonas Meisner", email = "meisnerucph@gmail.com" }
+]
+dependencies = [
+    "numpy>=2.0",
+]
+
+keywords = [
+    "admixture",
+    "ancestry",
+    "bioinformatics",
+    "genomics",
+    "population-genetics",
+]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Science/Research",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+[project.optional-dependencies]
+gpu-cuda13 = ["cupy-cuda13x[ctk]>=14.0"]
+
+[project.urls]
+Homepage = "https://github.com/MeisnerLab/fastmixture2"
+Documentation = "https://github.com/MeisnerLab/fastmixture2#readme"
+Issues = "https://github.com/MeisnerLab/fastmixture2/issues"
+Source = "https://github.com/MeisnerLab/fastmixture2"
+
+[project.scripts]
+fastmixture2 = "fastmixture2.main:main"
+
+[tool.setuptools]
+include-package-data = false
+packages = ["fastmixture2"]
+
+[tool.setuptools.dynamic]
+version = { attr = "fastmixture2.__version__" }
+
+[tool.setuptools.package-data]
+fastmixture2 = ["*.pyx", "*.pxd"]
+
+[tool.setuptools.exclude-package-data]
+fastmixture2 = ["*.c"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.format]
+skip-magic-trailing-comma = true
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]
+
+[tool.ruff.lint.isort]
+split-on-trailing-comma = false

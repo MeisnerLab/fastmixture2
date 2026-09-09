@@ -1,0 +1,662 @@
+"""Regression tests for adversarial io."""
+
+__author__ = "Jonas Meisner"
+
+import gzip
+import multiprocessing
+import os
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+
+from fastmixture2 import fastmixture2 as application
+from fastmixture2 import gpu, kernels, shared, utils
+from fastmixture2.main import buildParser
+
+
+### Write one valid small Beagle source
+def _writeBeagle(pth, M=4, N=3):
+    with gzip.open(pth, "wt") as out:
+        labels = " ".join(f"i{i} i{i} i{i}" for i in range(N))
+        out.write(f"marker allele1 allele2 {labels}\n")
+        vals = " ".join("0.8 0.1 0.1" for _ in range(N))
+        for j in range(M):
+            out.write(f"m{j} A C {vals}\n")
+
+
+### Write one valid small SNP-major PLINK source
+def _writePlink(pfx, G):
+    M, N = G.shape
+    code = np.ones((M, (N + 3) // 4, 4), dtype=np.uint8)
+    recode = np.zeros(10, dtype=np.uint8)
+    recode[[0, 1, 2, 9]] = (3, 2, 0, 1)
+    code.reshape(M, -1)[:, :N] = recode[G]
+    B = code[:, :, 0] | code[:, :, 1] << 2 | code[:, :, 2] << 4 | code[:, :, 3] << 6
+    pfx.with_suffix(".bed").write_bytes(b"\x6c\x1b\x01" + B.tobytes())
+    pfx.with_suffix(".fam").write_text("".join(f"F{i} I{i} 0 0 0 -9\n" for i in range(G.shape[1])))
+    pfx.with_suffix(".bim").write_text(
+        "".join(f"1 rs{j} 0 {j + 1} A C\n" for j in range(G.shape[0]))
+    )
+
+
+### Attempt to take one cache lock in a child process
+def _takeLock(cache, pipe):
+    pipe.send("waiting")
+    with utils._likelihoodCacheLock(cache):
+        pipe.send("acquired")
+    pipe.close()
+
+
+### Check adversarial io
+class AdversarialIoTest(unittest.TestCase):
+    def test_adversarial_beagle_numbers_are_rejected(self):
+        X = np.empty((1, 2), dtype=np.float32)
+        self.assertNotEqual(shared.parseLikelihoodLine(X, b"m A C 1+2+3\n"), 0)
+        huge = b"9" * 10_000
+        self.assertNotEqual(shared.parseLikelihoodLine(X, b"m A C 1e" + huge + b" 0 1\n"), 0)
+        self.assertEqual(shared.parseLikelihoodLine(X, b"m A C 1e-" + huge + b" 0 1\n"), 0)
+        np.testing.assert_array_equal(X, [[0.0, 0.0]])
+        self.assertEqual(shared.parseLikelihoodLine(X, b"m A C -0 0.5 0.5\n"), 0)
+        self.assertFalse(np.any(np.signbit(X)))
+        self.assertTrue(shared.validLikelihoods(X[None]))
+
+        # Direct likelihood wrappers canonicalize the same valid signed-zero payload
+        L = np.array([[[-0.0, 0.5]]], dtype=np.float32)
+        G = kernels.likelihoodData(L)
+        self.assertFalse(np.any(np.signbit(G["data"])))
+
+    def test_readonly_likelihood_validation_rejects_nonfinite_values(self):
+        for bad in (np.nan, np.inf, -np.inf):
+            L = np.array([[[0.5, 0.25]]], dtype=np.float32)
+            L[0, 0, 0] = bad
+            L.flags.writeable = False
+            self.assertFalse(shared.validLikelihoods(L))
+            with self.assertRaisesRegex(ValueError, "finite normalized"):
+                kernels.likelihoodData(L)
+
+    def test_corrupt_likelihood_cache_is_not_reused(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            beagle, cache = root / "tiny.beagle.gz", root / "tiny.gl.npy"
+            _writeBeagle(beagle)
+            G, _, _, _, cached = utils.readBeagle(beagle, cache)
+            self.assertFalse(cached)
+            del G
+            L = np.load(cache, mmap_mode="r+")
+            L[0, 0, 0] = np.nan
+            L.flush()
+            del L
+            G, _, _, _, cached = utils.readBeagle(beagle, cache)
+            self.assertFalse(cached)
+            self.assertTrue(shared.validLikelihoods(G["data"]))
+            del G
+
+            Path(f"{cache}.json").write_text("[]\n")
+            G, _, _, _, cached = utils.readBeagle(beagle, cache)
+            self.assertFalse(cached)
+            self.assertTrue(shared.validLikelihoods(G["data"]))
+            del G
+
+            # A valid NPZ container is not a valid mmap-ready cache
+            with open(cache, "wb") as out:
+                np.savez(out, data=np.zeros((4, 3, 2), dtype=np.float32))
+            G, _, _, _, cached = utils.readBeagle(beagle, cache)
+            self.assertFalse(cached)
+            self.assertTrue(shared.validLikelihoods(G["data"]))
+
+    def test_likelihood_cache_metadata_rejects_replaced_data(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            beagle, cache = root / "tiny.beagle.gz", root / "tiny.gl.npy"
+            _writeBeagle(beagle)
+            G, _, _, _, cached = utils.readBeagle(beagle, cache)
+            self.assertFalse(cached)
+            del G
+
+            L = np.full((4, 3, 2), 0.25, dtype=np.float32)
+            with open(cache, "wb") as out:
+                np.save(out, L)
+            self.assertIs(utils._openLikelihoodCache(cache, utils._beagleKey(beagle)), None)
+
+    def test_beagle_source_change_during_parse_is_rejected(self):
+        with tempfile.TemporaryDirectory() as dr:
+            beagle = Path(dr) / "tiny.beagle.gz"
+            _writeBeagle(beagle)
+            src = utils._beagleKey(beagle)
+            changed = {**src, "mtime_ns": src["mtime_ns"] + 1}
+            calls = 0
+
+            ### Return the changed identity after the initial source snapshot
+            def key(_pth):
+                nonlocal calls
+                calls += 1
+                return src if calls == 1 else changed
+
+            with (
+                patch.object(utils, "_beagleKey", side_effect=key),
+                self.assertRaisesRegex(ValueError, "Beagle input changed while reading"),
+            ):
+                utils.readBeagle(beagle)
+
+    def test_failed_likelihood_metadata_write_cannot_authenticate_new_cache(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            beagle, cache = root / "tiny.beagle.gz", root / "tiny.gl.npy"
+            _writeBeagle(beagle)
+            G, _, _, _, _ = utils.readBeagle(beagle, cache)
+            del G
+            _writeBeagle(beagle, M=5)
+            with (
+                patch.object(utils, "_writeLikelihoodMeta", side_effect=OSError("disk full")),
+                self.assertRaisesRegex(OSError, "disk full"),
+            ):
+                utils.readBeagle(beagle, cache)
+            self.assertFalse(Path(f"{cache}.json").exists())
+
+    def test_likelihood_cache_lock_excludes_a_second_process(self):
+        with tempfile.TemporaryDirectory() as dr:
+            cache = str(Path(dr) / "tiny.gl.npy")
+            recv, send = multiprocessing.Pipe(False)
+            ctx = multiprocessing.get_context("spawn")
+            with utils._likelihoodCacheLock(cache):
+                proc = ctx.Process(target=_takeLock, args=(cache, send))
+                proc.start()
+                self.assertEqual(recv.recv(), "waiting")
+                self.assertFalse(recv.poll(0.1))
+            self.assertTrue(recv.poll(2.0))
+            self.assertEqual(recv.recv(), "acquired")
+            proc.join(2.0)
+            self.assertEqual(proc.exitcode, 0)
+
+    def test_output_paths_cannot_alias_inputs(self):
+        parser = buildParser()
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            beagle = root / "tiny.beagle.gz"
+            _writeBeagle(beagle)
+            args = parser.parse_args(
+                ["--beagle", str(beagle), "-k", "2", "--out", str(root / "fit")]
+            )
+            q, p, se, log = (root / name for name in ("q", "p", "se", "log"))
+            for alias in (beagle, root / "symbolic", root / "hard"):
+                if alias.name == "symbolic":
+                    alias.symlink_to(beagle)
+                elif alias.name == "hard":
+                    os.link(beagle, alias)
+                with self.assertRaisesRegex(ValueError, "Likelihood cache path aliases Beagle"):
+                    application._validatePaths(args, q, p, se, log, alias)
+
+    def test_resumed_checkpoint_can_remain_the_active_checkpoint(self):
+        parser = buildParser()
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            beagle, ckpt = root / "tiny.beagle.gz", root / "fit.npz"
+            _writeBeagle(beagle)
+            ckpt.touch()
+            args = parser.parse_args(
+                [
+                    "--beagle",
+                    str(beagle),
+                    "-k",
+                    "2",
+                    "--resume",
+                    str(ckpt),
+                    "--out",
+                    str(root / "fit"),
+                ]
+            )
+            application._validatePaths(
+                args, root / "q", root / "p", root / "se", root / "log", None
+            )
+
+    def test_plink_row_validation_precedes_bed_decoding(self):
+        with tempfile.TemporaryDirectory() as dr:
+            pfx = Path(dr) / "tiny"
+            pfx.with_suffix(".fam").write_text("F I 0 0 0 -9\n\n")
+            with self.assertRaisesRegex(ValueError, "Invalid FAM row 2"):
+                utils.readPlink(pfx)
+
+            pfx.with_suffix(".fam").write_text("F I 0 0 0 -9\n")
+            pfx.with_suffix(".bed").write_bytes(b"\x6c\x1b\x01\x00")
+            pfx.with_suffix(".bim").write_text("1 rs 0 1 A\n")
+            with self.assertRaisesRegex(ValueError, "Invalid BIM row 1"):
+                utils.readPlink(pfx)
+
+    def test_initialization_rejects_oversized_kernel_dimensions(self):
+        with self.assertRaisesRegex(ValueError, "signed 32-bit kernel limit"):
+            utils.initializationMarkers(1 << 33, 10)
+
+    def test_checkpoint_rejects_vector_metadata_and_relative_q_error(self):
+        P = np.full((2, 2), 0.5)
+        Q = np.array([[1.0, 1e-8], [0.5, 0.5]])
+        with tempfile.TemporaryDirectory() as dr:
+            pth = Path(dr) / "bad.npz"
+            application.saveCheckpoint(pth, P, Q, -1.0, 1, "unsupervised", 42)
+            with self.assertRaisesRegex(ValueError, "outside the simplex"):
+                application.loadCheckpoint(pth, 2, 2, 2, "unsupervised", 42)
+
+            with np.load(pth, allow_pickle=False) as old:
+                dat = {name: old[name] for name in old.files}
+            dat["version"] = np.array([application.CHECKPOINT_VERSION])
+            np.savez(pth, **dat)
+            with self.assertRaisesRegex(ValueError, "scalar metadata"):
+                application.loadCheckpoint(pth, 2, 2, 2, "unsupervised", 42)
+
+    def test_resume_recomputes_the_exact_objective(self):
+        rng = np.random.default_rng(13)
+        G = rng.integers(0, 3, size=(4, 4), dtype=np.uint8)
+        parser = buildParser()
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            pfx, out, ckpt = root / "tiny", root / "fit", root / "fit.npz"
+            _writePlink(pfx, G)
+            args = parser.parse_args(
+                [
+                    "--bfile",
+                    str(pfx),
+                    "-k",
+                    "2",
+                    "--iter",
+                    "1",
+                    "--resume",
+                    str(ckpt),
+                    "--no-freqs",
+                    "--out",
+                    str(out),
+                ]
+            )
+            key = application.inputKey(args)
+            P = rng.uniform(0.2, 0.8, (4, 2))
+            Q = rng.dirichlet(np.ones(2), 4)
+            application.saveCheckpoint(ckpt, P, Q, 1e300, 0, "unsupervised", 42, key)
+            true = kernels.loglike(G, P, Q)
+            seen = {}
+
+            ### Capture the recomputed resumed likelihood
+            def fit(_G, _P, _Q, _nrm, _y, _rng, run, fixed=False):
+                seen["L"] = run["L0"]
+                return {"like": run["L0"], "iter": 0, "status": "converged"}
+
+            with (
+                patch("fastmixture2.functions.hybridRun", side_effect=fit),
+                redirect_stdout(StringIO()),
+            ):
+                application.main(args)
+            np.testing.assert_allclose(seen["L"], true, rtol=0.0, atol=1e-12)
+
+    def test_gpu_resume_defers_exact_objective_to_cuda(self):
+        rng = np.random.default_rng(14)
+        G = rng.integers(0, 3, size=(4, 4), dtype=np.uint8)
+        parser = buildParser()
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            pfx, out, ckpt = root / "tiny", root / "fit", root / "fit.npz"
+            _writePlink(pfx, G)
+            args = parser.parse_args(
+                [
+                    "--bfile",
+                    str(pfx),
+                    "-k",
+                    "2",
+                    "--gpu",
+                    "--iter",
+                    "1",
+                    "--resume",
+                    str(ckpt),
+                    "--no-freqs",
+                    "--out",
+                    str(out),
+                ]
+            )
+            key = application.inputKey(args)
+            P = rng.uniform(0.2, 0.8, (4, 2))
+            Q = rng.dirichlet(np.ones(2), 4)
+            application.saveCheckpoint(ckpt, P, Q, -1.0, 7, "unsupervised", 42, key)
+            seen = {}
+
+            ### Capture the deferred CUDA resume metadata
+            def fit(_G, _P, _Q, _nrm, _y, _rng, run, fixed=False):
+                seen.update(run)
+                return {"like": -1.0, "iter": run["off"], "status": "converged"}
+
+            with (
+                patch("fastmixture2.gpu._loadCupy"),
+                patch("fastmixture2.functions.hybridRun", side_effect=fit),
+                redirect_stdout(StringIO()),
+            ):
+                application.main(args)
+            self.assertEqual(seen["off"], 7)
+            self.assertNotIn("L0", seen)
+
+    def test_matrix_outputs_publish_as_one_staged_generation(self):
+        G = np.zeros((3, 3), dtype=np.uint8)
+        P = np.full((3, 2), 0.5)
+        Q = np.full((3, 2), 0.5)
+        parser = buildParser()
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            pfx, out = root / "tiny", root / "fit"
+            _writePlink(pfx, G)
+            args = parser.parse_args(["--bfile", str(pfx), "-k", "2", "--out", str(out)])
+            stem = Path(f"{out}.K2.s42")
+            qth, pth, log = Path(f"{stem}.Q"), Path(f"{stem}.P"), Path(f"{stem}.log")
+            for pth0 in (qth, pth, log):
+                pth0.write_text("previous\n")
+
+            fit = {"like": -1.0, "iter": 0, "status": "converged"}
+            with (
+                patch.object(utils, "initializeUnsupervised", return_value=(P.copy(), Q.copy())),
+                patch("fastmixture2.functions.hybridRun", return_value=fit),
+                patch.object(utils, "saveP", side_effect=OSError("disk full")),
+                redirect_stdout(StringIO()),
+                self.assertRaisesRegex(OSError, "disk full"),
+            ):
+                application.main(args)
+            self.assertTrue(qth.read_text() == pth.read_text() == log.read_text() == "previous\n")
+
+            write_section = application._writeSection
+
+            ### Fail while appending the final runtime section
+            def failFinal(out, name, rows):
+                if name == "Runtime":
+                    raise OSError("disk full")
+                write_section(out, name, rows)
+
+            with (
+                patch.object(utils, "initializeUnsupervised", return_value=(P.copy(), Q.copy())),
+                patch("fastmixture2.functions.hybridRun", return_value=fit),
+                patch.object(application, "_writeSection", side_effect=failFinal),
+                redirect_stdout(StringIO()),
+                self.assertRaisesRegex(OSError, "disk full"),
+            ):
+                application.main(args)
+            self.assertTrue(qth.read_text() == pth.read_text() == log.read_text() == "previous\n")
+
+    def test_grouped_output_publish_rolls_back_partial_commit(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            old = [root / f"old-{i}" for i in range(3)]
+            new = [root / f"new-{i}" for i in range(3)]
+            for i, pth in enumerate(old):
+                pth.write_text(f"old {i}\n")
+            for i, pth in enumerate(new):
+                pth.write_text(f"new {i}\n")
+            replace = os.replace
+
+            ### Fail the second staged output replacement
+            def fail(src, dst):
+                if os.fspath(src) == os.fspath(new[1]) and os.fspath(dst) == os.fspath(old[1]):
+                    raise OSError("publish failed")
+                replace(src, dst)
+
+            with (
+                patch.object(application.os, "replace", side_effect=fail),
+                self.assertRaisesRegex(OSError, "publish failed"),
+            ):
+                application._publishOutputs(list(zip(new, old)))
+            self.assertEqual([pth.read_text() for pth in old], [f"old {i}\n" for i in range(3)])
+            self.assertFalse(Path(application._transactionPath(old[0])).exists())
+
+    def test_grouped_output_publish_retains_failed_recovery_file(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            old = [root / f"old-{i}" for i in range(3)]
+            new = [root / f"new-{i}" for i in range(3)]
+            for i, pth in enumerate(old):
+                pth.write_text(f"old {i}\n")
+            for i, pth in enumerate(new):
+                pth.write_text(f"new {i}\n")
+            replace = os.replace
+
+            ### Fail the final staged output replacement
+            def fail(src, dst):
+                src, dst = Path(src), Path(dst)
+                if src == new[2] and dst == old[2]:
+                    raise OSError("publish failed")
+                replace(src, dst)
+
+            restore = application._restoreOutput
+
+            ### Fail restoration of the middle output
+            def failRestore(src, dst):
+                if Path(dst) == old[1]:
+                    raise OSError("restore failed")
+                restore(src, dst)
+
+            with (
+                patch.object(application.os, "replace", side_effect=fail),
+                patch.object(application, "_restoreOutput", side_effect=failRestore),
+                self.assertRaisesRegex(OSError, "Recovery files"),
+            ):
+                application._publishOutputs(list(zip(new, old)))
+            self.assertEqual(old[0].read_text(), "old 0\n")
+            self.assertEqual(old[2].read_text(), "old 2\n")
+            self.assertEqual(old[1].read_text(), "new 1\n")
+            kept = list(root.glob(".old-1.*.rollback"))
+            self.assertTrue(len(kept) == 1 and kept[0].read_text() == "old 1\n")
+            transaction = application._transactionPath(old[0])
+            application._recoverOutputs(transaction, old)
+            self.assertEqual([pth.read_text() for pth in old], [f"old {i}\n" for i in range(3)])
+            self.assertFalse(Path(transaction).exists())
+
+    def test_output_transaction_recovers_each_durable_state(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            target, stage = root / "fit.Q", root / "new.Q"
+            target.write_text("old\n")
+            transaction = application._transactionPath(target)
+
+            for state in ("preparing", "publishing", "committed"):
+                target.write_text("old\n")
+                old = root / f".{target.name}.{state}.rollback"
+                application._cloneOutput(target, old)
+                dat = {
+                    "version": application.OUTPUT_TRANSACTION_VERSION,
+                    "state": state,
+                    "files": [{"target": str(target), "backup": str(old), "original": True}],
+                }
+                application._writeTransaction(transaction, dat)
+                if state != "preparing":
+                    stage.write_text("new\n")
+                    os.replace(stage, target)
+
+                application._recoverOutputs(transaction, [target])
+                expected = "new\n" if state == "committed" else "old\n"
+                self.assertEqual(target.read_text(), expected)
+                self.assertFalse(old.exists())
+                self.assertFalse(Path(transaction).exists())
+
+    def test_output_transaction_reports_retained_commit_files(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            target, stage = root / "fit.Q", root / "new.Q"
+            target.write_text("old\n")
+            stage.write_text("new\n")
+            unlink = os.unlink
+
+            ### Retain committed rollback files during cleanup
+            def fail(pth):
+                if os.fspath(pth).endswith(".rollback"):
+                    raise PermissionError("busy")
+                unlink(pth)
+
+            err = StringIO()
+            with patch.object(application.os, "unlink", side_effect=fail), redirect_stderr(err):
+                application._publishOutputs([(stage, target)])
+            self.assertEqual(target.read_text(), "new\n")
+            self.assertIn("recovery files remain", err.getvalue())
+            transaction = application._transactionPath(target)
+            self.assertTrue(Path(transaction).exists())
+            application._recoverOutputs(transaction, [target])
+            self.assertFalse(Path(transaction).exists())
+
+    def test_output_transaction_retries_recovered_cleanup(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            old = [root / f"old-{i}" for i in range(2)]
+            new = [root / f"new-{i}" for i in range(2)]
+            for i, pth in enumerate(old):
+                pth.write_text(f"old {i}\n")
+            for i, pth in enumerate(new):
+                pth.write_text(f"new {i}\n")
+            replace, unlink = os.replace, os.unlink
+
+            ### Fail the second staged replacement
+            def failReplace(src, dst):
+                if Path(src) == new[1] and Path(dst) == old[1]:
+                    raise OSError("publish failed")
+                replace(src, dst)
+
+            ### Retain rollback files during recovery cleanup
+            def failUnlink(pth):
+                if os.fspath(pth).endswith(".rollback"):
+                    raise PermissionError("busy")
+                unlink(pth)
+
+            with (
+                patch.object(application.os, "replace", side_effect=failReplace),
+                patch.object(application.os, "unlink", side_effect=failUnlink),
+                self.assertRaisesRegex(OSError, "Recovery files"),
+            ):
+                application._publishOutputs(list(zip(new, old)))
+
+            transaction = application._transactionPath(old[0])
+            self.assertEqual(application._readTransaction(transaction, old)["state"], "recovered")
+            with patch.object(
+                application, "_restoreOutput", side_effect=AssertionError("replayed")
+            ):
+                application._recoverOutputs(transaction, old)
+            self.assertEqual([pth.read_text() for pth in old], [f"old {i}\n" for i in range(2)])
+            self.assertFalse(Path(transaction).exists())
+
+    def test_output_transaction_requires_regular_staged_files(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            target, source, stage = root / "fit.Q", root / "new.Q", root / "stage.Q"
+            target.write_text("old\n")
+            source.write_text("new\n")
+            stage.symlink_to(source)
+            with self.assertRaisesRegex(OSError, "regular file"):
+                application._publishOutputs([(stage, target)])
+            self.assertEqual(target.read_text(), "old\n")
+            self.assertFalse(Path(application._transactionPath(target)).exists())
+
+    def test_output_transaction_accepts_mode_superset_during_publish(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            q, p, se, log = (root / f"fit.{name}" for name in ("Q", "P", "Q_se", "log"))
+            transaction = application._transactionPath(q)
+            rows = []
+            for pth in (q, p, log):
+                pth.write_text("old\n")
+                old = root / f".{pth.name}.saved.rollback"
+                application._cloneOutput(pth, old)
+                stage = root / f"committed-{pth.name}"
+                stage.write_text("committed\n")
+                os.replace(stage, pth)
+                rows.append({"target": str(pth), "backup": str(old), "original": True})
+            application._writeTransaction(
+                transaction,
+                {
+                    "version": application.OUTPUT_TRANSACTION_VERSION,
+                    "state": "committed",
+                    "files": rows,
+                },
+            )
+            q_new, log_new = root / "new.Q", root / "new.log"
+            q_new.write_text("projection\n")
+            log_new.write_text("projection\n")
+            application._publishOutputs([(q_new, q), (log_new, log)], (q, p, se, log))
+            self.assertTrue(q.read_text() == log.read_text() == "projection\n")
+            self.assertEqual(p.read_text(), "committed\n")
+            self.assertFalse(Path(transaction).exists())
+
+    def test_output_transaction_publishes_optional_tombstones(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            q, p, se, log = (root / f"fit.{name}" for name in ("Q", "P", "Q_se", "log"))
+            for pth in (q, p, se, log):
+                pth.write_text("old\n")
+            q_new, log_new = root / "new.Q", root / "new.log"
+            q_new.write_text("new Q\n")
+            log_new.write_text("new log\n")
+            application._publishOutputs(
+                [(q_new, q), (None, p), (None, se), (log_new, log)], (q, p, se, log)
+            )
+            self.assertEqual(q.read_text(), "new Q\n")
+            self.assertEqual(log.read_text(), "new log\n")
+            self.assertTrue(not p.exists() and (not se.exists()))
+
+    def test_all_zero_supervision_is_rejected(self):
+        G = np.zeros((3, 3), dtype=np.uint8)
+        parser = buildParser()
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            pfx, y = root / "tiny", root / "labels.txt"
+            _writePlink(pfx, G)
+            y.write_text("0\n0\n0\n")
+            args = parser.parse_args(
+                ["--bfile", str(pfx), "-k", "2", "--supervised", str(y), "--out", str(root / "fit")]
+            )
+            with (
+                redirect_stdout(StringIO()),
+                self.assertRaisesRegex(ValueError, "reference sample"),
+            ):
+                application.main(args)
+
+    def test_supervision_rejects_more_than_255_components(self):
+        args = buildParser().parse_args(
+            ["--beagle", "missing.gz", "-k", "256", "--supervised", "missing.pop"]
+        )
+        with self.assertRaisesRegex(ValueError, "K <= 255"):
+            application._validateArgs(args, False)
+
+    def test_cuda_availability_is_checked_before_input_identity(self):
+        args = buildParser().parse_args(["--beagle", "missing.gz", "-k", "2", "--gpu"])
+        with (
+            patch.object(application, "_validateArgs"),
+            patch.object(gpu, "_loadCupy", side_effect=ValueError("no CUDA")),
+            patch.object(application, "inputKey", side_effect=AssertionError("input inspected")),
+            self.assertRaisesRegex(ValueError, "no CUDA"),
+        ):
+            application.main(args)
+
+    def test_genotype_storage_requires_exact_positive_dimensions(self):
+        for B, N in ((np.empty((0, 1), dtype=np.uint8), 1), (np.empty((1, 0), dtype=np.uint8), 0)):
+            with self.assertRaisesRegex(ValueError, "dimensions must be positive"):
+                kernels.packedGenotypes(B, N)
+        for shape in ((0, 1, 2), (1, 0, 2)):
+            with self.assertRaisesRegex(ValueError, "dimensions must be positive"):
+                kernels.likelihoodData(np.empty(shape, dtype=np.float32))
+
+    def test_large_sample_frequency_accumulators_do_not_saturate(self):
+        N = 20_000_000
+        L = (N + 3) // 4
+        B = np.empty((1, L), dtype=np.uint8)
+        B[:, : L // 2] = 0x00
+        B[:, L // 2 :] = 0xFF
+        f = np.empty(1, dtype=np.float32)
+        shared.estimateFreqPacked(B, f, N)
+        np.testing.assert_array_equal(f, [0.5])
+
+        G = np.empty((1, N), dtype=np.uint8)
+        G[:, : N // 2] = 2
+        G[:, N // 2 :] = 0
+        shared.estimateFreq(G, f)
+        np.testing.assert_array_equal(f, [0.5])
+
+    def test_shared_native_source_has_no_process_abort(self):
+        src = Path(__file__).parents[1] / "fastmixture2" / "shared.pyx"
+        text = src.read_text()
+        self.assertNotIn("abort(", text)
+        self.assertNotIn("cimport abort", text)
+        self.assertIn('raise MemoryError("Unable to allocate shared kernel workspace")', text)
+
+
+if __name__ == "__main__":
+    unittest.main()

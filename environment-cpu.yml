@@ -1,0 +1,13 @@
+name: fastmixture2-cpu
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.10
+  - numpy>=2.0.0
+  - blas
+  - c-compiler
+  - cython>=3.0
+  - llvm-openmp  # [osx]
+  - pip
+  - pip:
+      - .
