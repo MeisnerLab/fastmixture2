@@ -132,15 +132,17 @@ class InitializationTest(unittest.TestCase):
         fused_p, fused_q = utils._fullALS(q, z, np.ones(rank, dtype=np.float32), w, f)
         np.testing.assert_allclose(fused_p, expected_p, atol=2e-5, rtol=2e-5)
 
-        # Each Q update must use the same P as its reference. The poorly conditioned
-        # P.T @ P amplifies float32 rounding differences between the two P updates.
+        # Use the same P for each Q reference and evaluate it in float64.
+        # P.T @ P has condition number about 900, so float32 updates need a 1e-4 allowance.
         for name, p, result_q in (("augmented", expected_p, actual_q), ("fused", fused_p, fused_q)):
             with self.subTest(update=name):
-                covariance_p = np.ascontiguousarray(p.T @ p)
-                inverse_p = p @ np.linalg.pinv(covariance_p)
+                reference_p = p.astype(np.float64)
+                covariance_p = reference_p.T @ reference_p
+                inverse_p = reference_p @ np.linalg.pinv(covariance_p)
                 expected_q = 0.5 * (v @ (z.T @ inverse_p)) + f @ inverse_p
-                utils.svd.projectQ(expected_q)
-                np.testing.assert_allclose(result_q, expected_q, atol=2e-5, rtol=2e-5)
+                np.clip(expected_q, 1e-5, 1.0 - 1e-5, out=expected_q)
+                expected_q /= np.sum(expected_q, axis=1, keepdims=True)
+                np.testing.assert_allclose(result_q, expected_q, atol=1e-4, rtol=1e-4)
 
 
 if __name__ == "__main__":
