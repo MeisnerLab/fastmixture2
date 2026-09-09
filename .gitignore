@@ -1,0 +1,54 @@
+# Python and compiled extensions
+__pycache__/
+*.py[cod]
+*.so
+*.pyd
+build/
+dist/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# Local benchmark reports, notes and release artifacts
+/benchmarks/
+/releases/
+/SCALING_REVIEW.md
+/output/
+/tmp/
+
+# Local environments and data
+.env
+.envrc
+.venv/
+env/
+venv/
+/data/
+.DS_Store
+*conflicted copy*
+
+# Analysis outputs and caches
+*.Q
+*.P
+*.Q_se
+*.npy
+*.npz
+*.gl.npy.json
+*.gl.npy.lock
+*.ckpt
+*.log
+
+# Generated Cython source
+/fastmixture2/*.c
+
+# LaTeX build products
+*.aux
+*.fdb_latexmk
+*.fls
+*.out
+*.synctex.gz
+
+# Local agent configuration
+/.agents/
+/.codex/
