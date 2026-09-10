@@ -341,13 +341,15 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         with redirect_stdout(console):
             functions.printStatus("converged")
             functions.printStatus("iteration limit")
-            functions.printStatus("no improving quadratic step")
+            functions.printStatus("stalled optimization")
+            functions.printStatus("numerical failure")
         self.assertEqual(
             console.getvalue().splitlines(),
             [
                 "Converged!",
                 "Iteration limit reached.",
-                "No improvement. Returning the best estimate.",
+                "Optimization stalled. Returning the best accepted estimate.",
+                "Numerical failure. Returning the best accepted estimate.",
             ],
         )
 

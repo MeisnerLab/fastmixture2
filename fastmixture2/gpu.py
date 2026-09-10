@@ -32,11 +32,11 @@ _CUDA_SOURCE = r"""
 #ifndef FM_GL_FLAT_HELPER
 #define FM_GL_FLAT_HELPER
 #define FM_GL_FLAT (1.0f / 3.0f)
-__device__ __forceinline__ bool gl_flat_pair(float l0, float l1) {
-    return l0 == FM_GL_FLAT && l1 == l0;
+__device__ __forceinline__ bool gl_flat_triplet(float l0, float l1, float l2) {
+    return l0 == l1 && l1 == l2;
 }
 __device__ __forceinline__ bool gl_flat(const float *gl) {
-    return gl_flat_pair(gl[0], gl[1]);
+    return gl_flat_triplet(gl[0], gl[1], gl[2]);
 }
 #endif
 
@@ -109,9 +109,9 @@ extern "C" __global__ void mask_likelihood_fold(
             __umul64hi(fold_hash(entry, seed), (unsigned long long)folds);
         if (assigned == (unsigned long long)fold) {
             // Use an idempotent sign-bit tag that preserves every float32 payload
-            gl[2 * z] = __uint_as_float(__float_as_uint(gl[2 * z]) | 0x80000000U);
-            gl[2 * z + 1] = __uint_as_float(
-                __float_as_uint(gl[2 * z + 1]) | 0x80000000U
+            gl[3 * z] = __uint_as_float(__float_as_uint(gl[3 * z]) | 0x80000000U);
+            gl[3 * z + 1] = __uint_as_float(
+                __float_as_uint(gl[3 * z + 1]) | 0x80000000U
             );
         }
     }
@@ -841,7 +841,7 @@ __device__ __forceinline__ void like_stats(
     const float g0 = gl[0];
     const float g1 = gl[1];
     if (signbit(g0)) return;
-    if (gl_flat_pair(g0, g1)) return;
+    if (gl_flat_triplet(g0, g1, gl[2])) return;
     double h = 0.0;
     #pragma unroll
     for (int k = 0; k < FM_K; ++k) h += p[k] * q[k];
@@ -849,7 +849,7 @@ __device__ __forceinline__ void like_stats(
     const double u = 1.0 - h;
     const double l0 = (double)g0;
     const double l1 = (double)g1;
-    const double l2 = fmax(1.0 - l0 - l1, 0.0);
+    const double l2 = (double)gl[2];
     const double a = l0 - 2.0 * l1 + l2;
     const double den = fmax(
         l0 * u * u + 2.0 * l1 * h * u + l2 * h * h, 1e-300
@@ -893,7 +893,7 @@ extern "C" __global__ void observed_p_likelihood(
     for (int n = threadIdx.x; n < N; n += FM_BLOCK) {
         const double *q = Q + (long long)n * FM_K;
         like_stats(
-            gl + ((long long)m * N + n) * 2, p, q, q, grad, hess
+            gl + ((long long)m * N + n) * 3, p, q, q, grad, hess
         );
     }
     extern __shared__ double sh_obs[];
@@ -930,7 +930,7 @@ extern "C" __global__ void observed_q_likelihood(
     for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
         const double *p = P + (long long)m * FM_K;
         like_stats(
-            gl + ((long long)m * N + n) * 2, p, q, p, grad, hess
+            gl + ((long long)m * N + n) * 3, p, q, p, grad, hess
         );
     }
     extern __shared__ double sh_obs[];
@@ -1232,11 +1232,11 @@ _LIKELIHOOD_CUDA_SOURCE = r"""
 #ifndef FM_GL_FLAT_HELPER
 #define FM_GL_FLAT_HELPER
 #define FM_GL_FLAT (1.0f / 3.0f)
-__device__ __forceinline__ bool gl_flat_pair(float l0, float l1) {
-    return l0 == FM_GL_FLAT && l1 == l0;
+__device__ __forceinline__ bool gl_flat_triplet(float l0, float l1, float l2) {
+    return l0 == l1 && l1 == l2;
 }
 __device__ __forceinline__ bool gl_flat(const float *gl) {
-    return gl_flat_pair(gl[0], gl[1]);
+    return gl_flat_triplet(gl[0], gl[1], gl[2]);
 }
 #endif
 
@@ -1257,7 +1257,7 @@ __device__ __forceinline__ float gl_dosagef(
     const float u = 1.0f - h;
     const float l0 = gl[0];
     const float l1 = gl[1];
-    const float l2 = fmaxf(1.0f - l0 - l1, 0.0f);
+    const float l2 = gl[2];
     const float w0 = l0 * u * u;
     const float w1 = 2.0f * l1 * h * u;
     const float w2 = l2 * h * h;
@@ -1271,7 +1271,7 @@ __device__ __forceinline__ double gl_dosage(
     const double u = 1.0 - h;
     const double l0 = (double)gl[0];
     const double l1 = (double)gl[1];
-    const double l2 = fmax(1.0 - l0 - l1, 0.0);
+    const double l2 = (double)gl[2];
     const double w0 = l0 * u * u;
     const double w1 = 2.0 * l1 * h * u;
     const double w2 = l2 * h * h;
@@ -1324,7 +1324,7 @@ extern "C" __global__ void update_p_likelihood_fp32(
     const double *p = P + (long long)m * FM_K;
     for (int n = threadIdx.x; n < N; n += FM_BLOCK) {
         const double *q = Q + (long long)n * FM_K;
-        const float *x_gl = gl + ((long long)m * N + n) * 2;
+        const float *x_gl = gl + ((long long)m * N + n) * 3;
         if (signbit(x_gl[0])) continue;
         const bool flat = gl_flat(x_gl);
         float h = 0.0f;
@@ -1369,7 +1369,7 @@ extern "C" __global__ void update_p_likelihood(
     const double *p = P + (long long)m * FM_K;
     for (int n = threadIdx.x; n < N; n += FM_BLOCK) {
         const double *q = Q + (long long)n * FM_K;
-        const float *x_gl = gl + ((long long)m * N + n) * 2;
+        const float *x_gl = gl + ((long long)m * N + n) * 3;
         if (signbit(x_gl[0])) continue;
         const bool flat = gl_flat(x_gl);
         double h = 0.0;
@@ -1412,7 +1412,7 @@ extern "C" __global__ void update_q_likelihood_fp32(
     const double *q = Q + (long long)n * FM_K;
     for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
         const double *p = P + (long long)m * FM_K;
-        const float *x_gl = gl + ((long long)m * N + n) * 2;
+        const float *x_gl = gl + ((long long)m * N + n) * 3;
         if (signbit(x_gl[0])) continue;
         const bool flat = gl_flat(x_gl);
         float h = 0.0f;
@@ -1463,7 +1463,7 @@ extern "C" __global__ void update_q_likelihood(
     const double *q = Q + (long long)n * FM_K;
     for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
         const double *p = P + (long long)m * FM_K;
-        const float *x_gl = gl + ((long long)m * N + n) * 2;
+        const float *x_gl = gl + ((long long)m * N + n) * 3;
         if (signbit(x_gl[0])) continue;
         const bool flat = gl_flat(x_gl);
         double h = 0.0;
@@ -1508,7 +1508,7 @@ extern "C" __global__ void accumulate_q_likelihood(
     const double *q = Q + (long long)n * FM_K;
     for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
         const double *p = P + (long long)m * FM_K;
-        const float *x_gl = gl + ((long long)m * N + n) * 2;
+        const float *x_gl = gl + ((long long)m * N + n) * 3;
         if (signbit(x_gl[0])) continue;
         const bool flat = gl_flat(x_gl);
         double h = 0.0;
@@ -1561,11 +1561,10 @@ extern "C" __global__ void likelihood_loglike(
     const int m = blockIdx.x;
     if (m >= M) return;
     const double *p = P + (long long)m * FM_K;
-    const double flat_log = log((double)FM_GL_FLAT);
     double val = 0.0;
     for (int n = threadIdx.x; n < N; n += FM_BLOCK) {
         const double *q = Q + (long long)n * FM_K;
-        const float *x = gl + ((long long)m * N + n) * 2;
+        const float *x = gl + ((long long)m * N + n) * 3;
         if (signbit(x[0])) continue;
         const bool flat = gl_flat(x);
         double h = 0.0;
@@ -1575,9 +1574,9 @@ extern "C" __global__ void likelihood_loglike(
         const double u = 1.0 - h;
         const double l0 = (double)x[0];
         const double l1 = (double)x[1];
-        const double l2 = fmax(1.0 - l0 - l1, 0.0);
+        const double l2 = (double)x[2];
         const double den = l0 * u * u + 2.0 * l1 * h * u + l2 * h * h;
-        val += flat ? flat_log : log(fmax(den, 1e-300));
+        val += flat ? log((double)x[0]) : log(fmax(den, 1e-300));
     }
     extern __shared__ double sh_like[];
     sh_like[threadIdx.x] = val;
@@ -1599,7 +1598,7 @@ extern "C" __global__ void count_likelihood_samples(
     double count = 0.0;
     double info = 0.0;
     for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
-        const float *x = gl + ((long long)m * N + n) * 2;
+        const float *x = gl + ((long long)m * N + n) * 3;
         if (!signbit(x[0])) {
             count += 2.0;
             info += gl_flat(x) ? 0.0 : 1.0;
@@ -1635,6 +1634,26 @@ extern "C" __global__ void count_likelihood_samples(
     }
 }
 
+// Count informative entries independently of the EM normalization counts.
+extern "C" __global__ void count_informative_likelihood_samples(
+        const float *gl, int M, int N, int last, double *out) {
+    const int n = blockIdx.x;
+    if (n >= N) return;
+    double count = 0.0;
+    for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
+        const float *x = gl + ((long long)m * N + n) * 3;
+        if (!signbit(x[0]) && !gl_flat(x)) count += 2.0;
+    }
+    extern __shared__ double sh_info[];
+    sh_info[threadIdx.x] = count;
+    __syncthreads();
+    for (int d = FM_BLOCK / 2; d > 0; d >>= 1) {
+        if (threadIdx.x < d) sh_info[threadIdx.x] += sh_info[threadIdx.x + d];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[n] += sh_info[0];
+}
+
 // Evaluate held-out likelihood negative log likelihood rows.
 extern "C" __global__ void deviance_fold_likelihood(
         const float *gl, int M, int N,
@@ -1642,15 +1661,14 @@ extern "C" __global__ void deviance_fold_likelihood(
     const int m = blockIdx.x;
     if (m >= M) return;
     const double *p = P + (long long)m * FM_K;
-    const double flat_log = log((double)FM_GL_FLAT);
     double dev = 0.0;
     double count = 0.0;
     for (int n = threadIdx.x; n < N; n += FM_BLOCK) {
-        const float *x = gl + ((long long)m * N + n) * 2;
+        const float *x = gl + ((long long)m * N + n) * 3;
         if (signbit(x[0])) {
             const float l0f = fabsf(x[0]);
             const float l1f = fabsf(x[1]);
-            const bool flat = gl_flat_pair(l0f, l1f);
+            const bool flat = gl_flat_triplet(l0f, l1f, x[2]);
             const double *q = Q + (long long)n * FM_K;
             double h = 0.0;
             #pragma unroll
@@ -1659,9 +1677,9 @@ extern "C" __global__ void deviance_fold_likelihood(
             const double u = 1.0 - h;
             const double l0 = (double)l0f;
             const double l1 = (double)l1f;
-            const double l2 = fmax(1.0 - l0 - l1, 0.0);
+            const double l2 = (double)x[2];
             const double den = l0 * u * u + 2.0 * l1 * h * u + l2 * h * h;
-            dev -= flat ? flat_log : log(fmax(den, 1e-300));
+            dev -= flat ? log((double)l0f) : log(fmax(den, 1e-300));
             count += 1.0;
         }
     }
@@ -1701,7 +1719,7 @@ extern "C" __global__ void center_likelihood(
             z < size; z += (long long)blockDim.x * gridDim.x) {
         const int m = (int)(z / N);
         const float p = freq[m];
-        const float *x = gl + 2 * z;
+        const float *x = gl + 3 * z;
         X[z] = gl_flat(x) ? 0.0f : gl_dosagef(x, p) - 2.0f * p;
     }
 }
@@ -1728,7 +1746,7 @@ extern "C" __global__ void estimate_likelihood_freq(
         int n_obs = 0;
         const float p32 = (float)p;
         for (int n = threadIdx.x; n < N; n += FM_BLOCK) {
-            const float *x = gl + ((long long)m * N + n) * 2;
+            const float *x = gl + ((long long)m * N + n) * 3;
             const bool flat = gl_flat(x);
             if (it == 0) n_obs += !flat;
             chunk += flat ? 0.0f : gl_dosagef(x, p32);
@@ -1971,12 +1989,12 @@ def _svdTiles(cp, np, G, f, K, max_bytes):
     gl = G.get("likelihoods", False)
     X = G["data"]
     M, N = X.shape[:2] if gl else (X.shape[0], G["samples"])
-    width = 12 * N if gl else 4 * N
+    width = 16 * N if gl else 4 * N
     chunk = max(1, min(defaults.SVD_CHUNK_MARKERS, max_bytes // width))
     block, _, _ = _kernelConfiguration(K)
     names = ("center_likelihood", "estimate_likelihood_freq") if gl else ("decode_centered_packed",)
     kern, _ = _compileKernels(cp, K, block, names, gl=gl)
-    shape = (chunk, N, 2) if gl else (chunk, X.shape[1])
+    shape = (chunk, N, 3) if gl else (chunk, X.shape[1])
     return {
         "cp": cp,
         "np": np,
@@ -2514,8 +2532,11 @@ def _streamedBackend(
     return D
 
 
-### Attach one optional fold mask to a CUDA backend
+### Attach likelihood counts and an optional fold mask to a CUDA backend
 def _prepareFold(D, G, kern):
+    if D.get("gl", False):
+        D["informative_count"] = kern["count_informative_likelihood_samples"]
+        D["informative_nrm"] = D["cp"].empty(D["N"], dtype=D["cp"].float64)
     if "fold" not in G:
         return
     gl = D.get("gl", False)
@@ -2590,10 +2611,11 @@ def _foldTiles(D, tiles):
 
 
 ### Count exact training observations after device-side fold masking
-def _foldCounts(D):
+def _foldCounts(D, informative=False):
     np = D["np"]
     gl = D.get("gl", False)
-    out = D["train_nrm"]
+    out = D["informative_nrm"] if informative else D["train_nrm"]
+    count = D["informative_count"] if informative else D["fold_count"]
     out.fill(0.0)
     if D["mode"] == "resident":
         tiles = ((0, D["M"], D["M"], D["G"]),)
@@ -2605,13 +2627,20 @@ def _foldCounts(D):
             if gl
             else (B, np.int32(m), np.int32(D["N"]), np.int32(D["L"]), out)
         )
-        D["fold_count"]((D["N"],), (D["block"],), args, shared_mem=D["like_mem"])
+        count((D["N"],), (D["block"],), args, shared_mem=D["like_mem"])
     return out
 
 
 ### Return the exact entry count used for convergence scaling
 def _fitNormalization(D, q_nrm, run, gl=False):
     cp, np = D["cp"], D["np"]
+    if gl:
+        counts = _foldCounts(D, informative=True)
+        if "fold" in D and bool(cp.any(counts == 0.0).get()):
+            raise ValueError(
+                "A CV fold leaves a sample without informative training entries. Reduce --cv"
+            )
+        return float(cp.sum(counts).get() / 2.0)
     if "fold_count" not in D or run.get("host_fold_nrm", False):
         return float(np.sum(q_nrm) / 2.0)
     train_nrm = _foldCounts(D)
@@ -2765,6 +2794,7 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False):
     block, obs_mem, like_mem = _kernelConfiguration(K)
     names = [
         "update_q_likelihood",
+        "count_informative_likelihood_samples",
         "likelihood_loglike",
         "observed_q_likelihood",
         "update_q_likelihood_fp32",
@@ -2950,9 +2980,14 @@ def _likelihoodStreamedBackend(
     M, K = P.shape
     N = Q.shape[0]
     max_bytes = max(1, int(max_bytes)) if exact else defaults.gpuTileBytes(X.nbytes, max_bytes)
-    chunk = max(1, min(M, max_bytes // (8 * N)))
+    chunk = max(1, min(M, max_bytes // (12 * N)))
     block, _, like_mem = _kernelConfiguration(K)
-    names = ["accumulate_q_likelihood", "solve_q_likelihood", "likelihood_loglike"]
+    names = [
+        "accumulate_q_likelihood",
+        "solve_q_likelihood",
+        "likelihood_loglike",
+        "count_informative_likelihood_samples",
+    ]
     if not fixed:
         names.append("update_p_likelihood")
     if "fold" in G:
@@ -2985,7 +3020,7 @@ def _likelihoodStreamedBackend(
         "G_host": X,
         "P": cp.asarray(P),
         "Q": cp.asarray(Q),
-        "B": cp.empty((chunk, N, 2), dtype=cp.float32),
+        "B": cp.empty((chunk, N, 3), dtype=cp.float32),
         "q_stat": cp.empty((N, K), dtype=cp.float64),
         "L_row": cp.empty(chunk, dtype=cp.float64),
         "supervision_bytes": supervision,
@@ -3189,7 +3224,10 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
     fold = 0
     if "fold" in G:
         fold = 8 * Q.shape[0] + 16 * P.shape[0]
-    need = G["data"].nbytes + params + supervision + fold + 8 * P.shape[0] + (64 << 20)
+    informative = 8 * Q.shape[0] if gl else 0
+    need = (
+        G["data"].nbytes + params + supervision + fold + informative + 8 * P.shape[0] + (64 << 20)
+    )
     resident = _likelihoodResidentBackend if gl else _residentBackend
     streamed = _likelihoodStreamedBackend if gl else _streamedBackend
     if need + reserve <= free:
@@ -3220,7 +3258,7 @@ def _cudaInfo(cp, D, run):
     logInfo(run, f"CUDA backend: {name} | {D['mode']} | block {D['block']:,}")
     logInfo(run, f"CUDA setup: compile {D['t_compile']:,.2f} s | transfer {D['t_transfer']:,.2f} s")
     if D["mode"] == "streamed":
-        size = D["chunk"] * (D["N"] * 8 if D.get("gl", False) else D["L"])
+        size = D["chunk"] * (D["N"] * 12 if D.get("gl", False) else D["L"])
         logInfo(run, f"CUDA tiles: {D['chunk']:,} SNPs | {size / 2**20:,.1f} MiB")
         mode = "pinned double-buffer" if D.get("async_tiles", False) else "single-buffer"
         logInfo(run, f"CUDA streaming: {mode}")
@@ -3481,8 +3519,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
             mixed = False
             n_mixed = it - 1
         if not np.isfinite(L1) or L1 < L:
-            conv = True
-            status = "no improving likelihood step"
+            status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
 
         dL = L1 - L
@@ -3605,8 +3642,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
                 n_mixed = it - 1
                 logInfo(run, f"Iteration {off + it:,}: accepted exact CPU EM/QN fallback")
         if not np.isfinite(L1) or L1 < L:
-            conv = True
-            status = "no improving quadratic step"
+            status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
 
         dL = L1 - L

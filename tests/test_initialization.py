@@ -121,19 +121,21 @@ class InitializationTest(unittest.TestCase):
         w[:, :-1] = v
         w[:, -1] = 1.0
 
-        covariance_q = np.ascontiguousarray(q.T @ q)
-        inverse_q = q @ np.linalg.pinv(covariance_q)
-        expected_p = 0.5 * (z @ (v.T @ inverse_q)) + np.outer(f, np.sum(inverse_q, axis=0))
+        q64, z64, v64, f64 = (a.astype(np.float64) for a in (q, z, v, f))
+        covariance_q = q64.T @ q64
+        inverse_q = q64 @ np.linalg.pinv(covariance_q)
+        expected_p = 0.5 * (z64 @ (v64.T @ inverse_q)) + np.outer(f64, np.sum(inverse_q, axis=0))
+        expected_p = expected_p.astype(np.float32)
         utils.svd.projectP(expected_p)
         actual_p = utils._alsP(q, x, w)
-        np.testing.assert_allclose(actual_p, expected_p, atol=2e-5, rtol=2e-5)
+        np.testing.assert_allclose(actual_p, expected_p, atol=2e-7, rtol=2e-7)
 
         actual_q = utils._alsQ(expected_p, x, w)
         fused_p, fused_q = utils._fullALS(q, z, np.ones(rank, dtype=np.float32), w, f)
-        np.testing.assert_allclose(fused_p, expected_p, atol=2e-5, rtol=2e-5)
+        np.testing.assert_allclose(fused_p, expected_p, atol=2e-7, rtol=2e-7)
 
         # Use the same P for each Q reference and evaluate it in float64.
-        # P.T @ P has condition number about 900, so float32 updates need a 1e-4 allowance.
+        # Double-precision contractions keep this ill-conditioned fixture accurate.
         for name, p, result_q in (("augmented", expected_p, actual_q), ("fused", fused_p, fused_q)):
             with self.subTest(update=name):
                 reference_p = p.astype(np.float64)
@@ -142,7 +144,7 @@ class InitializationTest(unittest.TestCase):
                 expected_q = 0.5 * (v @ (z.T @ inverse_p)) + f @ inverse_p
                 np.clip(expected_q, 1e-5, 1.0 - 1e-5, out=expected_q)
                 expected_q /= np.sum(expected_q, axis=1, keepdims=True)
-                np.testing.assert_allclose(result_q, expected_q, atol=1e-4, rtol=1e-4)
+                np.testing.assert_allclose(result_q, expected_q, atol=2e-7, rtol=2e-7)
 
 
 if __name__ == "__main__":

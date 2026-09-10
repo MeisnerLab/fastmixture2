@@ -202,15 +202,14 @@ class GpuSafetyTest(unittest.TestCase):
 
     def test_gpu_observed_likelihood_skips_cv_sentinel(self):
         self.assertIn("if (signbit(g0)) return;", gpu._CUDA_SOURCE)
-        self.assertIn("if (gl_flat_pair(g0, g1)) return;", gpu._CUDA_SOURCE)
-        self.assertIn("__float_as_uint(gl[2 * z]) | 0x80000000U", gpu._CUDA_SOURCE)
+        self.assertIn("if (gl_flat_triplet(g0, g1, gl[2])) return;", gpu._CUDA_SOURCE)
+        self.assertIn("__float_as_uint(gl[3 * z]) | 0x80000000U", gpu._CUDA_SOURCE)
 
     def test_gpu_flat_likelihood_primitive_covers_all_phases(self):
         src = gpu._CUDA_SOURCE + gpu._LIKELIHOOD_CUDA_SOURCE
-        self.assertIn("return l0 == FM_GL_FLAT && l1 == l0;", src)
-        self.assertEqual(src.count("const double flat_log = log((double)FM_GL_FLAT);"), 2)
-        self.assertIn("val += flat ? flat_log", src)
-        self.assertIn("dev -= flat ? flat_log", src)
+        self.assertIn("return l0 == l1 && l1 == l2;", src)
+        self.assertIn("val += flat ? log((double)x[0])", src)
+        self.assertIn("dev -= flat ? log((double)l0f)", src)
         self.assertIn("X[z] = gl_flat(x) ? 0.0f", src)
         self.assertTrue("2.0 * observed" in src and ": -1.0;" in src)
         self.assertEqual(src.count("const bool flat = gl_flat(x_gl);"), 5)
@@ -219,7 +218,7 @@ class GpuSafetyTest(unittest.TestCase):
         cp = loadCupy()
         M, N, K = 16, 11, 3
         flat = np.float32(1.0 / 3.0)
-        G = kernels.likelihoodData(np.full((M, N, 2), flat, dtype=np.float32), check=False)
+        G = kernels.likelihoodData(np.full((M, N, 3), flat, dtype=np.float32), check=False)
         rng = np.random.default_rng(41)
         P = rng.uniform(0.1, 0.9, (M, K))
         Q = rng.random((N, K))
@@ -251,8 +250,8 @@ class GpuSafetyTest(unittest.TestCase):
         for _, _, X in gpu._svdRows(T):
             self.assertFalse(bool(cp.any(X).get()))
 
-        mix = np.full((2, N, 2), flat, dtype=np.float32)
-        mix[0, ::2] = (1.0, 0.0)
+        mix = np.full((2, N, 3), flat, dtype=np.float32)
+        mix[0, ::2] = (1.0, 0.0, 0.0)
         H = kernels.likelihoodData(mix, check=False)
         expected_freq = np.empty(2, dtype=np.float32)
         kernels.estimateFreq(H, expected_freq, empty=-1.0)

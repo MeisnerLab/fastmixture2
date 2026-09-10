@@ -22,11 +22,11 @@ def packedGenotypes(B, N, mapped=False):
     return {"data": B, "samples": N, "mapped": bool(mapped)}
 
 
-### Validate and wrap one marker-major two-likelihood matrix
+### Validate and wrap one marker-major three-likelihood matrix
 def likelihoodData(L, mapped=False, check=True):
     L = np.asarray(L)
-    if L.dtype != np.float32 or L.ndim != 3 or L.shape[2] != 2:
-        raise ValueError("Likelihood storage must have shape (M, N, 2)")
+    if L.dtype != np.float32 or L.ndim != 3 or L.shape[2] != 3:
+        raise ValueError("Likelihood storage must have shape (M, N, 3)")
     if L.shape[0] == 0 or L.shape[1] == 0:
         raise ValueError("Likelihood dimensions must be positive")
     if not L.flags.c_contiguous:
@@ -121,14 +121,14 @@ def validateStorage(G, likelihood=None, packed_only=False, label="Optimizer"):
             not isinstance(X, np.ndarray)
             or X.dtype != np.float32
             or X.ndim != 3
-            or X.shape[2] != 2
+            or X.shape[2] != 3
             or not X.flags.c_contiguous
             or not isinstance(N, (int, np.integer))
             or isinstance(N, (bool, np.bool_))
             or N != X.shape[1]
         ):
             raise ValueError(
-                f"{label} likelihood storage must be contiguous float32 with shape (M, N, 2)"
+                f"{label} likelihood storage must be contiguous float32 with shape (M, N, 3)"
             )
         M = X.shape[0]
     elif pack:
@@ -226,6 +226,13 @@ def validateOptimizerState(
                 f"{label} supervision must be contiguous uint8 labels from 0 through K"
             )
     return M, N, K
+
+
+### Count entries that can change the objective, independently of EM denominators
+def stoppingCount(G, q_nrm):
+    if isLikelihood(G):
+        return float(_shared.informativeLikelihoodCount(G["data"], *_mask(G)))
+    return float(np.sum(q_nrm) / 2.0)
 
 
 ### Require one exact gain above floating-point scoring noise
@@ -394,6 +401,15 @@ def initP(G, P, y):
     return _shared.initP(G, P, y)
 
 
+### Score distinct bootstrap markers with their multiplicities
+def loglikeWeighted(G, P, Q, markers, weights):
+    gl = isLikelihood(G)
+    B = None if gl else G["data"] if isPacked(G) else G
+    return _shared.loglikeWeighted(
+        B, G["data"] if gl else None, P, Q, markers, weights, isPacked(G), *_mask(G)
+    )
+
+
 ### Evaluate the full-data binomial likelihood
 def loglike(G, P, Q):
     if isLikelihood(G):
@@ -433,6 +449,8 @@ extrapolateP = _em.extrapolateP
 extrapolateQ = _em.extrapolateQ
 jumpB = _em.jumpB
 jumpW = _em.jumpW
+extrapolateW = _em.extrapolateW
+acceptRows = _em.acceptRows
 jumpP = _em.jumpP
 jumpQ = _em.jumpQ
 initQ = _shared.initQ

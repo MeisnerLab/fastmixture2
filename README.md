@@ -60,8 +60,10 @@ Use `--genotype-storage packed` to force packed storage. CUDA always uses it.
 
 Supply a gzipped ANGSD Beagle file with `--beagle cohort.beagle.gz`. The three
 likelihoods per sample are normalized internally, so proportional likelihoods
-are accepted. Exactly uniform triplets carry no ancestry information. Apply
-likelihood QC and marker filtering upstream.
+are accepted. All three normalized values are stored as float32, including
+small and zero likelihoods. Exactly uniform triplets carry no ancestry information
+and are excluded from stopping-criterion counts, including in CV training folds.
+EM normalization remains separate. Apply likelihood QC and marker filtering upstream.
 
 Caching is optional. Save `OUTPUT.gl.npy` or choose a cache to reuse across K
 and seed runs:
@@ -71,8 +73,9 @@ fastmixture2 --beagle cohort.beagle.gz --K 5 --save-gl-cache --out cohort
 fastmixture2 --beagle cohort.beagle.gz --K 5 --gl-cache cohort.gl.npy
 ```
 
-A cache needs approximately `8 × variants × samples` bytes. It is validated
+A cache needs approximately `12 × variants × samples` bytes. It is validated
 against its source and rebuilt if the source changes or the cache is invalid.
+Older two-value caches are rebuilt automatically (cache format version 5).
 CPU unsupervised runs also reuse pooled frequencies in `CACHE.freq.npy`, adding
 about four bytes per marker. Exact CV always estimates training-fold frequencies.
 Without a persistent cache, Beagle input is decompressed once through temporary
@@ -205,7 +208,9 @@ fastmixture2 --bfile cohort --K 5 --bootstrap --out cohort
 
 `--bootstrap` uses 200 replicates by default, or accepts a count such as
 `--bootstrap 1000`. Each replicate resamples consecutive SNP blocks and takes
-three accelerated refit iterations from the full-data estimate. These standard
+three safeguarded refit iterations from the full-data estimate. Accelerated
+proposals are accepted only after checking the weighted likelihood. Otherwise,
+an improving base EM update is used or the accepted state is retained. These standard
 errors describe local refits, not fully converged bootstrap estimates. Results
 are summarized online, so memory use does not grow with the replicate count.
 
@@ -265,7 +270,15 @@ input, it is Beagle allele2. Beagle sample labels are written to both FID and II
 
 The console reports every called-genotype iteration and every fifth likelihood
 iteration, with elapsed time since the previous report. Warm-up is timed
-separately. Full settings and runtime details are retained in the log.
+separately. A fit is reported as converged only after satisfying its stopping
+criterion. Iteration limits, stalled optimization and numerical failures are
+reported separately, with the best accepted parameters retained. CV summaries
+identify folds that did not converge. Full settings and runtime details are
+retained in the log.
+
+ALS initialization retains float32 factors and forms small Gram matrices and
+contractions in float64. Ill-conditioned systems use a bounded QR reduction and
+a least-squares solve with relative rank threshold `1e-10`.
 
 Components are not intrinsically ordered, so match them before comparing P/Q
 across seeds. For final analyses, use multiple seeds and retain the converged

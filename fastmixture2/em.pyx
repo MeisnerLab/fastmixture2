@@ -115,7 +115,7 @@ cdef extern from *:
             const double *__restrict Q, double *__restrict t,
             size_t N, size_t K, uint32_t w) {
         for (size_t i = 0; i < N; ++i) {
-            if (L[2 * i] == (float)(1.0 / 3.0) && L[2 * i + 1] == L[2 * i]) {
+            if (L[3 * i] == L[3 * i + 1] && L[3 * i + 1] == L[3 * i + 2]) {
                 for (size_t k = 0; k < K; ++k) t[i * K + k] += 2.0 * w;
                 continue;
             }
@@ -123,8 +123,8 @@ cdef extern from *:
             double h = 0.0;
             for (size_t k = 0; k < K; ++k) h += p[k] * q[k];
             h = fm_em_clamp(h);
-            const double l0 = L[2 * i], l1 = L[2 * i + 1];
-            const double l2 = fmax(1.0 - l0 - l1, 0.0), u = 1.0 - h;
+            const double l0 = L[3 * i], l1 = L[3 * i + 1];
+            const double l2 = L[3 * i + 2], u = 1.0 - h;
             const double w0 = l0 * u * u, w1 = 2.0 * l1 * h * u, w2 = l2 * h * h;
             const double d = (w1 + 2.0 * w2) / fmax(w0 + w1 + w2, 1e-300);
             fm_gl_q(p, t + i * K, K, d / h, (2.0 - d) / (1.0 - h), w);
@@ -1245,6 +1245,34 @@ cpdef void jumpW(
         _computeB(&P[l, 0], &P1[l, 0], &P2[l, 0], K, c1, c2)
 
 
+### Form a weighted P proposal without modifying the accepted state
+cpdef void extrapolateW(
+        const f64[:, ::1] P, f64[:, ::1] P1, const f64[:, ::1] P2,
+        const u32[::1] s, const u32[::1] w
+    ) noexcept nogil:
+    cdef:
+        Py_ssize_t M = s.shape[0]
+        Py_ssize_t K = P.shape[1]
+        Py_ssize_t j, l
+        f64 c1, c2
+    c1 = _qnW(&s[0], &w[0], &P[0, 0], &P1[0, 0], &P2[0, 0], M, K)
+    c2 = 1.0 - c1
+    for j in prange(M, schedule="guided"):
+        l = s[j]
+        _computeB(&P1[l, 0], &P1[l, 0], &P2[l, 0], K, c1, c2)
+
+
+### Copy only accepted bootstrap rows into the caller-owned state
+cpdef void acceptRows(
+        f64[:, ::1] P, const f64[:, ::1] candidate, const u32[::1] rows
+    ) noexcept nogil:
+    cdef Py_ssize_t j, k, row
+    for j in prange(rows.shape[0], schedule="static"):
+        row = rows[j]
+        for k in range(P.shape[1]):
+            P[row, k] = candidate[row, k]
+
+
 ### Form one fixed-P full-data Q map
 cpdef void stepQ(
         const u8[:, ::1] G, const f64[:, ::1] P,
@@ -1678,12 +1706,12 @@ cpdef void stepBatchQPackedW(
     _stepBatchQPacked(B, P, Q, T, s, &w[0], N, fold >= 0, fold, folds, seed)
 
 
-### Compute one posterior dosage from two normalized likelihoods
+### Compute one posterior dosage from three normalized likelihoods
 cdef inline f64 _likelihoodDosage(const f32* gl, const f64 h) noexcept nogil:
     cdef:
         f64 l0 = <f64>gl[0]
         f64 l1 = <f64>gl[1]
-        f64 l2 = fmax(1.0 - l0 - l1, 0.0)
+        f64 l2 = <f64>gl[2]
         f64 u = 1.0 - h
         f64 w0 = l0 * u * u
         f64 w1 = 2.0 * l1 * h * u
@@ -1804,7 +1832,7 @@ cpdef void accelLikelihood(
                     continue
                 train = True
                 q = &Q[i, 0]
-                if flatLikelihood(G[j, i, 0], G[j, i, 1]):
+                if flatLikelihood(G[j, i, 0], G[j, i, 1], G[j, i, 2]):
                     _innerFlatLikelihood(
                         q, &p_thr[0], &p_thr[K], &q_thr[i * K], K, 1
                     )
@@ -1875,7 +1903,7 @@ cdef void _batchLikelihood(
                     continue
                 train = True
                 q = &Q[i, 0]
-                if flatLikelihood(G[marker, i, 0], G[marker, i, 1]):
+                if flatLikelihood(G[marker, i, 0], G[marker, i, 1], G[marker, i, 2]):
                     _innerFlatLikelihood(
                         q, &p_thr[0], &p_thr[K], &q_thr[i * K], K,
                         w[j] if weighted else 1
@@ -1959,7 +1987,7 @@ cpdef void stepQLikelihood(
             for i in range(N):
                 if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
                     continue
-                flat = flatLikelihood(G[j, i, 0], G[j, i, 1])
+                flat = flatLikelihood(G[j, i, 0], G[j, i, 1], G[j, i, 2])
                 if flat:
                     for k in range(K):
                         q_thr[i * K + k] += 2.0
@@ -2012,7 +2040,7 @@ cdef void _stepBatchQLikelihood(
             for i in range(N):
                 if fold >= 0 and heldOut(marker, i, N, fold, folds, seed):
                     continue
-                flat = flatLikelihood(G[marker, i, 0], G[marker, i, 1])
+                flat = flatLikelihood(G[marker, i, 0], G[marker, i, 1], G[marker, i, 2])
                 if flat:
                     for k in range(K):
                         q_thr[i * K + k] += 2.0 * (<f64>w[j] if weighted else 1.0)
@@ -2066,7 +2094,7 @@ cdef void _tiledEm(
         bint gl = L is not None
         Py_ssize_t M = (L.shape[0] if gl else B.shape[0]) if s is None else s.shape[0]
         Py_ssize_t K = Q.shape[1]
-        Py_ssize_t c = min(128, max(1, _EM_DATA_TILE_BYTES // (8 * N if gl else B.shape[1])))
+        Py_ssize_t c = min(128, max(1, _EM_DATA_TILE_BYTES // (12 * N if gl else B.shape[1])))
         Py_ssize_t n_blk = min(4096, max(16, _EM_STATS_TILE_BYTES // (8 * K)))
         Py_ssize_t mb, nb, b, e, beg, end, j, marker, z, i, k, x, r
         int tid, n_thr, n_use
@@ -2137,7 +2165,10 @@ cdef void _tiledEm(
                             if masked and heldOut(marker, z + i, N, fold, folds, seed):
                                 continue
                             if fixed:
-                                if flatLikelihood(L[marker, z + i, 0], L[marker, z + i, 1]):
+                                if flatLikelihood(
+                                        L[marker, z + i, 0], L[marker, z + i, 1],
+                                        L[marker, z + i, 2]
+                                    ):
                                     sa = sb = 2.0
                                 else:
                                     h = _clampP(_computeH(&P[marker, 0], &Q[z + i, 0], K))
@@ -2145,7 +2176,10 @@ cdef void _tiledEm(
                                     sa = d / h
                                     sb = (2.0 - d) / (1.0 - h)
                                 fm_gl_q(&P[marker, 0], &T[z + i, 0], K, sa, sb, w)
-                            elif flatLikelihood(L[marker, z + i, 0], L[marker, z + i, 1]):
+                            elif flatLikelihood(
+                                    L[marker, z + i, 0], L[marker, z + i, 1],
+                                    L[marker, z + i, 2]
+                                ):
                                 _innerFlatLikelihood(&Q[z + i, 0], pa, pb, &T[z + i, 0], K, w)
                             else:
                                 h = _clampP(_computeH(&P[marker, 0], &Q[z + i, 0], K))

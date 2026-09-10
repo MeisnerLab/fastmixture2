@@ -532,7 +532,7 @@ cdef inline void _likelihoodStatistics(
         f32 g1 = gl[1]
         f64 h = 0.0
         f64 u, l0, l1, l2, a, den, s, w
-    if flatLikelihood(g0, g1):
+    if flatLikelihood(g0, g1, gl[2]):
         return
     for k in range(K):
         h += p[k] * q[k]
@@ -540,7 +540,7 @@ cdef inline void _likelihoodStatistics(
     u = 1.0 - h
     l0 = <f64>g0
     l1 = <f64>g1
-    l2 = fmax(1.0 - l0 - l1, 0.0)
+    l2 = <f64>gl[2]
     a = l0 - 2.0 * l1 + l2
     den = fmax(l0 * u * u + 2.0 * l1 * h * u + l2 * h * h, 1e-300)
     s = (2.0 * (l1 - l0) + 2.0 * a * h) / den

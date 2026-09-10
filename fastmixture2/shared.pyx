@@ -30,26 +30,20 @@ cdef extern from *:
         return bits;
     }
 
-    // Validate one likelihood pair through IEEE payloads under fast-math.
-    static inline int fm_likelihood_pair_valid(
-            float a, float b, int allow_signed_zero) {
-        const uint32_t a_bits = fm_float_bits(a);
-        const uint32_t b_bits = fm_float_bits(b);
-        const uint32_t a_mag = a_bits & 0x7fffffffU;
-        const uint32_t b_mag = b_bits & 0x7fffffffU;
-        if ((a_bits & 0x7f800000U) == 0x7f800000U
-                || (b_bits & 0x7f800000U) == 0x7f800000U) {
-            return 0;
+    // Validate one triplet through IEEE payloads under fast-math.
+    static inline int fm_likelihood_triplet_valid(
+            float a, float b, float c, int allow_signed_zero) {
+        const float values[3] = {a, b, c};
+        for (int i = 0; i < 3; ++i) {
+            const uint32_t bits = fm_float_bits(values[i]);
+            if ((bits & 0x7f800000U) == 0x7f800000U
+                    || ((bits & 0x80000000U)
+                        && (!allow_signed_zero || (bits & 0x7fffffffU) != 0U))) {
+                return 0;
+            }
         }
-        if ((a_bits & 0x80000000U)
-                && (!allow_signed_zero || a_mag != 0U)) {
-            return 0;
-        }
-        if ((b_bits & 0x80000000U)
-                && (!allow_signed_zero || b_mag != 0U)) {
-            return 0;
-        }
-        return a + b <= 1.000001f;
+        const double total = (double)a + (double)b + (double)c;
+        return total >= 0.999999 && total <= 1.000001;
     }
 
     // Clear the sign payload only when a float is exactly zero.
@@ -169,7 +163,7 @@ cdef extern from *:
         }
     }
     """
-    int fm_likelihood_pair_valid(f32, f32, int) noexcept nogil
+    int fm_likelihood_triplet_valid(f32, f32, f32, int) noexcept nogil
     f32 fm_canonical_zero(f32) noexcept nogil
     void fm_h_row_2(const f64*, const f64*, f64*, size_t) noexcept nogil
     void fm_h_row_3(const f64*, const f64*, f64*, size_t) noexcept nogil
@@ -1190,7 +1184,10 @@ cdef inline f64 _countLikelihoodSample(
     # Stop touching likelihood storage as soon as training support is established
     for j in range(M):
         if not heldOut(j, sample, N, fold, folds, seed):
-            if not flatLikelihood(gl[(j * N + sample) * 2], gl[(j * N + sample) * 2 + 1]):
+            if not flatLikelihood(
+                    gl[(j * N + sample) * 3], gl[(j * N + sample) * 3 + 1],
+                    gl[(j * N + sample) * 3 + 2]
+                ):
                 break
     else:
         return 0.0
@@ -1212,6 +1209,25 @@ cpdef void countLikelihoodFold(
         Py_ssize_t i
     for i in prange(N, schedule="static"):
         q_nrm[i] = _countLikelihoodSample(&L[0, 0, 0], M, N, i, fold, folds, seed)
+
+
+### Count informative entries for stopping, separately from EM normalization
+cpdef uint64_t informativeLikelihoodCount(
+        const f32[:, :, ::1] L, Py_ssize_t fold=-1,
+        Py_ssize_t folds=1, uint64_t seed=0
+    ) noexcept nogil:
+    cdef:
+        Py_ssize_t M = L.shape[0]
+        Py_ssize_t N = L.shape[1]
+        Py_ssize_t i, j
+        uint64_t count = 0
+    for j in prange(M, schedule="static"):
+        for i in range(N):
+            if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
+                continue
+            if not flatLikelihood(L[j, i, 0], L[j, i, 1], L[j, i, 2]):
+                count += 1
+    return count
 
 
 ### Initialize supervised P
@@ -1277,10 +1293,10 @@ cdef inline void _likelihoodLabelRow(
             k = y[i] - 1
             a = p[k]
             u = 1.0 - a
-            l0 = <f64>gl[2 * i]
-            l1 = <f64>gl[2 * i + 1]
-            flat = flatLikelihood(<f32>l0, <f32>l1)
-            l2 = fmax(1.0 - l0 - l1, 0.0)
+            l0 = <f64>gl[3 * i]
+            l1 = <f64>gl[3 * i + 1]
+            l2 = <f64>gl[3 * i + 2]
+            flat = flatLikelihood(<f32>l0, <f32>l1, <f32>l2)
             w0 = l0 * u * u
             w1 = 2.0 * l1 * a * u
             w2 = l2 * a * a
@@ -1775,21 +1791,22 @@ cdef inline char* _parseLikelihoodFloat(char* pos, f64* value) noexcept nogil:
     return pos
 
 
-### Validate one normalized two-likelihood matrix in a single scan
+### Validate one normalized three-likelihood matrix in a single scan
 cpdef bint validLikelihoods(const f32[:, :, ::1] L) noexcept nogil:
     cdef:
         const f32* x
         Py_ssize_t n = L.shape[0] * L.shape[1]
         Py_ssize_t i
-        f32 a, b
+        f32 a, b, c
         int bad = 0
-    if n == 0:
+    if n == 0 or L.shape[2] != 3:
         return False
     x = &L[0, 0, 0]
     for i in prange(n, schedule="static"):
-        a = x[2 * i]
-        b = x[2 * i + 1]
-        if not fm_likelihood_pair_valid(a, b, False):
+        a = x[3 * i]
+        b = x[3 * i + 1]
+        c = x[3 * i + 2]
+        if not fm_likelihood_triplet_valid(a, b, c, False):
             bad += 1
     return bad == 0
 
@@ -1800,22 +1817,24 @@ cpdef bint canonicalLikelihoods(f32[:, :, ::1] L) noexcept nogil:
         f32* x
         Py_ssize_t n = L.shape[0] * L.shape[1]
         Py_ssize_t i
-        f32 a, b
+        f32 a, b, c
         int bad = 0
-    if n == 0:
+    if n == 0 or L.shape[2] != 3:
         return False
     x = &L[0, 0, 0]
     for i in prange(n, schedule="static"):
-        a = x[2 * i]
-        b = x[2 * i + 1]
-        if not fm_likelihood_pair_valid(a, b, True):
+        a = x[3 * i]
+        b = x[3 * i + 1]
+        c = x[3 * i + 2]
+        if not fm_likelihood_triplet_valid(a, b, c, True):
             bad += 1
-        x[2 * i] = fm_canonical_zero(a)
-        x[2 * i + 1] = fm_canonical_zero(b)
+        x[3 * i] = fm_canonical_zero(a)
+        x[3 * i + 1] = fm_canonical_zero(b)
+        x[3 * i + 2] = fm_canonical_zero(c)
     return bad == 0
 
 
-### Parse one Beagle marker row into two normalized likelihoods
+### Parse one Beagle marker row into three normalized likelihoods
 cpdef int parseLikelihoodLine(f32[:, ::1] out, bytes line, u8[::1] support=None):
     cdef:
         char* pos = line
@@ -1826,6 +1845,8 @@ cpdef int parseLikelihoodLine(f32[:, ::1] out, bytes line, u8[::1] support=None)
         f64 l1 = 0.0
         f64 l2 = 0.0
         f64 total
+    if out.shape[1] != 3:
+        raise ValueError("Likelihood output must have three columns")
     if track and support.shape[0] != N:
         raise ValueError("Likelihood support does not match the sample count")
     for i in range(3):
@@ -1858,7 +1879,8 @@ cpdef int parseLikelihoodLine(f32[:, ::1] out, bytes line, u8[::1] support=None)
         # Canonical zeros reserve the sign bit for lossless CUDA fold tags
         out[i, 0] = fm_canonical_zero(<f32>(l0 / total))
         out[i, 1] = fm_canonical_zero(<f32>(l1 / total))
-        if track and not flatLikelihood(out[i, 0], out[i, 1]):
+        out[i, 2] = fm_canonical_zero(<f32>(l2 / total))
+        if track and not flatLikelihood(out[i, 0], out[i, 1], out[i, 2]):
             support[i] = 1
     while pos[0] == 32 or pos[0] == 9 or pos[0] == 10 or pos[0] == 13:
         pos += 1
@@ -1885,12 +1907,12 @@ cdef inline f64 _likelihoodFreqRow(
         for i in range(N):
             if fold >= 0 and heldOut(marker, i, N, fold, folds, seed):
                 continue
-            l0 = <f64>gl[2 * i]
-            l1 = <f64>gl[2 * i + 1]
-            info = not flatLikelihood(<f32>l0, <f32>l1)
+            l0 = <f64>gl[3 * i]
+            l1 = <f64>gl[3 * i + 1]
+            l2 = <f64>gl[3 * i + 2]
+            info = not flatLikelihood(<f32>l0, <f32>l1, <f32>l2)
             if it == 0:
                 count += info
-            l2 = fmax(1.0 - l0 - l1, 0.0)
             w0 = l0 * u * u
             w1 = 2.0 * l1 * p * u
             w2 = l2 * p * p
@@ -1940,13 +1962,13 @@ cpdef f64 loglikeLikelihood(
                 continue
             l0 = <f64>L[j, i, 0]
             l1 = <f64>L[j, i, 1]
-            flat = flatLikelihood(<f32>l0, <f32>l1)
+            l2 = <f64>L[j, i, 2]
+            flat = flatLikelihood(<f32>l0, <f32>l1, <f32>l2)
             if flat:
                 r += log(fmax(l0, 1e-300))
                 continue
             h = _clampP(_computeI(&P[j, 0], &Q[i, 0], K))
             u = 1.0 - h
-            l2 = fmax(1.0 - l0 - l1, 0.0)
             den = l0 * u * u + 2.0 * l1 * h * u + l2 * h * h
             r += log(fmax(den, 1e-300))
     return r
@@ -1974,16 +1996,55 @@ cpdef void likelihoodFold(
                 continue
             l0 = <f64>L[j, i, 0]
             l1 = <f64>L[j, i, 1]
-            flat = flatLikelihood(<f32>l0, <f32>l1)
+            l2 = <f64>L[j, i, 2]
+            flat = flatLikelihood(<f32>l0, <f32>l1, <f32>l2)
             if flat:
                 r -= log(fmax(l0, 1e-300))
                 count += 1.0
                 continue
             h = _clampP(_computeI(&P[j, 0], &Q[i, 0], K))
             u = 1.0 - h
-            l2 = fmax(1.0 - l0 - l1, 0.0)
             den = l0 * u * u + 2.0 * l1 * h * u + l2 * h * h
             r -= log(fmax(den, 1e-300))
             count += 1.0
     res[0] = r
     res[1] = count
+
+
+### Score a marker bootstrap without materializing repeated rows
+cpdef f64 loglikeWeighted(
+        const u8[:, ::1] B, const f32[:, :, ::1] L,
+        const f64[:, ::1] P, const f64[:, ::1] Q,
+        const u32[::1] markers, const u32[::1] weights,
+        bint packed=False, Py_ssize_t fold=-1,
+        Py_ssize_t folds=1, uint64_t seed=0
+    ) noexcept nogil:
+    cdef:
+        Py_ssize_t z, j, i
+        Py_ssize_t N = Q.shape[0]
+        Py_ssize_t K = Q.shape[1]
+        u8 g
+        f64 h, u, den
+        f64 total = 0.0
+    for z in prange(markers.shape[0], schedule="guided"):
+        j = markers[z]
+        for i in range(N):
+            if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
+                continue
+            if L is not None and flatLikelihood(L[j, i, 0], L[j, i, 1], L[j, i, 2]):
+                total += <f64>weights[z] * log(fmax(<f64>L[j, i, 0], 1e-300))
+                continue
+            h = _clampP(_computeI(&P[j, 0], &Q[i, 0], K))
+            u = 1.0 - h
+            if L is not None:
+                den = (
+                    <f64>L[j, i, 0] * u * u
+                    + 2.0 * <f64>L[j, i, 1] * h * u
+                    + <f64>L[j, i, 2] * h * h
+                )
+                total += <f64>weights[z] * log(fmax(den, 1e-300))
+            else:
+                g = decodePacked(&B[j, 0], i) if packed else B[j, i]
+                if g != 9:
+                    total += <f64>weights[z] * (<f64>g * log(h) + (2.0 - <f64>g) * log(u))
+    return total

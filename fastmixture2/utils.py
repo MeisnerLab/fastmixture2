@@ -256,7 +256,7 @@ def _likelihoodCacheKey(cache):
     }
 
 
-### Open a valid two-likelihood cache when available
+### Open a valid three-likelihood cache when available
 def _openLikelihoodCache(cache, key):
     if cache is None:
         return None
@@ -280,7 +280,7 @@ def _openLikelihoodCache(cache, key):
         if close is not None:
             close()
         return None
-    shape = (M, N, 2)
+    shape = (M, N, 3)
     # Exact generation metadata authenticates values validated during cache construction
     if L.dtype != np.float32 or L.shape != shape or not L.flags.c_contiguous:
         return None
@@ -416,7 +416,7 @@ def _writeLikelihoodHeader(out, M, N):
     hdr = {
         "descr": np.lib.format.dtype_to_descr(np.dtype(np.float32)),
         "fortran_order": False,
-        "shape": (M, N, 2),
+        "shape": (M, N, 3),
     }
     dat = repr(hdr).encode("latin1")
     if len(dat) + 1 > n:
@@ -434,8 +434,8 @@ def _writeBeagleData(beagle, out, meta=None):
     with gzip.open(beagle, "rb") as src:
         N = _beagleSamples(src.readline())
         _validateDimensions(1, N)
-        rows = max(1, defaults.LIKELIHOOD_PARSE_BLOCK_BYTES // (8 * N))
-        X = np.empty((rows, N, 2), dtype=np.float32)
+        rows = max(1, defaults.LIKELIHOOD_PARSE_BLOCK_BYTES // (12 * N))
+        X = np.empty((rows, N, 3), dtype=np.float32)
         support = np.zeros(N, dtype=np.uint8)
         _writeLikelihoodHeader(out, 0, N)
         M = 0
@@ -470,7 +470,7 @@ def _temporaryBeagle(beagle, meta=None):
             mode="r",
             dtype=np.float32,
             offset=defaults.LIKELIHOOD_CACHE_HEADER_BYTES,
-            shape=(M, N, 2),
+            shape=(M, N, 3),
         )
         if L.nbytes < defaults.MEMMAP_THRESHOLD_BYTES:
             L = np.array(L, copy=True, order="C")
@@ -965,38 +965,90 @@ def _alsFactors(U, S, V, f):
     return X, W
 
 
+### Promote one bounded ALS operand tile before any multiplication
+def _alsBlock(X, b, e):
+    if callable(X):
+        return np.asarray(X(b, e), dtype=np.float64)
+    if isinstance(X, tuple):
+        U, S, f = X
+        out = np.empty((e - b, U.shape[1] + 1), dtype=np.float64)
+        out[:, :-1] = U[b:e].astype(np.float64) * (0.5 * S.astype(np.float64))
+        out[:, -1] = f[b:e]
+        return out
+    return np.asarray(X[b:e], dtype=np.float64)
+
+
+### Solve a well-conditioned small Gram system, or request the QR fallback
+def _alsNormal(gram, rhs):
+    values = np.linalg.eigvalsh(gram)
+    if values[-1] <= 0.0 or values[0] <= values[-1] / defaults.ALS_GRAM_CONDITION_LIMIT:
+        return None
+    try:
+        result = np.linalg.solve(gram, rhs)
+    except np.linalg.LinAlgError:
+        return None
+    return result if np.all(np.isfinite(result)) else None
+
+
+### Reduce a least-squares problem by QR without squaring its condition number
+def _alsQR(A, B, chunk):
+    R = Y = None
+    for b in range(0, A.shape[0], chunk):
+        e = min(b + chunk, A.shape[0])
+        a, y = _alsBlock(A, b, e), _alsBlock(B, b, e)
+        if R is not None:
+            a, y = np.vstack((R, a)), np.vstack((Y, y))
+        q, R = np.linalg.qr(a, mode="reduced")
+        Y = q.T @ y
+    return np.linalg.lstsq(R, Y, rcond=defaults.ALS_RCOND)[0]
+
+
+### Fit small ALS coefficients using double-precision contractions
+def _alsRegression(A, B, chunk=defaults.ALS_BLOCK_ROWS):
+    gram = np.zeros((A.shape[1], A.shape[1]), dtype=np.float64)
+    rhs = None
+    for b in range(0, A.shape[0], chunk):
+        e = min(b + chunk, A.shape[0])
+        a, x = _alsBlock(A, b, e), _alsBlock(B, b, e)
+        if rhs is None:
+            rhs = np.zeros((a.shape[1], x.shape[1]), dtype=np.float64)
+        gram += a.T @ a
+        rhs += a.T @ x
+    result = _alsNormal(gram, rhs)
+    return _alsQR(A, B, chunk) if result is None else result
+
+
+### Apply small ALS coefficients while retaining float32 parameter storage
+def _alsApply(X, coefficients, rows=None, chunk=defaults.ALS_BLOCK_ROWS):
+    if rows is None:
+        rows = X[0].shape[0] if isinstance(X, tuple) else X.shape[0]
+    out = np.empty((rows, coefficients.shape[1]), dtype=np.float32)
+    for b in range(0, rows, chunk):
+        e = min(b + chunk, rows)
+        out[b:e] = _alsBlock(X, b, e) @ coefficients
+    return out
+
+
 ### Update P from the augmented low-rank factors
 def _alsP(Q, X, W):
-    C = np.linalg.pinv(Q.T @ Q)
-    P = X @ ((W.T @ Q) @ C)
+    P = _alsApply(X, _alsRegression(Q, W).T)
     svd.projectP(P)
     return P
 
 
 ### Update Q from the augmented low-rank factors
 def _alsQ(P, X, W):
-    C = np.linalg.pinv(P.T @ P)
-    Q = W @ ((X.T @ P) @ C)
+    Q = _alsApply(W, _alsRegression(P, X).T)
     svd.projectQ(Q)
     return Q
 
 
 ### Fuse one full-marker ALS sweep without an augmented genome matrix
 def _fullALS(Q, U, S, W, f):
-    C = np.linalg.pinv(Q.T @ Q)
-    A = (W.T @ Q) @ C
-    S1 = 0.5 * S
-    A[:-1] *= S1[:, None]
-    P = U @ A[:-1]
-    svd.addOuter(P, f, A[-1])
+    X = (U, S, f)
+    P = _alsApply(X, _alsRegression(Q, W).T)
     svd.projectP(P)
-
-    C = np.linalg.pinv(P.T @ P)
-    A = np.empty((W.shape[1], P.shape[1]), dtype=P.dtype)
-    np.dot(U.T, P, out=A[:-1])
-    A[:-1] *= S1[:, None]
-    np.dot(f, P, out=A[-1])
-    Q = W @ (A @ C)
+    Q = _alsApply(W, _alsRegression(P, X).T)
     svd.projectQ(Q)
     return P, Q
 
@@ -1074,42 +1126,34 @@ def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng):
     P0, Q = _factorALS(X0, W, iter, tole, rng)
     del X0, P0
 
-    C = np.linalg.pinv(Q.T @ Q)
-    A = (W.T @ Q) @ C
-    S1 = 0.5 * S
-    A[:-1] *= S1[:, None]
-
+    A = _alsRegression(Q, W).T
     Z = np.ascontiguousarray(V * (1.0 / S))
+    centered = np.empty((min(chunk, M), N), dtype=np.float32)
+    projected_u = np.empty((min(chunk, M), r), dtype=np.float32)
+
+    # Generate one augmented tile, also usable by the rare QR fallback.
+    def projected(b, e):
+        X, U1 = centered[: e - b], projected_u[: e - b]
+        _centeredChunk(G, X, f, b)
+        np.dot(X, Z, out=U1)
+        lo, hi = np.searchsorted(s, (b, e), side="left")
+        U1[s[lo:hi] - b] = U[lo:hi]
+        return _alsBlock((U1, S, f[b:e]), 0, e - b)
+
     P = np.empty((M, Q.shape[1]), dtype=np.float32)
-    X = np.empty((min(chunk, M), N), dtype=np.float32)
-    U1 = np.empty((min(chunk, M), r), dtype=np.float32)
-    UP = np.zeros((r, Q.shape[1]), dtype=np.float32)
-    up = np.empty_like(UP)
-    lo = 0
-
-    # Project, constrain, and reduce each marker tile once
-    for m in range(0, M, chunk):
-        e = min(m + chunk, M)
-        n = e - m
-        Xw, Uw, Pw = X[:n], U1[:n], P[m:e]
-        _centeredChunk(G, Xw, f, m)
-        np.dot(Xw, Z, out=Uw)
-        hi = np.searchsorted(s, e, side="left")
-        if hi > lo:
-            Uw[s[lo:hi] - m] = U[lo:hi]
-        lo = hi
-        np.dot(Uw, A[:-1], out=Pw)
-        svd.addOuter(Pw, f[m:e], A[-1])
-        svd.projectP(Pw)
-        np.dot(Uw.T, Pw, out=up)
-        UP += up
-
-    PP = P.T @ P
-    fp = f @ P
-    C = np.linalg.pinv(PP)
-    A[:-1] = UP
-    A[:-1] *= S1[:, None]
-    A[-1] = fp
-    Q = W @ (A @ C)
+    PP = np.zeros((Q.shape[1], Q.shape[1]), dtype=np.float64)
+    PX = np.zeros((Q.shape[1], r + 1), dtype=np.float64)
+    for b in range(0, M, chunk):
+        e = min(b + chunk, M)
+        X = projected(b, e)
+        P[b:e] = X @ A
+        svd.projectP(P[b:e])
+        p = P[b:e].astype(np.float64)
+        PP += p.T @ p
+        PX += p.T @ X
+    C = _alsNormal(PP, PX)
+    if C is None:
+        C = _alsQR(P, projected, chunk)
+    Q = _alsApply(W, C.T)
     svd.projectQ(Q)
     return _finishALS(P, Q)

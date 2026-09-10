@@ -113,13 +113,13 @@ cdef inline void _fillLikelihoodRow(
             # Held-out entries contribute zero to the centered matrix
             out[i] = 0.0
             continue
-        l0 = gl[2 * i]
-        l1 = gl[2 * i + 1]
-        flat = flatLikelihood(l0, l1)
+        l0 = gl[3 * i]
+        l1 = gl[3 * i + 1]
+        l2 = gl[3 * i + 2]
+        flat = flatLikelihood(l0, l1, l2)
         if flat:
             out[i] = 0.0
             continue
-        l2 = fmaxf(1.0 - l0 - l1, 0.0)
         w0 = l0 * u * u
         w1 = 2.0 * l1 * p * u
         w2 = l2 * p * p

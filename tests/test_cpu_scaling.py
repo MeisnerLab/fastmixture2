@@ -31,7 +31,8 @@ def makeEmFixture(kind, M, N, K):
     if kind == "packed":
         G = packed(G)
     elif kind == "likelihood":
-        L = rng.random((M, N, 2), dtype=np.float32) * np.float32(0.49)
+        L = rng.random((M, N, 3), dtype=np.float32)
+        L /= L.sum(axis=2, keepdims=True)
         L[::5, ::3] = np.float32(1 / 3)
         G = kernels.likelihoodData(L, check=False)
     return G, rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N), rng
@@ -101,9 +102,9 @@ class CpuScalingTest(unittest.TestCase):
 
     def test_likelihood_fold_counts_include_flat_entries_only_with_training_support(self):
         M, N, folds, seed = 41, 19, 3, 1881
-        L = np.full((M, N, 2), np.float32(1 / 3), dtype=np.float32)
-        L[0, ::3] = (0.8, 0.1)
-        L[-1, 1::3] = (0.8, 0.1)
+        L = np.full((M, N, 3), np.float32(1 / 3), dtype=np.float32)
+        L[0, ::3] = (0.8, 0.1, 0.1)
+        L[-1, 1::3] = (0.8, 0.1, 0.1)
         observed = np.zeros((M, N), dtype=np.uint8)
         informative = np.any(L != np.float32(1 / 3), axis=2)
         for fold in range(folds):
@@ -116,7 +117,7 @@ class CpuScalingTest(unittest.TestCase):
             np.testing.assert_array_equal(actual, expected)
 
     def test_tiled_likelihood_em_retains_empty_training_marker(self):
-        G = kernels.likelihoodData(np.array([[[0.8, 0.1]]], dtype=np.float32))
+        G = kernels.likelihoodData(np.array([[[0.8, 0.1, 0.1]]], dtype=np.float32))
         P = np.array([[0.2, 0.4, 0.7]])
         Q = np.array([[0.2, 0.3, 0.5]])
         for fold in range(3):

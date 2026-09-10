@@ -55,24 +55,24 @@ def _takeLock(cache, pipe):
 ### Check adversarial io
 class AdversarialIoTest(unittest.TestCase):
     def test_adversarial_beagle_numbers_are_rejected(self):
-        X = np.empty((1, 2), dtype=np.float32)
+        X = np.empty((1, 3), dtype=np.float32)
         self.assertNotEqual(shared.parseLikelihoodLine(X, b"m A C 1+2+3\n"), 0)
         huge = b"9" * 10_000
         self.assertNotEqual(shared.parseLikelihoodLine(X, b"m A C 1e" + huge + b" 0 1\n"), 0)
         self.assertEqual(shared.parseLikelihoodLine(X, b"m A C 1e-" + huge + b" 0 1\n"), 0)
-        np.testing.assert_array_equal(X, [[0.0, 0.0]])
+        np.testing.assert_array_equal(X, [[0.0, 0.0, 1.0]])
         self.assertEqual(shared.parseLikelihoodLine(X, b"m A C -0 0.5 0.5\n"), 0)
         self.assertFalse(np.any(np.signbit(X)))
         self.assertTrue(shared.validLikelihoods(X[None]))
 
         # Direct likelihood wrappers canonicalize the same valid signed-zero payload
-        L = np.array([[[-0.0, 0.5]]], dtype=np.float32)
+        L = np.array([[[-0.0, 0.5, 0.5]]], dtype=np.float32)
         G = kernels.likelihoodData(L)
         self.assertFalse(np.any(np.signbit(G["data"])))
 
     def test_readonly_likelihood_validation_rejects_nonfinite_values(self):
         for bad in (np.nan, np.inf, -np.inf):
-            L = np.array([[[0.5, 0.25]]], dtype=np.float32)
+            L = np.array([[[0.5, 0.25, 0.25]]], dtype=np.float32)
             L[0, 0, 0] = bad
             L.flags.writeable = False
             self.assertFalse(shared.validLikelihoods(L))
@@ -104,7 +104,7 @@ class AdversarialIoTest(unittest.TestCase):
 
             # A valid NPZ container is not a valid mmap-ready cache
             with open(cache, "wb") as out:
-                np.savez(out, data=np.zeros((4, 3, 2), dtype=np.float32))
+                np.savez(out, data=np.zeros((4, 3, 3), dtype=np.float32))
             G, _, _, _, cached = utils.readBeagle(beagle, cache)
             self.assertFalse(cached)
             self.assertTrue(shared.validLikelihoods(G["data"]))
@@ -118,7 +118,7 @@ class AdversarialIoTest(unittest.TestCase):
             self.assertFalse(cached)
             del G
 
-            L = np.full((4, 3, 2), 0.25, dtype=np.float32)
+            L = np.full((4, 3, 3), np.float32(1 / 3), dtype=np.float32)
             with open(cache, "wb") as out:
                 np.save(out, L)
             self.assertIs(utils._openLikelihoodCache(cache, utils._beagleKey(beagle)), None)
@@ -630,7 +630,7 @@ class AdversarialIoTest(unittest.TestCase):
         for B, N in ((np.empty((0, 1), dtype=np.uint8), 1), (np.empty((1, 0), dtype=np.uint8), 0)):
             with self.assertRaisesRegex(ValueError, "dimensions must be positive"):
                 kernels.packedGenotypes(B, N)
-        for shape in ((0, 1, 2), (1, 0, 2)):
+        for shape in ((0, 1, 3), (1, 0, 3)):
             with self.assertRaisesRegex(ValueError, "dimensions must be positive"):
                 kernels.likelihoodData(np.empty(shape, dtype=np.float32))
 

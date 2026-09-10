@@ -618,7 +618,8 @@ class OptimizersTest(unittest.TestCase):
             )
 
         self.assertEqual(res["like"], 10.0)
-        self.assertEqual(res["status"], "no improving quadratic step")
+        self.assertEqual(res["status"], "stalled optimization")
+        self.assertFalse(res["conv"])
         np.testing.assert_array_equal(q, expected_q)
 
     def test_projection_uses_monotone_fixed_p_sqp_for_packed_and_decoded(self):
@@ -626,6 +627,7 @@ class OptimizersTest(unittest.TestCase):
         missing[::17, ::9] = 9
         q_nrm = 2.0 * np.sum(missing != 9, axis=0)
         res = []
+        scores = []
         for geno in (missing, packGenotypes(missing)):
             p = P.copy()
             q = Q.copy()
@@ -656,7 +658,12 @@ class OptimizersTest(unittest.TestCase):
             )
             assertValid(p, q)
             res.append(q)
-        np.testing.assert_allclose(res[0], res[1], atol=2e-12)
+            scores.append(out["like"])
+        # At the optimum, reduction roundoff can change the last accepted step.
+        # Objective agreement is first order in eps; parameter error is sqrt(eps).
+        eps = np.finfo(np.float64).eps
+        np.testing.assert_allclose(scores[0], scores[1], atol=64 * eps * abs(scores[0]), rtol=0)
+        np.testing.assert_allclose(res[0], res[1], atol=8 * np.sqrt(eps), rtol=0)
 
 
 if __name__ == "__main__":

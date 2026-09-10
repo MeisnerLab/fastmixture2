@@ -636,6 +636,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     if hot and (P0.shape != (M, K) or Q0.shape != (N, K)):
         raise ValueError("CV warm starts do not match the genotype dimensions")
     scores = np.empty(n)
+    outcomes = []
     # One seed defines a disjoint entry assignment shared by every fold
     seed = int(rng.integers(0, np.iinfo(np.uint64).max, dtype=np.uint64))
     ts = time()
@@ -670,6 +671,14 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
         f_run["quiet"] = True
         f_run["host_fold_nrm"] = not gpu_cv
         fit = functions.hybridRun(X, P, Q, q_nrm, None, rng, f_run)
+        outcomes.append(
+            {
+                "fold": f + 1,
+                "status": fit.get("status", "unknown"),
+                "conv": fit.get("conv", False),
+                "iter": fit.get("iter", 0),
+            }
+        )
         if "cv_dev" in fit:
             dev, count = fit["cv_dev"], fit["cv_count"]
         else:
@@ -680,7 +689,9 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
         sec = time() - lap
         functions.printTiming(f"Fold {f + 1:,}/{n:,}", sec, replace=True)
         functions.logInfo(
-            run, f"CV fold {f + 1:,}: {metric.capitalize()} {scores[f]:.5f} | {sec:,.1f} s"
+            run,
+            f"CV fold {f + 1:,}: {metric.capitalize()} {scores[f]:.5f} | {sec:,.1f} s | "
+            f"Status: {outcomes[-1]['status']}",
         )
         # Release fold-sized storage before constructing the next mask
         del fit, X, q_nrm
@@ -691,7 +702,13 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     sec = time() - ts
     print(f"Cross-validation {metric} (SD): {avg:.5f} ({std:.5f})")
     functions.logInfo(run, f"Cross-validation elapsed: {sec:,.1f} s")
-    return {"avg": avg, "std": std, "metric": metric}
+    failed = [entry for entry in outcomes if not entry["conv"]]
+    if failed:
+        detail = ", ".join(f"{entry['fold']} ({entry['status']})" for entry in failed)
+        message = f"CV folds without convergence: {detail}"
+        print(message)
+        functions.logInfo(run, message)
+    return {"avg": avg, "std": std, "metric": metric, "folds": outcomes, "conv": not failed}
 
 
 ### Validate command-line arguments before creating analysis state

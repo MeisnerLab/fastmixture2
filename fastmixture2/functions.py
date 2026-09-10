@@ -43,8 +43,10 @@ def printStatus(status):
         print("Converged!")
     elif status == "iteration limit":
         print("Iteration limit reached.")
+    elif status == "numerical failure":
+        print("Numerical failure. Returning the best accepted estimate.")
     else:
-        print("No improvement. Returning the best estimate.")
+        print("Optimization stalled. Returning the best accepted estimate.")
 
 
 ### Record and return one common optimizer outcome
@@ -55,7 +57,13 @@ def finishRun(run, L, n, conv, status, sec):
     if not run.get("quiet", False):
         printStatus(status)
         print(f"Final log-likelihood: {L:,.1f}")
-    return {"like": L, "iter": n, "conv": conv, "status": status, "elapsed": sec}
+    return {
+        "like": L,
+        "iter": n,
+        "conv": bool(conv and status == "converged"),
+        "status": status,
+        "elapsed": sec,
+    }
 
 
 ### Apply two full EM maps and one QN jump
@@ -204,6 +212,46 @@ def bootWeights(M, h, rng, chrom=None, out=None):
     return u, out[u]
 
 
+### Accept a bootstrap acceleration only after scoring its weighted objective
+def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False):
+    if fixed:
+        kernels.stepBatchW(G, P, Q, T, u, w)
+    else:
+        kernels.batchW(G, P, P1, Q, T, u, w)
+    kernels.accelQ(Q, Q1, T, M)
+    if y is not None:
+        kernels.superQ(Q1, y)
+    L1 = kernels.loglikeWeighted(G, P if fixed else P1, Q1, u, w)
+    if not np.isfinite(L1):
+        return L
+    if fixed:
+        kernels.stepBatchW(G, P, Q1, T, u, w)
+    else:
+        kernels.batchW(G, P1, P2, Q1, T, u, w)
+    kernels.accelQ(Q1, Q2, T, M)
+    if y is not None:
+        kernels.superQ(Q2, y)
+    L2 = kernels.loglikeWeighted(G, P if fixed else P2, Q2, u, w)
+
+    # Keep the first base map if the second one is worse or non-finite.
+    first = True
+    if np.isfinite(L2) and L2 >= L1:
+        if not fixed:
+            kernels.extrapolateW(P, P1, P2, u, w)
+        kernels.extrapolateQ(Q, Q1, Q2)
+        if y is not None:
+            kernels.superQ(Q1, y)
+        accelerated = kernels.loglikeWeighted(G, P if fixed else P1, Q1, u, w)
+        first = scoreImproves(accelerated, max(L, L2))
+        L1 = accelerated if first else L2
+    if scoreImproves(L1, L):
+        if not fixed:
+            kernels.acceptRows(P, P1 if first else P2, u)
+        np.copyto(Q, Q1 if first else Q2)
+        return L1
+    return L
+
+
 ### Estimate Q standard errors from warm-started moving-block replicates
 def bootRun(G, P0, Q0, y, rng, run):
     M = genotypeShape(G)[0]
@@ -213,6 +261,7 @@ def bootRun(G, P0, Q0, y, rng, run):
     fixed = run.get("fixed", False)
     if fixed:
         P = P0
+        P1 = P2 = None
     else:
         P, P1, P2 = np.empty_like(P0), np.empty_like(P0), np.empty_like(P0)
     Q, Q1, Q2 = np.empty_like(Q0), np.empty_like(Q0), np.empty_like(Q0)
@@ -225,20 +274,20 @@ def bootRun(G, P0, Q0, y, rng, run):
     print(f"\nBootstrap uncertainty using {B:,} replicates.")
     print(
         f"Block length: {h:,} SNPs | Warm refit iterations: "
-        f"{defaults.BOOT_ITERATIONS:,} | Backend: CPU."
+        f"{run.get('boot_iter', defaults.BOOT_ITERATIONS):,} | Backend: CPU."
     )
     print(f"Bootstrap replicates: 0/{B:,}", end="", flush=True)
     ts = time()
     for r in range(1, B + 1):
         u, w = bootWeights(M, h, rng, chrom, weight)
         np.copyto(Q, Q0)
-        if fixed:
-            for _ in range(defaults.BOOT_ITERATIONS):
-                qBootQuasi(G, P, Q, T, Q1, Q2, u, w, M)
-        else:
+        if not fixed:
             np.copyto(P, P0)
-            for _ in range(defaults.BOOT_ITERATIONS):
-                bootQuasi(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M)
+        L = kernels.loglikeWeighted(G, P, Q, u, w)
+        if not np.isfinite(L):
+            raise ValueError("Bootstrap initial weighted likelihood must be finite")
+        for _ in range(run.get("boot_iter", defaults.BOOT_ITERATIONS)):
+            L = _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed)
 
         # Update the Q variance online without retaining every replicate
         np.subtract(Q, avg, out=Q1)
@@ -256,7 +305,7 @@ def bootRun(G, P0, Q0, y, rng, run):
     logInfo(
         run,
         f"Bootstrap uncertainty: {sec:,.1f} s | {B:,} replicates | {h:,} SNP blocks | "
-        f"{layout} | {defaults.BOOT_ITERATIONS:,} warm refit iterations | CPU",
+        f"{layout} | {run.get('boot_iter', defaults.BOOT_ITERATIONS):,} warm refit iterations | CPU",
     )
     var *= 1.0 / (B - 1)
     np.maximum(var, 0.0, out=var)
@@ -595,7 +644,7 @@ def _sqpCandidate(
 def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed)
     n_it, tole, check = run["iter"], run["tole"], run["check"]
-    nrm = np.sum(q_nrm) / 2.0
+    nrm = kernels.stoppingCount(G, q_nrm)
     like = _loglike(G, q_nrm)
     R_P, R_Q = P, Q
     E = np.empty((0, Q.shape[1]), dtype=Q.dtype)
@@ -632,6 +681,8 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     )
     Z = zalState(E if fixed else P, Q)
     L = like(G, P, Q) if L0 is None else L0
+    if not np.isfinite(L):
+        return finishRun(run, L, off, False, "numerical failure", 0.0)
     save = run.get("save")
     last = -1
     if save is not None:
@@ -653,6 +704,7 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     lap = ts
     exact = 0
     T = None
+    it = 0
     status = "iteration limit"
     for it in range(1, n_it + 1):
         apx = it <= n_mixed
@@ -676,8 +728,7 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                 L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y)
                 A1, B1 = (P1, Q1) if first else (P2, Q2)
         if not np.isfinite(L1) or L1 < L:
-            conv = True
-            status = "no improving quadratic step"
+            status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
 
         dL = L1 - L
@@ -821,7 +872,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed, likelihood=True)
     n_it, tole, check = run["iter"], run["tole"], run["check"]
     off = run.get("off", 0)
-    nrm = float(np.sum(q_nrm) / 2.0)
+    nrm = kernels.stoppingCount(G, q_nrm)
     like = kernels.loglike
     R_P, R_Q = P, Q
     P1, P2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
@@ -841,6 +892,8 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         )
     )
     L = like(G, P, Q) if L0 is None else float(L0)
+    if not np.isfinite(L):
+        return finishRun(run, L, off, False, "numerical failure", 0.0)
     save = run.get("save")
     last = -1
     if save is not None:
@@ -888,8 +941,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                 else:
                     L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y)
         if not np.isfinite(L1) or L1 < L:
-            conv = True
-            status = "no improving likelihood step"
+            status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
 
         dL = L1 - L

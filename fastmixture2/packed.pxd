@@ -42,9 +42,9 @@ cdef inline u8 decodePacked(
     return decodeCode((row[i >> 2] >> ((i & 3) << 1)) & 3)
 
 
-### Identify one exactly uniform genotype-likelihood pair
-cdef inline bint flatLikelihood(const f32 l0, const f32 l1) noexcept nogil:
-    return l0 == <f32>(1.0 / 3.0) and l1 == l0
+### Identify one exactly uniform genotype-likelihood triplet
+cdef inline bint flatLikelihood(const f32 l0, const f32 l1, const f32 l2) noexcept nogil:
+    return l0 == l1 and l1 == l2
 
 
 ### Hash one genotype entry for CV assignment

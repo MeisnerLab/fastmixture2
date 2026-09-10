@@ -28,7 +28,7 @@ def makeLikelihoodFixture(M=120, N=30, K=3):
     G = rng.binomial(2, P @ Q.T).astype(np.uint8)
     L = np.full((M, N, 3), 0.01, dtype=np.float32)
     np.put_along_axis(L, G[..., None], 0.98, axis=2)
-    return G, kernels.likelihoodData(np.ascontiguousarray(L[..., :2])), P, Q
+    return G, kernels.likelihoodData(np.ascontiguousarray(L)), P, Q
 
 
 ### Write one small gzipped ANGSD Beagle file
@@ -48,8 +48,7 @@ class LikelihoodsTest(unittest.TestCase):
         _, X, _, _ = makeLikelihoodFixture(M=2, N=2)
         L = X["data"]
         L3 = np.empty((2, 2, 3))
-        L3[..., :2] = L
-        L3[..., 2] = 1.0 - L.sum(axis=2)
+        L3[:] = L
         with tempfile.TemporaryDirectory() as directory:
             pth = Path(directory) / "tiny.beagle.gz"
             writeBeagle(pth, L3)
@@ -70,7 +69,7 @@ class LikelihoodsTest(unittest.TestCase):
         G, _, P, Q = makeLikelihoodFixture()
         L = np.zeros((*G.shape, 3), dtype=np.float32)
         np.put_along_axis(L, G[..., None], 1.0, axis=2)
-        X = kernels.likelihoodData(np.ascontiguousarray(L[..., :2]))
+        X = kernels.likelihoodData(np.ascontiguousarray(L))
         p0, p1 = np.empty_like(P), np.empty_like(P)
         q0, q1 = np.zeros_like(Q), np.zeros_like(Q)
         kernels.accelP(G, P, p0, Q, q0)
@@ -87,7 +86,7 @@ class LikelihoodsTest(unittest.TestCase):
         flat = np.float32(1.0 / 3.0)
         for K in (2, 5, 16):
             M, N = 19, 7
-            L = np.full((M, N, 2), flat, dtype=np.float32)
+            L = np.full((M, N, 3), flat, dtype=np.float32)
             G = kernels.likelihoodData(L)
             P = rng.uniform(0.1, 0.9, (M, K))
             Q = rng.uniform(0.2, 1.0, (N, K))
@@ -212,7 +211,7 @@ class LikelihoodsTest(unittest.TestCase):
                 for _ in range(20):
                     l0 = G["data"][j, group, 0].astype(float)
                     l1 = G["data"][j, group, 1].astype(float)
-                    l2 = np.maximum(1.0 - l0 - l1, 0.0)
+                    l2 = G["data"][j, group, 2].astype(float)
                     u = 1.0 - p
                     w0 = l0 * u * u
                     w1 = 2.0 * l1 * p * u
@@ -438,7 +437,7 @@ class LikelihoodsTest(unittest.TestCase):
         np.testing.assert_allclose(got, expected, atol=1e-10, rtol=1e-10)
 
         D = gpu._likelihoodStreamedBackend(
-            cp, np, X, P, Q, max_bytes=7 * G["samples"] * 8, prefetch=False
+            cp, np, X, P, Q, max_bytes=7 * G["samples"] * 12, prefetch=False
         )
         np.testing.assert_array_equal(cp.asnumpy(gpu._foldCounts(D)), expected_nrm)
         got = gpu._foldDeviance(D, D["P"], D["Q"])
@@ -448,10 +447,10 @@ class LikelihoodsTest(unittest.TestCase):
     def test_likelihood_cuda_fold_counts_require_training_support_when_available(self):
         cp = loadCupy()
         flat = np.float32(1.0 / 3.0)
-        L = np.full((12, 3, 2), flat, dtype=np.float32)
-        L[0, 0] = (0.8, 0.1)
-        L[-1, 1] = (0.8, 0.1)
-        L[0, 2] = (0.8, 0.1)
+        L = np.full((12, 3, 3), flat, dtype=np.float32)
+        L[0, 0] = (0.8, 0.1, 0.1)
+        L[-1, 1] = (0.8, 0.1, 0.1)
+        L[0, 2] = (0.8, 0.1, 0.1)
         G = kernels.likelihoodData(L)
         P = np.tile((0.2, 0.5, 0.8), (12, 1))
         Q = np.full((3, 3), 1.0 / 3.0)
@@ -469,7 +468,7 @@ class LikelihoodsTest(unittest.TestCase):
         np.testing.assert_array_equal(cp.asnumpy(gpu._foldCounts(resident)), expected)
 
         streamed = gpu._likelihoodStreamedBackend(
-            cp, np, X, P, Q, max_bytes=3 * G["samples"] * 8, prefetch=False
+            cp, np, X, P, Q, max_bytes=3 * G["samples"] * 12, prefetch=False
         )
         self.assertEqual(streamed["chunk"], 3)
         np.testing.assert_array_equal(cp.asnumpy(gpu._foldCounts(streamed)), expected)
@@ -480,7 +479,7 @@ class LikelihoodsTest(unittest.TestCase):
         G = kernels.foldView(G, 0, 2, 7)
         total = 10 << 30
         reserve = max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
-        base = G["data"].nbytes + 8 * (P.size + Q.size) + 8 * P.shape[0] + (64 << 20)
+        base = G["data"].nbytes + 8 * (P.size + Q.size) + 8 * (P.shape[0] + Q.shape[0]) + (64 << 20)
         free = reserve + base + 16 * P.shape[0] + 8 * Q.shape[0] - 1
         pool = SimpleNamespace(free_all_blocks=MagicMock())
         cp = SimpleNamespace(
@@ -501,9 +500,10 @@ class LikelihoodsTest(unittest.TestCase):
     def test_likelihood_cuda_large_frequency_matches_cpu_when_available(self):
         cp = loadCupy()
         N = 1_000_003
-        L = np.empty((1, N, 2), dtype=np.float32)
+        L = np.empty((1, N, 3), dtype=np.float32)
         L[..., 0] = 0.05
         L[..., 1] = 0.70
+        L[..., 2] = 0.25
         expected = np.empty(1, dtype=np.float32)
         shared.estimateLikelihoodFreq(L, expected)
 
@@ -550,9 +550,10 @@ class LikelihoodsTest(unittest.TestCase):
         P = rng.uniform(0.1, 0.9, (M, K))
         Q = rng.dirichlet(np.ones(K), N)
         geno = rng.binomial(2, P @ Q.T).astype(np.uint8)
-        L = np.full((M, N, 2), 0.01, dtype=np.float32)
+        L = np.full((M, N, 3), 0.01, dtype=np.float32)
         L[..., 0][geno == 0] = 0.98
         L[..., 1][geno == 1] = 0.98
+        L[..., 2][geno == 2] = 0.98
         G = kernels.likelihoodData(L)
         L0 = kernels.loglike(G, P, Q)
         res = gpu.likelihoodRun(
@@ -606,7 +607,7 @@ class LikelihoodsTest(unittest.TestCase):
             np.testing.assert_array_equal(hess_stream, hess)
 
     def test_likelihood_p_map_retains_empty_training_row(self):
-        L = np.array([[[0.8, 0.1]]], dtype=np.float32)
+        L = np.array([[[0.8, 0.1, 0.1]]], dtype=np.float32)
         P = np.array([[0.2, 0.5, 0.8]])
         Q = np.array([[0.2, 0.3, 0.5]])
         out = np.empty_like(P)
@@ -626,8 +627,8 @@ class LikelihoodsTest(unittest.TestCase):
 
     def test_likelihood_fold_count_requires_informative_training_entry(self):
         flat = np.float32(1.0 / 3.0)
-        L = np.full((5, 1, 2), flat, dtype=np.float32)
-        L[0, 0] = (0.8, 0.1)
+        L = np.full((5, 1, 3), flat, dtype=np.float32)
+        L[0, 0] = (0.8, 0.1, 0.1)
         q_nrm = np.empty(1)
         seen = False
         for fold in range(2):
@@ -675,8 +676,7 @@ class LikelihoodsTest(unittest.TestCase):
         _, X, _, _ = makeLikelihoodFixture(M=12, N=5)
         L = X["data"]
         L3 = np.empty((12, 5, 3))
-        L3[..., :2] = L
-        L3[..., 2] = 1.0 - L.sum(axis=2)
+        L3[:] = L
         L3[0, 0] *= 1e-20
         with tempfile.TemporaryDirectory() as directory:
             beagle = Path(directory) / "tiny.beagle.gz"
@@ -715,8 +715,7 @@ class LikelihoodsTest(unittest.TestCase):
         _, X, _, _ = makeLikelihoodFixture(M=12, N=5)
         L = X["data"]
         L3 = np.empty((12, 5, 3))
-        L3[..., :2] = L
-        L3[..., 2] = 1.0 - L.sum(axis=2)
+        L3[:] = L
         with tempfile.TemporaryDirectory() as directory:
             beagle = Path(directory) / "tiny.beagle.gz"
             writeBeagle(beagle, L3)
@@ -736,8 +735,7 @@ class LikelihoodsTest(unittest.TestCase):
     def test_beagle_rejects_uniform_likelihood_only_sample(self):
         _, X, _, _ = makeLikelihoodFixture(M=12, N=5)
         L = np.empty((12, 5, 3), dtype=np.float32)
-        L[..., :2] = X["data"]
-        L[..., 2] = 1.0 - L[..., :2].sum(axis=2)
+        L[:] = X["data"]
         L[:, 2] = np.float32(1.0 / 3.0)
         with tempfile.TemporaryDirectory() as directory:
             beagle = Path(directory) / "uniform.beagle.gz"
@@ -749,8 +747,7 @@ class LikelihoodsTest(unittest.TestCase):
         _, X, _, _ = makeLikelihoodFixture(M=12, N=5)
         L = X["data"]
         L3 = np.empty((12, 5, 3))
-        L3[..., :2] = L
-        L3[..., 2] = 1.0 - L.sum(axis=2)
+        L3[:] = L
         parser = buildParser()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -805,8 +802,7 @@ class LikelihoodsTest(unittest.TestCase):
         _, X, P, _ = makeLikelihoodFixture(M=18, N=6, K=3)
         L = X["data"]
         L3 = np.empty((18, 6, 3))
-        L3[..., :2] = L
-        L3[..., 2] = 1.0 - L.sum(axis=2)
+        L3[:] = L
         parser = buildParser()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -875,8 +871,9 @@ class LikelihoodsTest(unittest.TestCase):
 
     def test_likelihood_observed_stall_uses_scalar_fallback(self):
         M, N = 20, 4
-        L = np.zeros((M, N, 2), dtype=np.float32)
+        L = np.zeros((M, N, 3), dtype=np.float32)
         L[..., 0] = 0.5
+        L[..., 2] = 0.5
         G = kernels.likelihoodData(L)
         P = np.tile([0.1, 0.4], (M, 1))
         Q = np.tile([0.8, 0.2], (N, 1))
