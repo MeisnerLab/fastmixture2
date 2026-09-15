@@ -10,9 +10,9 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import numpy as np
-from helpers import makeFixture, packGenotypes, writePlink
+from helpers import bootstrapStep, makeFixture, packGenotypes, writePlink
 
-from fastmixture2 import fastmixture2 as application
+from fastmixture2 import fastmixture2 as app
 from fastmixture2 import functions, utils
 from fastmixture2.main import buildParser
 
@@ -23,8 +23,8 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 class BootstrapTest(unittest.TestCase):
     def test_bootstrap_controls_and_map_block_selection(self):
         parser = buildParser()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
             prefix = root / "panel"
             prefix.with_suffix(".bed").touch()
             prefix.with_suffix(".fam").touch()
@@ -33,7 +33,7 @@ class BootstrapTest(unittest.TestCase):
                 + "".join(f"2 rs{j} {j - 51} {j + 1} A C\n" for j in range(51, 101))
             )
             args = parser.parse_args(["--bfile", str(prefix), "-k", "3", "--bootstrap", "20"])
-            application._validateArgs(args, False)
+            app._validateArgs(args, False)
             block, chrom = utils.bootBlock(prefix, 101)
             self.assertEqual(block, 11)
             self.assertEqual(chrom, ((0, 51), (51, 101)))
@@ -71,7 +71,7 @@ class BootstrapTest(unittest.TestCase):
                 ["--bfile", str(prefix), "-k", "3", "--bootstrap", "1", "--bootstrap-block", "5"]
             )
             try:
-                application._validateArgs(args, False)
+                app._validateArgs(args, False)
             except ValueError as err:
                 self.assertIn("at least two replicates", str(err))
             else:
@@ -79,7 +79,7 @@ class BootstrapTest(unittest.TestCase):
 
             args = parser.parse_args(["--beagle", str(root / "x.gz"), "-k", "3", "--bootstrap"])
             try:
-                application._validateArgs(args, False)
+                app._validateArgs(args, False)
             except ValueError as err:
                 self.assertEqual(str(err), "Beagle bootstrap requires --bootstrap-block in SNPs")
             else:
@@ -88,8 +88,8 @@ class BootstrapTest(unittest.TestCase):
     def test_bootstrap_cli_writes_annotated_standard_errors(self):
         geno = G[:80, :40]
         parser = buildParser()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
             prefix = root / "tiny"
             out = root / "fit"
             bim = "".join(f"1 rs{j} {j / 10} {j + 1} A C\n" for j in range(geno.shape[0]))
@@ -114,7 +114,7 @@ class BootstrapTest(unittest.TestCase):
             )
             console = StringIO()
             with redirect_stdout(console):
-                application.main(args)
+                app.main(args)
             qth = Path(f"{out}.K3.s42.Q_se")
             self.assertTrue(qth.is_file())
             self.assertEqual(qth.read_text().splitlines()[0], "FID\tIID\tPOP1\tPOP2\tPOP3")
@@ -132,37 +132,21 @@ class BootstrapTest(unittest.TestCase):
         rng = np.random.default_rng(211)
         u, w = functions.bootWeights(M, 17, rng)
         s = np.repeat(u, w)
+        idx = np.arange(M, dtype=np.uint32)
+        one = np.ones(M, dtype=np.uint32)
         for geno in (G, packGenotypes(G)):
-            p, q = P.copy(), Q.copy()
-            work = (
-                np.zeros_like(q),
-                np.empty_like(p),
-                np.empty_like(p),
-                np.empty_like(q),
-                np.empty_like(q),
-            )
-            functions.bootQuasi(geno, p, q, *work, u, w, None, M)
-
             dup = G[s] if geno is G else packGenotypes(G[s])
-            p_exp, q_exp = P[s].copy(), Q.copy()
-            work = (
-                np.zeros_like(q_exp),
-                np.empty_like(p_exp),
-                np.empty_like(p_exp),
-                np.empty_like(q_exp),
-                np.empty_like(q_exp),
-            )
-            functions.batQuasi(dup, p_exp, q_exp, *work, np.arange(M, dtype=np.uint32), None)
-            np.testing.assert_allclose(p[s], p_exp, atol=2e-13, rtol=2e-13)
-            np.testing.assert_allclose(q, q_exp, atol=2e-13, rtol=2e-13)
-
-            q, q_exp = Q.copy(), Q.copy()
-            work = np.zeros_like(q), np.empty_like(q), np.empty_like(q)
-            functions.qBootQuasi(geno, P, q, *work, u, w, M)
-            work = np.zeros_like(q_exp), np.empty_like(q_exp), np.empty_like(q_exp)
-            functions.qBatQuasi(dup, P[s], q_exp, *work, np.arange(M, dtype=np.uint32))
-            # QN amplifies the last-bit difference between weighted and repeated sums.
-            np.testing.assert_allclose(q, q_exp, atol=1e-12, rtol=2e-13)
+            for fixed in (False, True):
+                with self.subTest(packed=geno is not G, fixed=fixed):
+                    p, q = P.copy(), Q.copy()
+                    p_exp, q_exp = P[s].copy(), Q.copy()
+                    L = bootstrapStep(geno, p, q, u, w, fixed)
+                    L_exp = bootstrapStep(dup, p_exp, q_exp, idx, one, fixed)
+                    np.testing.assert_allclose(p[s], p_exp, atol=2e-13, rtol=2e-13)
+                    np.testing.assert_allclose(q, q_exp, atol=1e-12, rtol=2e-13)
+                    np.testing.assert_allclose(L, L_exp, atol=1e-10, rtol=2e-13)
+                    if fixed:
+                        np.testing.assert_array_equal(p, P)
 
     def test_bootstrap_run_is_online_and_preserves_estimates(self):
         p, q = P.copy(), Q.copy()

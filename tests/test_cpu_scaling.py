@@ -80,8 +80,8 @@ class CpuScalingTest(unittest.TestCase):
     def test_tiled_em_handles_readonly_storage_and_both_tile_tails(self):
         for kind in ("packed", "decoded", "likelihood"):
             with self.subTest(kind=kind):
-                with tempfile.TemporaryDirectory() as directory:
-                    tmp_path = Path(directory)
+                with tempfile.TemporaryDirectory() as dr:
+                    tmp_path = Path(dr)
                     G, P, Q, _ = makeEmFixture(kind, 259, 16417, 16)
                     data = G if kind == "decoded" else G["data"]
                     np.save(tmp_path / "data.npy", data)
@@ -137,8 +137,8 @@ class CpuScalingTest(unittest.TestCase):
     def test_streamed_q_tiles_match_sample_scans_with_masks_and_tails(self):
         for K in (2, 16, 17):
             with self.subTest(K=K):
-                with tempfile.TemporaryDirectory() as directory:
-                    tmp_path = Path(directory)
+                with tempfile.TemporaryDirectory() as dr:
+                    tmp_path = Path(dr)
                     G, P, Q, _ = makeEmFixture("packed", 1031, 1021, K)
                     np.save(tmp_path / "genotypes.npy", G["data"])
                     G["data"] = np.load(tmp_path / "genotypes.npy", mmap_mode="r")
@@ -157,8 +157,8 @@ class CpuScalingTest(unittest.TestCase):
                         )
 
     def test_likelihood_q_tiles_match_sample_scans_with_masks_and_tails(self):
-        with tempfile.TemporaryDirectory() as directory:
-            tmp_path = Path(directory)
+        with tempfile.TemporaryDirectory() as dr:
+            tmp_path = Path(dr)
             G, P, Q, _ = makeEmFixture("likelihood", 1031, 1021, 16)
             np.save(tmp_path / "likelihoods.npy", G["data"])
             L = np.load(tmp_path / "likelihoods.npy", mmap_mode="r")

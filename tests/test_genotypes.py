@@ -29,21 +29,21 @@ class GenotypesTest(unittest.TestCase):
         for components in (*range(2, 17), 17):
             p = rng.uniform(0.1, 0.9, (markers, components))
             q = rng.dirichlet(np.ones(components), samples)
-            expected_p, expected_q = referenceEmMap(geno, p, q)
+            p_ref, q_ref = referenceEmMap(geno, p, q)
             for kernel, data in ((em.accelP, geno), (kernels.accelP, packed)):
                 p_next = np.empty_like(p)
                 q_next = np.empty_like(q)
                 workspace = np.zeros_like(q)
                 kernel(data, p.copy(), p_next, q, workspace)
                 em.accelQ(q, q_next, workspace, markers)
-                np.testing.assert_allclose(p_next, expected_p, atol=2e-13, rtol=2e-13)
-                np.testing.assert_allclose(q_next, expected_q, atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(p_next, p_ref, atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(q_next, q_ref, atol=2e-13, rtol=2e-13)
             for kernel, data in ((em.stepQ, geno), (kernels.stepQ, packed)):
                 q_next = np.empty_like(q)
                 workspace = np.zeros_like(q)
                 kernel(data, p, q, workspace)
                 em.accelQ(q, q_next, workspace, markers)
-                np.testing.assert_allclose(q_next, expected_q, atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(q_next, q_ref, atol=2e-13, rtol=2e-13)
 
     def test_specialized_and_generic_likelihood_match_reference(self):
         rng = np.random.default_rng(103)
@@ -74,10 +74,10 @@ class GenotypesTest(unittest.TestCase):
 
     def test_packed_likelihood_sample_blocking_matches_decoded_reference(self):
         rng = np.random.default_rng(314)
-        marker_count, sample_count, components = 7, 70_003, 5
-        p = rng.uniform(0.1, 0.9, (marker_count, components))
-        q = rng.dirichlet(np.ones(components), sample_count)
-        geno = rng.integers(0, 3, size=(marker_count, sample_count), dtype=np.uint8)
+        M, N, components = 7, 70_003, 5
+        p = rng.uniform(0.1, 0.9, (M, components))
+        q = rng.dirichlet(np.ones(components), N)
+        geno = rng.integers(0, 3, size=(M, N), dtype=np.uint8)
         geno[::3, ::997] = 9
         packed = packGenotypes(geno)
         h = p @ q.T
@@ -113,17 +113,17 @@ class GenotypesTest(unittest.TestCase):
         np.testing.assert_array_equal(_unpack(packed), geno)
         self.assertEqual(packed["data"].nbytes, M * ((37 + 3) // 4))
 
-        decoded_frequency = np.zeros(M, dtype=np.float32)
-        packed_frequency = np.zeros_like(decoded_frequency)
-        shared.estimateFreq(geno, decoded_frequency)
-        kernels.estimateFreq(packed, packed_frequency)
-        np.testing.assert_allclose(packed_frequency, decoded_frequency, atol=0.0)
+        f_dec = np.zeros(M, dtype=np.float32)
+        f_pack = np.zeros_like(f_dec)
+        shared.estimateFreq(geno, f_dec)
+        kernels.estimateFreq(packed, f_pack)
+        np.testing.assert_allclose(f_pack, f_dec, atol=0.0)
 
         p = P.copy()
         q = Q[:37].copy()
-        decoded_like = shared.loglike(geno, p, q, True)
-        packed_like = kernels.loglikeMissing(packed, p, q)
-        np.testing.assert_almost_equal(packed_like, decoded_like, decimal=8)
+        L_dec = shared.loglike(geno, p, q, True)
+        L_pack = kernels.loglikeMissing(packed, p, q)
+        np.testing.assert_almost_equal(L_pack, L_dec, decimal=8)
 
     def test_frequency_estimation_handles_empty_markers(self):
         geno = np.full((3, 7), 9, dtype=np.uint8)
@@ -138,27 +138,27 @@ class GenotypesTest(unittest.TestCase):
         geno = G[:17, :13].copy()
         geno[::5, ::4] = 9
         geno[0] = 9
-        with tempfile.TemporaryDirectory() as directory:
-            prefix = Path(directory) / "tiny"
+        with tempfile.TemporaryDirectory() as dr:
+            prefix = Path(dr) / "tiny"
             writePlink(prefix, geno)
-            packed, packed_nrm, _, _ = utils.readPlink(str(prefix), packed=True)
-            decoded, decoded_nrm, _, _ = utils.readPlink(str(prefix), packed=False)
-        np.testing.assert_array_equal(packed_nrm, decoded_nrm)
+            packed, nrm_pack, _, _ = utils.readPlink(str(prefix), packed=True)
+            decoded, nrm_dec, _, _ = utils.readPlink(str(prefix), packed=False)
+        np.testing.assert_array_equal(nrm_pack, nrm_dec)
         np.testing.assert_array_equal(_unpack(packed), decoded)
         np.testing.assert_array_equal(decoded, geno)
-        expected_freq = np.empty(geno.shape[0], dtype=np.float32)
-        shared.estimateFreq(decoded, expected_freq)
-        actual_freq = np.empty_like(expected_freq)
-        kernels.estimateFreq(packed, actual_freq)
-        np.testing.assert_array_equal(actual_freq, expected_freq)
+        f_ref = np.empty(geno.shape[0], dtype=np.float32)
+        shared.estimateFreq(decoded, f_ref)
+        f_obs = np.empty_like(f_ref)
+        kernels.estimateFreq(packed, f_obs)
+        np.testing.assert_array_equal(f_obs, f_ref)
         with self.assertRaises(ValueError):
             utils.initializeUnsupervised(packed, K, np.random.default_rng(31))
 
     def test_plink_reader_memory_maps_large_packed_payload_without_shuffling(self):
         geno = G[:17, :13].copy()
         geno[::5, ::4] = 9
-        with tempfile.TemporaryDirectory() as directory:
-            prefix = Path(directory) / "mapped"
+        with tempfile.TemporaryDirectory() as dr:
+            prefix = Path(dr) / "mapped"
             writePlink(prefix, geno)
             with patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0):
                 mapped, q_nrm, _, _ = utils.readPlink(str(prefix), packed=True)
@@ -169,8 +169,8 @@ class GenotypesTest(unittest.TestCase):
 
     def test_plink_reader_rejects_dimension_mismatch(self):
         geno = G[:17, :13]
-        with tempfile.TemporaryDirectory() as directory:
-            prefix = Path(directory) / "mismatch"
+        with tempfile.TemporaryDirectory() as dr:
+            prefix = Path(dr) / "mismatch"
             bim = "1 rs 0 1 A C\n" * (geno.shape[0] - 1)
             writePlink(prefix, geno, bim=bim)
             with self.assertRaises(ValueError):
@@ -180,16 +180,16 @@ class GenotypesTest(unittest.TestCase):
         packed = packGenotypes(G)
         p_decoded, q_decoded = P.copy(), Q.copy()
         p_packed, q_packed = P.copy(), Q.copy()
-        workspace_decoded = np.zeros_like(q_decoded)
-        workspace_packed = np.zeros_like(q_packed)
+        work_dec = np.zeros_like(q_decoded)
+        work_pack = np.zeros_like(q_packed)
         p1_decoded, p1_packed = np.empty_like(P), np.empty_like(P)
 
-        em.accelP(G, p_decoded, p1_decoded, q_decoded, workspace_decoded)
+        em.accelP(G, p_decoded, p1_decoded, q_decoded, work_dec)
         from fastmixture2 import kernels
 
-        kernels.accelP(packed, p_packed, p1_packed, q_packed, workspace_packed)
+        kernels.accelP(packed, p_packed, p1_packed, q_packed, work_pack)
         np.testing.assert_allclose(p1_packed, p1_decoded, atol=1e-12)
-        np.testing.assert_allclose(workspace_packed, workspace_decoded, atol=1e-10)
+        np.testing.assert_allclose(work_pack, work_dec, atol=1e-10)
 
         frequencies = np.zeros(M, dtype=np.float32)
         shared.estimateFreq(G, frequencies)
@@ -202,25 +202,25 @@ class GenotypesTest(unittest.TestCase):
         np.testing.assert_array_equal(x_packed, x_decoded)
 
     def test_p_writer_preserves_physical_marker_order(self):
-        with tempfile.TemporaryDirectory() as directory:
-            output = Path(directory) / "frequencies.P"
+        with tempfile.TemporaryDirectory() as dr:
+            output = Path(dr) / "frequencies.P"
             utils.saveP(output, P, chunk=17)
             actual = np.loadtxt(output)
         np.testing.assert_allclose(actual, P, atol=5e-11, rtol=0.0)
 
     def test_matrix_writers_replace_outputs_atomically(self):
-        with tempfile.TemporaryDirectory() as directory:
-            pth = Path(directory) / "ancestry.P"
+        with tempfile.TemporaryDirectory() as dr:
+            pth = Path(dr) / "ancestry.P"
             pth.write_text("accepted\n")
             rows = iter((("rs1", "A", "C"),))
             with self.assertRaisesRegex(ValueError, "metadata do not match"):
                 utils.saveP(pth, P[:2], rows=rows)
             self.assertEqual(pth.read_text(), "accepted\n")
-            self.assertEqual(list(Path(directory).glob(".ancestry.P.*.tmp")), [])
+            self.assertEqual(list(Path(dr).glob(".ancestry.P.*.tmp")), [])
 
     def test_annotated_matrix_io_validates_and_aligns_metadata(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
             prefix = root / "panel"
             prefix.with_suffix(".fam").write_text("F1 I1 0 0 0 -9\nF2 I2 0 0 0 -9\n")
             prefix.with_suffix(".bim").write_text(

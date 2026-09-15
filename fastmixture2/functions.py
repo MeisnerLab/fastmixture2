@@ -17,7 +17,7 @@ from fastmixture2.kernels import (
 )
 
 
-### Print one timing at the common console tab stop
+### Print elapsed time at the shared tab stop
 def printTiming(name, sec, replace=False):
     col = len(name.expandtabs(8))
     tabs = "\t" * max(1, 6 - col // 8)
@@ -25,19 +25,19 @@ def printTiming(name, sec, replace=False):
     print(f"{lead}{name}{tabs}({sec:,.1f}s)", flush=True)
 
 
-### Print one compact optimizer progress row
+### Print optimizer progress
 def printProgress(it, L, sec):
     printTiming(f"({it:,})\tLog-like: {L:,.1f}", sec)
 
 
-### Store one runtime detail outside the compact console
+### Append a runtime detail to the log
 def logInfo(run, val):
     out = run.get("log")
     if out is not None:
         out(val)
 
 
-### Print one concise optimizer outcome
+### Report optimizer termination
 def printStatus(status):
     if status == "converged":
         print("Converged!")
@@ -49,7 +49,7 @@ def printStatus(status):
         print("Optimization stalled. Returning the best accepted estimate.")
 
 
-### Record and return one common optimizer outcome
+### Log and return the optimizer result
 def finishRun(run, L, n, conv, status, sec):
     logInfo(run, f"Optimizer status: {status}")
     logInfo(run, f"Optimizer iterations: {n:,}")
@@ -112,25 +112,6 @@ def batQuasi(G, P0, Q0, T, P1, P2, Q1, Q2, s, y):
         kernels.superQ(Q0, y)
 
 
-### Apply one multiplicity-weighted bootstrap QN map
-def bootQuasi(G, P0, Q0, T, P1, P2, Q1, Q2, u, w, y, M):
-    # Update each distinct P row once and weight its Q sufficient statistics
-    kernels.batchW(G, P0, P1, Q0, T, u, w)
-    kernels.accelQ(Q0, Q1, T, M)
-    if y is not None:
-        kernels.superQ(Q1, y)
-
-    # Repeat the weighted map before the QN jump
-    kernels.batchW(G, P1, P2, Q1, T, u, w)
-    kernels.accelQ(Q1, Q2, T, M)
-    if y is not None:
-        kernels.superQ(Q2, y)
-    kernels.jumpW(P0, P1, P2, u, w)
-    kernels.jumpQ(Q0, Q1, Q2)
-    if y is not None:
-        kernels.superQ(Q0, y)
-
-
 ### Apply one full-data QN map with fixed P
 def qQuasi(G, P, Q, T, Q1, Q2):
     M = genotypeShape(G)[0]
@@ -159,19 +140,7 @@ def qBatQuasi(G, P, Q, T, Q1, Q2, s):
     kernels.jumpQ(Q, Q1, Q2)
 
 
-### Apply one multiplicity-weighted bootstrap QN map with fixed P
-def qBootQuasi(G, P, Q, T, Q1, Q2, u, w, M):
-    # First weighted fixed-P EM map
-    kernels.stepBatchW(G, P, Q, T, u, w)
-    kernels.accelQ(Q, Q1, T, M)
-
-    # Second weighted fixed-P EM map and QN jump
-    kernels.stepBatchW(G, P, Q1, T, u, w)
-    kernels.accelQ(Q1, Q2, T, M)
-    kernels.jumpQ(Q, Q1, Q2)
-
-
-### Draw multiplicities within physical chromosome segments
+### Draw marker multiplicities within chromosome segments
 def bootWeights(M, h, rng, chrom=None, out=None):
     if M <= 0 or not 1 <= h <= M:
         raise ValueError("Bootstrap block length must be within 1..M")
@@ -191,7 +160,7 @@ def bootWeights(M, h, rng, chrom=None, out=None):
     if end != M:
         raise ValueError("Bootstrap chromosome segments do not cover 0..M")
 
-    # Accumulate sampled intervals as differences in the weight workspace
+    # Accumulate interval differences in the weight buffer
     sub = np.uint32(0xFFFFFFFF)
     cap = 1_000_000
     for a, z in seg:
@@ -212,7 +181,7 @@ def bootWeights(M, h, rng, chrom=None, out=None):
     return u, out[u]
 
 
-### Accept a bootstrap acceleration only after scoring its weighted objective
+### Safeguard bootstrap refits with the weighted likelihood
 def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False):
     if fixed:
         kernels.stepBatchW(G, P, Q, T, u, w)
@@ -233,7 +202,7 @@ def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False):
         kernels.superQ(Q2, y)
     L2 = kernels.loglikeWeighted(G, P if fixed else P2, Q2, u, w)
 
-    # Keep the first base map if the second one is worse or non-finite.
+    # Keep the first EM map if the second is worse or non-finite
     first = True
     if np.isfinite(L2) and L2 >= L1:
         if not fixed:
@@ -241,9 +210,9 @@ def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False):
         kernels.extrapolateQ(Q, Q1, Q2)
         if y is not None:
             kernels.superQ(Q1, y)
-        accelerated = kernels.loglikeWeighted(G, P if fixed else P1, Q1, u, w)
-        first = scoreImproves(accelerated, max(L, L2))
-        L1 = accelerated if first else L2
+        L3 = kernels.loglikeWeighted(G, P if fixed else P1, Q1, u, w)
+        first = scoreImproves(L3, max(L, L2))
+        L1 = L3 if first else L2
     if scoreImproves(L1, L):
         if not fixed:
             kernels.acceptRows(P, P1 if first else P2, u)
@@ -252,7 +221,7 @@ def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False):
     return L
 
 
-### Estimate Q standard errors from warm-started moving-block replicates
+### Estimate Q standard errors from moving-block refits
 def bootRun(G, P0, Q0, y, rng, run):
     M = genotypeShape(G)[0]
     B, h = run["boot"], run["block"]
@@ -267,8 +236,9 @@ def bootRun(G, P0, Q0, y, rng, run):
     Q, Q1, Q2 = np.empty_like(Q0), np.empty_like(Q0), np.empty_like(Q0)
     T = np.zeros_like(Q0)
     avg, var = np.zeros_like(Q0), np.zeros_like(Q0)
-    # Reuse the only genome-length bootstrap workspace
-    weight = np.empty(M, dtype=np.uint32)
+
+    # Reuse one genome-length weight buffer
+    w_buf = np.empty(M, dtype=np.uint32)
     chrom = run.get("chrom")
 
     print(f"\nBootstrap uncertainty using {B:,} replicates.")
@@ -279,7 +249,7 @@ def bootRun(G, P0, Q0, y, rng, run):
     print(f"Bootstrap replicates: 0/{B:,}", end="", flush=True)
     ts = time()
     for r in range(1, B + 1):
-        u, w = bootWeights(M, h, rng, chrom, weight)
+        u, w = bootWeights(M, h, rng, chrom, w_buf)
         np.copyto(Q, Q0)
         if not fixed:
             np.copyto(P, P0)
@@ -289,7 +259,7 @@ def bootRun(G, P0, Q0, y, rng, run):
         for _ in range(run.get("boot_iter", defaults.BOOT_ITERATIONS)):
             L = _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed)
 
-        # Update the Q variance online without retaining every replicate
+        # Update Q variance without retaining replicates
         np.subtract(Q, avg, out=Q1)
         np.multiply(Q1, 1.0 / r, out=Q2)
         np.add(avg, Q2, out=avg)
@@ -357,9 +327,23 @@ def _zalCorrect(X, V, a, nrm=False):
         kernels.zalCorrectP(V, a, x)
 
 
+### Solve the small regularized ZAL system
+def _zalSolve(A, b):
+    n = b.size
+    z = max(float(np.trace(A)) / n, np.finfo(float).tiny)
+    A.flat[:: n + 1] += defaults.ZAL_RIDGE * abs(z)
+    try:
+        a = np.linalg.solve(A, b)
+    except np.linalg.LinAlgError:
+        return None
+    if not np.all(np.isfinite(a)) or np.max(np.abs(a)) > defaults.ZAL_MAX_COEFFICIENT:
+        return None
+    return np.asarray(a, dtype=np.float32)
+
+
 ### Form one out-of-place ZAL proposal
 def _zalExtrapolate(P, Q, P1, P2, Q1, Q2, S, y=None):
-    # Insert the newest two-map secants into the fixed-size ring
+    # Store the newest secants in the history ring
     i = S["i"]
     np.subtract(P1, P, out=S["up"][i])
     np.subtract(P2, P1, out=S["vp"][i])
@@ -375,19 +359,11 @@ def _zalExtrapolate(P, Q, P1, P2, Q1, Q2, S, y=None):
     VQ = S["vq"][:n].reshape(n, -1)
     A, b = _zalProducts(UP, VP, UQ, VQ, min(i, n - 1))
 
-    # Scale the ridge to the local Gram curvature
-    z = max(float(np.trace(A)) / n, np.finfo(float).tiny)
-    A.flat[:: n + 1] += defaults.ZAL_RIDGE * abs(z)
-    try:
-        a = np.linalg.solve(A, b)
-    except np.linalg.LinAlgError:
-        zalRestart(S)
-        return False
-    if not np.all(np.isfinite(a)) or np.max(np.abs(a)) > defaults.ZAL_MAX_COEFFICIENT:
+    a = _zalSolve(A, b)
+    if a is None:
         zalRestart(S)
         return False
 
-    a = np.asarray(a, dtype=np.float32)
     _zalCorrect(P1, S["vp"][:n], a)
     _zalCorrect(Q1, S["vq"][:n], a, nrm=True)
     if y is not None:
@@ -420,6 +396,7 @@ def sqpState(
     if K > defaults.SQP_MAX_COMPONENTS:
         raise ValueError(f"SQP currently supports K <= {defaults.SQP_MAX_COMPONENTS}")
     m_chunk = defaults.sqpMarkerChunk(P.shape[0], K, m_chunk, p32)
+
     # Bound Q statistics when their full workspace would be excessive
     if stream_q:
         b = (K * K + K) * (12 if q32 else 8)
@@ -427,9 +404,11 @@ def sqpState(
         n_chunk = min(Q.shape[0], N)
     else:
         n_chunk = min(Q.shape[0], n_chunk)
+
     # The trailing K - 1 vectors span the simplex tangent space
     B = simplexBasis(K)
-    # Fixed-P projection omits every P curvature buffer
+
+    # Omit P curvature buffers in projection mode
     S = {
         "m": m_chunk,
         "n": n_chunk,
@@ -509,6 +488,7 @@ def sqpMap(
         raise ValueError("Mixed CPU SQP requires unmasked packed genotypes")
     if (p32 and p_block < 1) or (q32 and q_block < 1):
         raise ValueError("Mixed CPU SQP requires positive statistic blocks")
+
     # Update Q in sample shards before updating P in marker shards
     if pack and S["stream"]:
         _sqpQStreamPacked(G, P, Q, Q_out, S, q32, q_block)
@@ -594,8 +574,10 @@ def sqpZal(
 ):
     # First SQP map
     sqpMap(G, P, Q, P1, Q1, S, y, p32, p_block, q32, q_block)
+
     # Second SQP map
     sqpMap(G, P if P1 is None else P1, Q1, P2, Q2, S, y, p32, p_block, q32, q_block)
+
     # ZAL extrapolation
     if P1 is None:
         E = Z["up"][0]
@@ -632,7 +614,8 @@ def _sqpCandidate(
     ok = sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y, p32, p_block, q32, q_block)
     A, B = (P, Q1) if fixed else (P1, Q1)
     L1 = like(G, A, B) if ok else float("-inf")
-    # Reject stalled or unsafe ZAL extrapolation in favor of the base SQP map
+
+    # Fall back to SQP if ZAL gives no safe gain
     if not ok or not scoreImproves(L1, L):
         A, B = (P, Q2) if fixed else (P2, Q2)
         L1 = like(G, A, B)
@@ -651,9 +634,10 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     P1, P2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
     Q1, Q2 = np.empty_like(Q), np.empty_like(Q)
     n_mixed = defaults.sqpApproximateIterations(Q.shape[1])
-    n_polish = defaults.SQP_EXACT_POLISH_ITERATIONS
+    n_tail = defaults.SQP_EXACT_POLISH_ITERATIONS
     off = run.get("off", 0)
-    # Approximate statistics are restricted to large unmasked packed fits
+
+    # Use approximate statistics for large unmasked packed fits
     if (
         off
         or not isPacked(G)
@@ -662,13 +646,14 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         or np.prod(genotypeShape(G), dtype=np.int64) < defaults.FULL_MAP_CROSSOVER
     ):
         n_mixed = 0
-    n_mixed = min(n_mixed, max(0, n_it - n_polish))
+    n_mixed = min(n_mixed, max(0, n_it - n_tail))
     apx = n_mixed > 0
     stream_q = preferStreamedQ(G)
     p32 = apx and not fixed
     q32 = apx and Q.shape[1] <= 16 and (stream_q or fixed)
+
     # Require an exact tail before accepting mixed-precision convergence
-    n_exact = n_polish if apx else 1
+    n_exact = n_tail if apx else 1
     S = sqpState(
         E if fixed else P,
         Q,
@@ -708,17 +693,29 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     status = "iteration limit"
     for it in range(1, n_it + 1):
         apx = it <= n_mixed
+        rescued = False
         A1, B1, L1 = _sqpCandidate(
             G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y, p32=apx and not fixed, q32=apx and q32
         )
+
         # Retry a stalled or unsafe mixed-precision map with exact statistics
         if apx and not scoreImproves(L1, L):
             zalRestart(Z)
             A1, B1, L1 = _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y)
             apx = False
             n_mixed = it - 1
+
+        # Check the base SQP map before accepting a small ZAL gain
+        if B1 is Q1 and scoreImproves(L1, L) and L1 - L <= tole * nrm:
+            A2 = P if fixed else P2
+            L2 = like(G, A2, Q2)
+            if scoreImproves(L2, L1):
+                A1, B1, L1 = A2, Q2, L2
+                zalRestart(Z)
         if not scoreImproves(L1, L):
+
             # Try the scalar EM/QN map before declaring a quadratic stall
+            rescued = True
             if T is None:
                 T = np.zeros_like(Q)
             if fixed:
@@ -732,7 +729,8 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
             break
 
         dL = L1 - L
-        # Rotate accepted and scratch buffers without allocating new arrays
+
+        # Rotate accepted and scratch buffers
         A0, B0 = P, Q
         P, Q = A1, B1
         if B1 is Q1:
@@ -745,6 +743,28 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                 P2 = A0
         L = L1
         exact = 0 if apx else exact + 1
+
+        # Confirm a small SQP gain against the independent EM/QN map.
+        if not apx and not rescued and exact >= n_exact and dL <= tole * nrm:
+            if T is None:
+                T = np.zeros_like(Q)
+            if fixed:
+                L1, first = _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L)
+            else:
+                L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y)
+            if scoreImproves(L1, L):
+                if first:
+                    if not fixed:
+                        P, P1 = P1, P
+                    Q, Q1 = Q1, Q
+                else:
+                    if not fixed:
+                        P, P2 = P2, P
+                    Q, Q2 = Q2, Q
+                dL += L1 - L
+                L = L1
+                zalRestart(Z)
+                logInfo(run, f"Iteration {off + it:,}: accepted final EM/QN improvement")
         n = off + it
         if save is not None and n % defaults.CHECKPOINT_INTERVAL == 0:
             save(P, Q, L, n)
@@ -755,12 +775,18 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                 printProgress(n, L, now - lap)
             lap = now
         below = dL <= tole * nrm
+
+        # Switch to float64 when mixed gains become small
+        if apx and below:
+            n_mixed = it
+            zalRestart(Z)
+            logInfo(run, f"Iteration {n:,}: switching to float64 SQP statistics (small gain)")
         if not apx and exact >= n_exact and below:
             conv = True
             status = "converged"
             break
 
-    # Return the accepted buffers through the caller-owned arrays
+    # Copy accepted P/Q back to the caller
     if not fixed and P is not R_P:
         R_P[:] = P
     if Q is not R_Q:
@@ -816,6 +842,7 @@ def _likelihoodObservedCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fi
     r = defaults.LIKELIHOOD_TRUST_RADIUS
     mask = isFoldMasked(G)
     f, n_fold, seed = (G["fold"], G["folds"], G["fold_seed"]) if mask else (-1, 1, 0)
+
     # Form both parameter blocks from the same accepted state
     c = S["n"]
     stream = S["stream"]
@@ -823,7 +850,8 @@ def _likelihoodObservedCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fi
     for b in range(0, Q.shape[0], c):
         e = min(b + c, Q.shape[0])
         n = e - b
-        # Streaming retains the contiguous source and selects its Q shard with b
+
+        # Keep the source contiguous; b selects the Q shard
         q_map(
             gl if stream else gl[:, b:e],
             Q[b:e],
@@ -849,10 +877,12 @@ def _likelihoodObservedCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fi
             sqp.updateLikelihoodP(
                 gl[b:e], Q, P[b:e], P1[b:e], S["hp"][:m], S["gp"][:m], r, b, f, n_fold, seed
             )
-    # Accept only an exact gain larger than floating-point scoring noise
+
+    # Require an exact gain above scoring noise
     L1 = like(G, P if fixed else P1, Q1)
     if scoreImproves(L1, L):
         return L1, True
+
     # Halve the joint step until it becomes monotone
     for z in range(1, defaults.LIKELIHOOD_BACKTRACK_STEPS + 1):
         step = 0.5**z
@@ -878,6 +908,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     P1, P2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
     Q1, Q2 = np.empty_like(Q), np.empty_like(Q)
     T = None
+
     # Larger K retains the stack-safe scalar EM/QN optimizer
     S = (
         None
@@ -945,6 +976,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
             break
 
         dL = L1 - L
+
         # Rotate accepted and proposal buffers without allocating
         q0 = Q
         if first:
@@ -965,6 +997,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
             if not quiet:
                 printProgress(n, L, now - lap)
             lap = now
+
         # Average convergence over a window of accepted exact scores
         if win_n == 0:
             win_L = L - dL
@@ -996,7 +1029,7 @@ def hybridRun(G, P, Q, q_nrm, y, rng, run, fixed=False):
     W = (
         0
         if resumed or run.get("gpu") or not warm
-        else run.get("hybrid_warm_iterations", defaults.HYBRID_WARM_ITERATIONS)
+        else run.get("hybrid_warm_iterations", defaults.hybridWarmIterations(gl))
     )
     m0 = run.get("hybrid_min_block_markers", defaults.HYBRID_MIN_BLOCK_MARKERS)
     B = defaults.hybridBatches(M, run.get("batches", defaults.HYBRID_BATCHES), m0)
@@ -1007,10 +1040,12 @@ def hybridRun(G, P, Q, q_nrm, y, rng, run, fixed=False):
         P1, P2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
         Q1, Q2 = np.empty_like(Q), np.empty_like(Q)
         T = np.zeros_like(Q)
-        # Retain one full checkpoint for mandatory warm-phase restoration
+
+        # Keep P/Q for rollback if warm-up fails
         P0 = None if fixed else P.copy()
         Q0 = Q.copy()
-        # Reuse one window-sized index vector instead of storing all markers
+
+        # Reuse indices for one marker window
         c = (M + B - 1) // B
         s = np.arange(c, dtype=np.uint32)
         order = np.arange(B, dtype=np.uint32)
@@ -1036,6 +1071,7 @@ def hybridRun(G, P, Q, q_nrm, y, rng, run, fixed=False):
                 else:
                     batQuasi(G, P, Q, T, P1, P2, Q1, Q2, x, y)
             logInfo(run, f"Warm epoch {w:,}: {time() - lap:,.1f} s")
+
         # Accept the complete warm phase only after one exact full-data score
         L1 = like(G, P, Q)
         sec = time() - ts
@@ -1053,7 +1089,7 @@ def hybridRun(G, P, Q, q_nrm, y, rng, run, fixed=False):
             logInfo(run, f"Warm-up result: accepted | log-likelihood {L:,.1f}")
         del P1, P2, Q1, Q2, T, P0, Q0, s, order
 
-    # Reuse the safeguarded warm score and avoid one full likelihood pass
+    # Reuse the accepted warm-up score
     L0 = L if L is not None else run.get("L0")
     if run.get("gpu"):
         from fastmixture2 import gpu

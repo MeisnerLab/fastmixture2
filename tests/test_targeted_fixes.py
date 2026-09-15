@@ -15,43 +15,43 @@ from helpers import loadCupy, packGenotypes
 from test_likelihoods import makeLikelihoodFixture, writeBeagle
 
 from fastmixture2 import defaults, functions, gpu, kernels, svd, utils
-from fastmixture2 import fastmixture2 as application
+from fastmixture2 import fastmixture2 as app
 
 
-### Check likelihood representation, stopping counts and numerical safeguards
+### Check triplet precision and optimizer safeguards
 class TargetedFixesTest(unittest.TestCase):
     def test_beagle_preserves_each_normalized_triplet_and_invalidates_old_caches(self):
-        original = np.array(
+        L0 = np.array(
             [
                 [[0.6, 0.4, 1e-20], [0.0, 1e-30, 1.0], [1e-35, 0.0, 1.0]],
                 [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                 [[2.0, 3.0, 7.0], [1.0, 1.0, 1.0], [4.0, 5.0, 2.0]],
             ]
         )
-        expected = (original / original.sum(axis=2, keepdims=True)).astype(np.float32)
-        with tempfile.TemporaryDirectory() as directory:
-            source, cache = Path(directory) / "tiny.gz", Path(directory) / "tiny.gl.npy"
-            writeBeagle(source, original)
-            G, nrm, M, N, reused = utils.readBeagle(source, cache)
+        ref = (L0 / L0.sum(axis=2, keepdims=True)).astype(np.float32)
+        with tempfile.TemporaryDirectory() as dr:
+            src, cache = Path(dr) / "tiny.gz", Path(dr) / "tiny.gl.npy"
+            writeBeagle(src, L0)
+            G, nrm, M, N, reused = utils.readBeagle(src, cache)
             self.assertFalse(reused)
-            np.testing.assert_array_equal(G["data"], expected)
+            np.testing.assert_array_equal(G["data"], ref)
             self.assertEqual(G["data"].nbytes, 12 * M * N)
             self.assertGreater(G["data"][0, 0, 2], 0.0)
             np.testing.assert_array_equal(nrm, 2.0 * M)
-            self.assertTrue(utils.readBeagle(source, cache)[-1])
+            self.assertTrue(utils.readBeagle(src, cache)[-1])
             del G
-            np.save(cache, expected[..., :2])
-            metadata = {
-                **utils._beagleKey(source),
+            np.save(cache, ref[..., :2])
+            meta = {
+                **utils._beagleKey(src),
                 **utils._likelihoodCacheKey(cache),
                 "markers": M,
                 "samples": N,
             }
-            metadata["version"] = defaults.LIKELIHOOD_CACHE_VERSION - 1
-            Path(f"{cache}.json").write_text(json.dumps(metadata))
-            G, _, _, _, reused = utils.readBeagle(source, cache)
+            meta["version"] = defaults.LIKELIHOOD_CACHE_VERSION - 1
+            Path(f"{cache}.json").write_text(json.dumps(meta))
+            G, _, _, _, reused = utils.readBeagle(src, cache)
             self.assertFalse(reused)
-            np.testing.assert_array_equal(G["data"], expected)
+            np.testing.assert_array_equal(G["data"], ref)
 
     def test_third_likelihood_is_validated_and_signed_zero_is_canonical(self):
         for invalid in (np.nan, np.inf, -np.inf, -0.1, 0.0):
@@ -71,19 +71,14 @@ class TargetedFixesTest(unittest.TestCase):
         flip = kernels.likelihoodData(L[..., ::-1].copy())
         P, Q = rng.uniform(0.02, 0.98, (37, 3)), rng.dirichlet(np.ones(3), 13)
         H = P @ Q.T
-        original = L.astype(np.float64)
-        likelihood = np.log(
-            original[..., 0] * (1 - H) ** 2
-            + 2 * original[..., 1] * H * (1 - H)
-            + original[..., 2] * H**2
+        L64 = L.astype(np.float64)
+        L_ref = np.log(
+            L64[..., 0] * (1 - H) ** 2 + 2 * L64[..., 1] * H * (1 - H) + L64[..., 2] * H**2
         ).sum()
-        self.assertAlmostEqual(kernels.loglike(G, P, Q), likelihood, places=10)
-        self.assertAlmostEqual(kernels.loglike(flip, 1 - P, Q), likelihood, places=10)
-        for threshold in (0, 10**9):
-            with (
-                self.subTest(tiled=threshold == 0),
-                patch.object(defaults, "EM_TILED_MIN_SAMPLES", threshold),
-            ):
+        self.assertAlmostEqual(kernels.loglike(G, P, Q), L_ref, places=10)
+        self.assertAlmostEqual(kernels.loglike(flip, 1 - P, Q), L_ref, places=10)
+        for cut in (0, 10**9):
+            with self.subTest(tiled=cut == 0), patch.object(defaults, "EM_TILED_MIN_SAMPLES", cut):
                 p1, p2, t1, t2 = (
                     np.empty_like(P),
                     np.empty_like(P),
@@ -100,29 +95,29 @@ class TargetedFixesTest(unittest.TestCase):
         svd.likelihoodChunk(flip["data"], xf, 1 - f, 0)
         np.testing.assert_allclose(xf, -x, atol=4e-7, rtol=0)
         for flipped, data, p in [(False, G, P), (True, flip, np.ascontiguousarray(1 - P))]:
-            state = functions.sqpState(p, Q)
+            S = functions.sqpState(p, Q)
             po, qo, pt, qt = np.empty_like(p), np.empty_like(Q), np.empty_like(p), np.empty_like(Q)
             functions._likelihoodObservedCandidate(
-                data, p, Q, po, pt, qo, qt, state, kernels.loglike, -np.inf
+                data, p, Q, po, pt, qo, qt, S, kernels.loglike, -np.inf
             )
             if not flipped:
-                expected_p, expected_q = po.copy(), qo.copy()
+                p_ref, q_ref = po.copy(), qo.copy()
             else:
-                np.testing.assert_allclose(po, 1 - expected_p, atol=1e-12, rtol=0)
-                np.testing.assert_allclose(qo, expected_q, atol=1e-12, rtol=0)
+                np.testing.assert_allclose(po, 1 - p_ref, atol=1e-12, rtol=0)
+                np.testing.assert_allclose(qo, q_ref, atol=1e-12, rtol=0)
 
     def test_uniform_markers_do_not_increase_stopping_counts_or_tolerance(self):
         _, G, P, Q = makeLikelihoodFixture(M=8, N=7, K=3)
-        extra = np.full((80, 7, 3), np.float32(1 / 3), dtype=np.float32)
-        padded = kernels.likelihoodData(np.concatenate((G["data"], extra)))
+        L_pad = np.full((80, 7, 3), np.float32(1 / 3), dtype=np.float32)
+        G_pad = kernels.likelihoodData(np.concatenate((G["data"], L_pad)))
         p_pad = np.concatenate((P, np.full((80, 3), 0.5)))
         for fold in (None, 0, 1, 2):
             with self.subTest(fold=fold):
-                x, xp = G, padded
+                x, xp = G, G_pad
                 nrm, nrmp = np.full(7, 16.0), np.full(7, 176.0)
                 if fold is not None:
                     x, nrm = kernels.maskFold(G, fold, 3, 8411)
-                    xp, nrmp = kernels.maskFold(padded, fold, 3, 8411)
+                    xp, nrmp = kernels.maskFold(G_pad, fold, 3, 8411)
                 self.assertEqual(kernels.stoppingCount(x, nrm), kernels.stoppingCount(xp, nrmp))
                 self.assertTrue(np.all(nrmp > nrm))
 
@@ -133,13 +128,13 @@ class TargetedFixesTest(unittest.TestCase):
 
                 run = {"iter": 10, "tole": 1e-4, "check": 100, "quiet": True}
                 with patch.object(functions, "_likelihoodObservedCandidate", side_effect=candidate):
-                    first = functions.likelihoodRun(x, P.copy(), Q.copy(), nrm, None, run, L0=0.0)
-                    second = functions.likelihoodRun(
+                    res0 = functions.likelihoodRun(x, P.copy(), Q.copy(), nrm, None, run, L0=0.0)
+                    res1 = functions.likelihoodRun(
                         xp, p_pad.copy(), Q.copy(), nrmp, None, run, L0=0.0
                     )
-                self.assertFalse(first["conv"])
-                self.assertEqual(first["status"], second["status"])
-                self.assertEqual(second["status"], "iteration limit")
+                self.assertFalse(res0["conv"])
+                self.assertEqual(res0["status"], res1["status"])
+                self.assertEqual(res1["status"], "iteration limit")
 
     def test_convergence_requires_the_full_likelihood_window(self):
         _, G, P, Q = makeLikelihoodFixture(M=23, N=11)
@@ -149,35 +144,33 @@ class TargetedFixesTest(unittest.TestCase):
             np.copyto(q1, q)
             return score + 0.01, True
 
-        window = defaults.LIKELIHOOD_CONVERGENCE_WINDOW
-        for iterations in (window - 1, window):
+        win = defaults.LIKELIHOOD_CONVERGENCE_WINDOW
+        for n_it in (win - 1, win):
             with (
-                self.subTest(iterations=iterations),
+                self.subTest(iterations=n_it),
                 patch.object(functions, "_likelihoodObservedCandidate", side_effect=candidate),
             ):
-                result = functions.likelihoodRun(
+                res = functions.likelihoodRun(
                     G,
                     P.copy(),
                     Q.copy(),
                     np.full(11, 46.0),
                     None,
-                    {"iter": iterations, "tole": 1e-4, "check": 100, "quiet": True},
+                    {"iter": n_it, "tole": 1e-4, "check": 100, "quiet": True},
                     L0=0.0,
                 )
-            self.assertEqual(result["conv"], iterations == window)
-            self.assertEqual(
-                result["status"], "converged" if iterations == window else "iteration limit"
-            )
+            self.assertEqual(res["conv"], n_it == win)
+            self.assertEqual(res["status"], "converged" if n_it == win else "iteration limit")
 
     def test_rejected_steps_report_failure_and_preserve_accepted_parameters(self):
         called, G, P, Q = makeLikelihoodFixture(M=23, N=11)
-        for likelihood in (False, True):
+        for gl in (False, True):
             for fixed in (False, True):
                 for rejected in (-1.0, np.nan, np.inf, -np.inf):
-                    with self.subTest(likelihood=likelihood, fixed=fixed, rejected=rejected):
+                    with self.subTest(likelihood=gl, fixed=fixed, rejected=rejected):
                         p, q = P.copy(), Q.copy()
-                        runner = functions.likelihoodRun if likelihood else functions.sqpRun
-                        proposal = "_likelihoodObservedCandidate" if likelihood else "_sqpCandidate"
+                        runner = functions.likelihoodRun if gl else functions.sqpRun
+                        proposal = "_likelihoodObservedCandidate" if gl else "_sqpCandidate"
                         calls = 0
 
                         def candidate(data, p, q, p1, p2, q1, q2, *args, **kwargs):
@@ -187,7 +180,7 @@ class TargetedFixesTest(unittest.TestCase):
                                 p1[:] = P + 0.001
                             q1[:] = Q[:, ::-1]
                             score = 1.0 if calls == 1 else rejected
-                            return (score, True) if likelihood else (p if fixed else p1, q1, score)
+                            return (score, True) if gl else (p if fixed else p1, q1, score)
 
                         with (
                             patch.object(functions, proposal, side_effect=candidate),
@@ -198,8 +191,8 @@ class TargetedFixesTest(unittest.TestCase):
                                 functions, "_likelihoodQCandidate", return_value=(rejected, True)
                             ),
                         ):
-                            result = runner(
-                                G if likelihood else called,
+                            res = runner(
+                                G if gl else called,
                                 p,
                                 q,
                                 np.full(11, 46.0),
@@ -208,14 +201,14 @@ class TargetedFixesTest(unittest.TestCase):
                                 L0=0.0,
                                 fixed=fixed,
                             )
-                        self.assertFalse(result["conv"])
+                        self.assertFalse(res["conv"])
                         self.assertEqual(
-                            result["status"],
+                            res["status"],
                             "stalled optimization"
                             if np.isfinite(rejected)
                             else "numerical failure",
                         )
-                        self.assertEqual(result["like"], 1.0)
+                        self.assertEqual(res["like"], 1.0)
                         np.testing.assert_array_equal(p, P if fixed else P + 0.001)
                         np.testing.assert_array_equal(q, Q[:, ::-1])
 
@@ -226,34 +219,29 @@ class TargetedFixesTest(unittest.TestCase):
             {"conv": True, "status": "converged", "iter": 3},
             {"conv": False, "status": "numerical failure", "iter": 2},
         ]
-        output = StringIO()
-        with patch.object(functions, "hybridRun", side_effect=fits), redirect_stdout(output):
-            result = application.cvRun(
-                G, P, Q, np.full(11, 46.0), 3, np.random.default_rng(8419), run
-            )
-        self.assertFalse(result["conv"])
-        self.assertEqual(result["folds"][1]["status"], "numerical failure")
-        self.assertIn("2 (numerical failure)", output.getvalue())
+        out = StringIO()
+        with patch.object(functions, "hybridRun", side_effect=fits), redirect_stdout(out):
+            res = app.cvRun(G, P, Q, np.full(11, 46.0), 3, np.random.default_rng(8419), run)
+        self.assertFalse(res["conv"])
+        self.assertEqual(res["folds"][1]["status"], "numerical failure")
+        self.assertIn("2 (numerical failure)", out.getvalue())
 
     def test_als_rank_fallback_matches_double_precision_least_squares(self):
         rng = np.random.default_rng(8423)
-        for separation in (1e-4, 1e-7, 0.0):
-            with self.subTest(separation=separation):
+        for eps in (1e-4, 1e-7, 0.0):
+            with self.subTest(separation=eps):
                 A = rng.uniform(0.1, 0.9, (137, 3)).astype(np.float32)
-                A[:, 2] = A[:, 0] + separation * rng.normal(size=137).astype(np.float32)
+                A[:, 2] = A[:, 0] + eps * rng.normal(size=137).astype(np.float32)
                 B = rng.normal(size=(137, 4)).astype(np.float32)
-                expected = np.linalg.lstsq(
+                ref = np.linalg.lstsq(
                     A.astype(np.float64), B.astype(np.float64), rcond=defaults.ALS_RCOND
                 )[0]
                 for chunk in (17, 8192):
-                    result = utils._alsRegression(A, B, chunk)
-                    self.assertEqual(result.dtype, np.float64)
-                    np.testing.assert_allclose(result, expected, atol=1e-6, rtol=1e-6)
+                    C = utils._alsRegression(A, B, chunk)
+                    self.assertEqual(C.dtype, np.float64)
+                    np.testing.assert_allclose(C, ref, atol=1e-6, rtol=1e-6)
                     np.testing.assert_allclose(
-                        A.astype(np.float64) @ result,
-                        A.astype(np.float64) @ expected,
-                        atol=2e-7,
-                        rtol=1e-6,
+                        A.astype(np.float64) @ C, A.astype(np.float64) @ ref, atol=2e-7, rtol=1e-6
                     )
 
     def test_als_q_matches_double_precision_reference_with_collinear_components(self):
@@ -262,32 +250,26 @@ class TargetedFixesTest(unittest.TestCase):
         P[:, 2] = P[:, 0]
         X = rng.normal(size=(137, 3)).astype(np.float32)
         W = rng.normal(size=(19, 3)).astype(np.float32)
-        expected = (
+        ref = (
             W.astype(np.float64)
             @ np.linalg.lstsq(P.astype(np.float64), X.astype(np.float64), rcond=defaults.ALS_RCOND)[
                 0
             ].T
         )
-        np.clip(expected, 1e-5, 1 - 1e-5, out=expected)
-        expected /= expected.sum(axis=1, keepdims=True)
-        np.testing.assert_allclose(utils._alsQ(P, X, W), expected, atol=2e-7, rtol=2e-7)
+        np.clip(ref, 1e-5, 1.0 - 1e-5, out=ref)
+        ref /= ref.sum(axis=1, keepdims=True)
+        np.testing.assert_allclose(utils._alsQ(P, X, W), ref, atol=2e-7, rtol=2e-7)
 
     def test_weighted_likelihood_matches_repeated_markers(self):
         called, G, P, Q = makeLikelihoodFixture(M=37, N=13)
         called[0, 0] = 9
         u, w = functions.bootWeights(37, 7, np.random.default_rng(8431))
-        repeated = np.repeat(u, w)
+        s = np.repeat(u, w)
         for data in (called, packGenotypes(called), G):
             with self.subTest(likelihood=kernels.isLikelihood(data), packed=kernels.isPacked(data)):
-                duplicate = (
-                    kernels.likelihoodData(G["data"][repeated].copy())
-                    if data is G
-                    else called[repeated].copy()
-                )
-                expected = kernels.loglikeMissing(duplicate, P[repeated].copy(), Q)
-                self.assertAlmostEqual(
-                    kernels.loglikeWeighted(data, P, Q, u, w), expected, places=9
-                )
+                dup = kernels.likelihoodData(G["data"][s].copy()) if data is G else called[s].copy()
+                L_ref = kernels.loglikeMissing(dup, P[s].copy(), Q)
+                self.assertAlmostEqual(kernels.loglikeWeighted(data, P, Q, u, w), L_ref, places=9)
 
     def test_bootstrap_rejects_unsafe_acceleration_and_retains_unused_rows(self):
         called, G, P, Q = makeLikelihoodFixture(M=37, N=13)
@@ -311,7 +293,7 @@ class TargetedFixesTest(unittest.TestCase):
                         np.empty_like(Q),
                     )
                     with patch.object(kernels, "loglikeWeighted", side_effect=scores):
-                        result = functions._bootstrapStep(
+                        L = functions._bootstrapStep(
                             G,
                             p,
                             q,
@@ -329,15 +311,15 @@ class TargetedFixesTest(unittest.TestCase):
                         )
                     np.testing.assert_array_equal(p[1::2], P[1::2])
                     if not np.isfinite(scores[0]) or scores[0] < -100:
-                        self.assertEqual(result, -100.0)
+                        self.assertEqual(L, -100.0)
                         np.testing.assert_array_equal(p, P)
                         np.testing.assert_array_equal(q, Q)
                     elif len(scores) == 3:
-                        self.assertEqual(result, -80.0)
+                        self.assertEqual(L, -80.0)
                         np.testing.assert_array_equal(q, q2)
                         np.testing.assert_array_equal(p[u], P[u] if fixed else p2[u])
                     else:
-                        self.assertEqual(result, -90.0)
+                        self.assertEqual(L, -90.0)
                         np.testing.assert_array_equal(q, q1)
                         np.testing.assert_array_equal(p[u], P[u] if fixed else p1[u])
 
@@ -348,34 +330,32 @@ class TargetedFixesTest(unittest.TestCase):
         P[::2] = P[::2, ::-1]
         Q = np.column_stack((np.linspace(0.2, 0.8, N), np.linspace(0.8, 0.2, N)))
         called = rng.binomial(2, P @ Q.T).astype(np.uint8)
-        oriented = called.copy()
-        oriented[::2] = 2 - oriented[::2]
+        orient = called.copy()
+        orient[::2] = 2 - orient[::2]
 
-        # For these mirrored fixed frequencies, each sample has a binomial MLE.
+        # Mirrored fixed frequencies give an analytic binomial MLE
         def optimum(dosage):
             q = np.clip((0.95 - dosage / 2) / 0.9, 1e-5, 1 - 1e-5)
             return np.column_stack((q, 1 - q))
 
-        Q = optimum(oriented.mean(axis=0))
+        Q = optimum(orient.mean(axis=0))
         B, seed = 12, 8531
         rng = np.random.default_rng(seed)
-        reference = []
+        q_ref = []
         for _ in range(B):
             u, w = functions.bootWeights(M, 11, rng)
-            reference.append(optimum(np.average(oriented[u], axis=0, weights=w)))
-        expected = np.std(reference, axis=0, ddof=1)
-        estimates = {}
-        for iterations in (3, 30):
-            run = {"boot": B, "block": 11, "fixed": True, "boot_iter": iterations}
+            q_ref.append(optimum(np.average(orient[u], axis=0, weights=w)))
+        se_ref = np.std(q_ref, axis=0, ddof=1)
+        se = {}
+        for n_it in (3, 30):
+            run = {"boot": B, "block": 11, "fixed": True, "boot_iter": n_it}
             with redirect_stdout(StringIO()):
-                estimates[iterations] = functions.bootRun(
+                se[n_it] = functions.bootRun(
                     packGenotypes(called), P, Q, None, np.random.default_rng(seed), run
                 )
-        np.testing.assert_allclose(estimates[3], expected, atol=1e-5, rtol=2e-3)
-        np.testing.assert_allclose(estimates[30], expected, atol=1e-7, rtol=1e-6)
-        self.assertLessEqual(
-            np.linalg.norm(estimates[30] - expected), np.linalg.norm(estimates[3] - expected)
-        )
+        np.testing.assert_allclose(se[3], se_ref, atol=1e-5, rtol=2e-3)
+        np.testing.assert_allclose(se[30], se_ref, atol=1e-7, rtol=1e-6)
+        self.assertLessEqual(np.linalg.norm(se[30] - se_ref), np.linalg.norm(se[3] - se_ref))
 
     def test_cuda_triplets_resident_and_streamed_match_original_when_available(self):
         cp = loadCupy()
@@ -385,8 +365,8 @@ class TargetedFixesTest(unittest.TestCase):
         for folded in (False, True):
             X = kernels.foldView(G, 1, 3, 8443) if folded else G
             nrm = np.full(17, 86.0)
-            expected = kernels.loglike(X, P, Q)
-            count = kernels.stoppingCount(X, nrm)
+            L_ref = kernels.loglike(X, P, Q)
+            n_ref = kernels.stoppingCount(X, nrm)
             p_ref, t = np.empty_like(P), np.zeros_like(Q)
             kernels.accelP(X, P, p_ref, Q, t)
             q_ref = np.empty_like(Q)
@@ -404,12 +384,12 @@ class TargetedFixesTest(unittest.TestCase):
                     D["map"](D, D["P"], D["Q"], po, qo)
                     np.testing.assert_allclose(cp.asnumpy(po), p_ref, atol=2e-11, rtol=2e-11)
                     np.testing.assert_allclose(cp.asnumpy(qo), q_ref, atol=2e-11, rtol=2e-11)
-                    self.assertAlmostEqual(D["likelihood"](D, D["P"], D["Q"]), expected, places=9)
-                    self.assertEqual(gpu._fitNormalization(D, nrm, {}, gl=True), count)
+                    self.assertAlmostEqual(D["likelihood"](D, D["P"], D["Q"]), L_ref, places=9)
+                    self.assertEqual(gpu._fitNormalization(D, nrm, {}, gl=True), n_ref)
                     if folded:
                         dev, n = kernels.devianceFold(G, P, Q, 1, 3, 8443)
-                        actual_dev, actual_n = gpu._foldDeviance(D, D["P"], D["Q"])
-                        self.assertAlmostEqual(actual_dev, dev, places=9)
+                        dev_obs, actual_n = gpu._foldDeviance(D, D["P"], D["Q"])
+                        self.assertAlmostEqual(dev_obs, dev, places=9)
                         self.assertEqual(actual_n, n)
                     del D, po, qo
                     cp.get_default_memory_pool().free_all_blocks()

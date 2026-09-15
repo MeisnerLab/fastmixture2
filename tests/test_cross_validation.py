@@ -12,7 +12,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import _unpack, makeFixture, packGenotypes, writePlink
 
-from fastmixture2 import fastmixture2 as application
+from fastmixture2 import fastmixture2 as app
 from fastmixture2 import functions, kernels, utils
 from fastmixture2.kernels import isFoldMasked, isMemoryMapped, maskFold, packedGenotypes
 from fastmixture2.main import buildParser
@@ -25,7 +25,7 @@ class CrossValidationTest(unittest.TestCase):
     def test_exact_cv_requires_cross_validation(self):
         args = buildParser().parse_args(["--bfile", "panel", "--K", "5", "--exact-cv"])
         try:
-            application._validateArgs(args, False)
+            app._validateArgs(args, False)
         except ValueError as err:
             self.assertEqual(str(err), "--exact-cv requires --cv")
         else:
@@ -40,17 +40,17 @@ class CrossValidationTest(unittest.TestCase):
         membership = np.zeros(geno.shape, dtype=np.uint8)
         held_out = 0
         for fold in range(folds):
-            decoded_fold, decoded_nrm = maskFold(geno, fold, folds, seed)
-            packed_fold, packed_nrm = maskFold(packed, fold, folds, seed)
-            np.testing.assert_array_equal(_unpack(packed_fold), decoded_fold)
-            np.testing.assert_array_equal(packed_nrm, decoded_nrm)
-            membership += ((geno != 9) & (decoded_fold == 9)).astype(np.uint8)
+            fold_dec, nrm_dec = maskFold(geno, fold, folds, seed)
+            fold_pack, nrm_pack = maskFold(packed, fold, folds, seed)
+            np.testing.assert_array_equal(_unpack(fold_pack), fold_dec)
+            np.testing.assert_array_equal(nrm_pack, nrm_dec)
+            membership += ((geno != 9) & (fold_dec == 9)).astype(np.uint8)
 
-            decoded_score = kernels.devianceFold(geno, P[:37], Q[:19], fold, folds, seed)
-            packed_score = kernels.devianceFold(packed, P[:37], Q[:19], fold, folds, seed)
-            np.testing.assert_almost_equal(decoded_score[0], packed_score[0], decimal=11)
-            self.assertEqual(decoded_score[1], packed_score[1])
-            held_out += decoded_score[1]
+            dev_dec = kernels.devianceFold(geno, P[:37], Q[:19], fold, folds, seed)
+            dev_pack = kernels.devianceFold(packed, P[:37], Q[:19], fold, folds, seed)
+            np.testing.assert_almost_equal(dev_dec[0], dev_pack[0], decimal=11)
+            self.assertEqual(dev_dec[1], dev_pack[1])
+            held_out += dev_dec[1]
         np.testing.assert_array_equal(membership[geno != 9], 1)
         np.testing.assert_array_equal(membership[geno == 9], 0)
         self.assertEqual(held_out, int(np.sum(geno != 9)))
@@ -62,69 +62,62 @@ class CrossValidationTest(unittest.TestCase):
         mapped = packedGenotypes(packed["data"], packed["samples"], mapped=True)
         original = packed["data"].copy()
         fold, folds, seed = 2, 5, 7219873
-        materialized, expected_nrm = maskFold(geno, fold, folds, seed)
-        view, actual_nrm = maskFold(mapped, fold, folds, seed)
+        dense, nrm_ref = maskFold(geno, fold, folds, seed)
+        view, nrm_obs = maskFold(mapped, fold, folds, seed)
 
         self.assertTrue(isFoldMasked(view))
         self.assertTrue(np.shares_memory(view["data"], packed["data"]))
         np.testing.assert_array_equal(packed["data"], original)
-        np.testing.assert_array_equal(actual_nrm, expected_nrm)
+        np.testing.assert_array_equal(nrm_obs, nrm_ref)
 
-        expected_frequency = np.empty(53, dtype=np.float32)
-        actual_frequency = np.empty(53, dtype=np.float32)
-        kernels.estimateFreq(materialized, expected_frequency)
-        kernels.estimateFreq(view, actual_frequency)
-        np.testing.assert_allclose(actual_frequency, expected_frequency, atol=1e-7)
+        f_ref = np.empty(53, dtype=np.float32)
+        f_obs = np.empty(53, dtype=np.float32)
+        kernels.estimateFreq(dense, f_ref)
+        kernels.estimateFreq(view, f_obs)
+        np.testing.assert_allclose(f_obs, f_ref, atol=1e-7)
 
         p = P[:53].copy()
         q = Q[:31].copy()
-        expected_like = kernels.loglikeMissing(materialized, p, q)
-        actual_like = kernels.loglikeMissing(view, p, q)
-        np.testing.assert_almost_equal(actual_like, expected_like, decimal=10)
+        L_ref = kernels.loglikeMissing(dense, p, q)
+        L_obs = kernels.loglikeMissing(view, p, q)
+        np.testing.assert_almost_equal(L_obs, L_ref, decimal=10)
 
-        expected_x = np.empty((17, 31), dtype=np.float32)
-        actual_x = np.empty_like(expected_x)
-        utils._centeredChunk(materialized, expected_x, expected_frequency, 3)
-        utils._centeredChunk(view, actual_x, actual_frequency, 3)
-        np.testing.assert_allclose(actual_x, expected_x, atol=1e-7)
+        x_ref = np.empty((17, 31), dtype=np.float32)
+        x_obs = np.empty_like(x_ref)
+        utils._centeredChunk(dense, x_ref, f_ref, 3)
+        utils._centeredChunk(view, x_obs, f_obs, 3)
+        np.testing.assert_allclose(x_obs, x_ref, atol=1e-7)
 
-        expected_p = np.empty_like(p)
-        actual_p = np.empty_like(p)
-        expected_q_tmp = np.zeros_like(q)
-        actual_q_tmp = np.zeros_like(q)
-        kernels.accelP(materialized, p, expected_p, q, expected_q_tmp)
-        kernels.accelP(view, p, actual_p, q, actual_q_tmp)
-        np.testing.assert_allclose(actual_p, expected_p, atol=2e-12)
-        np.testing.assert_allclose(actual_q_tmp, expected_q_tmp, atol=2e-10)
+        p_ref = np.empty_like(p)
+        p_obs = np.empty_like(p)
+        t_ref = np.zeros_like(q)
+        t_obs = np.zeros_like(q)
+        kernels.accelP(dense, p, p_ref, q, t_ref)
+        kernels.accelP(view, p, p_obs, q, t_obs)
+        np.testing.assert_allclose(p_obs, p_ref, atol=2e-12)
+        np.testing.assert_allclose(t_obs, t_ref, atol=2e-10)
 
-        expected_p_sqp, actual_p_sqp = np.empty_like(p), np.empty_like(p)
-        expected_q_sqp, actual_q_sqp = np.empty_like(q), np.empty_like(q)
+        p_sqp_ref, p_sqp = np.empty_like(p), np.empty_like(p)
+        q_sqp_ref, q_sqp = np.empty_like(q), np.empty_like(q)
+        functions.sqpMap(dense, p, q, p_sqp_ref, q_sqp_ref, functions.sqpState(p, q, 19, 13))
+        functions.sqpMap(view, p, q, p_sqp, q_sqp, functions.sqpState(p, q, 19, 13))
+        np.testing.assert_allclose(p_sqp, p_sqp_ref, atol=2e-12)
+        np.testing.assert_allclose(q_sqp, q_sqp_ref, atol=2e-12)
+
+        p_stream = np.empty_like(p)
+        q_stream = np.empty_like(q)
         functions.sqpMap(
-            materialized, p, q, expected_p_sqp, expected_q_sqp, functions.sqpState(p, q, 19, 13)
+            view, p, q, p_stream, q_stream, functions.sqpState(p, q, 19, 7, stream_q=True)
         )
-        functions.sqpMap(view, p, q, actual_p_sqp, actual_q_sqp, functions.sqpState(p, q, 19, 13))
-        np.testing.assert_allclose(actual_p_sqp, expected_p_sqp, atol=2e-12)
-        np.testing.assert_allclose(actual_q_sqp, expected_q_sqp, atol=2e-12)
-
-        streamed_p_sqp = np.empty_like(p)
-        streamed_q_sqp = np.empty_like(q)
-        functions.sqpMap(
-            view,
-            p,
-            q,
-            streamed_p_sqp,
-            streamed_q_sqp,
-            functions.sqpState(p, q, 19, 7, stream_q=True),
-        )
-        np.testing.assert_allclose(streamed_p_sqp, expected_p_sqp, atol=2e-12)
-        np.testing.assert_allclose(streamed_q_sqp, expected_q_sqp, atol=2e-12)
+        np.testing.assert_allclose(p_stream, p_sqp_ref, atol=2e-12)
+        np.testing.assert_allclose(q_stream, q_sqp_ref, atol=2e-12)
 
         resident = packedGenotypes(packed["data"], packed["samples"])
         lazy, lazy_nrm = maskFold(resident, fold, folds, seed, lazy=True)
         self.assertTrue(isFoldMasked(lazy))
         self.assertFalse(isMemoryMapped(lazy))
         self.assertTrue(np.shares_memory(lazy["data"], resident["data"]))
-        np.testing.assert_array_equal(lazy_nrm, expected_nrm)
+        np.testing.assert_array_equal(lazy_nrm, nrm_ref)
 
     def test_entry_cv_runs_with_the_production_pipeline(self):
         geno = G.copy()
@@ -132,7 +125,7 @@ class CrossValidationTest(unittest.TestCase):
         runtime = []
         console = StringIO()
         with redirect_stdout(console):
-            res = application.cvRun(
+            res = app.cvRun(
                 packGenotypes(geno),
                 None,
                 None,
@@ -173,11 +166,11 @@ class CrossValidationTest(unittest.TestCase):
             seen.append((p, q, q_nrm))
             return {"avg": 0.5, "std": 0.0}
 
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
             prefix = root / "tiny"
             writePlink(prefix, geno)
-            with patch.object(application, "cvRun", side_effect=cv):
+            with patch.object(app, "cvRun", side_effect=cv):
                 for name, extra in (("fast", []), ("exact", ["--exact-cv"])):
                     args = parser.parse_args(
                         [
@@ -196,7 +189,7 @@ class CrossValidationTest(unittest.TestCase):
                         ]
                     )
                     with redirect_stdout(StringIO()):
-                        application.main(args)
+                        app.main(args)
         self.assertEqual(seen[0][0].shape, (40, 3))
         self.assertEqual(seen[0][1].shape, (20, 3))
         self.assertEqual(seen[0][2].shape, (20,))
@@ -237,7 +230,7 @@ class CrossValidationTest(unittest.TestCase):
             return {"like": 0.0, "iter": 0, "conv": True}
 
         with patch.object(functions, "hybridRun", side_effect=fit):
-            res = application.cvRun(
+            res = app.cvRun(
                 packGenotypes(geno),
                 p0,
                 q0,

@@ -13,7 +13,7 @@ from unittest.mock import patch
 import numpy as np
 
 from fastmixture2 import defaults, kernels, shared, utils
-from fastmixture2 import fastmixture2 as application
+from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import buildParser
 
 
@@ -41,8 +41,8 @@ def makeCachedFixture(tmp_path):
 ### Check frequency cache
 class FrequencyCacheTest(unittest.TestCase):
     def test_cached_initialization_reuses_exact_frequencies_without_native_scan(self):
-        with tempfile.TemporaryDirectory() as directory:
-            tmp_path = Path(directory)
+        with tempfile.TemporaryDirectory() as dr:
+            tmp_path = Path(dr)
             source, cache = tmp_path / "source.beagle.gz", tmp_path / "panel.gl.npy"
             writeBeagle(source)
             G, _, _, _, _ = utils.readBeagle(source, cache)
@@ -71,8 +71,8 @@ class FrequencyCacheTest(unittest.TestCase):
             np.testing.assert_array_equal(q0, q1)
 
     def test_frequency_cache_preserves_empty_sentinel_and_cv_uses_training_only(self):
-        with tempfile.TemporaryDirectory() as directory:
-            tmp_path = Path(directory)
+        with tempfile.TemporaryDirectory() as dr:
+            tmp_path = Path(dr)
             source, cache, G, f = makeCachedFixture(tmp_path)
             G, _, _, _, _ = utils.readBeagle(source, cache)
             G["freq"] = np.full_like(f, -1.0)
@@ -93,8 +93,8 @@ class FrequencyCacheTest(unittest.TestCase):
     def test_replaced_generation_rejects_stale_frequency_writes(self):
         for replacement in ("source", "raw_cache"):
             with self.subTest(replacement=replacement):
-                with tempfile.TemporaryDirectory() as directory:
-                    tmp_path = Path(directory)
+                with tempfile.TemporaryDirectory() as dr:
+                    tmp_path = Path(dr)
                     source, cache, old, f = makeCachedFixture(tmp_path)
                     if replacement == "source":
                         writeBeagle(source, seed=915)
@@ -127,8 +127,8 @@ class FrequencyCacheTest(unittest.TestCase):
             "truncated",
         ):
             with self.subTest(corruption=corruption):
-                with tempfile.TemporaryDirectory() as directory:
-                    tmp_path = Path(directory)
+                with tempfile.TemporaryDirectory() as dr:
+                    tmp_path = Path(dr)
                     source, cache, _, f = makeCachedFixture(tmp_path)
                     sidecar = tmp_path / "panel.gl.npy.freq.npy"
                     meta = tmp_path / "panel.gl.npy.json"
@@ -166,8 +166,8 @@ class FrequencyCacheTest(unittest.TestCase):
                     np.testing.assert_array_equal(loaded["freq"], f)
 
     def test_frequency_write_failure_is_optional_and_uncached_reads_create_no_files(self):
-        with tempfile.TemporaryDirectory() as directory:
-            tmp_path = Path(directory)
+        with tempfile.TemporaryDirectory() as dr:
+            tmp_path = Path(dr)
             source = tmp_path / "source.beagle.gz"
             writeBeagle(source)
             G, _, _, _, _ = utils.readBeagle(source)
@@ -189,8 +189,8 @@ class FrequencyCacheTest(unittest.TestCase):
     def test_frequency_sidecar_cannot_alias_input(self):
         for alias in ("direct", "symlink", "hardlink"):
             with self.subTest(alias=alias):
-                with tempfile.TemporaryDirectory() as directory:
-                    tmp_path = Path(directory)
+                with tempfile.TemporaryDirectory() as dr:
+                    tmp_path = Path(dr)
                     source = tmp_path / "source.beagle.gz"
                     writeBeagle(source)
                     cache = tmp_path / "panel.gl.npy"
@@ -206,7 +206,7 @@ class FrequencyCacheTest(unittest.TestCase):
                     with self.assertRaisesRegex(
                         ValueError, "Likelihood frequency cache path aliases Beagle input"
                     ):
-                        application._validatePaths(
+                        app._validatePaths(
                             args, *(tmp_path / x for x in ("q", "p", "se", "log")), cache
                         )
 

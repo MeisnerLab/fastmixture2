@@ -30,7 +30,8 @@ def inputKey(args):
     )
     paths += [pth for pth in (args.supervised, args.projection) if pth is not None]
     key = []
-    # Bind by metadata without hashing a potentially biobank-scale payload
+
+    # Bind input metadata without hashing the genotype payload
     for pth in paths:
         st = os.stat(pth)
         key.append(
@@ -79,7 +80,8 @@ def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
         if pth is not None
     ]
     ckpt = args.checkpoint or args.resume
-    # Optional outputs are also writable tombstones for stale generations
+
+    # Include optional outputs so stale files can be removed
     writes = [
         ("Q output", q_path),
         ("P output", p_path),
@@ -95,21 +97,19 @@ def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
         ]
     if ckpt is not None:
         writes.append(("Checkpoint", ckpt))
-    transaction = _transactionPath(q_path)
-    writes += [
-        ("Output transaction", transaction),
-        ("Output transaction lock", _transactionLock(transaction)),
-    ]
+    txn = _transactionPath(q_path)
+    writes += [("Output transaction", txn), ("Output transaction lock", _transactionLock(txn))]
 
     for i, (name, pth) in enumerate(writes):
         if os.path.isdir(pth):
             raise ValueError(f"{name} path is a directory: {pth}")
-        for other, other_pth in writes[:i]:
-            if _samePath(pth, other_pth):
+        for other, dst in writes[:i]:
+            if _samePath(pth, dst):
                 raise ValueError(f"{name} path aliases {other}: {pth}")
-        for source, source_pth in inputs:
-            same = _samePath(pth, source_pth)
-            # A resumed checkpoint remains the active atomic checkpoint by default
+        for source, src in inputs:
+            same = _samePath(pth, src)
+
+            # Continue saving to the resumed checkpoint by default
             if name == "Checkpoint" and source == "Resume input" and same:
                 continue
             if same:
@@ -133,23 +133,23 @@ def _stagePath(stack, pth):
     return tmp
 
 
-### Name the durable transaction from its mandatory Q output
+### Derive the transaction path from the Q output
 def _transactionPath(q_path):
     return f"{os.path.abspath(q_path)}.transaction"
 
 
-### Name one hidden persistent transaction lock
-def _transactionLock(transaction):
-    dr, name = os.path.split(transaction)
+### Derive the hidden transaction lock path
+def _transactionLock(txn):
+    dr, name = os.path.split(txn)
     return os.path.join(dr, f".{name}.lock")
 
 
 ### Serialize publishers sharing one output prefix
 @contextmanager
-def _outputLock(transaction):
+def _outputLock(txn):
     import fcntl
 
-    fd = os.open(_transactionLock(transaction), os.O_CREAT | os.O_RDWR, 0o600)
+    fd = os.open(_transactionLock(txn), os.O_CREAT | os.O_RDWR, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -164,6 +164,7 @@ def _syncDir(dr):
     try:
         os.fsync(fd)
     except OSError as err:
+
         # Some network and non-POSIX filesystems do not fsync directories
         if err.errno not in {errno.EINVAL, errno.ENOTSUP}:
             raise
@@ -185,7 +186,7 @@ def _syncFile(pth):
         os.close(fd)
 
 
-### Clone one output without removing the visible generation
+### Clone an output while keeping the visible file
 def _cloneOutput(src, dst):
     try:
         os.link(src, dst, follow_symlinks=False)
@@ -210,30 +211,30 @@ def _cloneOutput(src, dst):
         raise
 
 
-### Atomically persist one transaction state
-def _writeTransaction(transaction, dat):
-    dr = os.path.dirname(transaction)
-    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(transaction)}.", suffix=".tmp", dir=dr)
+### Save transaction state atomically
+def _writeTransaction(txn, dat):
+    dr = os.path.dirname(txn)
+    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(txn)}.", suffix=".tmp", dir=dr)
     try:
         with os.fdopen(fd, "w") as out:
             json.dump(dat, out, sort_keys=True, separators=(",", ":"))
             out.write("\n")
             out.flush()
             os.fsync(out.fileno())
-        os.replace(tmp, transaction)
+        os.replace(tmp, txn)
         _syncDir(dr)
     except BaseException:
         _removeFile(tmp)
         raise
 
 
-### Validate a transaction before touching any named output
-def _readTransaction(transaction, allowed):
+### Validate transaction state and output paths
+def _readTransaction(txn, allowed):
     try:
-        with open(transaction) as inp:
+        with open(txn) as inp:
             dat = json.load(inp)
     except (OSError, ValueError) as err:
-        raise OSError(f"Invalid output transaction: {transaction}") from err
+        raise OSError(f"Invalid output transaction: {txn}") from err
     if (
         not isinstance(dat, dict)
         or type(dat.get("version")) is not int
@@ -242,25 +243,25 @@ def _readTransaction(transaction, allowed):
         or not isinstance(dat.get("files"), list)
         or not dat["files"]
     ):
-        raise OSError(f"Invalid output transaction: {transaction}")
+        raise OSError(f"Invalid output transaction: {txn}")
 
     allowed = {os.path.abspath(os.fspath(pth)) for pth in allowed}
     seen = set()
     for row in dat["files"]:
         if not isinstance(row, dict) or set(row) != {"target", "backup", "original"}:
-            raise OSError(f"Invalid output transaction: {transaction}")
+            raise OSError(f"Invalid output transaction: {txn}")
         pth, old, original = row["target"], row["backup"], row["original"]
         if not isinstance(pth, str) or not isinstance(original, bool):
-            raise OSError(f"Invalid output transaction: {transaction}")
+            raise OSError(f"Invalid output transaction: {txn}")
         pth = os.path.abspath(pth)
         if pth not in allowed or pth in seen:
             raise OSError(f"Unexpected target in output transaction: {pth}")
         seen.add(pth)
         if original != (old is not None):
-            raise OSError(f"Invalid output transaction: {transaction}")
+            raise OSError(f"Invalid output transaction: {txn}")
         if old is not None:
             if not isinstance(old, str):
-                raise OSError(f"Invalid output transaction: {transaction}")
+                raise OSError(f"Invalid output transaction: {txn}")
             old = os.path.abspath(old)
             name = os.path.basename(old)
             prefix = f".{os.path.basename(pth)}."
@@ -271,8 +272,8 @@ def _readTransaction(transaction, allowed):
             ):
                 raise OSError(f"Invalid recovery path: {old}")
         row.update(target=pth, backup=old)
-    if transaction != _transactionPath(dat["files"][0]["target"]):
-        raise OSError(f"Invalid output transaction: {transaction}")
+    if txn != _transactionPath(dat["files"][0]["target"]):
+        raise OSError(f"Invalid output transaction: {txn}")
     return dat
 
 
@@ -286,8 +287,8 @@ def _restoreOutput(old, pth):
         _removeFile(tmp)
 
 
-### Remove committed recovery state and report anything retained
-def _finishTransaction(transaction, dat, strict):
+### Clean up recovery files and report failures
+def _finishTransaction(txn, dat, strict):
     failed = []
     for row in dat["files"]:
         old = row["backup"]
@@ -303,10 +304,10 @@ def _finishTransaction(transaction, dat, strict):
             failed.append(dr)
     if not failed:
         try:
-            os.unlink(transaction)
-            _syncDir(os.path.dirname(transaction))
+            os.unlink(txn)
+            _syncDir(os.path.dirname(txn))
         except OSError:
-            failed.append(transaction)
+            failed.append(txn)
     if failed:
         paths = ", ".join(failed)
         msg = (
@@ -320,10 +321,10 @@ def _finishTransaction(transaction, dat, strict):
 
 
 ### Recover one interrupted prepare, publish, or cleanup phase
-def _recoverOutputs(transaction, allowed):
-    if not os.path.lexists(transaction):
+def _recoverOutputs(txn, allowed):
+    if not os.path.lexists(txn):
         return
-    dat = _readTransaction(transaction, allowed)
+    dat = _readTransaction(txn, allowed)
     if dat["state"] == "publishing":
         failed = []
         for row in reversed(dat["files"]):
@@ -341,20 +342,20 @@ def _recoverOutputs(transaction, allowed):
         for dr in {os.path.dirname(row["target"]) for row in dat["files"]}:
             _syncDir(dr)
         dat["state"] = "recovered"
-        _writeTransaction(transaction, dat)
-    _finishTransaction(transaction, dat, strict=True)
+        _writeTransaction(txn, dat)
+    _finishTransaction(txn, dat, strict=True)
 
 
-### Publish one output generation with durable interruption recovery
+### Publish grouped outputs with interruption recovery
 def _publishOutputs(pairs, recovery=None):
     pairs = [
         (None if tmp is None else os.fspath(tmp), os.path.abspath(os.fspath(pth)))
         for tmp, pth in pairs
     ]
-    transaction = _transactionPath(pairs[0][1])
+    txn = _transactionPath(pairs[0][1])
     allowed = [pth for _, pth in pairs] if recovery is None else recovery
-    with _outputLock(transaction):
-        _recoverOutputs(transaction, allowed)
+    with _outputLock(txn):
+        _recoverOutputs(txn, allowed)
         for tmp, _ in pairs:
             if tmp is not None:
                 _syncFile(tmp)
@@ -370,16 +371,17 @@ def _publishOutputs(pairs, recovery=None):
             )
             rows.append({"target": pth, "backup": old, "original": original})
         dat = {"version": OUTPUT_TRANSACTION_VERSION, "state": "preparing", "files": rows}
-        _writeTransaction(transaction, dat)
+        _writeTransaction(txn, dat)
         try:
-            # Link ordinary outputs and copy only where hard links are unavailable
+
+            # Prefer hard links for rollback copies
             for row in rows:
                 if row["backup"] is not None:
                     _cloneOutput(row["target"], row["backup"])
             for dr in {os.path.dirname(row["target"]) for row in rows}:
                 _syncDir(dr)
             dat["state"] = "publishing"
-            _writeTransaction(transaction, dat)
+            _writeTransaction(txn, dat)
             for tmp, pth in pairs:
                 if tmp is None:
                     _removeFile(pth)
@@ -388,17 +390,17 @@ def _publishOutputs(pairs, recovery=None):
             for dr in {os.path.dirname(row["target"]) for row in rows}:
                 _syncDir(dr)
             dat["state"] = "committed"
-            _writeTransaction(transaction, dat)
+            _writeTransaction(txn, dat)
         except BaseException as err:
             try:
-                _recoverOutputs(transaction, allowed)
+                _recoverOutputs(txn, allowed)
             except OSError as recovery:
                 raise recovery from err
             raise
-        _finishTransaction(transaction, dat, strict=False)
+        _finishTransaction(txn, dat, strict=False)
 
 
-### Capitalize one prose value without changing case-sensitive paths
+### Capitalize prose while preserving paths
 def _capitalizeValue(row):
     key, sep, val = row.partition(":")
     if not sep or key in {"Source", "P matrix", "Q matrix", "Q standard errors", "Log file"}:
@@ -435,6 +437,7 @@ def saveCheckpoint(pth, P, Q, L, it, mode, seed, source=""):
                 "seed": np.int64(seed),
                 "source": np.asarray(source),
             }
+
             # Projection checkpoints reattach immutable source-bound P on resume
             if mode != "projection":
                 dat["P"] = np.ascontiguousarray(P)
@@ -516,12 +519,14 @@ def methodInfo(args, use_gpu, mode, check):
     fixed = args.projection is not None
     dev = "CUDA" if use_gpu else "CPU"
     inp = "Genotype likelihoods" if gl else "Called genotypes"
-    progress = "Every accepted iteration" if check == 1 else f"Every {check:,} accepted iterations"
-    res = [f"Input: {inp}", f"Mode: {mode.capitalize()}", f"Device: {dev}", f"Progress: {progress}"]
-    warm = [
-        f"CUDA warm epochs: <= {defaults.HYBRID_WARM_ITERATIONS:,}",
-        f"CUDA marker windows: <= {defaults.HYBRID_BATCHES:,}",
-    ]
+    prog = "Every accepted iteration" if check == 1 else f"Every {check:,} accepted iterations"
+    res = [f"Input: {inp}", f"Mode: {mode.capitalize()}", f"Device: {dev}", f"Progress: {prog}"]
+    epochs = defaults.hybridWarmIterations(gl)
+    warm = (
+        [f"CUDA warm epochs: <= {epochs:,}", f"CUDA marker windows: <= {defaults.HYBRID_BATCHES:,}"]
+        if epochs
+        else ["CUDA warm-up: disabled"]
+    )
     if args.supervised is None and not fixed:
         res += [
             f"SVD markers: <= {defaults.INITIALIZATION_MARKERS:,}",
@@ -570,11 +575,15 @@ def methodInfo(args, use_gpu, mode, check):
     else:
         name = "Projection" if fixed else "CPU"
         approx = "fixed-P SQP" if fixed else "P-statistics"
-        res += [
-            f"{name} warm-up: shuffled contiguous marker-window QN",
-            f"{name} warm epochs: <= {defaults.HYBRID_WARM_ITERATIONS:,}",
-            f"{name} marker windows: <= {defaults.HYBRID_BATCHES:,}",
-        ]
+        res += (
+            [
+                f"{name} warm-up: shuffled contiguous marker-window QN",
+                f"{name} warm epochs: <= {epochs:,}",
+                f"{name} marker windows: <= {defaults.HYBRID_BATCHES:,}",
+            ]
+            if epochs
+            else [f"{name} warm-up: disabled"]
+        )
         if fixed and args.K > 16:
             res.append("CPU fixed-P SQP statistics: float64")
         else:
@@ -586,10 +595,11 @@ def methodInfo(args, use_gpu, mode, check):
             res.append("CPU float32 streamed-Q statistics: K <= 16")
         res.append(f"CPU float64 polish iterations: >= {defaults.SQP_EXACT_POLISH_ITERATIONS:,}")
     if not gl:
+        res.append("Q constraints: clip to [1e-5, 1 - 1e-5], then normalize each row")
         depth = "Fixed-P SQP/ZAL" if fixed else "SQP/ZAL"
         if fixed:
-            ambiguous = "listed allele order trusted" if args.allow_ambiguous else "rejected"
-            res.append(f"Annotated projection A/T and C/G variants: {ambiguous}")
+            ambig = "listed allele order trusted" if args.allow_ambiguous else "rejected"
+            res.append(f"Annotated projection A/T and C/G variants: {ambig}")
         res += [f"{depth} depth: {defaults.ZAL_DEPTH:,}", "ZAL secant history: float32"]
     if args.cv is not None:
         start = (
@@ -636,8 +646,9 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     if hot and (P0.shape != (M, K) or Q0.shape != (N, K)):
         raise ValueError("CV warm starts do not match the genotype dimensions")
     scores = np.empty(n)
-    outcomes = []
-    # One seed defines a disjoint entry assignment shared by every fold
+    res = []
+
+    # Share one disjoint entry assignment across folds
     seed = int(rng.integers(0, np.iinfo(np.uint64).max, dtype=np.uint64))
     ts = time()
     start = (
@@ -665,13 +676,14 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
             np.copyto(P, P0)
             np.copyto(Q, Q0)
         else:
-            # Keep exact fold initialization mask-aware while CUDA fits each fold
+
+            # Initialize from training entries even when fitting on CUDA
             P, Q = utils.initializeUnsupervised(X, K, rng, strict=False)
         f_run = dict(run)
         f_run["quiet"] = True
         f_run["host_fold_nrm"] = not gpu_cv
         fit = functions.hybridRun(X, P, Q, q_nrm, None, rng, f_run)
-        outcomes.append(
+        res.append(
             {
                 "fold": f + 1,
                 "status": fit.get("status", "unknown"),
@@ -691,9 +703,10 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
         functions.logInfo(
             run,
             f"CV fold {f + 1:,}: {metric.capitalize()} {scores[f]:.5f} | {sec:,.1f} s | "
-            f"Status: {outcomes[-1]['status']}",
+            f"Status: {res[-1]['status']}",
         )
-        # Release fold-sized storage before constructing the next mask
+
+        # Release fold arrays before the next mask
         del fit, X, q_nrm
         if not hot:
             del P, Q
@@ -702,13 +715,13 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     sec = time() - ts
     print(f"Cross-validation {metric} (SD): {avg:.5f} ({std:.5f})")
     functions.logInfo(run, f"Cross-validation elapsed: {sec:,.1f} s")
-    failed = [entry for entry in outcomes if not entry["conv"]]
+    failed = [row for row in res if not row["conv"]]
     if failed:
-        detail = ", ".join(f"{entry['fold']} ({entry['status']})" for entry in failed)
-        message = f"CV folds without convergence: {detail}"
-        print(message)
-        functions.logInfo(run, message)
-    return {"avg": avg, "std": std, "metric": metric, "folds": outcomes, "conv": not failed}
+        detail = ", ".join(f"{row['fold']} ({row['status']})" for row in failed)
+        msg = f"CV folds without convergence: {detail}"
+        print(msg)
+        functions.logInfo(run, msg)
+    return {"avg": avg, "std": std, "metric": metric, "folds": res, "conv": not failed}
 
 
 ### Validate command-line arguments before creating analysis state
@@ -784,7 +797,7 @@ def main(args):
 
 ### Validate arguments and run one ancestry analysis
 def _run(args, stack):
-    # Apply every native thread limit before importing NumPy or compiled kernels
+    # Set native thread limits before importing numerical modules
     from fastmixture2.main import setThreads
 
     setThreads(args.threads)
@@ -792,7 +805,8 @@ def _run(args, stack):
     gl = args.beagle is not None
     _validateArgs(args, use_gpu)
     if use_gpu:
-        # Fail before input identity checks or biobank-scale data I/O
+
+        # Check CUDA before reading inputs
         from fastmixture2 import gpu
 
         gpu._loadCupy()
@@ -814,10 +828,11 @@ def _run(args, stack):
     _validatePaths(args, q_path, p_path, se_path, log_path, cache)
     out_dir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(out_dir, exist_ok=True)
-    transaction = _transactionPath(q_path)
-    with _outputLock(transaction):
-        # Recover every output a preceding run could have grouped with this Q
-        _recoverOutputs(transaction, (q_path, p_path, se_path, log_path))
+    txn = _transactionPath(q_path)
+    with _outputLock(txn):
+
+        # Recover outputs previously grouped with this Q
+        _recoverOutputs(txn, (q_path, p_path, se_path, log_path))
     ts0 = time()
     log_tmp = _stagePath(stack, log_path)
     print("------------------------------------------------------")
@@ -901,9 +916,9 @@ def _run(args, stack):
     if args.supervised is None and args.projection is None and args.K > min(M, N):
         raise ValueError("K exceeds the data matrix dimensions")
     if args.bootstrap is None:
-        boot_h, boot_chrom = None, None
+        boot_h, b_chr = None, None
     else:
-        boot_h, boot_chrom = utils.bootBlock(args.bfile, M, args.bootstrap_block)
+        boot_h, b_chr = utils.bootBlock(args.bfile, M, args.bootstrap_block)
 
     print("\nInitialization and warm-up:")
     resumed = None
@@ -948,7 +963,7 @@ def _run(args, stack):
     elif args.projection is not None:
         ts = time()
         rows = utils.variantRows(**v_src)
-        P0, flips, ambiguous, pops = utils.readProjection(
+        P0, flips, n_amb, pops = utils.readProjection(
             args.projection, M, args.K, rows, args.allow_ambiguous
         )
         np.clip(P0, 1e-5, 1.0 - 1e-5, out=P0)
@@ -970,15 +985,16 @@ def _run(args, stack):
             meta = "variant order assumed"
         else:
             meta = f"variants validated ({flips:,} flipped"
-            if ambiguous:
-                meta += f", {ambiguous:,} strand-ambiguous trusted"
+            if n_amb:
+                meta += f", {n_amb:,} strand-ambiguous trusted"
             meta += ")"
         print(f"\nVariant metadata: {meta}.\n")
         runtime.append(
             f"Projection initialization: {sec:,.1f} s | P matrix {args.projection} | {meta}"
         )
     else:
-        # Use the real-data-selected randomized-SVD/ALS initializer
+
+        # Initialize with the selected SVD/ALS profile
         if resumed is None:
             print("SVD/ALS initialization.", end="", flush=True)
             ts = time()
@@ -1003,7 +1019,7 @@ def _run(args, stack):
     if inputKey(args) != src_key:
         raise ValueError("Analysis inputs changed while reading")
 
-    # Build the single maintained optimizer configuration
+    # Build the optimizer settings
     run = {
         "iter": args.iter,
         "tole": args.tole,
@@ -1017,12 +1033,15 @@ def _run(args, stack):
             L_resume = like(G, P, Q)
             if not np.isfinite(L_resume):
                 raise ValueError("Checkpoint estimates have a non-finite data likelihood")
+
             # CPU acceptance starts from the recomputed exact data objective
             run["L0"] = L_resume
+
         # CUDA scores resumed estimates after their single host-to-device transfer
         run["off"] = resumed[3]
     ckpt = args.checkpoint or args.resume
     if ckpt is not None:
+
         ### Persist the latest accepted optimizer state
         def saveAccepted(P1, Q1, L, it):
             if inputKey(args) != src_key:
@@ -1054,7 +1073,7 @@ def _run(args, stack):
         boot_run = {
             "boot": args.bootstrap,
             "block": boot_h,
-            "chrom": boot_chrom,
+            "chrom": b_chr,
             "fixed": args.projection is not None,
             "log": runtime.append,
         }
@@ -1082,10 +1101,11 @@ def _run(args, stack):
     t_tot = time() - ts0
     t_min = int(t_tot // 60)
     t_sec = int(t_tot - t_min * 60)
+
     # Append final convergence and output details
     with open(log_tmp, "a") as log:
         _writeSection(log, "Runtime", runtime)
-        rows = [f"Final log-likelihood: {res['like']:,.1f}"]
+        rows = [f"Final log-likelihood: {res['like']:,.17g}"]
         if args.cv is not None:
             cv_name = cv_res.get("metric", "error").capitalize()
             rows += [
@@ -1130,3 +1150,4 @@ def _run(args, stack):
         print(f"Saved Q standard errors as {se_path}")
     if save_p:
         print(f"Saved P matrix as {p_path}")
+    print(f"Saved log file as {log_path}")

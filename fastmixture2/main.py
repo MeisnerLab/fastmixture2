@@ -78,7 +78,7 @@ def buildParser():
         "--tole",
         metavar="FLOAT",
         type=float,
-        default=1e-9,
+        default=defaults.OPTIMIZER_TOLERANCE,
         help="Tolerance in scaled log-likelihood units (1e-9)",
     )
     parser.add_argument(

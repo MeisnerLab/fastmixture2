@@ -12,7 +12,7 @@ import numpy as np
 from helpers import makeFixture, packGenotypes
 
 from fastmixture2 import defaults, functions, kernels, shared, utils
-from fastmixture2 import fastmixture2 as application
+from fastmixture2 import fastmixture2 as app
 from fastmixture2.kernels import isFoldMasked, packedGenotypes
 from fastmixture2.main import buildParser
 
@@ -332,9 +332,7 @@ class GpuCalledTest(unittest.TestCase):
         }
         Z = {"up": np.empty((1, 0, K)), "n": 0, "i": 0}
         with patch.object(gpu, "_zalExtrapolate", return_value=False):
-            L, first = gpu._sqpProposal(
-                np, np, D, p, q, None, None, q1, q2, Z, 10.0, False, fixed=True
-            )
+            L, first = gpu._sqpProposal(np, D, p, q, None, None, q1, q2, Z, 10.0, False, fixed=True)
         self.assertEqual(L, 11.0)
         self.assertIs(first, False)
         self.assertEqual(calls, [False, False])
@@ -359,16 +357,14 @@ class GpuCalledTest(unittest.TestCase):
             return B
 
         G = np.arange(42, dtype=np.float32).reshape(7, 3, 2)
-        for prefetch in (False, True):
-            B = device((3, 3, 2))
-            buf = (np.empty_like(B.data), np.empty_like(B.data)) if prefetch else None
-            rows = []
-            bounds = []
-            for b, e, m, X in gpu._deviceTiles(np, B, G, buf, 3):
-                bounds.append((b, e, m))
-                rows.append(X.data.copy())
-            self.assertEqual(bounds, [(0, 3, 3), (3, 6, 3), (6, 7, 1)])
-            np.testing.assert_array_equal(np.concatenate(rows), G)
+        B = device((3, 3, 2))
+        rows = []
+        bounds = []
+        for b, e, m, X in gpu._deviceTiles(B, G, 3):
+            bounds.append((b, e, m))
+            rows.append(X.data.copy())
+        self.assertEqual(bounds, [(0, 3, 3), (3, 6, 3), (6, 7, 1)])
+        np.testing.assert_array_equal(np.concatenate(rows), G)
 
     def test_gpu_streaming_tile_cache_reuses_complete_prefix(self):
         from fastmixture2 import gpu
@@ -577,7 +573,7 @@ class GpuCalledTest(unittest.TestCase):
                 kernels, "devianceFold", side_effect=AssertionError("GPU CV scored on CPU")
             ),
         ):
-            res = application.cvRun(
+            res = app.cvRun(
                 mapped,
                 None,
                 None,
@@ -594,8 +590,8 @@ class GpuCalledTest(unittest.TestCase):
 
     def test_cli_accepts_all_called_gpu_modes(self):
         parser = buildParser()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
             prefix = root / "panel"
             for ext in ("bed", "bim", "fam"):
                 prefix.with_suffix(f".{ext}").touch()
@@ -605,7 +601,7 @@ class GpuCalledTest(unittest.TestCase):
             yth.touch()
             for option in (("--projection", str(pth)), ("--supervised", str(yth))):
                 args = parser.parse_args(["--bfile", str(prefix), "-k", "3", "--gpu", *option])
-                application._validateArgs(args, True)
+                app._validateArgs(args, True)
 
 
 if __name__ == "__main__":

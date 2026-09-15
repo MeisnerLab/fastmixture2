@@ -316,6 +316,7 @@ cdef inline f32 _packedFrequency(
         Py_ssize_t i = 0
         uint64_t count = 0
         uint64_t alleles = 0
+
     # Decode four adjacent samples per packed byte
     while i + 4 <= N:
         byte = row[i >> 2]
@@ -1019,7 +1020,7 @@ cdef void _inspectPackedRows(
     ) except * nogil:
     cdef:
         u32* missing
-        u32* missing_all
+        u32* miss_all
         Py_ssize_t M = B.shape[0]
         Py_ssize_t L = B.shape[1]
         Py_ssize_t i, j
@@ -1031,12 +1032,13 @@ cdef void _inspectPackedRows(
     for i in prange(N, schedule="static"):
         q_nrm[i] = 2.0 * M
     _workspaceSize(&mem, <size_t>n_thr, <size_t>N, sizeof(u32))
-    missing_all = <u32*>calloc(1, mem)
-    if missing_all is NULL:
+    miss_all = <u32*>calloc(1, mem)
+    if miss_all is NULL:
         _memoryError()
     with nogil, parallel(num_threads=n_thr):
-        # Merge thread-private counts once instead of using entry-wise atomics
-        missing = &missing_all[omp.omp_get_thread_num() * N]
+
+        # Merge thread-local counts without entry-wise atomics
+        missing = &miss_all[omp.omp_get_thread_num() * N]
         for j in prange(M, schedule="static"):
             if f is NULL:
                 _countPackedRowMissing(&B[j, 0], missing, N, L)
@@ -1044,8 +1046,8 @@ cdef void _inspectPackedRows(
                 f[j] = _packedFrequency(&B[j, 0], missing, N, empty)
     for i in prange(N, schedule="static"):
         for tid in range(n_thr):
-            q_nrm[i] -= 2.0 * missing_all[tid * N + i]
-    free(missing_all)
+            q_nrm[i] -= 2.0 * miss_all[tid * N + i]
+    free(miss_all)
 
 
 ### Count observed alleles in one packed pass
@@ -1072,7 +1074,7 @@ cpdef void countPackedRowsFold(
     ) except * nogil:
     cdef:
         u32* missing
-        u32* missing_all
+        u32* miss_all
         Py_ssize_t M = B.shape[0]
         Py_ssize_t i, j
         int n_thr = _sharedWorkers(M, N, sizeof(u32), 1)
@@ -1083,17 +1085,17 @@ cpdef void countPackedRowsFold(
     for i in prange(N, schedule="static"):
         q_nrm[i] = 2.0 * M
     _workspaceSize(&mem, <size_t>n_thr, <size_t>N, sizeof(u32))
-    missing_all = <u32*>calloc(1, mem)
-    if missing_all is NULL:
+    miss_all = <u32*>calloc(1, mem)
+    if miss_all is NULL:
         _memoryError()
     with nogil, parallel(num_threads=n_thr):
-        missing = &missing_all[omp.omp_get_thread_num() * N]
+        missing = &miss_all[omp.omp_get_thread_num() * N]
         for j in prange(M, schedule="static"):
             _countPackedRowFoldMissing(&B[j, 0], missing, j, N, fold, folds, seed)
     for i in prange(N, schedule="static"):
         for tid in range(n_thr):
-            q_nrm[i] -= 2.0 * missing_all[tid * N + i]
-    free(missing_all)
+            q_nrm[i] -= 2.0 * miss_all[tid * N + i]
+    free(miss_all)
 
 
 ### Mask one reproducible decoded entry fold
@@ -1181,7 +1183,8 @@ cdef inline f64 _countLikelihoodSample(
     cdef:
         Py_ssize_t j
         f64 n = 0.0
-    # Stop touching likelihood storage as soon as training support is established
+
+    # Stop scanning once informative training data is found
     for j in range(M):
         if not heldOut(j, sample, N, fold, folds, seed):
             if not flatLikelihood(
@@ -1191,7 +1194,8 @@ cdef inline f64 _countLikelihoodSample(
                 break
     else:
         return 0.0
-    # Normalization counts every unmasked entry, including uniform likelihoods
+
+    # Count all unmasked entries, including uniform likelihoods
     for j in range(M):
         if not heldOut(j, sample, N, fold, folds, seed):
             n += 2.0
@@ -1211,7 +1215,7 @@ cpdef void countLikelihoodFold(
         q_nrm[i] = _countLikelihoodSample(&L[0, 0, 0], M, N, i, fold, folds, seed)
 
 
-### Count informative entries for stopping, separately from EM normalization
+### Count informative entries for stopping
 cpdef uint64_t informativeLikelihoodCount(
         const f32[:, :, ::1] L, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
@@ -1250,6 +1254,7 @@ cpdef void initP(const u8[:, ::1] G, f64[:, ::1] P, const u8[::1] y) except * no
     if x_all is NULL:
         _memoryError()
     with nogil, parallel(num_threads=n_thr):
+
         # Allocate thread-local ancestry counts
         x = &x_all[omp.omp_get_thread_num() * K]
         for j in prange(M, schedule="guided"):
@@ -1286,6 +1291,7 @@ cdef inline void _likelihoodLabelRow(
         total[k] = 0.0
     it = 0
     while it < 20:
+
         # Update every represented label in one sample scan
         for i in range(N):
             if y[i] == 0 or y[i] > K:
@@ -1335,6 +1341,7 @@ cpdef void initLikelihoodP(
     count = <Py_ssize_t*>calloc(1, count_mem)
     if count is NULL:
         _memoryError()
+
     # Count reference groups once for every marker
     for i in range(N):
         if 0 < y[i] <= K:
@@ -1449,20 +1456,20 @@ cpdef void initPPacked(
     free(x_all)
 
 
-### Evaluate the exact decoded log-likelihood
-cpdef f64 loglike(
+### Evaluate packed or decoded calls with bounded worker buffers
+cdef f64 _calledLoglike(
         const u8[:, ::1] G, const f64[:, ::1] P, const f64[:, ::1] Q,
-        bint missing=False
+        const Py_ssize_t N, const bint packed, const bint missing,
+        const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
     ) except * nogil:
     cdef:
-        f64* h
-        f64* log_h
-        f64* log_c
+        f64* h = NULL
+        f64* log_h = NULL
+        f64* log_c = NULL
         f64* h_all
         f64* log_h_all
         f64* log_c_all
         Py_ssize_t M = G.shape[0]
-        Py_ssize_t N = G.shape[1]
         Py_ssize_t K = Q.shape[1]
         Py_ssize_t blk = min(N, LIKELIHOOD_SAMPLE_BLOCK)
         Py_ssize_t j
@@ -1470,9 +1477,6 @@ cpdef f64 loglike(
         f64 r = 0.0
         int n_thr = _sharedWorkers(M, blk, sizeof(f64), 3)
         size_t mem = 0
-    h = NULL
-    log_h = NULL
-    log_c = NULL
     _workspaceSize(&mem, <size_t>n_thr, <size_t>blk, sizeof(f64))
     h_all = <f64*>malloc(mem)
     log_h_all = <f64*>malloc(mem) if vec else NULL
@@ -1487,16 +1491,49 @@ cpdef f64 loglike(
         if vec:
             log_h = &log_h_all[omp.omp_get_thread_num() * blk]
             log_c = &log_c_all[omp.omp_get_thread_num() * blk]
-
         for j in prange(M, schedule="guided"):
-            r += _decodedLoglikeBlocked(
-                &G[j, 0], &Q[0, 0], &P[j, 0], h, log_h,
-                log_c, N, K, blk, vec, missing
-            )
+            if not packed:
+                r += _decodedLoglikeBlocked(
+                    &G[j, 0], &Q[0, 0], &P[j, 0], h, log_h,
+                    log_c, N, K, blk, vec, missing
+                )
+            elif fold >= 0:
+                r += _packedLoglikeFoldBlocked(
+                    &G[j, 0], &Q[0, 0], &P[j, 0], h, log_h,
+                    log_c, j, N, K, blk, vec, fold, folds, seed
+                )
+            elif N <= blk:
+                if not _specializedH(&Q[0, 0], &P[j, 0], h, N, K):
+                    _computeH(&Q[0, 0], &P[j, 0], h, N, K)
+                if vec:
+                    if missing:
+                        r += _packedVectorM(
+                            &G[j, 0], h, log_h, log_c, N
+                        )
+                    else:
+                        r += _packedVectorL(
+                            &G[j, 0], h, log_h, log_c, N
+                        )
+                else:
+                    r += _packedLikelihood(&G[j, 0], h, N, missing)
+                continue
+            else:
+                r += _packedLoglikeBlocked(
+                    &G[j, 0], &Q[0, 0], &P[j, 0], h, log_h,
+                    log_c, N, K, blk, vec, missing
+                )
     free(h_all)
     free(log_h_all)
     free(log_c_all)
     return r
+
+
+### Evaluate the exact decoded log-likelihood
+cpdef f64 loglike(
+        const u8[:, ::1] G, const f64[:, ::1] P, const f64[:, ::1] Q,
+        bint missing=False
+    ) except * nogil:
+    return _calledLoglike(G, P, Q, G.shape[1], False, missing, -1, 1, 0)
 
 
 ### Evaluate the exact packed log-likelihood
@@ -1506,69 +1543,7 @@ cpdef f64 loglikePacked(
         bint missing=False, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
     ) except * nogil:
-    cdef:
-        f64* h
-        f64* log_h
-        f64* log_c
-        f64* h_all
-        f64* log_h_all
-        f64* log_c_all
-        Py_ssize_t M = B.shape[0]
-        Py_ssize_t K = Q.shape[1]
-        Py_ssize_t j
-        Py_ssize_t blk = min(N, LIKELIHOOD_SAMPLE_BLOCK)
-        bint vec = fm_vector_log_available() != 0 and N >= 64
-        f64 r = 0.0
-        int n_thr = _sharedWorkers(M, blk, sizeof(f64), 3)
-        size_t mem = 0
-    h = NULL
-    log_h = NULL
-    log_c = NULL
-    _workspaceSize(&mem, <size_t>n_thr, <size_t>blk, sizeof(f64))
-    h_all = <f64*>malloc(mem)
-    log_h_all = <f64*>malloc(mem) if vec else NULL
-    log_c_all = <f64*>malloc(mem) if vec else NULL
-    if h_all is NULL or (vec and (log_h_all is NULL or log_c_all is NULL)):
-        free(h_all)
-        free(log_h_all)
-        free(log_c_all)
-        _memoryError()
-    with nogil, parallel(num_threads=n_thr):
-        h = &h_all[omp.omp_get_thread_num() * blk]
-        if vec:
-            log_h = &log_h_all[omp.omp_get_thread_num() * blk]
-            log_c = &log_c_all[omp.omp_get_thread_num() * blk]
-        for j in prange(M, schedule="guided"):
-            if fold >= 0:
-                r += _packedLoglikeFoldBlocked(
-                    &B[j, 0], &Q[0, 0], &P[j, 0], h, log_h,
-                    log_c, j, N, K, blk,
-                    vec, fold, folds, seed
-                )
-                continue
-            if N <= blk:
-                if not _specializedH(&Q[0, 0], &P[j, 0], h, N, K):
-                    _computeH(&Q[0, 0], &P[j, 0], h, N, K)
-                if vec:
-                    if missing:
-                        r += _packedVectorM(
-                            &B[j, 0], h, log_h, log_c, N
-                        )
-                    else:
-                        r += _packedVectorL(
-                            &B[j, 0], h, log_h, log_c, N
-                        )
-                else:
-                    r += _packedLikelihood(&B[j, 0], h, N, missing)
-                continue
-            r += _packedLoglikeBlocked(
-                &B[j, 0], &Q[0, 0], &P[j, 0], h, log_h,
-                log_c, N, K, blk, vec, missing
-            )
-    free(h_all)
-    free(log_h_all)
-    free(log_c_all)
-    return r
+    return _calledLoglike(B, P, Q, N, True, missing, fold, folds, seed)
 
 
 ### Evaluate one decoded held-out fold
@@ -1688,10 +1663,10 @@ cdef inline void _zalQRow(
         Py_ssize_t j = row * K
         f64 sumQ = 0.0
     for k in range(K):
-        q[j + k] = fmax(q[j + k] - _zalDot(V, a, I, J, j + k), 1e-12)
+        q[j + k] = _clampP(q[j + k] - _zalDot(V, a, I, J, j + k))
         sumQ += q[j + k]
     for k in range(K):
-        q[j + k] /= sumQ
+        q[j + k] = q[j + k] / sumQ if sumQ > 0.0 else 1.0 / K
 
 
 ### Apply and normalize one low-rank Q correction
@@ -1729,11 +1704,12 @@ cdef inline char* _parseLikelihoodFloat(char* pos, f64* value) noexcept nogil:
     cdef:
         unsigned char c
         int digit = 0
-        int exponent = 0
-        int exponent_sign = 1
+        int exp = 0
+        int exp_sign = 1
         f64 x = 0.0
         f64 place = 0.1
         f64 sign = 1.0
+
     # Every likelihood must begin after a horizontal delimiter
     if pos[0] != 32 and pos[0] != 9:
         return NULL
@@ -1766,32 +1742,33 @@ cdef inline char* _parseLikelihoodFloat(char* pos, f64* value) noexcept nogil:
         if pos[0] == 43:
             pos += 1
         elif pos[0] == 45:
-            exponent_sign = -1
+            exp_sign = -1
             pos += 1
         c = <unsigned char>pos[0]
         if not 48 <= c <= 57:
             return NULL
         while 48 <= c <= 57:
+
             # Saturate before signed integer overflow
-            if exponent <= 308:
-                exponent = 10 * exponent + <int>(c - 48)
-                if exponent > 308:
-                    exponent = 309
+            if exp <= 308:
+                exp = 10 * exp + <int>(c - 48)
+                if exp > 308:
+                    exp = 309
             pos += 1
             c = <unsigned char>pos[0]
-        if exponent > 308:
-            if exponent_sign > 0 and x != 0.0:
+        if exp > 308:
+            if exp_sign > 0 and x != 0.0:
                 return NULL
             x = 0.0
         else:
-            x *= pow(10.0, <f64>(exponent_sign * exponent))
+            x *= pow(10.0, <f64>(exp_sign * exp))
     if x > 1e300:
         return NULL
     value[0] = sign * x
     return pos
 
 
-### Validate one normalized three-likelihood matrix in a single scan
+### Validate normalized likelihood triplets
 cpdef bint validLikelihoods(const f32[:, :, ::1] L) noexcept nogil:
     cdef:
         const f32* x
@@ -1834,7 +1811,7 @@ cpdef bint canonicalLikelihoods(f32[:, :, ::1] L) noexcept nogil:
     return bad == 0
 
 
-### Parse one Beagle marker row into three normalized likelihoods
+### Parse a Beagle marker into normalized triplets
 cpdef int parseLikelihoodLine(f32[:, ::1] out, bytes line, u8[::1] support=None):
     cdef:
         char* pos = line
@@ -1876,7 +1853,8 @@ cpdef int parseLikelihoodLine(f32[:, ::1] out, bytes line, u8[::1] support=None)
             and l2 >= 0.0 and total > 0.0
         ):
             return 2
-        # Canonical zeros reserve the sign bit for lossless CUDA fold tags
+
+        # Reserve zero sign bits for lossless CUDA fold tags
         out[i, 0] = fm_canonical_zero(<f32>(l0 / total))
         out[i, 1] = fm_canonical_zero(<f32>(l1 / total))
         out[i, 2] = fm_canonical_zero(<f32>(l2 / total))
@@ -1901,6 +1879,7 @@ cdef inline f64 _likelihoodFreqRow(
     count = 0
     it = 0
     while it < 20:
+
         # Fold counts are fused into the first posterior sweep
         total = 0.0
         u = 1.0 - p
@@ -1952,25 +1931,32 @@ cpdef f64 loglikeLikelihood(
         Py_ssize_t M = L.shape[0]
         Py_ssize_t N = L.shape[1]
         Py_ssize_t K = Q.shape[1]
-        Py_ssize_t i, j
+        Py_ssize_t i, j, b
         bint flat
-        f64 h, u, l0, l1, l2, den
+        f64 h, u, l0, l1, l2, den, v, t
         f64 r = 0.0
-    for j in prange(M, schedule="guided", chunksize=64):
-        for i in range(N):
-            if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
-                continue
-            l0 = <f64>L[j, i, 0]
-            l1 = <f64>L[j, i, 1]
-            l2 = <f64>L[j, i, 2]
-            flat = flatLikelihood(<f32>l0, <f32>l1, <f32>l2)
-            if flat:
-                r += log(fmax(l0, 1e-300))
-                continue
-            h = _clampP(_computeI(&P[j, 0], &Q[i, 0], K))
-            u = 1.0 - h
-            den = l0 * u * u + 2.0 * l1 * h * u + l2 * h * h
-            r += log(fmax(den, 1e-300))
+
+    # Bound accumulation error with private row and block sums
+    for b in prange(0, M, 256, schedule="guided"):
+        t = 0.0
+        for j in range(b, min(b + 256, M)):
+            v = 0.0
+            for i in range(N):
+                if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
+                    continue
+                l0 = <f64>L[j, i, 0]
+                l1 = <f64>L[j, i, 1]
+                l2 = <f64>L[j, i, 2]
+                flat = flatLikelihood(<f32>l0, <f32>l1, <f32>l2)
+                if flat:
+                    v = v + log(fmax(l0, 1e-300))
+                    continue
+                h = _clampP(_computeI(&P[j, 0], &Q[i, 0], K))
+                u = 1.0 - h
+                den = l0 * u * u + 2.0 * l1 * h * u + l2 * h * h
+                v = v + log(fmax(den, 1e-300))
+            t = t + v
+        r += t
     return r
 
 
@@ -2011,7 +1997,7 @@ cpdef void likelihoodFold(
     res[1] = count
 
 
-### Score a marker bootstrap without materializing repeated rows
+### Score weighted markers without repeating rows
 cpdef f64 loglikeWeighted(
         const u8[:, ::1] B, const f32[:, :, ::1] L,
         const f64[:, ::1] P, const f64[:, ::1] Q,

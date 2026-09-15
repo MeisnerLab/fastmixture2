@@ -253,10 +253,10 @@ class GpuSafetyTest(unittest.TestCase):
         mix = np.full((2, N, 3), flat, dtype=np.float32)
         mix[0, ::2] = (1.0, 0.0, 0.0)
         H = kernels.likelihoodData(mix, check=False)
-        expected_freq = np.empty(2, dtype=np.float32)
-        kernels.estimateFreq(H, expected_freq, empty=-1.0)
+        f_ref = np.empty(2, dtype=np.float32)
+        kernels.estimateFreq(H, f_ref, empty=-1.0)
         T = gpu._svdTiles(cp, np, H, None, K, 1 << 20)
-        np.testing.assert_allclose(gpu._svdFrequencies(T), expected_freq, atol=2e-7, rtol=0.0)
+        np.testing.assert_allclose(gpu._svdFrequencies(T), f_ref, atol=2e-7, rtol=0.0)
 
         D = gpu._likelihoodStreamedBackend(
             cp, np, G, P, Q, max_bytes=3 * G["data"][0].nbytes, exact=True
@@ -437,7 +437,7 @@ class GpuSafetyTest(unittest.TestCase):
             patch.object(gpu, "_zalExtrapolate", return_value=True),
             patch.object(gpu, "zalRestart") as restart,
         ):
-            out = gpu._sqpProposal(np, np, D, p, q, p1, p2, q1, q2, Z, 10.0, False)
+            out = gpu._sqpProposal(np, D, p, q, p1, p2, q1, q2, Z, 10.0, False)
         self.assertEqual(out, (11.0, False))
         restart.assert_called_once_with(Z)
 
@@ -458,6 +458,7 @@ class GpuSafetyTest(unittest.TestCase):
 
     def test_gpu_cpu_em_fallback_zeros_statistics(self):
         class Array:
+
             ### Copy one host array into the fake device wrapper
             def __init__(self, x):
                 self.x = np.array(x, copy=True)
@@ -482,7 +483,7 @@ class GpuSafetyTest(unittest.TestCase):
 
         D = {"cp": cp, "np": np, "likelihood": lambda _D, px, _qx: float(px.x.sum())}
         with patch("fastmixture2.functions.quasi", side_effect=quasi):
-            out = gpu._cpuEmProposal(D, object(), p, q, p1, p2, q1, q2, 0.0, None)
+            out = gpu._cpuEmProposal(D, object(), p.x, p, q, p1, p2, q1, q2, 0.0, None)
         self.assertTrue(out[0] == float(p1.x.sum()) and out[1] is True)
 
     def test_gpu_run_cleanup_is_exception_safe(self):

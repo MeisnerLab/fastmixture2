@@ -24,7 +24,7 @@ class InitializationTest(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(q)))
         assertValid(p, q)
 
-        # A zero oversampling direction must use the stable direct-SVD fallback
+        # A zero oversampling direction requires the direct-SVD fallback
         rng = np.random.default_rng(4604)
         geno = rng.integers(0, 3, (4, 6), dtype=np.uint8)
         p, q = utils.initializeUnsupervised(geno, 4, rng, strict=False)
@@ -51,16 +51,16 @@ class InitializationTest(unittest.TestCase):
         assertValid(p, q)
 
     def test_initialization_markers_are_stratified_and_unique(self):
-        marker_count = 101
+        M = 101
         subset = 23
-        selected = utils.initializationMarkers(marker_count, subset)
-        lower = np.arange(subset) * marker_count // subset
-        upper = (np.arange(subset) + 1) * marker_count // subset
+        selected = utils.initializationMarkers(M, subset)
+        lower = np.arange(subset) * M // subset
+        upper = (np.arange(subset) + 1) * M // subset
         self.assertEqual(selected.shape, (subset,))
         self.assertEqual(np.unique(selected).shape, (subset,))
         self.assertTrue(np.all(selected >= lower))
         self.assertTrue(np.all(selected < upper))
-        expected = ((2 * np.arange(subset) + 1) * marker_count) // (2 * subset)
+        expected = ((2 * np.arange(subset) + 1) * M) // (2 * subset)
         np.testing.assert_array_equal(selected, expected)
         np.testing.assert_array_equal(
             utils.initializationMarkers(subset, subset), np.arange(subset)
@@ -80,11 +80,14 @@ class InitializationTest(unittest.TestCase):
         shared.estimateFreq(G, f)
         s = utils.initializationMarkers(M, 80)
         U, S, V = utils.randomSVD(G, f, K - 1, s.size, 31, 1, np.random.default_rng(37), s)
-        U1 = utils.projectSVD(G, S, V, f, 31)
+        X = G.astype(np.float32) - 2.0 * f[:, None]
+        X[G == 9] = 0.0
+        U1 = X @ (V * (1.0 / S))
         U1[s] = U
         p0, q0 = utils.factorSub(U, U1, S, V, f, s, 5, 1e-5, np.random.default_rng(41))
         p1, q1 = utils.factorSubStream(G, U, S, V, f, s, 31, 5, 1e-5, np.random.default_rng(41))
-        # Tiled BLAS products can round differently at float32 precision.
+
+        # Tiled float32 BLAS products can round differently
         np.testing.assert_allclose(p1, p0, atol=2 * np.finfo(np.float32).eps, rtol=0.0)
         np.testing.assert_allclose(q1, q0, atol=3e-6, rtol=0.0)
 
@@ -122,29 +125,28 @@ class InitializationTest(unittest.TestCase):
         w[:, -1] = 1.0
 
         q64, z64, v64, f64 = (a.astype(np.float64) for a in (q, z, v, f))
-        covariance_q = q64.T @ q64
-        inverse_q = q64 @ np.linalg.pinv(covariance_q)
-        expected_p = 0.5 * (z64 @ (v64.T @ inverse_q)) + np.outer(f64, np.sum(inverse_q, axis=0))
-        expected_p = expected_p.astype(np.float32)
-        utils.svd.projectP(expected_p)
-        actual_p = utils._alsP(q, x, w)
-        np.testing.assert_allclose(actual_p, expected_p, atol=2e-7, rtol=2e-7)
+        QQ = q64.T @ q64
+        Qi = q64 @ np.linalg.pinv(QQ)
+        p_ref = 0.5 * (z64 @ (v64.T @ Qi)) + np.outer(f64, np.sum(Qi, axis=0))
+        p_ref = p_ref.astype(np.float32)
+        utils.svd.projectP(p_ref)
+        p_obs = utils._alsP(q, x, w)
+        np.testing.assert_allclose(p_obs, p_ref, atol=2e-7, rtol=2e-7)
 
-        actual_q = utils._alsQ(expected_p, x, w)
+        q_obs = utils._alsQ(p_ref, x, w)
         fused_p, fused_q = utils._fullALS(q, z, np.ones(rank, dtype=np.float32), w, f)
-        np.testing.assert_allclose(fused_p, expected_p, atol=2e-7, rtol=2e-7)
+        np.testing.assert_allclose(fused_p, p_ref, atol=2e-7, rtol=2e-7)
 
-        # Use the same P for each Q reference and evaluate it in float64.
-        # Double-precision contractions keep this ill-conditioned fixture accurate.
-        for name, p, result_q in (("augmented", expected_p, actual_q), ("fused", fused_p, fused_q)):
+        # Promote each accepted P before forming its Q reference
+        for name, p, q_out in (("augmented", p_ref, q_obs), ("fused", fused_p, fused_q)):
             with self.subTest(update=name):
-                reference_p = p.astype(np.float64)
-                covariance_p = reference_p.T @ reference_p
-                inverse_p = reference_p @ np.linalg.pinv(covariance_p)
-                expected_q = 0.5 * (v @ (z.T @ inverse_p)) + f @ inverse_p
-                np.clip(expected_q, 1e-5, 1.0 - 1e-5, out=expected_q)
-                expected_q /= np.sum(expected_q, axis=1, keepdims=True)
-                np.testing.assert_allclose(result_q, expected_q, atol=2e-7, rtol=2e-7)
+                p64 = p.astype(np.float64)
+                PP = p64.T @ p64
+                Pi = p64 @ np.linalg.pinv(PP)
+                q_ref = 0.5 * (v @ (z.T @ Pi)) + f @ Pi
+                np.clip(q_ref, 1e-5, 1.0 - 1e-5, out=q_ref)
+                q_ref /= np.sum(q_ref, axis=1, keepdims=True)
+                np.testing.assert_allclose(q_out, q_ref, atol=2e-7, rtol=2e-7)
 
 
 if __name__ == "__main__":

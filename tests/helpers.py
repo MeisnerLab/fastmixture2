@@ -6,11 +6,11 @@ import unittest
 
 import numpy as np
 
-from fastmixture2 import gpu, kernels, shared
+from fastmixture2 import functions, gpu, kernels, shared
 from fastmixture2.kernels import isFoldMasked, packedGenotypes
 
 
-### Build one deterministic optimizer fixture
+### Build a deterministic optimizer fixture
 def makeFixture():
     rng = np.random.default_rng(19)
     M, N, K = 240, 40, 3
@@ -61,24 +61,35 @@ def assertValid(p, q):
     assert np.all(np.isfinite(p))
     assert np.all(np.isfinite(q))
     assert np.all((p >= 1e-5) & (p <= 1.0 - 1e-5))
+    assert np.all((q >= 0.0) & (q <= 1.0))
     np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-12)
 
 
-### Form one direct reference EM map
+### Compute the dense reference EM map
 def referenceEmMap(geno, p, q):
     h = p @ q.T
-    observed = geno.astype(np.float64)
-    dosage = np.where(geno == 9, 2.0 * h, observed)
-    first = dosage / h
-    second = (2.0 - dosage) / (1.0 - h)
-    p_first = first @ q
-    p_second = second @ q
-    p_next = p * p_first / (p * (p_first - p_second) + p_second)
-    p_next = np.clip(p_next, 1e-5, 1.0 - 1e-5)
-    q_workspace = (first - second).T @ p + second.sum(axis=0)[:, None]
-    q_next = np.clip(q * q_workspace / (2.0 * p.shape[0]), 1e-5, 1.0 - 1e-5)
-    q_next /= q_next.sum(axis=1, keepdims=True)
-    return p_next, q_next
+    g = geno.astype(np.float64)
+    d = np.where(geno == 9, 2.0 * h, g)
+    a = d / h
+    b = (2.0 - d) / (1.0 - h)
+    pa = a @ q
+    pb = b @ q
+    p1 = p * pa / (p * (pa - pb) + pb)
+    p1 = np.clip(p1, 1e-5, 1.0 - 1e-5)
+    t = (a - b).T @ p + b.sum(axis=0)[:, None]
+    q1 = np.clip(q * t / (2.0 * p.shape[0]), 1e-5, 1.0 - 1e-5)
+    q1 /= q1.sum(axis=1, keepdims=True)
+    return p1, q1
+
+
+### Run the production bootstrap proposal on weighted or repeated markers
+def bootstrapStep(G, P, Q, u, w, fixed=False):
+    p1, p2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
+    q1, q2 = np.empty_like(Q), np.empty_like(Q)
+    L = kernels.loglikeWeighted(G, P, Q, u, w)
+    return functions._bootstrapStep(
+        G, P, Q, np.zeros_like(Q), p1, p2, q1, q2, u, w, None, int(w.sum()), L, fixed
+    )
 
 
 ### Load CUDA for device tests or report a missing device

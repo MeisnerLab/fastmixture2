@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import numpy as np
 
-from fastmixture2 import fastmixture2 as application
+from fastmixture2 import fastmixture2 as app
 from fastmixture2 import gpu, kernels, shared, utils
 from fastmixture2.main import buildParser
 
@@ -189,7 +189,7 @@ class AdversarialIoTest(unittest.TestCase):
                 elif alias.name == "hard":
                     os.link(beagle, alias)
                 with self.assertRaisesRegex(ValueError, "Likelihood cache path aliases Beagle"):
-                    application._validatePaths(args, q, p, se, log, alias)
+                    app._validatePaths(args, q, p, se, log, alias)
 
     def test_resumed_checkpoint_can_remain_the_active_checkpoint(self):
         parser = buildParser()
@@ -210,9 +210,7 @@ class AdversarialIoTest(unittest.TestCase):
                     str(root / "fit"),
                 ]
             )
-            application._validatePaths(
-                args, root / "q", root / "p", root / "se", root / "log", None
-            )
+            app._validatePaths(args, root / "q", root / "p", root / "se", root / "log", None)
 
     def test_plink_row_validation_precedes_bed_decoding(self):
         with tempfile.TemporaryDirectory() as dr:
@@ -236,16 +234,16 @@ class AdversarialIoTest(unittest.TestCase):
         Q = np.array([[1.0, 1e-8], [0.5, 0.5]])
         with tempfile.TemporaryDirectory() as dr:
             pth = Path(dr) / "bad.npz"
-            application.saveCheckpoint(pth, P, Q, -1.0, 1, "unsupervised", 42)
+            app.saveCheckpoint(pth, P, Q, -1.0, 1, "unsupervised", 42)
             with self.assertRaisesRegex(ValueError, "outside the simplex"):
-                application.loadCheckpoint(pth, 2, 2, 2, "unsupervised", 42)
+                app.loadCheckpoint(pth, 2, 2, 2, "unsupervised", 42)
 
             with np.load(pth, allow_pickle=False) as old:
                 dat = {name: old[name] for name in old.files}
-            dat["version"] = np.array([application.CHECKPOINT_VERSION])
+            dat["version"] = np.array([app.CHECKPOINT_VERSION])
             np.savez(pth, **dat)
             with self.assertRaisesRegex(ValueError, "scalar metadata"):
-                application.loadCheckpoint(pth, 2, 2, 2, "unsupervised", 42)
+                app.loadCheckpoint(pth, 2, 2, 2, "unsupervised", 42)
 
     def test_resume_recomputes_the_exact_objective(self):
         rng = np.random.default_rng(13)
@@ -270,10 +268,10 @@ class AdversarialIoTest(unittest.TestCase):
                     str(out),
                 ]
             )
-            key = application.inputKey(args)
+            key = app.inputKey(args)
             P = rng.uniform(0.2, 0.8, (4, 2))
             Q = rng.dirichlet(np.ones(2), 4)
-            application.saveCheckpoint(ckpt, P, Q, 1e300, 0, "unsupervised", 42, key)
+            app.saveCheckpoint(ckpt, P, Q, 1e300, 0, "unsupervised", 42, key)
             true = kernels.loglike(G, P, Q)
             seen = {}
 
@@ -286,7 +284,7 @@ class AdversarialIoTest(unittest.TestCase):
                 patch("fastmixture2.functions.hybridRun", side_effect=fit),
                 redirect_stdout(StringIO()),
             ):
-                application.main(args)
+                app.main(args)
             np.testing.assert_allclose(seen["L"], true, rtol=0.0, atol=1e-12)
 
     def test_gpu_resume_defers_exact_objective_to_cuda(self):
@@ -313,10 +311,10 @@ class AdversarialIoTest(unittest.TestCase):
                     str(out),
                 ]
             )
-            key = application.inputKey(args)
+            key = app.inputKey(args)
             P = rng.uniform(0.2, 0.8, (4, 2))
             Q = rng.dirichlet(np.ones(2), 4)
-            application.saveCheckpoint(ckpt, P, Q, -1.0, 7, "unsupervised", 42, key)
+            app.saveCheckpoint(ckpt, P, Q, -1.0, 7, "unsupervised", 42, key)
             seen = {}
 
             ### Capture the deferred CUDA resume metadata
@@ -329,7 +327,7 @@ class AdversarialIoTest(unittest.TestCase):
                 patch("fastmixture2.functions.hybridRun", side_effect=fit),
                 redirect_stdout(StringIO()),
             ):
-                application.main(args)
+                app.main(args)
             self.assertEqual(seen["off"], 7)
             self.assertNotIn("L0", seen)
 
@@ -356,10 +354,10 @@ class AdversarialIoTest(unittest.TestCase):
                 redirect_stdout(StringIO()),
                 self.assertRaisesRegex(OSError, "disk full"),
             ):
-                application.main(args)
+                app.main(args)
             self.assertTrue(qth.read_text() == pth.read_text() == log.read_text() == "previous\n")
 
-            write_section = application._writeSection
+            write_section = app._writeSection
 
             ### Fail while appending the final runtime section
             def failFinal(out, name, rows):
@@ -370,11 +368,11 @@ class AdversarialIoTest(unittest.TestCase):
             with (
                 patch.object(utils, "initializeUnsupervised", return_value=(P.copy(), Q.copy())),
                 patch("fastmixture2.functions.hybridRun", return_value=fit),
-                patch.object(application, "_writeSection", side_effect=failFinal),
+                patch.object(app, "_writeSection", side_effect=failFinal),
                 redirect_stdout(StringIO()),
                 self.assertRaisesRegex(OSError, "disk full"),
             ):
-                application.main(args)
+                app.main(args)
             self.assertTrue(qth.read_text() == pth.read_text() == log.read_text() == "previous\n")
 
     def test_grouped_output_publish_rolls_back_partial_commit(self):
@@ -395,12 +393,12 @@ class AdversarialIoTest(unittest.TestCase):
                 replace(src, dst)
 
             with (
-                patch.object(application.os, "replace", side_effect=fail),
+                patch.object(app.os, "replace", side_effect=fail),
                 self.assertRaisesRegex(OSError, "publish failed"),
             ):
-                application._publishOutputs(list(zip(new, old)))
+                app._publishOutputs(list(zip(new, old)))
             self.assertEqual([pth.read_text() for pth in old], [f"old {i}\n" for i in range(3)])
-            self.assertFalse(Path(application._transactionPath(old[0])).exists())
+            self.assertFalse(Path(app._transactionPath(old[0])).exists())
 
     def test_grouped_output_publish_retains_failed_recovery_file(self):
         with tempfile.TemporaryDirectory() as dr:
@@ -420,7 +418,7 @@ class AdversarialIoTest(unittest.TestCase):
                     raise OSError("publish failed")
                 replace(src, dst)
 
-            restore = application._restoreOutput
+            restore = app._restoreOutput
 
             ### Fail restoration of the middle output
             def failRestore(src, dst):
@@ -429,18 +427,18 @@ class AdversarialIoTest(unittest.TestCase):
                 restore(src, dst)
 
             with (
-                patch.object(application.os, "replace", side_effect=fail),
-                patch.object(application, "_restoreOutput", side_effect=failRestore),
+                patch.object(app.os, "replace", side_effect=fail),
+                patch.object(app, "_restoreOutput", side_effect=failRestore),
                 self.assertRaisesRegex(OSError, "Recovery files"),
             ):
-                application._publishOutputs(list(zip(new, old)))
+                app._publishOutputs(list(zip(new, old)))
             self.assertEqual(old[0].read_text(), "old 0\n")
             self.assertEqual(old[2].read_text(), "old 2\n")
             self.assertEqual(old[1].read_text(), "new 1\n")
             kept = list(root.glob(".old-1.*.rollback"))
             self.assertTrue(len(kept) == 1 and kept[0].read_text() == "old 1\n")
-            transaction = application._transactionPath(old[0])
-            application._recoverOutputs(transaction, old)
+            transaction = app._transactionPath(old[0])
+            app._recoverOutputs(transaction, old)
             self.assertEqual([pth.read_text() for pth in old], [f"old {i}\n" for i in range(3)])
             self.assertFalse(Path(transaction).exists())
 
@@ -449,23 +447,23 @@ class AdversarialIoTest(unittest.TestCase):
             root = Path(dr)
             target, stage = root / "fit.Q", root / "new.Q"
             target.write_text("old\n")
-            transaction = application._transactionPath(target)
+            transaction = app._transactionPath(target)
 
             for state in ("preparing", "publishing", "committed"):
                 target.write_text("old\n")
                 old = root / f".{target.name}.{state}.rollback"
-                application._cloneOutput(target, old)
+                app._cloneOutput(target, old)
                 dat = {
-                    "version": application.OUTPUT_TRANSACTION_VERSION,
+                    "version": app.OUTPUT_TRANSACTION_VERSION,
                     "state": state,
                     "files": [{"target": str(target), "backup": str(old), "original": True}],
                 }
-                application._writeTransaction(transaction, dat)
+                app._writeTransaction(transaction, dat)
                 if state != "preparing":
                     stage.write_text("new\n")
                     os.replace(stage, target)
 
-                application._recoverOutputs(transaction, [target])
+                app._recoverOutputs(transaction, [target])
                 expected = "new\n" if state == "committed" else "old\n"
                 self.assertEqual(target.read_text(), expected)
                 self.assertFalse(old.exists())
@@ -486,13 +484,13 @@ class AdversarialIoTest(unittest.TestCase):
                 unlink(pth)
 
             err = StringIO()
-            with patch.object(application.os, "unlink", side_effect=fail), redirect_stderr(err):
-                application._publishOutputs([(stage, target)])
+            with patch.object(app.os, "unlink", side_effect=fail), redirect_stderr(err):
+                app._publishOutputs([(stage, target)])
             self.assertEqual(target.read_text(), "new\n")
             self.assertIn("recovery files remain", err.getvalue())
-            transaction = application._transactionPath(target)
+            transaction = app._transactionPath(target)
             self.assertTrue(Path(transaction).exists())
-            application._recoverOutputs(transaction, [target])
+            app._recoverOutputs(transaction, [target])
             self.assertFalse(Path(transaction).exists())
 
     def test_output_transaction_retries_recovered_cleanup(self):
@@ -519,18 +517,16 @@ class AdversarialIoTest(unittest.TestCase):
                 unlink(pth)
 
             with (
-                patch.object(application.os, "replace", side_effect=failReplace),
-                patch.object(application.os, "unlink", side_effect=failUnlink),
+                patch.object(app.os, "replace", side_effect=failReplace),
+                patch.object(app.os, "unlink", side_effect=failUnlink),
                 self.assertRaisesRegex(OSError, "Recovery files"),
             ):
-                application._publishOutputs(list(zip(new, old)))
+                app._publishOutputs(list(zip(new, old)))
 
-            transaction = application._transactionPath(old[0])
-            self.assertEqual(application._readTransaction(transaction, old)["state"], "recovered")
-            with patch.object(
-                application, "_restoreOutput", side_effect=AssertionError("replayed")
-            ):
-                application._recoverOutputs(transaction, old)
+            transaction = app._transactionPath(old[0])
+            self.assertEqual(app._readTransaction(transaction, old)["state"], "recovered")
+            with patch.object(app, "_restoreOutput", side_effect=AssertionError("replayed")):
+                app._recoverOutputs(transaction, old)
             self.assertEqual([pth.read_text() for pth in old], [f"old {i}\n" for i in range(2)])
             self.assertFalse(Path(transaction).exists())
 
@@ -542,36 +538,32 @@ class AdversarialIoTest(unittest.TestCase):
             source.write_text("new\n")
             stage.symlink_to(source)
             with self.assertRaisesRegex(OSError, "regular file"):
-                application._publishOutputs([(stage, target)])
+                app._publishOutputs([(stage, target)])
             self.assertEqual(target.read_text(), "old\n")
-            self.assertFalse(Path(application._transactionPath(target)).exists())
+            self.assertFalse(Path(app._transactionPath(target)).exists())
 
     def test_output_transaction_accepts_mode_superset_during_publish(self):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
             q, p, se, log = (root / f"fit.{name}" for name in ("Q", "P", "Q_se", "log"))
-            transaction = application._transactionPath(q)
+            transaction = app._transactionPath(q)
             rows = []
             for pth in (q, p, log):
                 pth.write_text("old\n")
                 old = root / f".{pth.name}.saved.rollback"
-                application._cloneOutput(pth, old)
+                app._cloneOutput(pth, old)
                 stage = root / f"committed-{pth.name}"
                 stage.write_text("committed\n")
                 os.replace(stage, pth)
                 rows.append({"target": str(pth), "backup": str(old), "original": True})
-            application._writeTransaction(
+            app._writeTransaction(
                 transaction,
-                {
-                    "version": application.OUTPUT_TRANSACTION_VERSION,
-                    "state": "committed",
-                    "files": rows,
-                },
+                {"version": app.OUTPUT_TRANSACTION_VERSION, "state": "committed", "files": rows},
             )
             q_new, log_new = root / "new.Q", root / "new.log"
             q_new.write_text("projection\n")
             log_new.write_text("projection\n")
-            application._publishOutputs([(q_new, q), (log_new, log)], (q, p, se, log))
+            app._publishOutputs([(q_new, q), (log_new, log)], (q, p, se, log))
             self.assertTrue(q.read_text() == log.read_text() == "projection\n")
             self.assertEqual(p.read_text(), "committed\n")
             self.assertFalse(Path(transaction).exists())
@@ -585,7 +577,7 @@ class AdversarialIoTest(unittest.TestCase):
             q_new, log_new = root / "new.Q", root / "new.log"
             q_new.write_text("new Q\n")
             log_new.write_text("new log\n")
-            application._publishOutputs(
+            app._publishOutputs(
                 [(q_new, q), (None, p), (None, se), (log_new, log)], (q, p, se, log)
             )
             self.assertEqual(q.read_text(), "new Q\n")
@@ -607,24 +599,24 @@ class AdversarialIoTest(unittest.TestCase):
                 redirect_stdout(StringIO()),
                 self.assertRaisesRegex(ValueError, "reference sample"),
             ):
-                application.main(args)
+                app.main(args)
 
     def test_supervision_rejects_more_than_255_components(self):
         args = buildParser().parse_args(
             ["--beagle", "missing.gz", "-k", "256", "--supervised", "missing.pop"]
         )
         with self.assertRaisesRegex(ValueError, "K <= 255"):
-            application._validateArgs(args, False)
+            app._validateArgs(args, False)
 
     def test_cuda_availability_is_checked_before_input_identity(self):
         args = buildParser().parse_args(["--beagle", "missing.gz", "-k", "2", "--gpu"])
         with (
-            patch.object(application, "_validateArgs"),
+            patch.object(app, "_validateArgs"),
             patch.object(gpu, "_loadCupy", side_effect=ValueError("no CUDA")),
-            patch.object(application, "inputKey", side_effect=AssertionError("input inspected")),
+            patch.object(app, "inputKey", side_effect=AssertionError("input inspected")),
             self.assertRaisesRegex(ValueError, "no CUDA"),
         ):
-            application.main(args)
+            app.main(args)
 
     def test_genotype_storage_requires_exact_positive_dimensions(self):
         for B, N in ((np.empty((0, 1), dtype=np.uint8), 1), (np.empty((1, 0), dtype=np.uint8), 0)):

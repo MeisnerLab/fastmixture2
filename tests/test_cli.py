@@ -16,7 +16,7 @@ import numpy as np
 from helpers import makeFixture, packGenotypes, writePlink
 
 from fastmixture2 import defaults, functions, utils
-from fastmixture2 import fastmixture2 as application
+from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import THREAD_ENV, buildParser
 
 M, N, K, G, P, Q, BLOCK = makeFixture()
@@ -86,15 +86,15 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         self.assertEqual(res.stdout.strip(), "0 " + " ".join(["5"] * len(THREAD_ENV)))
 
     def test_production_settings_are_centralized(self):
-        expected_markers = {
+        m_ref = {
             40_000: 40_000,
             60_000: 60_000,
             100_000: 100_000,
             400_000: 100_000,
             1_000_000: 100_000,
         }
-        for marker_count, expected in expected_markers.items():
-            self.assertEqual(defaults.initializationMarkerCount(marker_count), expected)
+        for M, expected in m_ref.items():
+            self.assertEqual(defaults.initializationMarkerCount(M), expected)
         self.assertEqual(defaults.INITIALIZATION_MARKERS, 100_000)
         self.assertEqual(defaults.SVD_POWER_ITERATIONS, 5)
         self.assertEqual(defaults.HYBRID_BATCHES, 32)
@@ -149,45 +149,44 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         self.assertEqual(defaults.BOOT_ITERATIONS, 3)
         self.assertEqual(defaults.BOOT_BLOCK_CM, 10.0)
         gl_args = buildParser().parse_args(["--beagle", "panel.gz", "--K", "3"])
-        gl_settings = application.methodInfo(
+        gl_cfg = app.methodInfo(
             gl_args, False, "unsupervised", defaults.LIKELIHOOD_PROGRESS_INTERVAL
         )
-        self.assertIn("Progress: Every 5 accepted iterations", gl_settings)
+        self.assertIn("Progress: Every 5 accepted iterations", gl_cfg)
         gpu_args = buildParser().parse_args(["--bfile", "panel", "--K", "3", "--gpu"])
-        gpu_settings = application.methodInfo(gpu_args, True, "unsupervised", 1)
-        self.assertIn("SVD markers: <= 100,000", gpu_settings)
-        self.assertIn("SVD power iterations: 5", gpu_settings)
-        self.assertIn("SVD marker selection: deterministic physical-order midpoints", gpu_settings)
-        self.assertIn("CUDA warm epochs: <= 2", gpu_settings)
-        projection_args = buildParser().parse_args(
+        gpu_cfg = app.methodInfo(gpu_args, True, "unsupervised", 1)
+        self.assertIn("SVD markers: <= 100,000", gpu_cfg)
+        self.assertIn("SVD power iterations: 5", gpu_cfg)
+        self.assertIn("SVD marker selection: deterministic physical-order midpoints", gpu_cfg)
+        self.assertIn("CUDA warm-up: disabled", gpu_cfg)
+        proj_args = buildParser().parse_args(
             ["--bfile", "panel", "--K", "3", "--gpu", "--projection", "reference.P"]
         )
-        projection_settings = application.methodInfo(projection_args, True, "projection", 1)
-        self.assertIn("CUDA marker windows: <= 32", projection_settings)
-        self.assertIn("CUDA float32 fixed-P SQP iterations: <= 8", projection_settings)
-        self.assertIn("Annotated projection A/T and C/G variants: rejected", projection_settings)
-        self.assertIn("Fixed-P SQP/ZAL depth: 3", projection_settings)
-        projection_args.allow_ambiguous = True
-        projection_settings = application.methodInfo(projection_args, True, "projection", 1)
+        proj_cfg = app.methodInfo(proj_args, True, "projection", 1)
+        self.assertIn("CUDA warm-up: disabled", proj_cfg)
+        self.assertIn("CUDA float32 fixed-P SQP iterations: <= 8", proj_cfg)
+        self.assertIn("Annotated projection A/T and C/G variants: rejected", proj_cfg)
+        self.assertIn("Fixed-P SQP/ZAL depth: 3", proj_cfg)
+        proj_args.allow_ambiguous = True
+        proj_cfg = app.methodInfo(proj_args, True, "projection", 1)
         self.assertIn(
-            "Annotated projection A/T and C/G variants: listed allele order trusted",
-            projection_settings,
+            "Annotated projection A/T and C/G variants: listed allele order trusted", proj_cfg
         )
         cv_args = buildParser().parse_args(["--bfile", "panel", "--K", "3", "--cv", "5"])
-        fast = application.methodInfo(cv_args, False, "unsupervised", 1)
+        fast = app.methodInfo(cv_args, False, "unsupervised", 1)
         self.assertIn(
             "Cross-validation: Genotype-entry masked | Full-data P/Q warm start (approximate)", fast
         )
         exact_args = buildParser().parse_args(
             ["--bfile", "panel", "--K", "3", "--cv", "5", "--exact-cv"]
         )
-        exact = application.methodInfo(exact_args, False, "unsupervised", 1)
+        exact = app.methodInfo(exact_args, False, "unsupervised", 1)
         self.assertIn(
             "Cross-validation: Genotype-entry masked | Independent masked SVD/ALS (leakage-free)",
             exact,
         )
         boot_args = buildParser().parse_args(["--bfile", "panel", "--K", "3", "--bootstrap"])
-        boot = application.methodInfo(boot_args, False, "unsupervised", 1)
+        boot = app.methodInfo(boot_args, False, "unsupervised", 1)
         self.assertEqual(boot_args.bootstrap, 200)
         self.assertIn("Bootstrap uncertainty: 200 moving-block replicates", boot)
         self.assertIn("Bootstrap blocks: Average 10 cM from BIM", boot)
@@ -196,7 +195,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         gl_boot_args = buildParser().parse_args(
             ["--beagle", "panel.gz", "--K", "3", "--bootstrap", "--bootstrap-block", "10"]
         )
-        gl_boot = application.methodInfo(gl_boot_args, False, "unsupervised", 5)
+        gl_boot = app.methodInfo(gl_boot_args, False, "unsupervised", 5)
         self.assertIn("Bootstrap layout: Ordered Beagle marker stream", gl_boot)
         self.assertEqual(defaults.svdMarkerChunk(2_504), 4_096)
         self.assertLessEqual(
@@ -204,40 +203,40 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         )
 
     def test_atomic_checkpoint_roundtrip_preserves_accepted_state(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "fit.checkpoint.npz"
-            application.saveCheckpoint(path, P, Q, -1234.5, 27, "unsupervised", 42)
-            p, q, L, it = application.loadCheckpoint(path, M, N, K, "unsupervised", 42)
+        with tempfile.TemporaryDirectory() as dr:
+            path = Path(dr) / "fit.checkpoint.npz"
+            app.saveCheckpoint(path, P, Q, -1234.5, 27, "unsupervised", 42)
+            p, q, L, it = app.loadCheckpoint(path, M, N, K, "unsupervised", 42)
             np.testing.assert_array_equal(p, P)
             np.testing.assert_array_equal(q, Q)
             self.assertEqual(L, -1234.5)
             self.assertEqual(it, 27)
 
             try:
-                application.loadCheckpoint(path, M, N, K, "unsupervised", 42, "different input")
+                app.loadCheckpoint(path, M, N, K, "unsupervised", 42, "different input")
             except ValueError as err:
                 self.assertEqual(str(err), "Checkpoint inputs do not match the analysis")
             else:
                 raise AssertionError("Expected checkpoint input validation failure")
 
-            projection = Path(directory) / "projection.checkpoint.npz"
-            application.saveCheckpoint(projection, P, Q, -1234.5, 27, "projection", 42)
+            projection = Path(dr) / "projection.checkpoint.npz"
+            app.saveCheckpoint(projection, P, Q, -1234.5, 27, "projection", 42)
             with np.load(projection, allow_pickle=False) as saved:
                 self.assertNotIn("P", saved.files)
-            p, q, L, it = application.loadCheckpoint(projection, M, N, K, "projection", 42)
+            p, q, L, it = app.loadCheckpoint(projection, M, N, K, "projection", 42)
             self.assertIs(p, None)
             np.testing.assert_array_equal(q, Q)
             self.assertEqual((L, it), (-1234.5, 27))
-            self.assertEqual(len(list(Path(directory).iterdir())), 2)
+            self.assertEqual(len(list(Path(dr).iterdir())), 2)
 
     def test_cli_checkpoint_resume_skips_initialization_and_advances_iteration(self):
         geno = G[:80, :40]
         parser = buildParser()
-        with tempfile.TemporaryDirectory() as directory:
-            prefix = Path(directory) / "tiny"
-            output = Path(directory) / "fit"
-            resumed_output = Path(directory) / "resumed"
-            checkpoint_path = Path(directory) / "fit.checkpoint.npz"
+        with tempfile.TemporaryDirectory() as dr:
+            prefix = Path(dr) / "tiny"
+            output = Path(dr) / "fit"
+            resumed = Path(dr) / "resumed"
+            ckpt = Path(dr) / "fit.checkpoint.npz"
             writePlink(prefix, geno)
             first = parser.parse_args(
                 [
@@ -250,14 +249,14 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                     "--genotype-storage",
                     "packed",
                     "--checkpoint",
-                    str(checkpoint_path),
+                    str(ckpt),
                     "--out",
                     str(output),
                 ]
             )
             console = StringIO()
             with redirect_stdout(console):
-                application.main(first)
+                app.main(first)
             text = console.getvalue()
             self.assertTrue(
                 text.startswith(
@@ -280,6 +279,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertNotIn("source:", text)
             self.assertNotIn("storage:", text)
             log_path = Path(f"{output}.K3.s42.log")
+            self.assertIn(f"Saved log file as {log_path}", text)
             log_text = log_path.read_text()
             sections = ("Options:", "Method:", "Data:", "Runtime:", "Results:", "Output:")
             self.assertEqual(
@@ -292,8 +292,10 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertIn("\tOptimizer: Bounded SQP/ZAL", log_text)
             self.assertIn("\tStatus: Iteration limit\n", log_text)
             self.assertIn("\tFinal log-likelihood: -3,", log_text)
-            with np.load(checkpoint_path, allow_pickle=False) as saved:
+            with np.load(ckpt, allow_pickle=False) as saved:
                 self.assertEqual(int(saved["iteration"]), 1)
+                val = log_text.split("\tFinal log-likelihood: ", 1)[1].splitlines()[0]
+                self.assertEqual(float(val.replace(",", "")), float(saved["likelihood"]))
 
             second = parser.parse_args(
                 [
@@ -306,16 +308,16 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                     "--genotype-storage",
                     "packed",
                     "--resume",
-                    str(checkpoint_path),
+                    str(ckpt),
                     "--out",
-                    str(resumed_output),
+                    str(resumed),
                 ]
             )
             console = StringIO()
             with redirect_stdout(console):
-                application.main(second)
+                app.main(second)
             self.assertIn("Resumed checkpoint at iteration 1.", console.getvalue())
-            with np.load(checkpoint_path, allow_pickle=False) as saved:
+            with np.load(ckpt, allow_pickle=False) as saved:
                 self.assertEqual(int(saved["iteration"]), 2)
 
     def test_console_timings_share_one_tab_stop(self):
@@ -334,6 +336,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         with redirect_stdout(console):
             functions.printProgress(1_000, -1_234_567.8, 1_234.5)
         self.assertIn("(1,000)\tLog-like: -1,234,567.8", console.getvalue())
+        self.assertNotIn("dL:", console.getvalue())
         self.assertIn("(1,234.5s)", console.getvalue())
 
     def test_console_status_distinguishes_iteration_limit(self):
@@ -421,7 +424,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
     def test_allow_ambiguous_requires_projection(self):
         args = buildParser().parse_args(["--bfile", "panel", "--K", "5", "--allow-ambiguous"])
         with self.assertRaisesRegex(ValueError, "requires --projection"):
-            application._validateArgs(args, False)
+            app._validateArgs(args, False)
 
     def test_initialization_rejects_invalid_explicit_profile_settings(self):
         geno = packGenotypes(G)
@@ -432,7 +435,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
 
     def test_hybrid_warm_phase_uses_one_check_and_restores_checkpoint(self):
         p, q = P.copy(), Q.copy()
-        expected_p, expected_q = p.copy(), q.copy()
+        p_ref, q_ref = p.copy(), q.copy()
 
         ### Degrade one warm state deliberately
         def degrade(_g, p0, q0, *_args):
@@ -441,8 +444,8 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
 
         ### Check the restored state passed to the exact tail
         def inspect_tail(_g, tail_p, tail_q, *_args, L0=None, fixed=False):
-            np.testing.assert_array_equal(tail_p, expected_p)
-            np.testing.assert_array_equal(tail_q, expected_q)
+            np.testing.assert_array_equal(tail_p, p_ref)
+            np.testing.assert_array_equal(tail_q, q_ref)
             self.assertEqual(L0, 10.0)
             tail = _args[-1]
             self.assertEqual(tail["iter"], 3)
@@ -477,7 +480,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
     def test_projection_warm_phase_restores_best_checkpoint(self):
         p = P.copy()
         q = Q.copy()
-        expected_p, expected_q = p.copy(), q.copy()
+        p_ref, q_ref = p.copy(), q.copy()
 
         ### Degrade one projected warm state deliberately
         def degrade(_g, _p, q0, *_args):
@@ -485,8 +488,8 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
 
         ### Check the restored projected state
         def inspect_tail(_g, tail_p, tail_q, *_args, L0=None, fixed=False):
-            np.testing.assert_array_equal(tail_p, expected_p)
-            np.testing.assert_array_equal(tail_q, expected_q)
+            np.testing.assert_array_equal(tail_p, p_ref)
+            np.testing.assert_array_equal(tail_q, q_ref)
             self.assertEqual(L0, 10.0)
             return {"like": L0, "iter": 0, "conv": True}
 
@@ -514,21 +517,21 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             )
 
         self.assertEqual(res["like"], 10.0)
-        np.testing.assert_array_equal(p, expected_p)
-        np.testing.assert_array_equal(q, expected_q)
+        np.testing.assert_array_equal(p, p_ref)
+        np.testing.assert_array_equal(q, q_ref)
 
     def test_supervised_and_projection_cli_modes(self):
         geno = G[:80, :40]
         parser = buildParser()
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
             prefix = root / "tiny"
             bim = "1 rs0 0 1 A T\n" + "".join(f"1 rs{j} 0 {j + 1} A C\n" for j in range(1, 80))
             writePlink(prefix, geno, bim=bim)
 
             labels = np.resize(np.arange(1, 4), 40)
-            label_path = root / "labels.txt"
-            label_path.write_text(
+            yth = root / "labels.txt"
+            yth.write_text(
                 "FID IID POP\n" + "".join(f"F{i} I{i} {label}\n" for i, label in enumerate(labels))
             )
             supervised = root / "supervised"
@@ -539,7 +542,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                     "--K",
                     "3",
                     "--supervised",
-                    str(label_path),
+                    str(yth),
                     "--iter",
                     "2",
                     "--write-info",
@@ -549,7 +552,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             )
             console = StringIO()
             with redirect_stdout(console):
-                application.main(args)
+                app.main(args)
             self.assertIn("fastmixture2 v2.0.0\nSupervised mode\n", console.getvalue())
             q_path = Path(f"{supervised}.K3.s42.Q")
             p_path = Path(f"{supervised}.K3.s42.P")
@@ -564,7 +567,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             lines = p_path.read_text().splitlines()
             lines[0] = "SNP\tA1\tA2\tAFR\tEUR\tEAS"
             p_path.write_text("\n".join(lines) + "\n")
-            frequency_path = p_path
+            pth = p_path
             projection = root / "projection"
             args = parser.parse_args(
                 [
@@ -573,7 +576,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                     "--K",
                     "3",
                     "--projection",
-                    str(frequency_path),
+                    str(pth),
                     "--iter",
                     "2",
                     "--write-info",
@@ -586,11 +589,11 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                 redirect_stdout(console),
                 self.assertRaisesRegex(ValueError, "Strand-ambiguous projection variant rs0"),
             ):
-                application.main(args)
+                app.main(args)
             args.allow_ambiguous = True
             console = StringIO()
             with redirect_stdout(console):
-                application.main(args)
+                app.main(args)
             text = console.getvalue()
             self.assertIn("fastmixture2 v2.0.0\nProjection mode\n", text)
             self.assertIn(

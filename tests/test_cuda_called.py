@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from helpers import _unpack, assertValid, loadCupy, makeFixture, packGenotypes, writePlink
 
-from fastmixture2 import fastmixture2 as application
+from fastmixture2 import fastmixture2 as app
 from fastmixture2 import functions, kernels
 from fastmixture2.kernels import maskFold, packedGenotypes
 from fastmixture2.main import buildParser
@@ -82,33 +82,33 @@ class CudaCalledTest(unittest.TestCase):
         geno[::7, ::5] = 9
         packed = packGenotypes(geno)
         fold, folds, seed = 2, 5, 7219873
-        expected, expected_nrm = maskFold(packed, fold, folds, seed)
+        expected, nrm_ref = maskFold(packed, fold, folds, seed)
         view = kernels.foldView(packed, fold, folds, seed)
         p, q = P[:37].copy(), Q[:19].copy()
-        expected_dev = kernels.devianceFold(packed, p, q, fold, folds, seed)
+        dev_ref = kernels.devianceFold(packed, p, q, fold, folds, seed)
 
         resident = gpu._residentBackend(cp, np, view, p, q)
         actual = packedGenotypes(cp.asnumpy(resident["G"]), 19)
         np.testing.assert_array_equal(_unpack(actual), _unpack(expected))
-        np.testing.assert_array_equal(cp.asnumpy(gpu._foldCounts(resident)), expected_nrm)
-        actual_dev = gpu._foldDeviance(resident, resident["P"], resident["Q"])
-        np.testing.assert_almost_equal(actual_dev[0], expected_dev[0], decimal=8)
-        self.assertEqual(actual_dev[1], expected_dev[1])
+        np.testing.assert_array_equal(cp.asnumpy(gpu._foldCounts(resident)), nrm_ref)
+        dev_obs = gpu._foldDeviance(resident, resident["P"], resident["Q"])
+        np.testing.assert_almost_equal(dev_obs[0], dev_ref[0], decimal=8)
+        self.assertEqual(dev_obs[1], dev_ref[1])
 
         streamed = gpu._streamedBackend(
             cp, np, view, p, q, max_bytes=2 * packed["data"].shape[1], prefetch=False
         )
-        np.testing.assert_array_equal(cp.asnumpy(gpu._foldCounts(streamed)), expected_nrm)
-        actual_dev = gpu._foldDeviance(streamed, streamed["P"], streamed["Q"])
-        np.testing.assert_almost_equal(actual_dev[0], expected_dev[0], decimal=8)
-        self.assertEqual(actual_dev[1], expected_dev[1])
+        np.testing.assert_array_equal(cp.asnumpy(gpu._foldCounts(streamed)), nrm_ref)
+        dev_obs = gpu._foldDeviance(streamed, streamed["P"], streamed["Q"])
+        np.testing.assert_almost_equal(dev_obs[0], dev_ref[0], decimal=8)
+        self.assertEqual(dev_obs[1], dev_ref[1])
         cp.get_default_memory_pool().free_all_blocks()
 
     def test_cuda_bootstrap_handoff_when_available(self):
         cp = loadCupy()
         geno = G[:80, :40]
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
             prefix = root / "tiny"
             out = root / "gpu"
             bim = "".join(f"1 rs{j} {j / 10} {j + 1} A C\n" for j in range(geno.shape[0]))
@@ -132,7 +132,7 @@ class CudaCalledTest(unittest.TestCase):
                 ]
             )
             with redirect_stdout(StringIO()):
-                application.main(args)
+                app.main(args)
             se = np.loadtxt(f"{out}.K3.s42.Q_se")
             self.assertEqual(se.shape, Q.shape)
             self.assertTrue(np.all(np.isfinite(se)))

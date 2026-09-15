@@ -105,15 +105,13 @@ class OptimizersTest(unittest.TestCase):
         for components in (*range(2, 17), 17):
             p = rng.uniform(0.1, 0.9, (markers, components))
             q = rng.dirichlet(np.ones(components), samples)
-            expected_p = np.empty_like(p)
-            expected_q = np.empty_like(q)
+            p_ref = np.empty_like(p)
+            q_ref = np.empty_like(q)
             packed_p = np.empty_like(p)
             packed_q = np.empty_like(q)
             stream_p = np.empty_like(p)
             stream_q = np.empty_like(q)
-            functions.sqpMap(
-                geno, p, q, expected_p, expected_q, functions.sqpState(p, q, markers, samples)
-            )
+            functions.sqpMap(geno, p, q, p_ref, q_ref, functions.sqpState(p, q, markers, samples))
             functions.sqpMap(packed, p, q, packed_p, packed_q, functions.sqpState(p, q, markers, 7))
             functions.sqpMap(
                 packed,
@@ -123,10 +121,10 @@ class OptimizersTest(unittest.TestCase):
                 stream_q,
                 functions.sqpState(p, q, markers, 7, stream_q=True),
             )
-            np.testing.assert_allclose(packed_p, expected_p, atol=2e-12)
-            np.testing.assert_allclose(packed_q, expected_q, atol=2e-12)
-            np.testing.assert_allclose(stream_p, expected_p, atol=2e-12)
-            np.testing.assert_allclose(stream_q, expected_q, atol=2e-12)
+            np.testing.assert_allclose(packed_p, p_ref, atol=2e-12)
+            np.testing.assert_allclose(packed_q, q_ref, atol=2e-12)
+            np.testing.assert_allclose(stream_p, p_ref, atol=2e-12)
+            np.testing.assert_allclose(stream_q, q_ref, atol=2e-12)
 
     def test_mixed_cpu_p_statistics_match_exact_map_for_supported_k(self):
         rng = np.random.default_rng(419)
@@ -186,26 +184,26 @@ class OptimizersTest(unittest.TestCase):
 
     def test_marker_major_sqp_automatically_sample_shards_under_memory_bound(self):
         packed = packGenotypes(G)
-        expected_p, actual_p = np.empty_like(P), np.empty_like(P)
-        expected_q, actual_q = np.empty_like(Q), np.empty_like(Q)
+        p_ref, p_obs = np.empty_like(P), np.empty_like(P)
+        q_ref, q_obs = np.empty_like(Q), np.empty_like(Q)
         full = functions.sqpState(P, Q, M, N, stream_q=True)
-        functions.sqpMap(packed, P, Q, expected_p, expected_q, full)
+        functions.sqpMap(packed, P, Q, p_ref, q_ref, full)
 
-        bytes_per_sample = (K * K + K) * 8
-        with patch.object(defaults, "SQP_STREAM_WORKSPACE_BYTES", 11 * bytes_per_sample):
+        n_byte = (K * K + K) * 8
+        with patch.object(defaults, "SQP_STREAM_WORKSPACE_BYTES", 11 * n_byte):
             sharded = functions.sqpState(P, Q, M, N, stream_q=True)
         self.assertEqual(sharded["n"], 11)
-        functions.sqpMap(packed, P, Q, actual_p, actual_q, sharded)
-        np.testing.assert_allclose(actual_p, expected_p, atol=1e-12)
-        np.testing.assert_allclose(actual_q, expected_q, atol=1e-12)
+        functions.sqpMap(packed, P, Q, p_obs, q_obs, sharded)
+        np.testing.assert_allclose(p_obs, p_ref, atol=1e-12)
+        np.testing.assert_allclose(q_obs, q_ref, atol=1e-12)
 
-        bytes_per_sample = (K * K + K) * 12
-        with patch.object(defaults, "SQP_STREAM_WORKSPACE_BYTES", 11 * bytes_per_sample):
+        n_byte = (K * K + K) * 12
+        with patch.object(defaults, "SQP_STREAM_WORKSPACE_BYTES", 11 * n_byte):
             mixed = functions.sqpState(P, Q, M, N, stream_q=True, q32=True)
         self.assertEqual(mixed["n"], 11)
-        functions.sqpMap(packed, P, Q, actual_p, actual_q, mixed, q32=True)
-        np.testing.assert_allclose(actual_p, expected_p, atol=3e-5)
-        np.testing.assert_allclose(actual_q, expected_q, atol=3e-5)
+        functions.sqpMap(packed, P, Q, p_obs, q_obs, mixed, q32=True)
+        np.testing.assert_allclose(p_obs, p_ref, atol=3e-5)
+        np.testing.assert_allclose(q_obs, q_ref, atol=3e-5)
 
     def test_sqp_map_improves_likelihood_and_preserves_constraints(self):
         p, q = P.copy(), Q.copy()
@@ -320,7 +318,7 @@ class OptimizersTest(unittest.TestCase):
 
     def test_projection_sqp_stall_uses_fixed_p_fallback(self):
         p, q = P.copy(), Q.copy()
-        expected_p = p.copy()
+        p_ref = p.copy()
         before = kernels.loglike(G, p, q)
 
         ### Return one unchanged quadratic proposal
@@ -339,7 +337,7 @@ class OptimizersTest(unittest.TestCase):
                 L0=before,
                 fixed=True,
             )
-        np.testing.assert_array_equal(p, expected_p)
+        np.testing.assert_array_equal(p, p_ref)
         self.assertGreaterEqual(res["like"], before)
         np.testing.assert_almost_equal(res["like"], kernels.loglike(G, p, q), decimal=10)
 
@@ -464,15 +462,15 @@ class OptimizersTest(unittest.TestCase):
 
     def test_sqp_zal_proposal_leaves_accepted_state_untouched(self):
         p, q = P.copy(), Q.copy()
-        expected_p, expected_q = p.copy(), q.copy()
+        p_ref, q_ref = p.copy(), q.copy()
         p1, p2 = np.empty_like(p), np.empty_like(p)
         q1, q2 = np.empty_like(q), np.empty_like(q)
         formed = functions.sqpZal(
             G, p, q, p1, p2, q1, q2, functions.sqpState(p, q, 64, 13), functions.zalState(p, q)
         )
         self.assertTrue(formed)
-        np.testing.assert_array_equal(p, expected_p)
-        np.testing.assert_array_equal(q, expected_q)
+        np.testing.assert_array_equal(p, p_ref)
+        np.testing.assert_array_equal(q, q_ref)
         assertValid(p1, q1)
 
     def test_sqp_zal_roundoff_uses_base_map(self):
@@ -593,7 +591,7 @@ class OptimizersTest(unittest.TestCase):
     def test_projection_sqp_rejects_nonfinite_proposal(self):
         p = P.copy()
         q = Q.copy()
-        expected_q = q.copy()
+        q_ref = q.copy()
 
         ### Form one deliberately non-finite proposal
         def nonfinite_proposal(_g, _p, _q, _p1, _p2, q1, q2, *_args):
@@ -620,7 +618,7 @@ class OptimizersTest(unittest.TestCase):
         self.assertEqual(res["like"], 10.0)
         self.assertEqual(res["status"], "stalled optimization")
         self.assertFalse(res["conv"])
-        np.testing.assert_array_equal(q, expected_q)
+        np.testing.assert_array_equal(q, q_ref)
 
     def test_projection_uses_monotone_fixed_p_sqp_for_packed_and_decoded(self):
         missing = G.copy()
@@ -631,7 +629,7 @@ class OptimizersTest(unittest.TestCase):
         for geno in (missing, packGenotypes(missing)):
             p = P.copy()
             q = Q.copy()
-            expected_p = p.copy()
+            p_ref = p.copy()
             before = kernels.loglikeMissing(geno, p, q)
             out = functions.hybridRun(
                 geno,
@@ -651,7 +649,7 @@ class OptimizersTest(unittest.TestCase):
                 },
                 fixed=True,
             )
-            np.testing.assert_array_equal(p, expected_p)
+            np.testing.assert_array_equal(p, p_ref)
             self.assertGreaterEqual(out["like"], before)
             np.testing.assert_almost_equal(
                 out["like"], kernels.loglikeMissing(geno, p, q), decimal=9
@@ -659,8 +657,8 @@ class OptimizersTest(unittest.TestCase):
             assertValid(p, q)
             res.append(q)
             scores.append(out["like"])
-        # At the optimum, reduction roundoff can change the last accepted step.
-        # Objective agreement is first order in eps; parameter error is sqrt(eps).
+
+        # Allow objective roundoff and its square-root scale in Q near convergence
         eps = np.finfo(np.float64).eps
         np.testing.assert_allclose(scores[0], scores[1], atol=64 * eps * abs(scores[0]), rtol=0)
         np.testing.assert_allclose(res[0], res[1], atol=8 * np.sqrt(eps), rtol=0)

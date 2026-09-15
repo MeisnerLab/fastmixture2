@@ -44,6 +44,7 @@ cdef extern from *:
             (2.0 - geno) / (1.0 - prob);                                  \
         const double s = s1 - s0;                                         \
         const double w = s1 / prob + s0 / (1.0 - prob);                   \
+    \
         /* Drop normal terms because every feasible Q step sums to zero. */\
         for (int k = 0; k < K; ++k) {                                     \
             grad[k] += s * p[k];                                          \
@@ -89,6 +90,7 @@ cdef extern from *:
             (2.0f - geno) / (1.0f - prob);                                \
         const float s = s1 - s0;                                          \
         const float w = s1 / prob + s0 / (1.0f - prob);                   \
+    \
         /* Drop normal terms because every feasible Q step sums to zero. */\
         for (int k = 0; k < K; ++k) {                                     \
             const float pk = (float)p[k];                                 \
@@ -277,9 +279,10 @@ cdef void _quadraticProgram(
     ) noexcept nogil:
     cdef:
         int size = n + c + 1
-        int i, it = 0
-        bint again, crit, viol
-        f64 eps = 1e-5
+        int i, hit, it = 0
+        bint again, viol
+        f64 eps = 1e-12
+        f64 rank = 1e-12
         f64 tol = 1e-8
         f64 step, cand, d, lim
 
@@ -287,9 +290,10 @@ cdef void _quadraticProgram(
         dlt[i] = 0.0
     for i in range(size):
         diag[i] = tab[i * size + i]
-    # Sweep free parameters and equality constraints into the tableau
+
+    # Sweep free coordinates and equality constraints
     for i in range(n):
-        if diag[i] <= 0.0 or tab[i * size + i] < diag[i] * tol:
+        if diag[i] <= 0.0 or tab[i * size + i] < diag[i] * rank:
             return
         _sweep(tab, tmp, size, i, False)
         swept[i] = 1
@@ -298,10 +302,11 @@ cdef void _quadraticProgram(
             return
         _sweep(tab, tmp, size, i, False)
 
-    # Walk to a bound, pivot the active set, and repeat until stationary
+    # Walk to each bound until the active set is stationary
     while it < 1000:
         it += 1
         step = 1.0
+        hit = -1
         for i in range(n):
             if swept[i]:
                 d = tab[i * size + size - 1]
@@ -309,7 +314,8 @@ cdef void _quadraticProgram(
                 if fabs(d) > 1e-10:
                     cand = lim / d
                     if cand < step:
-                        step = cand
+                        step = fmax(cand, 0.0)
+                        hit = i
         for i in range(n):
             if swept[i]:
                 d = tab[i * size + size - 1]
@@ -317,17 +323,13 @@ cdef void _quadraticProgram(
                 tab[i * size + size - 1] = (1.0 - step) * d
                 tab[(size - 1) * size + i] = tab[i * size + size - 1]
 
-        again = False
-        for i in range(n):
-            crit = x[i] + dlt[i] <= eps or x[i] + dlt[i] >= 1.0 - eps
-            if swept[i] and fabs(tab[i * size + i]) > 1e-10 and crit:
-                _sweep(tab, tmp, size, i, True)
-                swept[i] = 0
-                again = True
-                break
-        if again:
+        # Bind only the blocking coordinate using a scale-relative pivot test
+        if hit >= 0 and fabs(tab[hit * size + hit]) * diag[hit] > tol:
+            _sweep(tab, tmp, size, hit, True)
+            swept[hit] = 0
             continue
 
+        again = False
         for i in range(n):
             d = tab[i * size + size - 1]
             viol = (d > 0.0 and x[i] + dlt[i] <= eps) or (d < 0.0 and x[i] + dlt[i] >= 1.0 - eps)
@@ -371,15 +373,23 @@ cdef inline void _projectSimplexShifted(
         x[i] = fmax(x[i] - tau, 0.0) + floor
 
 
-### Project one vector onto the bounded simplex
-cdef void _projectSimplex(f64* x, int n, f64 floor) noexcept nogil:
+### Constrain one ancestry row for the selected input model
+cdef void _projectQ(f64* x, int n, bint clip_q) noexcept nogil:
     cdef:
         int[K_MAX] idx
         int i
+        f64 total = 0.0
+    if not clip_q:
+        for i in range(n):
+            x[i] -= 1e-5
+            idx[i] = i
+        _projectSimplexShifted(x, idx, n, 1e-5)
+        return
     for i in range(n):
-        x[i] -= floor
-        idx[i] = i
-    _projectSimplexShifted(x, idx, n, floor)
+        x[i] = fmin(fmax(x[i], 1e-5), 1.0 - 1e-5)
+        total += x[i]
+    for i in range(n):
+        x[i] = x[i] / total if total > 0.0 else 1.0 / n
 
 
 ### Assemble one simplex-constrained Q tableau
@@ -406,6 +416,7 @@ cdef void _simplexTableau(
     norm = 0.0
     for i in range(K):
         norm += fabs(b[i])
+
     # Stabilize only the simplex normal direction
     ridge = 2.0 * (norm - 2.0 * fabs(b[0])) / K
     ridge = fmax(ridge, 0.0)
@@ -442,7 +453,7 @@ cdef void _boxTableau(f64* tab, const f64* hess, const f64* grad, int K) noexcep
 cdef void _solveQRow(
         const f64[:, ::1] Q, f64[:, ::1] out,
         f64[:, :, ::1] hess, f64[:, ::1] grad,
-        const f64[:, ::1] basis, int row, int K
+        const f64[:, ::1] basis, int row, int K, bint clip_q=True
     ) noexcept nogil:
     cdef:
         u8[K_MAX] swept
@@ -455,7 +466,7 @@ cdef void _solveQRow(
     _quadraticProgram(swept, dlt, tab, &Q[row, 0], diag, tmp, K, 1)
     for k in range(K):
         out[row, k] = Q[row, k] + dlt[k]
-    _projectSimplex(&out[row, 0], K, 1e-5)
+    _projectQ(&out[row, 0], K, clip_q)
 
 
 ### Solve one ancestral-frequency row
@@ -492,7 +503,8 @@ cdef inline void _qStatisticsGeneric(
     s0 = (2.0 - geno) / (1.0 - prob)
     s = s1 - s0
     w = s1 / prob + s0 / (1.0 - prob)
-    # Simplex-feasible Q steps are orthogonal to the dropped normal terms
+
+    # Drop normal terms since feasible Q steps sum to zero
     for k in range(K):
         grad[k] += s * p[k]
         for l in range(k, K):
@@ -951,6 +963,7 @@ cpdef void updateQ(
     for blk in prange((<Py_ssize_t>N + 15) // 16, schedule="static"):
         beg = blk * 16
         end = min(beg + 16, N)
+
         # Accumulate only the upper Hessian triangle for each sample
         for i in range(beg, end):
             for k in range(K):
@@ -1015,6 +1028,7 @@ cpdef void updateLikelihoodQ(
         Py_ssize_t N_all = samples if samples > 0 else N
         int i, j, k, l
     for i in prange(N, schedule="static"):
+
         # Store one Hessian triangle, then mirror it before the solve
         for k in range(K):
             grad[i, k] = 0.0
@@ -1030,7 +1044,7 @@ cpdef void updateLikelihoodQ(
         for k in range(K):
             for l in range(k):
                 hess[i, k, l] = hess[i, l, k]
-        _solveQRow(Q, out, hess, grad, basis, i, K)
+        _solveQRow(Q, out, hess, grad, basis, i, K, False)
         _trustSimplexRow(&Q[i, 0], &out[i, 0], K, radius, 1e-5)
 
 
@@ -1063,6 +1077,7 @@ cpdef void updateLikelihoodQStream(
         beg = <Py_ssize_t>N * tid // n_thr
         end = <Py_ssize_t>N * (tid + 1) // n_thr
         for i in range(beg, end):
+
             # Store one Hessian triangle, then mirror it before the solve
             for k in range(K):
                 grad[i, k] = 0.0
@@ -1086,7 +1101,7 @@ cpdef void updateLikelihoodQStream(
             for k in range(K):
                 for l in range(k):
                     hess[i, k, l] = hess[i, l, k]
-            _solveQRow(Q, out, hess, grad, basis, i, K)
+            _solveQRow(Q, out, hess, grad, basis, i, K, False)
             _trustSimplexRow(&Q[i, 0], &out[i, 0], K, radius, 1e-5)
 
 
@@ -1119,6 +1134,7 @@ cpdef void updateLikelihoodP(
             for l in range(k):
                 hess[j, k, l] = hess[j, l, k]
         _solvePRow(P, out, hess, grad, j, K)
+
         # Limit curvature steps before the final box projection
         _trustRow(&P[j, 0], &out[j, 0], K, radius)
         for k in range(K):
@@ -1466,6 +1482,7 @@ cpdef void updatePPackedFP32(
                 Q, &B[j, 0], &hess32[j, 0, 0], &grad32[j, 0],
                 &P[j, 0], beg, end, K
             )
+
             # Merge each float32 block before roundoff can accumulate
             for k in range(K):
                 grad[j, k] += <f64>grad32[j, k]

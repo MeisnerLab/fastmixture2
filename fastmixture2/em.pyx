@@ -109,7 +109,7 @@ cdef extern from *:
     }
 
 
-    // Same posterior dosage as _likelihoodDosage; keep storage nonoverlapping.
+    // Match _likelihoodDosage with nonoverlapping buffers
     static inline void fm_gl_q_row(
             const float *__restrict L, const double *__restrict p,
             const double *__restrict Q, double *__restrict t,
@@ -433,6 +433,7 @@ cdef inline int _emWorkers(
     if mem == <size_t>-1:
         _memoryError()
     lim = EM_SCRATCH_BYTES // mem
+
     # Keep the complete thread-private reduction below one GiB
     if lim < <size_t>n_thr:
         n_thr = <int>lim
@@ -860,7 +861,7 @@ cdef inline void _outerAccelQ(
         q_n[k] = b
         q_t[k] = 0.0
     for k in range(K):
-        q_n[k] /= sumQ
+        q_n[k] = q_n[k] / sumQ
 
 
 ### Estimate the P quasi-Newton factor
@@ -992,7 +993,7 @@ cdef inline void _computeQ(
         sumQ += b
         q0[k] = b
     for k in range(K):
-        q0[k] /= sumQ
+        q0[k] = q0[k] / sumQ
 
 
 ### Apply the mini-batch P quasi-Newton jump
@@ -1088,7 +1089,10 @@ cpdef void accelQ(
 
 
 ### Apply the full-data Q jump
-cpdef void jumpQ(f64[:, ::1] Q, const f64[:, ::1] Q1, const f64[:, ::1] Q2) noexcept nogil:
+cpdef void jumpQ(
+        f64[:, ::1] Q, const f64[:, ::1] Q1,
+        const f64[:, ::1] Q2
+    ) noexcept nogil:
     cdef:
         Py_ssize_t N = Q.shape[0]
         Py_ssize_t K = Q.shape[1]
@@ -1228,24 +1232,7 @@ cpdef void jumpB(
         _computeB(&P[l, 0], &P1[l, 0], &P2[l, 0], K, c1, c2)
 
 
-### Apply a multiplicity-weighted marker-bootstrap P jump
-cpdef void jumpW(
-        f64[:, ::1] P, const f64[:, ::1] P1, const f64[:, ::1] P2,
-        const u32[::1] s, const u32[::1] w
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t M = s.shape[0]
-        Py_ssize_t K = P.shape[1]
-        Py_ssize_t j, l
-        f64 c1, c2
-    c1 = _qnW(&s[0], &w[0], &P[0, 0], &P1[0, 0], &P2[0, 0], M, K)
-    c2 = 1.0 - c1
-    for j in prange(M, schedule="guided"):
-        l = s[j]
-        _computeB(&P[l, 0], &P1[l, 0], &P2[l, 0], K, c1, c2)
-
-
-### Form a weighted P proposal without modifying the accepted state
+### Extrapolate weighted P into the proposal buffer
 cpdef void extrapolateW(
         const f64[:, ::1] P, f64[:, ::1] P1, const f64[:, ::1] P2,
         const u32[::1] s, const u32[::1] w
@@ -1262,7 +1249,7 @@ cpdef void extrapolateW(
         _computeB(&P1[l, 0], &P1[l, 0], &P2[l, 0], K, c1, c2)
 
 
-### Copy only accepted bootstrap rows into the caller-owned state
+### Copy accepted bootstrap rows
 cpdef void acceptRows(
         f64[:, ::1] P, const f64[:, ::1] candidate, const u32[::1] rows
     ) noexcept nogil:
@@ -1706,7 +1693,7 @@ cpdef void stepBatchQPackedW(
     _stepBatchQPacked(B, P, Q, T, s, &w[0], N, fold >= 0, fold, folds, seed)
 
 
-### Compute one posterior dosage from three normalized likelihoods
+### Compute posterior dosage from a likelihood triplet
 cdef inline f64 _likelihoodDosage(const f32* gl, const f64 h) noexcept nogil:
     cdef:
         f64 l0 = <f64>gl[0]
@@ -1826,6 +1813,7 @@ cpdef void accelLikelihood(
         for j in prange(M, schedule="guided", chunksize=64):
             p = &P[j, 0]
             train = fold < 0
+
             # Detect training support inside the existing masked scan
             for i in range(N):
                 if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
@@ -1897,6 +1885,7 @@ cdef void _batchLikelihood(
             marker = s[j]
             p = &P[marker, 0]
             train = fold < 0
+
             # Detect training support inside the existing masked scan
             for i in range(N):
                 if fold >= 0 and heldOut(marker, i, N, fold, folds, seed):
@@ -2110,7 +2099,8 @@ cdef void _tiledEm(
         f64* pa
         f64* pb
         f64 h, d, sa, sb
-    # Keep successive packed decode starts aligned to a complete BED byte.
+
+    # Align packed decode blocks to BED bytes
     n_blk -= n_blk & 3
     mb = nb = b = e = beg = end = j = marker = z = i = k = x = r = 0
     tid = 0
@@ -2134,7 +2124,8 @@ cdef void _tiledEm(
         with nogil, parallel(num_threads=n_use):
             tid = omp.omp_get_thread_num()
             n_thr = omp.omp_get_num_threads()
-            # Initialize all thread-private pointers before storage dispatch.
+
+            # Initialize thread-local pointers before storage dispatch
             g = NULL
             g_buf = NULL
             pa = pb = NULL

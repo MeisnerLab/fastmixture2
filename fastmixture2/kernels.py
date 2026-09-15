@@ -22,7 +22,7 @@ def packedGenotypes(B, N, mapped=False):
     return {"data": B, "samples": N, "mapped": bool(mapped)}
 
 
-### Validate and wrap one marker-major three-likelihood matrix
+### Validate and wrap marker-major likelihood triplets
 def likelihoodData(L, mapped=False, check=True):
     L = np.asarray(L)
     if L.dtype != np.float32 or L.ndim != 3 or L.shape[2] != 3:
@@ -228,14 +228,14 @@ def validateOptimizerState(
     return M, N, K
 
 
-### Count entries that can change the objective, independently of EM denominators
+### Count informative entries separately from EM denominators
 def stoppingCount(G, q_nrm):
     if isLikelihood(G):
         return float(_shared.informativeLikelihoodCount(G["data"], *_mask(G)))
     return float(np.sum(q_nrm) / 2.0)
 
 
-### Require one exact gain above floating-point scoring noise
+### Require an exact gain above scoring noise
 def scoreImproves(L1, L):
     if not np.isfinite(L1):
         return False
@@ -256,6 +256,7 @@ def maskFold(G, f, n, s, lazy=False):
     M, N = genotypeShape(G)
     q_nrm = np.empty(N)
     if isLikelihood(G) or (isPacked(G) and (isMemoryMapped(G) or lazy)):
+
         # Likelihood and mapped BED folds remain zero-copy inside native kernels
         X = foldView(G, f, n, s)
         if isLikelihood(G):
@@ -328,7 +329,7 @@ def batchP(G, *a):
     return _em.batchPacked(G["data"], *a, G["samples"], f, n, s)
 
 
-### Dispatch one multiplicity-weighted marker-bootstrap EM update
+### Dispatch a weighted marker-bootstrap EM update
 def batchW(G, *a):
     if genotypeShape(G)[1] >= defaults.EM_TILED_MIN_SAMPLES:
         return _tiledEM(G, *a)
@@ -364,7 +365,7 @@ def stepBatchQ(G, *a):
     return _em.stepBatchQPacked(G["data"], *a, G["samples"], f, n, s)
 
 
-### Dispatch one multiplicity-weighted fixed-P bootstrap Q scan
+### Dispatch a weighted fixed-P bootstrap Q scan
 def stepBatchW(G, *a):
     if genotypeShape(G)[1] >= defaults.EM_TILED_MIN_SAMPLES:
         return _tiledEM(G, a[0], None, *a[1:])
@@ -448,7 +449,6 @@ blend = _shared.blend
 extrapolateP = _em.extrapolateP
 extrapolateQ = _em.extrapolateQ
 jumpB = _em.jumpB
-jumpW = _em.jumpW
 extrapolateW = _em.extrapolateW
 acceptRows = _em.acceptRows
 jumpP = _em.jumpP

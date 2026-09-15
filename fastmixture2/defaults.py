@@ -19,6 +19,7 @@ SVD_WORKSPACE_BYTES = 512 << 20
 GPU_SVD_WORKSPACE_BYTES = 256 << 20
 GPU_SVD_MIN_SAMPLES = 8_192
 ALS_BLOCK_ROWS = 8_192
+ALS_CACHE_BYTES = 64 << 20
 ALS_GRAM_CONDITION_LIMIT = 1e8
 ALS_RCOND = 1e-10
 ALS_MAX_ITERATIONS = 1_000
@@ -50,6 +51,7 @@ EM_TILED_MIN_SAMPLES = 16_384
 
 # Shared marker windows and CPU SQP storage
 HYBRID_BATCHES = 32
+GENOTYPE_WARM_ITERATIONS = 0
 HYBRID_WARM_ITERATIONS = 2
 HYBRID_MIN_BLOCK_MARKERS = 1_250
 FULL_MAP_CROSSOVER = 25_000_000
@@ -68,6 +70,7 @@ ZAL_RIDGE = 1e-10
 ZAL_MAX_COEFFICIENT = 100.0
 
 # Progress and output
+OPTIMIZER_TOLERANCE = 1e-9
 GENOTYPE_PROGRESS_INTERVAL = 1
 LIKELIHOOD_PROGRESS_INTERVAL = 5
 BOOT_REPLICATES = 200
@@ -123,6 +126,11 @@ def hybridBatches(M, batches=HYBRID_BATCHES, minimum=HYBRID_MIN_BLOCK_MARKERS):
 ### Prefer marker windows below the full-map crossover
 def useBatchWarm(M, N, fixed=False):
     return fixed or M * N < FULL_MAP_CROSSOVER
+
+
+### Start called-genotype fits directly with safeguarded SQP/ZAL
+def hybridWarmIterations(gl=False):
+    return HYBRID_WARM_ITERATIONS if gl else GENOTYPE_WARM_ITERATIONS
 
 
 ### Select an adaptive CUDA tile target within the production bounds

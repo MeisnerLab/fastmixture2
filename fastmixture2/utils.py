@@ -28,7 +28,7 @@ _BASE_COMPLEMENT = {"A": "T", "T": "A", "C": "G", "G": "C"}
 _KERNEL_DIMENSION_LIMIT = np.iinfo(np.int32).max
 
 
-### Keep every matrix dimension exact in native and CUDA kernels
+### Check native and CUDA dimension limits
 def _validateDimensions(M, N):
     if M <= 0 or N <= 0:
         raise ValueError("Genotype dimensions must be positive")
@@ -74,6 +74,7 @@ def readPlink(bfile, packed="auto"):
     m_bim = _plinkRowCount(f"{bfile}.bim", 6, "BIM")
     if m_bim != M:
         raise ValueError("PLINK .bim marker count does not match the .bed file")
+
     # Decode only below the measured memory/runtime crossover
     pack = packed is True or packed == "packed"
     if packed == "auto":
@@ -112,26 +113,26 @@ def bootBlock(bfile, M, block=None):
     seen = set()
     key = None
     start = 0
-    first = last = previous = 0.0
+    first = last = prev = 0.0
     count = 0
     span = 0.0
-    intervals = 0
+    n_int = 0
     with open(f"{bfile}.bim") as src:
         for i, line in enumerate(src, start=1):
             row = line.split()
             if not row:
                 raise ValueError(f"Invalid BIM row {i}")
-            current = row[0]
-            if current != key:
-                if current in seen:
+            curr = row[0]
+            if curr != key:
+                if curr in seen:
                     raise ValueError("PLINK .bim chromosomes are not contiguous")
                 if key is not None:
                     chrom.append((start, count))
                     if block is None and last > first:
                         span += last - first
-                        intervals += count - start - 1
-                seen.add(current)
-                key, start = current, count
+                        n_int += count - start - 1
+                seen.add(curr)
+                key, start = curr, count
             if block is None and len(row) < 3:
                 raise ValueError("PLINK .bim lacks genetic-map positions. Use --bootstrap-block")
             if block is None:
@@ -146,26 +147,26 @@ def bootBlock(bfile, M, block=None):
                         "PLINK .bim has invalid genetic-map positions. Use --bootstrap-block"
                     )
                 if count == start:
-                    first = last = previous = cm
+                    first = last = prev = cm
                 else:
-                    if cm < previous:
+                    if cm < prev:
                         raise ValueError(
                             "PLINK .bim genetic positions are not sorted. Use --bootstrap-block"
                         )
-                    last = previous = cm
+                    last = prev = cm
             count += 1
 
     if key is not None:
         chrom.append((start, count))
         if block is None and last > first:
             span += last - first
-            intervals += count - start - 1
+            n_int += count - start - 1
     if count != M:
         raise ValueError("PLINK .bim marker count does not match the genotype matrix")
     if block is None:
-        if span <= 0.0 or intervals == 0:
+        if span <= 0.0 or n_int == 0:
             raise ValueError("PLINK .bim lacks a genetic map. Use --bootstrap-block in SNPs")
-        block = round(1.0 + defaults.BOOT_BLOCK_CM * intervals / span)
+        block = round(1.0 + defaults.BOOT_BLOCK_CM * n_int / span)
         block = min(M, max(1, block))
     return block, tuple(chrom)
 
@@ -281,13 +282,14 @@ def _openLikelihoodCache(cache, key):
             close()
         return None
     shape = (M, N, 3)
-    # Exact generation metadata authenticates values validated during cache construction
+
+    # Matching metadata identifies the validated cache generation
     if L.dtype != np.float32 or L.shape != shape or not L.flags.c_contiguous:
         return None
     return L
 
 
-### Reuse pooled frequencies from the authenticated likelihood-cache generation
+### Reuse pooled frequencies from the matching cache generation
 def _readFrequencyCache(cache, M, key):
     pth = f"{cache}.freq.npy"
     try:
@@ -306,7 +308,8 @@ def _readFrequencyCache(cache, M, key):
             return None
         if f.dtype != np.float32 or f.shape != (M,):
             return None
-        # Only the empty-marker sentinel and normalized pooled frequencies are valid
+
+        # Accept the empty-marker sentinel or frequencies in [0, 1]
         if not np.all(np.isfinite(f)) or np.any((f != -1.0) & ((f < 0.0) | (f > 1.0))):
             return None
         return np.array(f, copy=True)
@@ -348,6 +351,7 @@ def _saveFrequencyCache(G, f):
             }
             _writeLikelihoodMeta(cache, saved)
     except (OSError, ValueError, TypeError, AttributeError):
+
         # Frequency reuse is optional even when an existing cache is read-only
         pass
     finally:
@@ -410,7 +414,7 @@ def _writeBeagleVariant(out, line, i):
 
 ### Write one fixed-size NumPy likelihood-cache header
 def _writeLikelihoodHeader(out, M, N):
-    # Reserve a fixed header so the streamed marker count can be patched later
+    # Reserve header space for the final marker count
     pre = np.lib.format.magic(2, 0)
     n = defaults.LIKELIHOOD_CACHE_HEADER_BYTES - len(pre) - 4
     hdr = {
@@ -460,7 +464,7 @@ def _writeBeagleData(beagle, out, meta=None):
     return M, N
 
 
-### Parse one uncached Beagle source once into transient binary storage
+### Parse Beagle input into temporary binary storage
 def _temporaryBeagle(beagle, meta=None):
     with tempfile.TemporaryFile(prefix=".fastmixture2-gl-", buffering=0) as out:
         M, N = _writeBeagleData(beagle, out, meta)
@@ -487,7 +491,8 @@ def _cacheBeagle(beagle, cache, meta=None):
             M, N = _writeBeagleData(beagle, out, meta)
             out.flush()
             os.fsync(out.fileno())
-        # Never leave old metadata beside a newly published cache generation
+
+        # Remove old metadata before replacing the cache
         with suppress(FileNotFoundError):
             os.unlink(f"{cache}.json")
         os.replace(tmp, cache)
@@ -525,6 +530,7 @@ def readBeagle(beagle, cache=None, meta=None):
             if cache is not None:
                 freq_key = _likelihoodCacheKey(cache)
                 freq = _readFrequencyCache(cache, M, freq_key)
+
             # Detect replacement during cache validation or parsing
             if _beagleKey(beagle) != src_key:
                 raise ValueError("Beagle input changed while reading")
@@ -597,7 +603,8 @@ def variantRows(bfile=None, beagle=None, meta=None):
     with gzip.open(beagle, "rb") as src:
         _beagleSamples(src.readline())
         for i, line in enumerate(src, start=2):
-            # Beagle dosage counts allele2, whereas PLINK dosage counts A1
+
+            # Beagle counts allele2; PLINK counts A1
             yield tuple(field.decode() for field in _beagleVariant(line, i))
 
 
@@ -605,22 +612,22 @@ def variantRows(bfile=None, beagle=None, meta=None):
 def _alleleFlip(t_a1, t_a2, p_a1, p_a2):
     t1, t2 = t_a1.upper(), t_a2.upper()
     p1, p2 = p_a1.upper(), p_a2.upper()
-    ambiguous = _BASE_COMPLEMENT.get(t1) == t2
+    ambig = _BASE_COMPLEMENT.get(t1) == t2
     if p1 == t1 and p2 == t2:
-        return False, ambiguous
+        return False, ambig
     if p1 == t2 and p2 == t1:
-        return True, ambiguous
+        return True, ambig
     p1, p2 = _BASE_COMPLEMENT.get(p1), _BASE_COMPLEMENT.get(p2)
     if p1 is None or p2 is None:
         raise ValueError("Alleles do not match")
     if p1 == t1 and p2 == t2:
-        return False, ambiguous
+        return False, ambig
     if p1 == t2 and p2 == t1:
-        return True, ambiguous
+        return True, ambig
     raise ValueError("Alleles do not match")
 
 
-### Recognize the annotated projection header contract
+### Recognize the SNP/A1/A2 projection header
 def _isProjectionHeader(header):
     return len(header) >= 3 and tuple(x.upper() for x in header[:3]) == ("SNP", "A1", "A2")
 
@@ -635,7 +642,7 @@ def projectionAnnotated(pth):
 def _validateSupervision(pth, rows, skip, N):
     if rows is None:
         raise ValueError("Annotated supervision requires genotype sample metadata")
-    expected = iter(rows)
+    ref = iter(rows)
     count = 0
     missing = object()
     with open(pth, "r", buffering=1024 * 1024) as src:
@@ -645,13 +652,13 @@ def _validateSupervision(pth, rows, skip, N):
             fields = line.split()
             if not fields:
                 continue
-            row = next(expected, missing)
+            row = next(ref, missing)
             if len(fields) != 3:
                 raise ValueError(f"Invalid annotated supervision row {i}")
             if row is missing or (fields[0], fields[1]) != row:
                 raise ValueError("FID/IID or sample order differ in supervision file")
             count += 1
-    if count != N or next(expected, missing) is not missing:
+    if count != N or next(ref, missing) is not missing:
         raise ValueError("Supervision and genotype samples differ in length")
 
 
@@ -675,11 +682,11 @@ def readSupervision(pth, N, rows=None):
 def _alignProjection(pth, P, rows, skip, allow_ambiguous=False):
     if rows is None:
         raise ValueError("Annotated projection requires genotype variant metadata")
-    expected = iter(rows)
+    ref = iter(rows)
     missing = object()
     count = 0
     flips = 0
-    ambiguous = 0
+    n_amb = 0
     with open(pth, "r", buffering=1024 * 1024) as src:
         for _ in range(skip):
             next(src, None)
@@ -687,30 +694,31 @@ def _alignProjection(pth, P, rows, skip, allow_ambiguous=False):
             fields = line.split()
             if not fields:
                 continue
-            row = next(expected, missing)
+            row = next(ref, missing)
             if len(fields) != P.shape[1] + 3:
                 raise ValueError(f"Invalid annotated projection row {i}")
             if row is missing or fields[0] != row[0]:
                 raise ValueError("SNP identifiers or variant order differ in projection file")
             try:
-                flip, strand_ambiguous = _alleleFlip(row[1], row[2], fields[1], fields[2])
+                flip, ambig = _alleleFlip(row[1], row[2], fields[1], fields[2])
             except ValueError as err:
                 raise ValueError(f"Projection alleles differ at {row[0]}") from err
+
             # Complementary allele pairs cannot identify strand orientation
-            if strand_ambiguous:
+            if ambig:
                 if not allow_ambiguous:
                     raise ValueError(
                         f"Strand-ambiguous projection variant {row[0]}. "
                         "remove it or use --allow-ambiguous"
                     )
-                ambiguous += 1
+                n_amb += 1
             if flip:
                 P[count] = 1.0 - P[count]
                 flips += 1
             count += 1
-    if count != P.shape[0] or next(expected, missing) is not missing:
+    if count != P.shape[0] or next(ref, missing) is not missing:
         raise ValueError("Projection and genotype variants differ in length")
-    return flips, ambiguous
+    return flips, n_amb
 
 
 ### Read plain or SNP/A1/A2-annotated ancestral frequencies
@@ -733,10 +741,10 @@ def readProjection(pth, M, K, rows=None, allow_ambiguous=False):
     if not (0.0 <= lo and hi <= 1.0):
         raise ValueError("Projection frequencies must lie between zero and one")
     if info:
-        flips, ambiguous = _alignProjection(pth, P, rows, skip, allow_ambiguous)
+        flips, n_amb = _alignProjection(pth, P, rows, skip, allow_ambiguous)
     else:
-        flips, ambiguous = None, None
-    return np.ascontiguousarray(P), flips, ambiguous, pops
+        flips, n_amb = None, None
+    return np.ascontiguousarray(P), flips, n_amb, pops
 
 
 ### Validate and bound pooled frequencies for initialization
@@ -771,7 +779,7 @@ def initializeUnsupervised(G, K, rng, strict=True, marker_count=None, power_iter
     power = defaults.SVD_POWER_ITERATIONS if power_iterations is None else int(power_iterations)
     if power < 0:
         raise ValueError("SVD power iterations must be non-negative")
-    s = initializationMarkers(M, B)
+    s = initializationMarkers(M, B) if B < M else None
     c = defaults.svdMarkerChunk(N)
     U, S, V = randomSVD(G, f, K - 1, B, c, power, rng, s)
     if B < M:
@@ -779,7 +787,9 @@ def initializeUnsupervised(G, K, rng, strict=True, marker_count=None, power_iter
             G, U, S, V, f, s, c, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng
         )
     else:
-        P, Q = factorALS(U, S, V, f, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng)
+        P, Q = factorALS(
+            U, S, V, f, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng, gl=isLikelihood(G)
+        )
     return P, Q
 
 
@@ -842,6 +852,7 @@ def _saveInfo(pth, X, rows, head, pops, chunk):
     pops = tuple(f"POP{k + 1}" for k in range(X.shape[1])) if pops is None else tuple(pops)
     if len(pops) != X.shape[1] or len(set(pops)) != len(pops):
         raise ValueError("Output population names do not match the matrix columns")
+    fmt = "\t".join([defaults.OUTPUT_FORMAT] * X.shape[1]) + "\n"
     with _atomicText(pth) as out:
         out.write("\t".join((*head, *pops)) + "\n")
         for b in range(0, X.shape[0], chunk):
@@ -851,8 +862,7 @@ def _saveInfo(pth, X, rows, head, pops, chunk):
                 row = next(meta, miss)
                 if row is miss or len(row) != len(head):
                     raise ValueError("Output metadata do not match the matrix rows")
-                val = "\t".join(defaults.OUTPUT_FORMAT % z for z in x)
-                buf.append("\t".join(row) + "\t" + val + "\n")
+                buf.append("\t".join(row) + "\t" + fmt % tuple(x))
             out.writelines(buf)
         if next(meta, miss) is not miss:
             raise ValueError("Output metadata do not match the matrix rows")
@@ -885,6 +895,7 @@ def eigSVD(C, K=None):
     S = np.sqrt(np.maximum(D[s], 0.0))
     tole = np.finfo(S.dtype).eps * max(C.shape) * S[0]
     if S[-1] <= tole:
+
         # Fall back when the Gram route cannot recover numerical rank
         U, S, V = np.linalg.svd(C, full_matrices=False)
         n = S.shape[0] if K is None else K
@@ -965,7 +976,7 @@ def _alsFactors(U, S, V, f):
     return X, W
 
 
-### Promote one bounded ALS operand tile before any multiplication
+### Promote an ALS tile before multiplication
 def _alsBlock(X, b, e):
     if callable(X):
         return np.asarray(X(b, e), dtype=np.float64)
@@ -978,19 +989,19 @@ def _alsBlock(X, b, e):
     return np.asarray(X[b:e], dtype=np.float64)
 
 
-### Solve a well-conditioned small Gram system, or request the QR fallback
+### Solve the Gram system or request QR for poor conditioning
 def _alsNormal(gram, rhs):
-    values = np.linalg.eigvalsh(gram)
-    if values[-1] <= 0.0 or values[0] <= values[-1] / defaults.ALS_GRAM_CONDITION_LIMIT:
+    s = np.linalg.eigvalsh(gram)
+    if s[-1] <= 0.0 or s[0] <= s[-1] / defaults.ALS_GRAM_CONDITION_LIMIT:
         return None
     try:
-        result = np.linalg.solve(gram, rhs)
+        C = np.linalg.solve(gram, rhs)
     except np.linalg.LinAlgError:
         return None
-    return result if np.all(np.isfinite(result)) else None
+    return C if np.all(np.isfinite(C)) else None
 
 
-### Reduce a least-squares problem by QR without squaring its condition number
+### Reduce least squares by QR without squaring the condition number
 def _alsQR(A, B, chunk):
     R = Y = None
     for b in range(0, A.shape[0], chunk):
@@ -1003,29 +1014,29 @@ def _alsQR(A, B, chunk):
     return np.linalg.lstsq(R, Y, rcond=defaults.ALS_RCOND)[0]
 
 
-### Fit small ALS coefficients using double-precision contractions
+### Fit ALS coefficients with float64 contractions
 def _alsRegression(A, B, chunk=defaults.ALS_BLOCK_ROWS):
-    gram = np.zeros((A.shape[1], A.shape[1]), dtype=np.float64)
-    rhs = None
+    AA = np.zeros((A.shape[1], A.shape[1]), dtype=np.float64)
+    AB = None
     for b in range(0, A.shape[0], chunk):
         e = min(b + chunk, A.shape[0])
         a, x = _alsBlock(A, b, e), _alsBlock(B, b, e)
-        if rhs is None:
-            rhs = np.zeros((a.shape[1], x.shape[1]), dtype=np.float64)
-        gram += a.T @ a
-        rhs += a.T @ x
-    result = _alsNormal(gram, rhs)
-    return _alsQR(A, B, chunk) if result is None else result
+        if AB is None:
+            AB = np.zeros((a.shape[1], x.shape[1]), dtype=np.float64)
+        AA += a.T @ a
+        AB += a.T @ x
+    C = _alsNormal(AA, AB)
+    return _alsQR(A, B, chunk) if C is None else C
 
 
-### Apply small ALS coefficients while retaining float32 parameter storage
-def _alsApply(X, coefficients, rows=None, chunk=defaults.ALS_BLOCK_ROWS):
+### Apply ALS coefficients into float32 storage
+def _alsApply(X, C, rows=None, chunk=defaults.ALS_BLOCK_ROWS):
     if rows is None:
         rows = X[0].shape[0] if isinstance(X, tuple) else X.shape[0]
-    out = np.empty((rows, coefficients.shape[1]), dtype=np.float32)
+    out = np.empty((rows, C.shape[1]), dtype=np.float32)
     for b in range(0, rows, chunk):
         e = min(b + chunk, rows)
-        out[b:e] = _alsBlock(X, b, e) @ coefficients
+        out[b:e] = _alsBlock(X, b, e) @ C
     return out
 
 
@@ -1054,20 +1065,30 @@ def _fullALS(Q, U, S, W, f):
 
 
 ### Convert ALS estimates to constrained float64 arrays
-def _finishALS(P, Q):
+def _finishALS(P, Q, gl=False):
     e = 1e-5
     P = P.astype(float)
     Q = Q.astype(float)
     np.clip(P, e, 1.0 - e, out=P)
-    np.maximum(Q, e, out=Q)
-    Q -= e
-    Q *= (1.0 - Q.shape[1] * e) / np.sum(Q, axis=1, keepdims=True)
-    Q += e
+    if gl:
+        np.maximum(Q, e, out=Q)
+        Q -= e
+        Q *= (1.0 - Q.shape[1] * e) / np.sum(Q, axis=1, keepdims=True)
+        Q += e
+        return P, Q
+    np.clip(Q, e, 1.0 - e, out=Q)
+    Q /= Q.sum(axis=1, keepdims=True)
     return P, Q
 
 
 ### Alternate the two augmented least-squares maps
 def _factorALS(X, W, iter, tole, rng):
+    # Reuse promoted factors across sweeps without unbounded extra storage.
+    if X.size + W.size <= defaults.ALS_CACHE_BYTES // 8:
+        try:
+            X, W = X.astype(np.float64, copy=False), W.astype(np.float64, copy=False)
+        except MemoryError:
+            pass
     P = rng.random(size=X.shape, dtype=np.float32)
     np.clip(P, 1e-5, 1.0 - 1e-5, out=P)
     Q = _alsQ(P, X, W)
@@ -1083,43 +1104,25 @@ def _factorALS(X, W, iter, tole, rng):
 
 
 ### Factor one randomized SVD into ancestry parameters
-def factorALS(U, S, V, f, iter, tole, rng):
+def factorALS(U, S, V, f, iter, tole, rng, gl=False):
     X, W = _alsFactors(U, S, V, f)
     P, Q = _factorALS(X, W, iter, tole, rng)
-    return _finishALS(P, Q)
-
-
-### Project all markers onto the SVD sample basis
-def projectSVD(G, S, V, f, chunk):
-    M, N = genotypeShape(G)
-    K = V.shape[1]
-    W = (M + chunk - 1) // chunk
-    Z = np.ascontiguousarray(V * (1.0 / S))
-    U = np.empty((M, K), dtype=np.float32)
-    X = np.empty((min(chunk, M), N), dtype=np.float32)
-
-    for w in range(W):
-        m = w * chunk
-        n = min(chunk, M - m)
-        Xw = X[:n]
-        Uw = U[m : m + n]
-        _centeredChunk(G, Xw, f, m)
-        np.dot(Xw, Z, out=Uw)
-    return U
+    return _finishALS(P, Q, gl)
 
 
 ### Fit the SVD subset before one order-preserving full ALS sweep
-def factorSub(U_sub, U_all, S, V, f, s, iter, tole, rng):
+def factorSub(U_sub, U_all, S, V, f, s, iter, tole, rng, gl=False):
     X, W = _alsFactors(U_sub, S, V, f[s])
     P0, Q = _factorALS(X, W, iter, tole, rng)
     del X, P0
 
     P, Q = _fullALS(Q, U_all, S, W, f)
-    return _finishALS(P, Q)
+    return _finishALS(P, Q, gl)
 
 
 ### Stream the full-marker SVD projection into one final ALS sweep
 def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng):
+    gl = isLikelihood(G)
     M, N = genotypeShape(G)
     r = U.shape[1]
     X0, W = _alsFactors(U, S, V, f[s])
@@ -1128,12 +1131,12 @@ def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng):
 
     A = _alsRegression(Q, W).T
     Z = np.ascontiguousarray(V * (1.0 / S))
-    centered = np.empty((min(chunk, M), N), dtype=np.float32)
-    projected_u = np.empty((min(chunk, M), r), dtype=np.float32)
+    X_buf = np.empty((min(chunk, M), N), dtype=np.float32)
+    U_buf = np.empty((min(chunk, M), r), dtype=np.float32)
 
-    # Generate one augmented tile, also usable by the rare QR fallback.
+    # Regenerate augmented tiles for the QR fallback
     def projected(b, e):
-        X, U1 = centered[: e - b], projected_u[: e - b]
+        X, U1 = X_buf[: e - b], U_buf[: e - b]
         _centeredChunk(G, X, f, b)
         np.dot(X, Z, out=U1)
         lo, hi = np.searchsorted(s, (b, e), side="left")
@@ -1156,4 +1159,4 @@ def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng):
         C = _alsQR(P, projected, chunk)
     Q = _alsApply(W, C.T)
     svd.projectQ(Q)
-    return _finishALS(P, Q)
+    return _finishALS(P, Q, gl)

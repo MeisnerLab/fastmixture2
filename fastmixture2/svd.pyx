@@ -110,6 +110,7 @@ cdef inline void _fillLikelihoodRow(
         f32 l0, l1, l2, w0, w1, w2, den
     for i in range(N):
         if fold >= 0 and heldOut(marker, i, N, fold, folds, seed):
+
             # Held-out entries contribute zero to the centered matrix
             out[i] = 0.0
             continue
@@ -139,7 +140,7 @@ cdef inline void _fillDecodedRow(
         out[i] = val if geno[i] != 9 else 0.0
 
 
-### Project one ancestry row onto the simplex
+### Clip and normalize one ancestry row
 cdef inline void _nrmQ(f32* q, const Py_ssize_t K) noexcept nogil:
     cdef:
         Py_ssize_t k
@@ -151,7 +152,7 @@ cdef inline void _nrmQ(f32* q, const Py_ssize_t K) noexcept nogil:
         sumQ += b
         q[k] = b
     for k in range(K):
-        q[k] /= sumQ
+        q[k] = q[k] / sumQ
 
 
 ### Load one centered genotype tile
@@ -280,7 +281,7 @@ cpdef f32 rmseQ(const f32[:, ::1] A, const f32[:, ::1] B) noexcept nogil:
     return <f32>sqrt(r / (<f64>N * <f64>K))
 
 
-### Project Q rows onto the simplex
+### Clip and normalize Q rows
 cpdef void projectQ(f32[:, ::1] Q) noexcept nogil:
     cdef:
         Py_ssize_t N = Q.shape[0]
@@ -303,16 +304,3 @@ cpdef void projectP(f32[:, ::1] P) noexcept nogil:
         for k in range(K):
             a = p[k]
             p[k] = _clampP(a)
-
-
-### Add one vector outer product to a float32 matrix
-cpdef void addOuter(f32[:, ::1] A, const f32[::1] a, const f32[::1] b) noexcept nogil:
-    cdef:
-        Py_ssize_t M = A.shape[0]
-        Py_ssize_t K = A.shape[1]
-        Py_ssize_t j, k
-        f32 u
-    for j in prange(M, schedule="static"):
-        u = a[j]
-        for k in range(K):
-            A[j, k] += u * b[k]

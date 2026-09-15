@@ -13,6 +13,13 @@ ANGSD Beagle likelihoods on CPU and NVIDIA GPU.
 Developed under **MeisnerLab**, fastmixture2 is a separate package and repository
 from the original [fastmixture v1.3.0](https://github.com/Rosemeis/fastmixture).
 
+The called-genotype optimizer follows the established SQP/ZAL approach used by
+[ADMIXTURE](https://dalexander.github.io/admixture/) and current ADAMIXTURE BR-QN.
+Its implementation combines packed and streamed kernels, compact acceleration
+history, and exact-likelihood safeguards. See the
+[optimizer comparison](docs/optimizer.md) for the shared mathematics and main
+implementation differences.
+
 ## Installation
 
 Requires **Python 3.10+**. Until the first PyPI release, install from source:
@@ -108,6 +115,31 @@ Use `--threads` to set CPU parallelism and `--seed` to choose the random start.
 Their defaults are `1` and `42`. Iteration and convergence controls are `--iter`
 and `--tole`. See `fastmixture2 --help` for all options.
 
+Unsupervised PLINK fits initialize with up to 100,000 evenly distributed SNPs,
+five SVD power iterations, and ALS with tolerance `1e-4` and at most 1,000
+iterations. They proceed directly to safeguarded SQP/ZAL with depth 3 and no
+mini-batch warm-up. CUDA uses at most 8 approximate SQP iterations for `K <= 3`
+or 32 for larger K before the float64 tail. CPU and CUDA switch to float64
+earlier when the likelihood gain reaches the stopping tolerance; convergence
+still requires at least two float64 iterations after mixed-precision updates.
+Before stopping, an exact EM/QN check can recover progress missed by SQP.
+
+For PLINK input, initialization and optimizer proposals clip Q to `[1e-5, 1 - 1e-5]`
+and normalize each row to sum to one. These bounds apply before normalization;
+the final entries remain positive but can fall slightly below `1e-5`.
+P remains bounded by `[1e-5, 1 - 1e-5]`. The default `--tole`
+is `1e-9` per observed genotype.
+Beagle input retains its interior Q constraints and default tolerance `1e-9`.
+Use an explicit `--tole` to override either default. Beagle fits retain their
+existing warm-up policy.
+
+Beagle fits use safeguarded observed-information updates with exact likelihood
+checks and EM/QN rescue. CUDA applies these updates to both resident and streamed
+likelihoods, so refinement also works when the input exceeds GPU memory.
+Resident CUDA fits first use a bounded float32 EM/QN phase; streamed fits enter
+float64 refinement directly. CPU likelihood scoring uses row and block sums to
+limit rounding drift on large panels.
+
 ### Supervised estimation
 
 Fix reference ancestry while estimating allele frequencies and the remaining
@@ -146,6 +178,11 @@ fastmixture2 --bfile new_samples --K 5 \
 
 Projection estimates only Q and keeps the supplied P matrix fixed. It also
 accepts Beagle input. Add `--gpu` for CUDA estimation.
+
+PLINK projection starts from seeded random Q and proceeds directly to
+safeguarded SQP/ZAL, without a mini-batch warm-up. The exact EM/QN rescue
+remains available if a quadratic step stalls. Beagle projection retains its
+existing warm-up policy.
 
 An annotated reference P matrix is checked against the target marker order and
 alleles before optimization:
@@ -269,16 +306,18 @@ For PLINK input, P's `A1` is the BIM A1 allele counted by the model. For Beagle
 input, it is Beagle allele2. Beagle sample labels are written to both FID and IID.
 
 The console reports every called-genotype iteration and every fifth likelihood
-iteration, with elapsed time since the previous report. Warm-up is timed
-separately. A fit is reported as converged only after satisfying its stopping
+iteration, with elapsed time since the previous report. Likelihood totals are
+rounded to one decimal for display; stopping uses the full-precision gains.
+Warm-up is timed separately. A fit is reported as converged only after satisfying its stopping
 criterion. Iteration limits, stalled optimization and numerical failures are
 reported separately, with the best accepted parameters retained. CV summaries
 identify folds that did not converge. Full settings and runtime details are
 retained in the log.
 
-ALS initialization retains float32 factors and forms small Gram matrices and
-contractions in float64. Ill-conditioned systems use a bounded QR reduction and
-a least-squares solve with relative rank threshold `1e-10`.
+ALS stores P/Q in float32 and forms small Gram matrices and contractions in
+float64. It reuses promoted SVD factors within a 64 MiB cache budget; larger
+factors are promoted in tiles. Ill-conditioned systems use a bounded QR
+reduction and a least-squares solve with relative rank threshold `1e-10`.
 
 Components are not intrinsically ordered, so match them before comparing P/Q
 across seeds. For final analyses, use multiple seeds and retain the converged
@@ -287,15 +326,16 @@ run with the highest log-likelihood.
 ## Development and tests
 
 The code uses four-space indentation, a 100-character line limit and Ruff for
-formatting and import order. Helpers use camelCase names and short `###`
-comments. Tests use `unittest.TestCase`, `subTest` for repeated cases and NumPy
-assertions for numerical comparisons.
+lint and import order. Helpers use camelCase names, short local variables and
+concise one-line `###` comments. Comments inside functions have a blank line
+before them, except immediately after the function header. Preserve this
+spacing when formatting; Ruff removes it at the start of nested blocks.
+Tests use `unittest.TestCase`, `subTest` for repeated cases and NumPy assertions.
 
 Build a portable wheel and test the installed package:
 
 ```bash
 python -m pip install --upgrade build cython ruff twine
-ruff format --check .
 ruff check .
 FASTMIXTURE2_PORTABLE=1 python -m build
 python tests/validate_distribution.py dist/*

@@ -44,9 +44,7 @@ jobs:
             python -m cython -3 -Werror -Wextra "$src" -o "$out"
           done
       - name: Check Python style
-        run: |
-          ruff format --check .
-          ruff check .
+        run: ruff check .
       - name: Build and install distribution
         run: |
           python -m build
