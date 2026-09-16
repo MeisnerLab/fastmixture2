@@ -560,14 +560,13 @@ def methodInfo(args, use_gpu, mode, check):
         res += warm + [
             (
                 f"CUDA float32 {prefix}SQP iterations: "
-                f"<= {defaults.sqpApproximateIterations(args.K, gpu=True):,}"
+                f"<= {defaults.gpuSqpIterations(args.K):,}"
             ),
-            f"CUDA float64 polish iterations: >= {defaults.SQP_EXACT_POLISH_ITERATIONS:,}",
+            f"CUDA float64 polish iterations: >= {defaults.GPU_SQP_EXACT_POLISH_ITERATIONS:,}",
             "Streamed and resumed CUDA statistics: float64",
         ]
     else:
         name = "Projection" if fixed else "CPU"
-        approx = "fixed-P SQP" if fixed else "P-statistics"
         res += (
             [
                 f"{name} warm-up: shuffled contiguous marker-window QN",
@@ -577,16 +576,7 @@ def methodInfo(args, use_gpu, mode, check):
             if epochs
             else [f"{name} warm-up: disabled"]
         )
-        if fixed and args.K > 16:
-            res.append("CPU fixed-P SQP statistics: float64")
-        else:
-            res.append(
-                f"CPU float32 {approx} eligible iterations: "
-                f"<= {defaults.sqpApproximateIterations(args.K):,}"
-            )
-        if not fixed:
-            res.append("CPU float32 streamed-Q statistics: K <= 16")
-        res.append(f"CPU float64 polish iterations: >= {defaults.SQP_EXACT_POLISH_ITERATIONS:,}")
+        res.append("CPU SQP statistics: float64")
     if not gl:
         res.append("Q constraints: clip to [1e-5, 1 - 1e-5], then normalize each row")
         depth = "Fixed-P SQP/ZAL" if fixed else "SQP/ZAL"

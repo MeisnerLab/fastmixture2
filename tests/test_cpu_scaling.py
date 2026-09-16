@@ -143,17 +143,17 @@ class CpuScalingTest(unittest.TestCase):
                     np.save(tmp_path / "genotypes.npy", G["data"])
                     G["data"] = np.load(tmp_path / "genotypes.npy", mmap_mode="r")
                     G["mapped"] = True
-                    for mixed in (False, True) if K <= 16 else (False,):
-                        X = G if mixed else kernels.foldView(G, 1, 3, 1881)
+                    for masked in (False, True):
+                        X = kernels.foldView(G, 1, 3, 1881) if masked else G
                         expected = np.empty_like(Q)
                         functions.sqpMap(
                             X, P, Q, None, expected, functions.sqpState(P, Q, fixed=True)
                         )
                         actual = np.empty_like(Q)
-                        S = functions.sqpState(P, Q, stream_q=True, fixed=True, q32=mixed)
-                        functions._sqpQStreamPacked(X, P, Q, actual, S, q32=mixed)
+                        S = functions.sqpState(P, Q, stream_q=True, fixed=True)
+                        functions._sqpQStreamPacked(X, P, Q, actual, S)
                         np.testing.assert_allclose(
-                            actual, expected, atol=3e-5 if mixed else 2e-12, rtol=1e-7
+                            actual, expected, atol=2e-12, rtol=1e-7
                         )
 
     def test_likelihood_q_tiles_match_sample_scans_with_masks_and_tails(self):

@@ -25,12 +25,10 @@ ALS_RCOND = 1e-10
 ALS_MAX_ITERATIONS = 1_000
 ALS_TOLERANCE = 1e-4
 
-# Shared SQP continuation
-SQP_APPROXIMATE_ITERATIONS = 8
-SQP_EXACT_POLISH_ITERATIONS = 2
-
 # CUDA optimizer continuations
 GPU_SQP_APPROXIMATE_ITERATIONS = 32
+GPU_SQP_LOW_K_ITERATIONS = 8
+GPU_SQP_EXACT_POLISH_ITERATIONS = 2
 GPU_LIKELIHOOD_APPROXIMATE_ITERATIONS = 1_000
 GPU_LIKELIHOOD_LOW_K_ITERATIONS = 50
 GPU_LIKELIHOOD_EXACT_POLISH_ITERATIONS = 10
@@ -55,8 +53,6 @@ GENOTYPE_WARM_ITERATIONS = 0
 HYBRID_WARM_ITERATIONS = 2
 HYBRID_MIN_BLOCK_MARKERS = 1_250
 FULL_MAP_CROSSOVER = 25_000_000
-CPU_SQP_SAMPLE_BLOCK = 512
-CPU_SQP_MARKER_BLOCK = 512
 SQP_MAX_COMPONENTS = 128
 SQP_MARKER_CHUNK = 65_536
 SQP_SAMPLE_CHUNK = 4_096
@@ -99,8 +95,8 @@ def svdWidth(M, N, K):
 
 
 ### Bound one CPU SQP marker workspace
-def sqpMarkerChunk(M, K, chunk=SQP_MARKER_CHUNK, p32=False):
-    b = (K * K + K) * (12 if p32 else 8)
+def sqpMarkerChunk(M, K, chunk=SQP_MARKER_CHUNK):
+    b = (K * K + K) * 8
     return max(1, min(M, chunk, SQP_MARKER_WORKSPACE_BYTES // b))
 
 
@@ -111,11 +107,11 @@ def gpuLikelihoodIterations(K):
     return GPU_LIKELIHOOD_APPROXIMATE_ITERATIONS
 
 
-### Select the shared SQP continuation ceiling
-def sqpApproximateIterations(K, gpu=False):
-    if gpu and K > 3:
-        return GPU_SQP_APPROXIMATE_ITERATIONS
-    return SQP_APPROXIMATE_ITERATIONS
+### Select the low-K CUDA SQP handoff
+def gpuSqpIterations(K):
+    if K <= 3:
+        return GPU_SQP_LOW_K_ITERATIONS
+    return GPU_SQP_APPROXIMATE_ITERATIONS
 
 
 ### Select the marker-window count

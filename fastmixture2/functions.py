@@ -388,18 +388,16 @@ def sqpState(
     m_chunk=defaults.SQP_MARKER_CHUNK,
     n_chunk=defaults.SQP_SAMPLE_CHUNK,
     stream_q=False,
-    p32=False,
-    q32=False,
     fixed=False,
 ):
     K = Q.shape[1]
     if K > defaults.SQP_MAX_COMPONENTS:
         raise ValueError(f"SQP currently supports K <= {defaults.SQP_MAX_COMPONENTS}")
-    m_chunk = defaults.sqpMarkerChunk(P.shape[0], K, m_chunk, p32)
+    m_chunk = defaults.sqpMarkerChunk(P.shape[0], K, m_chunk)
 
     # Bound Q statistics when their full workspace would be excessive
     if stream_q:
-        b = (K * K + K) * (12 if q32 else 8)
+        b = (K * K + K) * 8
         N = max(1, defaults.SQP_STREAM_WORKSPACE_BYTES // b)
         n_chunk = min(Q.shape[0], N)
     else:
@@ -409,7 +407,7 @@ def sqpState(
     B = simplexBasis(K)
 
     # Omit P curvature buffers in projection mode
-    S = {
+    return {
         "m": m_chunk,
         "n": n_chunk,
         "stream": stream_q,
@@ -419,79 +417,33 @@ def sqpState(
         "hq": np.empty((n_chunk, K, K)),
         "gq": np.empty((n_chunk, K)),
     }
-    if p32 and not fixed:
-        S.update(
-            {
-                "hp32": np.empty((m_chunk, K, K), dtype=np.float32),
-                "gp32": np.empty((m_chunk, K), dtype=np.float32),
-            }
-        )
-    if q32:
-        S.update(
-            {
-                "hq32": np.empty((n_chunk, K, K), dtype=np.float32),
-                "gq32": np.empty((n_chunk, K), dtype=np.float32),
-            }
-        )
-    return S
 
 
 ### Apply marker-major Q updates in sample shards
-def _sqpQStreamPacked(G, P, Q, Q_out, S, q32=False, q_block=defaults.CPU_SQP_MARKER_BLOCK):
+def _sqpQStreamPacked(G, P, Q, Q_out, S):
     B, N = G["data"], G["samples"]
     f, n, s = (G["fold"], G["folds"], G["fold_seed"]) if isFoldMasked(G) else (-1, 1, 0)
     c = S["n"]
     for b in range(0, Q.shape[0], c):
         e = min(b + c, Q.shape[0])
         q = e - b
-        if q32:
-            sqp.updateQStreamPackedFP32(
-                B,
-                S["hq32"][:q],
-                S["gq32"][:q],
-                Q[b:e],
-                Q_out[b:e],
-                P,
-                S["hq"][:q],
-                S["gq"][:q],
-                S["B"],
-                b,
-                q_block,
-            )
-        else:
-            sqp.updateQStreamPacked(
-                B, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], N, b, f, n, s
-            )
+        sqp.updateQStreamPacked(
+            B, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], N, b, f, n, s
+        )
 
 
 ### Apply one bounded sequential Q/P quadratic map
-def sqpMap(
-    G,
-    P,
-    Q,
-    P_out,
-    Q_out,
-    S,
-    y=None,
-    p32=False,
-    p_block=defaults.CPU_SQP_SAMPLE_BLOCK,
-    q32=False,
-    q_block=defaults.CPU_SQP_MARKER_BLOCK,
-):
+def sqpMap(G, P, Q, P_out, Q_out, S, y=None):
     pack = isPacked(G)
     if pack:
         B, N = G["data"], G["samples"]
         mask = isFoldMasked(G)
         if mask:
             f, n, s = G["fold"], G["folds"], G["fold_seed"]
-    if (p32 or q32) and (not pack or mask):
-        raise ValueError("Mixed CPU SQP requires unmasked packed genotypes")
-    if (p32 and p_block < 1) or (q32 and q_block < 1):
-        raise ValueError("Mixed CPU SQP requires positive statistic blocks")
 
     # Update Q in sample shards before updating P in marker shards
     if pack and S["stream"]:
-        _sqpQStreamPacked(G, P, Q, Q_out, S, q32, q_block)
+        _sqpQStreamPacked(G, P, Q, Q_out, S)
     else:
         c = S["n"]
         for b in range(0, Q.shape[0], c):
@@ -501,20 +453,6 @@ def sqpMap(
                 if mask:
                     sqp.updateQPackedFold(
                         B, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], N, b, f, n, s
-                    )
-                elif q32:
-                    sqp.updateQPackedFP32(
-                        B,
-                        S["hq32"][:q],
-                        S["gq32"][:q],
-                        Q[b:e],
-                        Q_out[b:e],
-                        P,
-                        S["hq"][:q],
-                        S["gq"][:q],
-                        S["B"],
-                        b,
-                        q_block,
                     )
                 else:
                     sqp.updateQPacked(
@@ -532,20 +470,7 @@ def sqpMap(
         e = min(b + c, P.shape[0])
         m = e - b
         if pack:
-            if p32:
-                sqp.updatePPackedFP32(
-                    B[b:e],
-                    S["hp32"][:m],
-                    S["gp32"][:m],
-                    Q_out,
-                    P[b:e],
-                    P_out[b:e],
-                    S["hp"][:m],
-                    S["gp"][:m],
-                    N,
-                    p_block,
-                )
-            elif mask:
+            if mask:
                 sqp.updatePPackedFold(
                     B[b:e], Q_out, P[b:e], P_out[b:e], S["hp"][:m], S["gp"][:m], N, b, f, n, s
                 )
@@ -556,27 +481,12 @@ def sqpMap(
 
 
 ### Apply two SQP maps and one ZAL proposal
-def sqpZal(
-    G,
-    P,
-    Q,
-    P1,
-    P2,
-    Q1,
-    Q2,
-    S,
-    Z,
-    y=None,
-    p32=False,
-    p_block=defaults.CPU_SQP_SAMPLE_BLOCK,
-    q32=False,
-    q_block=defaults.CPU_SQP_MARKER_BLOCK,
-):
+def sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y=None):
     # First SQP map
-    sqpMap(G, P, Q, P1, Q1, S, y, p32, p_block, q32, q_block)
+    sqpMap(G, P, Q, P1, Q1, S, y)
 
     # Second SQP map
-    sqpMap(G, P if P1 is None else P1, Q1, P2, Q2, S, y, p32, p_block, q32, q_block)
+    sqpMap(G, P if P1 is None else P1, Q1, P2, Q2, S, y)
 
     # ZAL extrapolation
     if P1 is None:
@@ -592,26 +502,8 @@ def _loglike(G, q_nrm):
 
 
 ### Form and exactly score one safeguarded proposal
-def _sqpCandidate(
-    G,
-    P,
-    Q,
-    P1,
-    P2,
-    Q1,
-    Q2,
-    S,
-    Z,
-    like,
-    L,
-    fixed,
-    y=None,
-    p32=False,
-    p_block=defaults.CPU_SQP_SAMPLE_BLOCK,
-    q32=False,
-    q_block=defaults.CPU_SQP_MARKER_BLOCK,
-):
-    ok = sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y, p32, p_block, q32, q_block)
+def _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y=None):
+    ok = sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y)
     A, B = (P, Q1) if fixed else (P1, Q1)
     L1 = like(G, A, B) if ok else float("-inf")
 
@@ -633,35 +525,13 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     E = np.empty((0, Q.shape[1]), dtype=Q.dtype)
     P1, P2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
     Q1, Q2 = np.empty_like(Q), np.empty_like(Q)
-    n_mixed = defaults.sqpApproximateIterations(Q.shape[1])
-    n_tail = defaults.SQP_EXACT_POLISH_ITERATIONS
     off = run.get("off", 0)
-
-    # Use approximate statistics for large unmasked packed fits
-    if (
-        off
-        or not isPacked(G)
-        or isFoldMasked(G)
-        or (fixed and Q.shape[1] > 16)
-        or np.prod(genotypeShape(G), dtype=np.int64) < defaults.FULL_MAP_CROSSOVER
-    ):
-        n_mixed = 0
-    n_mixed = min(n_mixed, max(0, n_it - n_tail))
-    apx = n_mixed > 0
-    stream_q = preferStreamedQ(G)
-    p32 = apx and not fixed
-    q32 = apx and Q.shape[1] <= 16 and (stream_q or fixed)
-
-    # Require an exact tail before accepting mixed-precision convergence
-    n_exact = n_tail if apx else 1
     S = sqpState(
         E if fixed else P,
         Q,
         run.get("m_chunk", defaults.SQP_MARKER_CHUNK),
         run.get("n_chunk", defaults.SQP_SAMPLE_CHUNK),
-        stream_q=stream_q,
-        p32=p32,
-        q32=q32,
+        stream_q=preferStreamedQ(G),
         fixed=fixed,
     )
     Z = zalState(E if fixed else P, Q)
@@ -678,32 +548,18 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     quiet = run.get("quiet", False)
     logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | depth {Z['d']:,}")
     logInfo(run, f"Initial log-likelihood: {L:,.1f}")
-    if n_mixed:
-        mixed = "Q" if fixed else "P/Q" if q32 else "P"
-        logInfo(run, f"Precision: float32 {mixed} statistics <= {n_mixed:,} iterations")
     if not quiet:
         print(f"Initial log-like: {L:,.1f}")
         print()
         print(f"Estimating {mode} using bounded SQP/ZAL.")
     ts = time()
     lap = ts
-    exact = 0
     T = None
     it = 0
     status = "iteration limit"
     for it in range(1, n_it + 1):
-        apx = it <= n_mixed
         rescued = False
-        A1, B1, L1 = _sqpCandidate(
-            G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y, p32=apx and not fixed, q32=apx and q32
-        )
-
-        # Retry a stalled or unsafe mixed-precision map with exact statistics
-        if apx and not scoreImproves(L1, L):
-            zalRestart(Z)
-            A1, B1, L1 = _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y)
-            apx = False
-            n_mixed = it - 1
+        A1, B1, L1 = _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y)
 
         # Check the base SQP map before accepting a small ZAL gain
         if B1 is Q1 and scoreImproves(L1, L) and L1 - L <= tole * nrm:
@@ -742,10 +598,9 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
             if not fixed:
                 P2 = A0
         L = L1
-        exact = 0 if apx else exact + 1
 
         # Confirm a small SQP gain against the independent EM/QN map.
-        if not apx and not rescued and exact >= n_exact and dL <= tole * nrm:
+        if not rescued and dL <= tole * nrm:
             if T is None:
                 T = np.zeros_like(Q)
             if fixed:
@@ -774,14 +629,7 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
             if not quiet:
                 printProgress(n, L, now - lap)
             lap = now
-        below = dL <= tole * nrm
-
-        # Switch to float64 when mixed gains become small
-        if apx and below:
-            n_mixed = it
-            zalRestart(Z)
-            logInfo(run, f"Iteration {n:,}: switching to float64 SQP statistics (small gain)")
-        if not apx and exact >= n_exact and below:
+        if dL <= tole * nrm:
             conv = True
             status = "converged"
             break

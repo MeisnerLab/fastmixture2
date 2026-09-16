@@ -118,10 +118,11 @@ and `--tole`. See `fastmixture2 --help` for all options.
 Unsupervised PLINK fits initialize with up to 100,000 evenly distributed SNPs,
 five SVD power iterations, and ALS with tolerance `1e-4` and at most 1,000
 iterations. They proceed directly to safeguarded SQP/ZAL with depth 3 and no
-mini-batch warm-up. CUDA uses at most 8 approximate SQP iterations for `K <= 3`
-or 32 for larger K before the float64 tail. CPU and CUDA switch to float64
-earlier when the likelihood gain reaches the stopping tolerance; convergence
-still requires at least two float64 iterations after mixed-precision updates.
+mini-batch warm-up. CPU SQP statistics use float64 throughout. CUDA uses at most
+8 approximate SQP iterations for `K <= 3` or 32 for larger K before the float64
+tail. CUDA switches to float64 earlier when the likelihood gain reaches the
+stopping tolerance; convergence requires at least two float64 iterations after
+mixed-precision updates.
 Before stopping, an exact EM/QN check can recover progress missed by SQP.
 
 For PLINK input, initialization and optimizer proposals clip Q to `[1e-5, 1 - 1e-5]`

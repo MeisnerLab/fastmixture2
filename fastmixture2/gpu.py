@@ -3389,7 +3389,7 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
             if gl:
                 D = res(cp, np, G, P, Q, fixed=fixed)
             else:
-                n_tail = defaults.SQP_EXACT_POLISH_ITERATIONS
+                n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
                 mixed = not run.get("off", 0) and run.get("iter", 0) > n_tail
                 D = res(cp, np, G, P, Q, mixed=mixed, fixed=fixed)
             return _prepareOptimizer(D, y, gl, fixed)
@@ -3746,8 +3746,8 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
 
     n_it, tole, check = run["iter"], run["tole"], run["check"]
     off = run.get("off", 0)
-    n_mixed = defaults.sqpApproximateIterations(D["K"], gpu=True)
-    n_tail = defaults.SQP_EXACT_POLISH_ITERATIONS
+    n_mixed = defaults.gpuSqpIterations(D["K"])
+    n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
     if D["mode"] != "resident" or off:
         n_mixed = 0
     n_mixed = min(n_mixed, max(0, n_it - n_tail))

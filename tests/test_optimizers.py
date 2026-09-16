@@ -126,62 +126,6 @@ class OptimizersTest(unittest.TestCase):
             np.testing.assert_allclose(stream_p, p_ref, atol=2e-12)
             np.testing.assert_allclose(stream_q, q_ref, atol=2e-12)
 
-    def test_mixed_cpu_p_statistics_match_exact_map_for_supported_k(self):
-        rng = np.random.default_rng(419)
-        markers, samples = 31, 37
-        geno = rng.integers(0, 3, (markers, samples), dtype=np.uint8)
-        geno[::7, ::6] = 9
-        packed = packGenotypes(geno)
-        for components in (*range(2, 17), 17):
-            p = rng.uniform(0.1, 0.9, (markers, components))
-            q = rng.dirichlet(np.ones(components), samples)
-            exact_p, exact_q = np.empty_like(p), np.empty_like(q)
-            mixed_p, mixed_q = np.empty_like(p), np.empty_like(q)
-            functions.sqpMap(packed, p, q, exact_p, exact_q, functions.sqpState(p, q, markers, 11))
-            functions.sqpMap(
-                packed,
-                p,
-                q,
-                mixed_p,
-                mixed_q,
-                functions.sqpState(p, q, markers, 11, p32=True),
-                p32=True,
-                p_block=13,
-            )
-            np.testing.assert_array_equal(mixed_q, exact_q)
-            np.testing.assert_allclose(mixed_p, exact_p, atol=3e-5)
-            assertValid(mixed_p, mixed_q)
-
-    def test_mixed_cpu_pq_statistics_match_exact_map_for_supported_k(self):
-        rng = np.random.default_rng(421)
-        markers, samples = 31, 37
-        geno = rng.integers(0, 3, (markers, samples), dtype=np.uint8)
-        geno[::7, ::6] = 9
-        packed = packGenotypes(geno)
-        for components in range(2, 17):
-            p = rng.uniform(0.1, 0.9, (markers, components))
-            q = rng.dirichlet(np.ones(components), samples)
-            exact_p, exact_q = np.empty_like(p), np.empty_like(q)
-            functions.sqpMap(packed, p, q, exact_p, exact_q, functions.sqpState(p, q))
-            for stream in (False, True):
-                mixed_p, mixed_q = np.empty_like(p), np.empty_like(q)
-                state = functions.sqpState(p, q, markers, 11, stream_q=stream, p32=True, q32=True)
-                functions.sqpMap(
-                    packed,
-                    p,
-                    q,
-                    mixed_p,
-                    mixed_q,
-                    state,
-                    p32=True,
-                    p_block=13,
-                    q32=True,
-                    q_block=13,
-                )
-                np.testing.assert_allclose(mixed_p, exact_p, atol=3e-5)
-                np.testing.assert_allclose(mixed_q, exact_q, atol=3e-5)
-                assertValid(mixed_p, mixed_q)
-
     def test_marker_major_sqp_automatically_sample_shards_under_memory_bound(self):
         packed = packGenotypes(G)
         p_ref, p_obs = np.empty_like(P), np.empty_like(P)
@@ -196,14 +140,6 @@ class OptimizersTest(unittest.TestCase):
         functions.sqpMap(packed, P, Q, p_obs, q_obs, sharded)
         np.testing.assert_allclose(p_obs, p_ref, atol=1e-12)
         np.testing.assert_allclose(q_obs, q_ref, atol=1e-12)
-
-        n_byte = (K * K + K) * 12
-        with patch.object(defaults, "SQP_STREAM_WORKSPACE_BYTES", 11 * n_byte):
-            mixed = functions.sqpState(P, Q, M, N, stream_q=True, q32=True)
-        self.assertEqual(mixed["n"], 11)
-        functions.sqpMap(packed, P, Q, p_obs, q_obs, mixed, q32=True)
-        np.testing.assert_allclose(p_obs, p_ref, atol=3e-5)
-        np.testing.assert_allclose(q_obs, q_ref, atol=3e-5)
 
     def test_sqp_map_improves_likelihood_and_preserves_constraints(self):
         p, q = P.copy(), Q.copy()
@@ -368,97 +304,6 @@ class OptimizersTest(unittest.TestCase):
         np.testing.assert_array_equal(q[y > 0], expected)
         self.assertGreaterEqual(res["like"], before)
         np.testing.assert_almost_equal(res["like"], kernels.loglike(G, p, q), decimal=10)
-
-    def test_cpu_sqp_uses_eight_approximate_iterations_before_exact_polish(self):
-        p, q = P.copy(), Q.copy()
-        modes = []
-
-        ### Return one controlled improving SQP state
-        def candidate(
-            _G,
-            p0,
-            q0,
-            p1,
-            _p2,
-            q1,
-            _q2,
-            _S,
-            _Z,
-            _like,
-            L,
-            _fixed,
-            _y=None,
-            p32=False,
-            _p_block=defaults.CPU_SQP_SAMPLE_BLOCK,
-            q32=False,
-            _q_block=defaults.CPU_SQP_MARKER_BLOCK,
-            **_kwargs,
-        ):
-            p1[:] = p0
-            q1[:] = q0
-            modes.append((p32, q32))
-            return p1, q1, L + 1.0
-
-        geno = packGenotypes(G)
-        with (
-            patch.object(defaults, "FULL_MAP_CROSSOVER", 0),
-            patch.object(functions, "_sqpCandidate", side_effect=candidate),
-        ):
-            functions.sqpRun(
-                geno,
-                p,
-                q,
-                np.full(N, 2.0 * M),
-                None,
-                {"iter": 10, "tole": 0.0, "check": 20, "quiet": True},
-                L0=0.0,
-            )
-        self.assertEqual(modes, [(True, False)] * 8 + [(False, False)] * 2)
-
-    def test_cpu_projection_uses_eight_approximate_q_iterations(self):
-        p, q = P.copy(), Q.copy()
-        modes = []
-
-        ### Return one controlled improving Q state
-        def candidate(
-            _G,
-            p0,
-            q0,
-            _p1,
-            _p2,
-            q1,
-            _q2,
-            _S,
-            _Z,
-            _like,
-            L,
-            _fixed,
-            _y=None,
-            p32=False,
-            _p_block=defaults.CPU_SQP_SAMPLE_BLOCK,
-            q32=False,
-            _q_block=defaults.CPU_SQP_MARKER_BLOCK,
-            **_kwargs,
-        ):
-            q1[:] = q0
-            modes.append((p32, q32))
-            return p0, q1, L + 1.0
-
-        with (
-            patch.object(defaults, "FULL_MAP_CROSSOVER", 0),
-            patch.object(functions, "_sqpCandidate", side_effect=candidate),
-        ):
-            functions.sqpRun(
-                packGenotypes(G),
-                p,
-                q,
-                np.full(N, 2.0 * M),
-                None,
-                {"iter": 10, "tole": 0.0, "check": 20, "quiet": True},
-                L0=0.0,
-                fixed=True,
-            )
-        self.assertEqual(modes, [(False, True)] * 8 + [(False, False)] * 2)
 
     def test_sqp_zal_proposal_leaves_accepted_state_untouched(self):
         p, q = P.copy(), Q.copy()

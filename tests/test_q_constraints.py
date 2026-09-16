@@ -81,10 +81,9 @@ def checkZalConvergence(test, cuda=False):
 
 
 ### A small mixed gain starts exact polish; productive exact steps continue
-def checkMixedPolish(test, cuda=False):
+def checkMixedPolish(test):
     m, n, _, g, p0, q0, _ = makeFixture()
     g = packGenotypes(g)
-    module = gpu if cuda else functions
     for fixed in (False, True):
         for gains in ((0.25, 0.25, 0.25), (0.25, 0.25, 2.0, 0.25)):
             p, q = p0.copy(), q0.copy()
@@ -98,36 +97,11 @@ def checkMixedPolish(test, cuda=False):
                 modes.append(mixed)
                 return L + gain
 
-            def candidate(
-                _g,
-                p,
-                q,
-                _p1,
-                p2,
-                _q1,
-                q2,
-                _s,
-                _z,
-                _like,
-                L,
-                _fixed,
-                _y,
-                p32=False,
-                q32=False,
-                **_kwargs,
-            ):
-                L = advance(p, q, p2, q2, L, p32 or q32)
-                return p if fixed else p2, q2, L
-
             def proposal(_cp, _d, p, q, _p1, p2, _q1, q2, _z, L, mixed, _fixed):
                 return advance(p, q, p2, q2, L, mixed), False
 
-            name = "_sqpProposal" if cuda else "_sqpCandidate"
-            with (
-                patch.object(defaults, "FULL_MAP_CROSSOVER", 0),
-                patch.object(module, name, side_effect=proposal if cuda else candidate),
-            ):
-                result = module.sqpRun(
+            with patch.object(gpu, "_sqpProposal", side_effect=proposal):
+                result = gpu.sqpRun(
                     g,
                     p,
                     q,
@@ -229,9 +203,6 @@ def referenceQStep(g, p, q):
 class QConstraintsTest(unittest.TestCase):
     def test_small_sqp_gain_checks_independent_em_progress(self):
         checkFinalRescue(self)
-
-    def test_small_mixed_gain_starts_exact_polish(self):
-        checkMixedPolish(self)
 
     def test_small_zal_gain_cannot_hide_base_sqp_progress(self):
         checkZalConvergence(self)
@@ -362,7 +333,7 @@ class CudaQConstraintsTest(unittest.TestCase):
         checkFinalRescue(self, cuda=True)
 
     def test_small_mixed_gain_starts_exact_polish(self):
-        checkMixedPolish(self, cuda=True)
+        checkMixedPolish(self)
 
     def test_small_zal_gain_cannot_hide_base_sqp_progress(self):
         checkZalConvergence(self, cuda=True)
