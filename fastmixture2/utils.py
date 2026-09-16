@@ -9,7 +9,7 @@ import os
 import struct
 import tempfile
 import zlib
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from os.path import getsize
 
 import numpy as np
@@ -360,18 +360,21 @@ def _saveFrequencyCache(G, f):
                 os.unlink(tmp)
 
 
+### Hold one exclusive file lock until its context closes
+def fileLock(pth, mode=0o666):
+    with ExitStack() as stack:
+        fd = os.open(pth, os.O_CREAT | os.O_RDWR, mode)
+        stack.callback(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        stack.callback(fcntl.flock, fd, fcntl.LOCK_UN)
+        return stack.pop_all()
+
+
 ### Serialize cache validation and replacement across local processes
-@contextmanager
 def _likelihoodCacheLock(cache):
     pth = f"{cache}.lock"
-    dr = os.path.dirname(os.path.abspath(pth))
-    os.makedirs(dr, exist_ok=True)
-    with open(pth, "a+b") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+    os.makedirs(os.path.dirname(os.path.abspath(pth)), exist_ok=True)
+    return fileLock(pth)
 
 
 ### Atomically record one completed likelihood-cache description
@@ -804,17 +807,13 @@ def initializationMarkers(M, B):
 
 ### Decode and center one SVD marker tile
 def _centeredChunk(G, X, f, m, s=None):
+    fold, folds, seed = (G["fold"], G["folds"], G["fold_seed"]) if isFoldMasked(G) else (-1, 1, 0)
     if isLikelihood(G):
-        fold, folds, seed = (
-            (G["fold"], G["folds"], G["fold_seed"]) if isFoldMasked(G) else (-1, 1, 0)
-        )
         if s is None:
             svd.likelihoodChunk(G["data"], X, f, m, fold, folds, seed)
         else:
             svd.likelihoodChunkIndexed(G["data"], X, s, f, m, fold, folds, seed)
         return
-    masked = isFoldMasked(G)
-    fold, folds, seed = (G["fold"], G["folds"], G["fold_seed"]) if masked else (-1, 1, 0)
     if s is not None:
         if isPacked(G):
             svd.plinkChunkPackedIndexed(G["data"], X, s, f, G["samples"], m, fold, folds, seed)
@@ -828,15 +827,14 @@ def _centeredChunk(G, X, f, m, s=None):
 
 
 ### Atomically replace one text output after a successful write
-@contextmanager
-def _atomicText(pth):
+def _atomicText(pth, write, *args, **kwargs):
     pth = os.path.abspath(pth)
     dr = os.path.dirname(pth)
     os.makedirs(dr, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(pth)}.", suffix=".tmp", dir=dr)
     try:
         with os.fdopen(fd, "w", buffering=8 * 1024 * 1024) as out:
-            yield out
+            write(out, *args, **kwargs)
         os.replace(tmp, pth)
         tmp = None
     finally:
@@ -848,31 +846,40 @@ def _atomicText(pth):
 ### Write one matrix with streamed row identifiers
 def _saveInfo(pth, X, rows, head, pops, chunk):
     meta = iter(rows)
-    miss = object()
     pops = tuple(f"POP{k + 1}" for k in range(X.shape[1])) if pops is None else tuple(pops)
     if len(pops) != X.shape[1] or len(set(pops)) != len(pops):
         raise ValueError("Output population names do not match the matrix columns")
+    _atomicText(pth, _writeInfo, X, meta, head, pops, chunk)
+
+
+### Stream matrix rows and their identifiers to an open output
+def _writeInfo(out, X, rows, head, pops, chunk):
+    miss = object()
     fmt = "\t".join([defaults.OUTPUT_FORMAT] * X.shape[1]) + "\n"
-    with _atomicText(pth) as out:
-        out.write("\t".join((*head, *pops)) + "\n")
-        for b in range(0, X.shape[0], chunk):
-            e = min(b + chunk, X.shape[0])
-            buf = []
-            for x in X[b:e]:
-                row = next(meta, miss)
-                if row is miss or len(row) != len(head):
-                    raise ValueError("Output metadata do not match the matrix rows")
-                buf.append("\t".join(row) + "\t" + fmt % tuple(x))
-            out.writelines(buf)
-        if next(meta, miss) is not miss:
-            raise ValueError("Output metadata do not match the matrix rows")
+    out.write("\t".join((*head, *pops)) + "\n")
+    for b in range(0, X.shape[0], chunk):
+        e = min(b + chunk, X.shape[0])
+        buf = []
+        for x in X[b:e]:
+            row = next(rows, miss)
+            if row is miss or len(row) != len(head):
+                raise ValueError("Output metadata do not match the matrix rows")
+            buf.append("\t".join(row) + "\t" + fmt % tuple(x))
+        out.writelines(buf)
+    if next(rows, miss) is not miss:
+        raise ValueError("Output metadata do not match the matrix rows")
+
+
+### Stream a plain matrix in bounded row chunks
+def _writeMatrix(out, X, chunk):
+    for b in range(0, X.shape[0], chunk):
+        np.savetxt(out, X[b : b + chunk], fmt=defaults.OUTPUT_FORMAT)
 
 
 ### Write Q with optional FID/IID columns
 def saveQ(pth, Q, rows=None, pops=None, chunk=65_536):
     if rows is None:
-        with _atomicText(pth) as out:
-            np.savetxt(out, Q, fmt=defaults.OUTPUT_FORMAT)
+        _atomicText(pth, np.savetxt, Q, fmt=defaults.OUTPUT_FORMAT)
     else:
         _saveInfo(pth, Q, rows, ("FID", "IID"), pops, chunk)
 
@@ -882,10 +889,7 @@ def saveP(pth, P, rows=None, pops=None, chunk=65_536):
     if rows is not None:
         _saveInfo(pth, P, rows, ("SNP", "A1", "A2"), pops, chunk)
         return
-    with _atomicText(pth) as out:
-        for b in range(0, P.shape[0], chunk):
-            e = min(b + chunk, P.shape[0])
-            np.savetxt(out, P[b:e], fmt=defaults.OUTPUT_FORMAT)
+    _atomicText(pth, _writeMatrix, P, chunk)
 
 
 ### Compute a thin SVD through its smaller Gram matrix

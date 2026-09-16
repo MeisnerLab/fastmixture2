@@ -54,6 +54,33 @@ def _takeLock(cache, pipe):
 
 ### Check adversarial io
 class AdversarialIoTest(unittest.TestCase):
+    def test_interrupted_text_write_preserves_output_and_removes_staging(self):
+        with tempfile.TemporaryDirectory() as dr:
+            pth = Path(dr) / "fit.Q"
+            pth.write_text("original\n")
+
+            ### Interrupt after writing part of the staged output
+            def write(out):
+                out.write("partial\n")
+                raise KeyboardInterrupt
+
+            with self.assertRaises(KeyboardInterrupt):
+                utils._atomicText(pth, write)
+            self.assertEqual(pth.read_text(), "original\n")
+            self.assertEqual(list(Path(dr).iterdir()), [pth])
+
+    def test_failed_lock_acquisition_closes_its_descriptor(self):
+        with tempfile.TemporaryDirectory() as dr:
+            with (
+                patch.object(utils.fcntl, "flock", side_effect=OSError("lock failed")),
+                patch.object(utils.os, "close", wraps=os.close) as close,
+                self.assertRaisesRegex(OSError, "lock failed"),
+            ):
+                utils.fileLock(Path(dr) / "fit.lock")
+            close.assert_called_once()
+            with self.assertRaises(OSError):
+                os.fstat(close.call_args.args[0])
+
     def test_adversarial_beagle_numbers_are_rejected(self):
         X = np.empty((1, 3), dtype=np.float32)
         self.assertNotEqual(shared.parseLikelihoodLine(X, b"m A C 1+2+3\n"), 0)

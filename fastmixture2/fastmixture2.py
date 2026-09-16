@@ -11,7 +11,7 @@ import sys
 import tempfile
 import uuid
 import zipfile
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, suppress
 from datetime import datetime
 from time import perf_counter as time
 
@@ -145,17 +145,10 @@ def _transactionLock(txn):
 
 
 ### Serialize publishers sharing one output prefix
-@contextmanager
 def _outputLock(txn):
-    import fcntl
+    from fastmixture2.utils import fileLock
 
-    fd = os.open(_transactionLock(txn), os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        os.close(fd)
+    return fileLock(_transactionLock(txn), 0o600)
 
 
 ### Flush one directory after atomic metadata changes

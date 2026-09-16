@@ -264,6 +264,7 @@ class QConstraintsTest(unittest.TestCase):
                 rows = boundaryRows(k).astype(np.float32)
                 q = rows.copy()
                 svd.projectQ(q)
+
                 # NumPy and native float32 reductions can round differently
                 np.testing.assert_allclose(
                     q, normalize(rows), atol=4 * np.finfo(np.float32).eps, rtol=0.0
