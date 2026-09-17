@@ -91,6 +91,47 @@ class InitializationTest(unittest.TestCase):
         np.testing.assert_allclose(p1, p0, atol=2 * np.finfo(np.float32).eps, rtol=0.0)
         np.testing.assert_allclose(q1, q0, atol=3e-6, rtol=0.0)
 
+    def test_hoisted_als_scaling_matches_per_tile_float64_conversion(self):
+        f = np.empty(M, dtype=np.float32)
+        shared.estimateFreq(G, f)
+        s = utils.initializationMarkers(M, 80)
+        U, S, V = utils.randomSVD(G, f, K - 1, s.size, 31, 1, np.random.default_rng(37), s)
+        X = G.astype(np.float32) - 2.0 * f[:, None]
+        X[G == 9] = 0.0
+        U1 = X @ (V * (1.0 / S))
+        U1[s] = U
+        block, normal = utils._alsBlock, utils._alsNormal
+
+        def oldBlock(X, b, e):
+            if not isinstance(X, tuple):
+                return block(X, b, e)
+            u, _, f = X
+            out = np.empty((e - b, u.shape[1] + 1), dtype=np.float64)
+            out[:, :-1] = u[b:e].astype(np.float64) * (0.5 * S.astype(np.float64))
+            out[:, -1] = f[b:e]
+            return out
+
+        for qr in (False, True):
+            for stream in (False, True):
+
+                def fit():
+                    rng = np.random.default_rng(41)
+                    if stream:
+                        return utils.factorSubStream(G, U, S, V, f, s, 31, 5, 1e-5, rng)
+                    return utils.factorSub(U, U1, S, V, f, s, 5, 1e-5, rng)
+
+                with (
+                    self.subTest(qr=qr, streamed=stream),
+                    patch.object(
+                        utils, "_alsNormal", side_effect=(lambda *_: None) if qr else normal
+                    ),
+                ):
+                    with patch.object(utils, "_alsBlock", side_effect=oldBlock):
+                        p0, q0 = fit()
+                    p1, q1 = fit()
+                    np.testing.assert_array_equal(p1, p0)
+                    np.testing.assert_array_equal(q1, q0)
+
     def test_supervised_initialization_accepts_read_only_genotypes(self):
         geno = G[:17, :13].copy()
         geno.flags.writeable = False

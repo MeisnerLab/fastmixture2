@@ -987,7 +987,7 @@ def _alsBlock(X, b, e):
     if isinstance(X, tuple):
         U, S, f = X
         out = np.empty((e - b, U.shape[1] + 1), dtype=np.float64)
-        out[:, :-1] = U[b:e].astype(np.float64) * (0.5 * S.astype(np.float64))
+        np.multiply(U[b:e], S, out=out[:, :-1], dtype=np.float64)
         out[:, -1] = f[b:e]
         return out
     return np.asarray(X[b:e], dtype=np.float64)
@@ -1060,7 +1060,7 @@ def _alsQ(P, X, W):
 
 ### Fuse one full-marker ALS sweep without an augmented genome matrix
 def _fullALS(Q, U, S, W, f):
-    X = (U, S, f)
+    X = (U, 0.5 * S.astype(np.float64), f)
     P = _alsApply(X, _alsRegression(Q, W).T)
     svd.projectP(P)
     Q = _alsApply(W, _alsRegression(P, X).T)
@@ -1135,6 +1135,7 @@ def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng):
 
     A = _alsRegression(Q, W).T
     Z = np.ascontiguousarray(V * (1.0 / S))
+    S64 = 0.5 * S.astype(np.float64)
     X_buf = np.empty((min(chunk, M), N), dtype=np.float32)
     U_buf = np.empty((min(chunk, M), r), dtype=np.float32)
 
@@ -1145,7 +1146,7 @@ def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng):
         np.dot(X, Z, out=U1)
         lo, hi = np.searchsorted(s, (b, e), side="left")
         U1[s[lo:hi] - b] = U[lo:hi]
-        return _alsBlock((U1, S, f[b:e]), 0, e - b)
+        return _alsBlock((U1, S64, f[b:e]), 0, e - b)
 
     P = np.empty((M, Q.shape[1]), dtype=np.float32)
     PP = np.zeros((Q.shape[1], Q.shape[1]), dtype=np.float64)

@@ -16,9 +16,7 @@ from the original [fastmixture v1.3.0](https://github.com/Rosemeis/fastmixture).
 The called-genotype optimizer follows the established SQP/ZAL approach used by
 [ADMIXTURE](https://dalexander.github.io/admixture/) and current ADAMIXTURE BR-QN.
 Its implementation combines packed and streamed kernels, compact acceleration
-history, and exact-likelihood safeguards. See the
-[optimizer comparison](docs/optimizer.md) for the shared mathematics and main
-implementation differences.
+history, and exact-likelihood safeguards.
 
 ## Installation
 
@@ -135,7 +133,9 @@ Use an explicit `--tole` to override either default. Beagle fits retain their
 existing warm-up policy.
 
 Beagle fits use safeguarded observed-information updates with exact likelihood
-checks and EM/QN rescue. CUDA applies these updates to both resident and streamed
+checks and EM/QN rescue. Before convergence, an independent plain EM check must
+show no gain above the existing stopping tolerance; an accepted gain restarts
+the convergence window. CUDA applies these updates to both resident and streamed
 likelihoods, so refinement also works when the input exceeds GPU memory.
 Resident CUDA fits first use a bounded float32 EM/QN phase; streamed fits enter
 float64 refinement directly. CPU likelihood scoring uses row and block sums to
@@ -353,7 +353,10 @@ device is available. With GPU dependencies installed, use
 
 CPU CI covers Linux and macOS with Python 3.10, 3.12 and 3.14. The manual CUDA
 workflow requires a self-hosted Linux runner with the `x64` and `gpu` labels and
-a CUDA 13-compatible NVIDIA driver. It fails if CUDA is unavailable.
+a CUDA 13-compatible NVIDIA driver. It fails if CUDA is unavailable. Before
+release, run this workflow on the exact release commit and require the full
+`--require-cuda` suite, including convergence regressions, to pass. Publishing
+is blocked until a successful manual CUDA run exists for that commit.
 
 Source code, tests and workflows belong in the repository. Benchmarks, local
 reports and generated files are ignored. Source distributions include the

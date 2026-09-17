@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from helpers import bootstrapStep, makeFixture, packGenotypes, writePlink
@@ -147,6 +147,59 @@ class BootstrapTest(unittest.TestCase):
                     np.testing.assert_allclose(L, L_exp, atol=1e-10, rtol=2e-13)
                     if fixed:
                         np.testing.assert_array_equal(p, P)
+
+    def test_rejected_refits_stop_without_changing_standard_errors(self):
+        step, weights = functions._bootstrapStep, functions.bootWeights
+        for fixed in (False, True):
+            results, counts, accepted = [], [], []
+            for keep_going in (False, True):
+                calls, within, rep = 0, 0, -1
+
+                def draw(*args):
+                    nonlocal within, rep
+                    within = 0
+                    rep += 1
+                    return weights(*args)
+
+                def candidate(*args):
+                    nonlocal calls, within
+                    calls += 1
+                    within += 1
+                    if within == 1:
+
+                        # Replay native states to isolate stopping from parallel reductions
+                        if keep_going:
+                            p, q, gain = accepted[rep]
+                            if not fixed:
+                                args[1][:] = p
+                            args[2][:] = q
+                            return args[-2] + gain
+                        out = step(*args)
+                        self.assertGreater(out, args[-2])
+                        accepted.append((args[1].copy(), args[2].copy(), out - args[-2]))
+                        return out
+                    L = args[-2]
+                    return np.nextafter(L, np.inf) if keep_going else L
+
+                with (
+                    patch.object(functions, "bootWeights", side_effect=draw),
+                    patch.object(functions, "_bootstrapStep", side_effect=candidate),
+                    redirect_stdout(StringIO()),
+                ):
+                    results.append(
+                        functions.bootRun(
+                            G,
+                            P,
+                            Q,
+                            None,
+                            np.random.default_rng(223),
+                            {"boot": 5, "block": 17, "boot_iter": 6, "fixed": fixed},
+                        )
+                    )
+                counts.append(calls)
+            self.assertEqual(counts, [10, 30])
+            np.testing.assert_array_equal(*results)
+            self.assertTrue(np.any(results[0] > 0))
 
     def test_bootstrap_run_is_online_and_preserves_estimates(self):
         p, q = P.copy(), Q.copy()

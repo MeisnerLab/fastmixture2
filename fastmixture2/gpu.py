@@ -2,6 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
+from math import isfinite
 from time import perf_counter
 
 from fastmixture2 import defaults, kernels
@@ -3448,7 +3449,7 @@ def _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False):
 
 
 ### Form one exact CPU EM/QN escape from a stalled quadratic map
-def _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed=False):
+def _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed=False, tol=0.0):
     from fastmixture2.functions import qQuasi, quasi
 
     cp, np = D["cp"], D["np"]
@@ -3471,20 +3472,23 @@ def _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed=False):
     except MemoryError:
         return float("-inf"), False
 
-    # Accept acceleration or score the second EM map
     L1 = D["likelihood"](D, p if fixed else p1, q1)
-    if kernels.scoreImproves(L1, L):
+    first = kernels.scoreImproves(L1, L)
+    if first and L1 - L > tol:
         return L1, True
 
-    # Transfer the second map only when acceleration was rejected.
+    # Compare the second EM map when acceleration stalls or gains little
     if not fixed:
         p2.set(P2)
     q2.set(Q2)
-    return D["likelihood"](D, p if fixed else p2, q2), False
+    L2 = D["likelihood"](D, p if fixed else p2, q2)
+    if not first or (isfinite(L2) and L2 > L1):
+        return L2, False
+    return L1, True
 
 
 ### Form and exactly score one scalar-QN likelihood proposal
-def _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, mixed, fixed=False):
+def _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, mixed, fixed=False, tol=0.0):
     if fixed:
         D["map_q"](D, p, q, q1, mixed)
         _superQ(D, q1)
@@ -3499,16 +3503,19 @@ def _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, mixed, fixed=False):
         _qnPair(D["cp"], p1, p, p1, p2, q1, q, q1, q2)
     _superQ(D, q1)
     L1 = D["likelihood"](D, p if fixed else p1, q1)
-    if kernels.scoreImproves(L1, L):
+    first = kernels.scoreImproves(L1, L)
+    if first and L1 - L > tol:
         return L1, True
 
-    # Score the base EM map when acceleration only reproduces the checkpoint
+    # Compare the second EM map before accepting a small accelerated gain
     L2 = D["likelihood"](D, p if fixed else p2, q2)
-    return L2, False
+    if not first or (isfinite(L2) and L2 > L1):
+        return L2, False
+    return L1, True
 
 
 ### Form and exactly safeguard one observed-information proposal
-def _likelihoodObservedProposal(D, p, q, p1, p2, q1, q2, L, fixed=False):
+def _likelihoodObservedProposal(D, p, q, p1, p2, q1, q2, L, fixed=False, tol=0.0):
     if fixed:
         D["observed_q"](D, p, q, q1)
     else:
@@ -3526,7 +3533,7 @@ def _likelihoodObservedProposal(D, p, q, p1, p2, q1, q2, L, fixed=False):
         L1 = D["likelihood"](D, p if fixed else p2, q2)
         if kernels.scoreImproves(L1, L):
             return L1, False
-    return _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, False, fixed)
+    return _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, False, fixed, tol)
 
 
 ### Warm one resident fit with shuffled marker-window QN
@@ -3642,11 +3649,10 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
     if not off:
         L = _miniBatchWarm(np, D, p, q, p1, p2, q1, q2, P, Q, rng, L, run, fixed)
     ts = perf_counter()
-    rem = n_it
     n_mixed = defaults.gpuLikelihoodIterations(D["K"])
     if D["mode"] != "resident" or off:
         n_mixed = 0
-    n_mixed = min(n_mixed, max(0, rem - n_tail))
+    n_mixed = min(n_mixed, max(0, n_it - n_tail))
     quiet = run.get("quiet", False)
     target = "fixed-P " if fixed else ""
     logInfo(run, f"Optimizer: {target}likelihood EM/QN -> observed-information trust steps")
@@ -3667,18 +3673,22 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
     obs = "observed_q" in D if fixed else "observed" in D
     win_n, win_L = 0, L
     mix_n, mix_L = 0, L
-    for it in range(1, rem + 1):
+    for it in range(1, n_it + 1):
         done = it
         mixed = it <= n_mixed
         if mixed or not obs:
-            L1, first = _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, mixed, fixed)
+            L1, first = _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, mixed, fixed, tole * nrm)
         else:
-            L1, first = _likelihoodObservedProposal(D, p, q, p1, p2, q1, q2, L, fixed)
+            L1, first = _likelihoodObservedProposal(D, p, q, p1, p2, q1, q2, L, fixed, tole * nrm)
         if mixed and not kernels.scoreImproves(L1, L):
             if obs:
-                L1, first = _likelihoodObservedProposal(D, p, q, p1, p2, q1, q2, L, fixed)
+                L1, first = _likelihoodObservedProposal(
+                    D, p, q, p1, p2, q1, q2, L, fixed, tole * nrm
+                )
             else:
-                L1, first = _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, False, fixed)
+                L1, first = _likelihoodProposal(
+                    D, p, q, p1, p2, q1, q2, L, False, fixed, tole * nrm
+                )
             mixed = False
             n_mixed = it - 1
         if not np.isfinite(L1) or L1 < L:
@@ -3697,6 +3707,42 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
             q, q2 = q2, q0
         L = L1
         exact = 0 if mixed else exact + 1
+        if mixed:
+            if mix_n == 0:
+                mix_L = L - dL
+            mix_n += 1
+            if mix_n == win:
+                if L - mix_L <= win * tole * nrm:
+                    n_mixed = it
+                mix_n = 0
+            win_n, win_L = 0, L
+        else:
+            if win_n == 0:
+                win_L = L - dL
+            win_n += 1
+            if win_n == win:
+                if exact >= n_tail and L - win_L <= win * tole * nrm:
+
+                    # Confirm a quiet window with a float64 plain EM map
+                    if fixed:
+                        D["map_q"](D, p, q, q1, False)
+                    else:
+                        D["map"](D, p, q, p1, q1, False)
+                    _superQ(D, q1)
+                    L1 = D["likelihood"](D, p if fixed else p1, q1)
+                    if kernels.scoreImproves(L1, L) and L1 - L > tole * nrm:
+                        if not fixed:
+                            p, p1 = p1, p
+                        q, q1 = q1, q
+                        L = L1
+                        logInfo(run, f"Iteration {off + it:,}: accepted final EM improvement")
+                    elif not np.isfinite(L1):
+                        status = "numerical failure"
+                        break
+                    else:
+                        conv = True
+                        status = "converged"
+                win_n = 0
         n = off + it
         if save is not None and n % defaults.CHECKPOINT_INTERVAL == 0:
             if not fixed:
@@ -3709,25 +3755,8 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
             if not quiet:
                 printProgress(n, L, now - lap)
             lap = now
-        if mixed:
-            if mix_n == 0:
-                mix_L = L - dL
-            mix_n += 1
-            if mix_n == win:
-                if L - mix_L <= win * tole * nrm:
-                    n_mixed = it
-                mix_n = 0
-            win_n, win_L = 0, L
-            continue
-        if win_n == 0:
-            win_L = L - dL
-        win_n += 1
-        if win_n == win:
-            if exact >= n_tail and L - win_L <= win * tole * nrm:
-                conv = True
-                status = "converged"
-                break
-            win_n = 0
+        if conv:
+            break
 
     n = off + done
     return _finishCuda(D, P, Q, p, q, L, n, conv, status, ts, save, last, fixed, run)
@@ -3810,7 +3839,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
             # Try exact EM/QN before declaring an SQP stall
             rescued = True
             logInfo(run, f"Iteration {off + it:,}: testing exact CPU EM/QN fallback")
-            L1, first = _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed)
+            L1, first = _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed, tole * nrm)
             if np.isfinite(L1) and L1 >= L:
                 zalRestart(Z)
                 mixed = False
@@ -3837,7 +3866,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
 
         # Confirm convergence with the exact EM/QN escape map.
         if not mixed and not rescued and exact >= n_exact and dL <= tole * nrm:
-            L1, first = _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed)
+            L1, first = _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed, tole * nrm)
             if kernels.scoreImproves(L1, L):
                 if first:
                     if not fixed:

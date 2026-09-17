@@ -257,7 +257,10 @@ def bootRun(G, P0, Q0, y, rng, run):
         if not np.isfinite(L):
             raise ValueError("Bootstrap initial weighted likelihood must be finite")
         for _ in range(run.get("boot_iter", defaults.BOOT_ITERATIONS)):
-            L = _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed)
+            L1 = _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed)
+            if L1 == L:
+                break
+            L = L1
 
         # Update Q variance without retaining replicates
         np.subtract(Q, avg, out=Q1)
@@ -575,10 +578,10 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
             if T is None:
                 T = np.zeros_like(Q)
             if fixed:
-                L1, first = _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L)
+                L1, first = _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L, tole * nrm)
                 A1, B1 = P, Q1 if first else Q2
             else:
-                L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y)
+                L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
                 A1, B1 = (P1, Q1) if first else (P2, Q2)
         if not np.isfinite(L1) or L1 < L:
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
@@ -604,9 +607,9 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
             if T is None:
                 T = np.zeros_like(Q)
             if fixed:
-                L1, first = _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L)
+                L1, first = _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L, tole * nrm)
             else:
-                L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y)
+                L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
             if scoreImproves(L1, L):
                 if first:
                     if not fixed:
@@ -647,7 +650,7 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
 
 
 ### Form and score one safeguarded scalar EM/QN proposal
-def _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y):
+def _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tol=0.0):
     M = genotypeShape(G)[0]
     kernels.accelP(G, P, P1, Q, T)
     kernels.accelQ(Q, Q1, T, M)
@@ -664,13 +667,17 @@ def _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y):
         kernels.superQ(Q1, y)
     L1 = like(G, P1, Q1)
     first = scoreImproves(L1, L)
-    if not first:
-        L1 = like(G, P2, Q2)
+
+    # Check the second EM map before accepting a small accelerated gain
+    if not first or L1 - L <= tol:
+        L2 = like(G, P2, Q2)
+        if not first or (np.isfinite(L2) and L2 > L1):
+            return L2, False
     return L1, first
 
 
 ### Form and score one safeguarded fixed-P scalar proposal
-def _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L):
+def _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L, tol=0.0):
     M = genotypeShape(G)[0]
     kernels.stepQ(G, P, Q, T)
     kernels.accelQ(Q, Q1, T, M)
@@ -679,8 +686,12 @@ def _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L):
     kernels.extrapolateQ(Q, Q1, Q2)
     L1 = like(G, P, Q1)
     first = scoreImproves(L1, L)
-    if not first:
-        L1 = like(G, P, Q2)
+
+    # Check the second EM map before accepting a small accelerated gain
+    if not first or L1 - L <= tol:
+        L2 = like(G, P, Q2)
+        if not first or (np.isfinite(L2) and L2 > L1):
+            return L2, False
     return L1, first
 
 
@@ -803,22 +814,15 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     win_n, win_L = 0, L
     for it in range(1, n_it + 1):
         done = it
-        if S is None:
+        if S is not None:
+            L1, first = _likelihoodObservedCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed)
+        if S is None or not scoreImproves(L1, L):
             if T is None:
                 T = np.zeros_like(Q)
             if fixed:
-                L1, first = _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L)
+                L1, first = _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L, tole * nrm)
             else:
-                L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y)
-        else:
-            L1, first = _likelihoodObservedCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed)
-            if not scoreImproves(L1, L):
-                if T is None:
-                    T = np.zeros_like(Q)
-                if fixed:
-                    L1, first = _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L)
-                else:
-                    L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y)
+                L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
         if not np.isfinite(L1) or L1 < L:
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
@@ -836,6 +840,36 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                 P, P2 = P2, P
             Q, Q2 = Q2, q0
         L = L1
+
+        # Confirm a quiet window with an independent plain EM map
+        if win_n == 0:
+            win_L = L - dL
+        win_n += 1
+        if win_n == win:
+            if L - win_L <= win * tole * nrm:
+                if T is None:
+                    T = np.zeros_like(Q)
+                if fixed:
+                    kernels.stepQ(G, P, Q, T)
+                else:
+                    kernels.accelP(G, P, P1, Q, T)
+                kernels.accelQ(Q, Q1, T, genotypeShape(G)[0])
+                if y is not None:
+                    kernels.superQ(Q1, y)
+                L1 = like(G, P if fixed else P1, Q1)
+                if scoreImproves(L1, L) and L1 - L > tole * nrm:
+                    if not fixed:
+                        P, P1 = P1, P
+                    Q, Q1 = Q1, Q
+                    L = L1
+                    logInfo(run, f"Iteration {off + it:,}: accepted final EM improvement")
+                elif not np.isfinite(L1):
+                    status = "numerical failure"
+                    break
+                else:
+                    conv = True
+                    status = "converged"
+            win_n = 0
         n = off + it
         if save is not None and n % defaults.CHECKPOINT_INTERVAL == 0:
             save(P, Q, L, n)
@@ -846,16 +880,8 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                 printProgress(n, L, now - lap)
             lap = now
 
-        # Average convergence over a window of accepted exact scores
-        if win_n == 0:
-            win_L = L - dL
-        win_n += 1
-        if win_n == win:
-            if L - win_L <= win * tole * nrm:
-                conv = True
-                status = "converged"
-                break
-            win_n = 0
+        if conv:
+            break
 
     if not fixed and P is not R_P:
         R_P[:] = P
