@@ -2257,7 +2257,7 @@ def initializeUnsupervised(G, K, rng, strict=True, f=None):
     M, N, _ = _validateStorage(G)
     if kernels.isFoldMasked(G):
         raise ValueError(
-            "CUDA SVD initialization is not mask-aware; initialize CV folds on the CPU"
+            "CUDA SVD initialization is not mask-aware. Initialize CV folds on the CPU"
         )
     if (
         not isinstance(K, (int, np.integer))

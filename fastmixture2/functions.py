@@ -738,7 +738,7 @@ def _likelihoodObservedCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fi
         e = min(b + c, Q.shape[0])
         n = e - b
 
-        # Keep the source contiguous; b selects the Q shard
+        # Keep the source contiguous and select the Q shard with b
         q_map(
             gl if stream else gl[:, b:e],
             Q[b:e],

@@ -195,7 +195,7 @@ cdef const size_t SHARED_SCRATCH_BYTES = 536_870_912
 
 
 ### Raise one recoverable native-workspace allocation error
-cdef void _memoryError() except * nogil:
+cdef int _memoryError() except -1 nogil:
     with gil:
         raise MemoryError("Unable to allocate shared kernel workspace")
 
@@ -915,9 +915,9 @@ cdef inline f64 _decodedLoglikeBlocked(
 
 
 ### Expand packed genotypes and count observed alleles
-cpdef void expandPacked(
+cpdef int expandPacked(
         const u8[:, ::1] B, u8[:, ::1] G, f64[::1] q_nrm
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         u8[4] recode = [2, 9, 1, 0]
         u8* g
@@ -958,6 +958,7 @@ cpdef void expandPacked(
         for tid in range(n_thr):
             q_nrm[x] += Q_all[tid * N + x]
     free(Q_all)
+    return 0
 
 
 ### Count missing entries from one packed row
@@ -1014,10 +1015,10 @@ cdef inline void _countPackedRowFoldMissing(
 
 
 ### Inspect packed rows with one optional frequency output
-cdef void _inspectPackedRows(
+cdef int _inspectPackedRows(
         const u8[:, ::1] B, f32* f, f64[::1] q_nrm,
         const Py_ssize_t N, const f32 empty
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         u32* missing
         u32* miss_all
@@ -1048,30 +1049,31 @@ cdef void _inspectPackedRows(
         for tid in range(n_thr):
             q_nrm[i] -= 2.0 * miss_all[tid * N + i]
     free(miss_all)
+    return 0
 
 
 ### Count observed alleles in one packed pass
-cpdef void countPackedRows(
+cpdef int countPackedRows(
         const u8[:, ::1] B, f64[::1] q_nrm,
         const Py_ssize_t N
-    ) except * nogil:
-    _inspectPackedRows(B, NULL, q_nrm, N, 0.5)
+    ) except -1 nogil:
+    return _inspectPackedRows(B, NULL, q_nrm, N, 0.5)
 
 
 ### Count observed alleles and estimate frequencies in one packed pass
-cpdef void inspectPackedRows(
+cpdef int inspectPackedRows(
         const u8[:, ::1] B, f32[::1] f, f64[::1] q_nrm,
         const Py_ssize_t N, f32 empty=0.5
-    ) except * nogil:
-    _inspectPackedRows(B, &f[0], q_nrm, N, empty)
+    ) except -1 nogil:
+    return _inspectPackedRows(B, &f[0], q_nrm, N, empty)
 
 
 ### Count fold-observed alleles in one packed pass
-cpdef void countPackedRowsFold(
+cpdef int countPackedRowsFold(
         const u8[:, ::1] B, f64[::1] q_nrm, const Py_ssize_t N,
         const Py_ssize_t fold, const Py_ssize_t folds,
         const uint64_t seed
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         u32* missing
         u32* miss_all
@@ -1096,6 +1098,7 @@ cpdef void countPackedRowsFold(
         for tid in range(n_thr):
             q_nrm[i] -= 2.0 * miss_all[tid * N + i]
     free(miss_all)
+    return 0
 
 
 ### Mask one reproducible decoded entry fold
@@ -1235,7 +1238,7 @@ cpdef uint64_t informativeLikelihoodCount(
 
 
 ### Initialize supervised P
-cpdef void initP(const u8[:, ::1] G, f64[:, ::1] P, const u8[::1] y) except * nogil:
+cpdef int initP(const u8[:, ::1] G, f64[:, ::1] P, const u8[::1] y) except -1 nogil:
     cdef:
         const u8* g
         f64* p
@@ -1271,6 +1274,7 @@ cpdef void initP(const u8[:, ::1] G, f64[:, ::1] P, const u8[::1] y) except * no
                 p[k] = _clampP(a)
                 x[k] = 0.0
     free(x_all)
+    return 0
 
 
 ### Initialize one supervised likelihood-frequency row
@@ -1321,10 +1325,10 @@ cdef inline void _likelihoodLabelRow(
 
 
 ### Initialize supervised ancestral frequencies from genotype likelihoods
-cpdef void initLikelihoodP(
+cpdef int initLikelihoodP(
         const f32[:, :, ::1] L, f64[:, ::1] P,
         const u8[::1] y
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         Py_ssize_t* count
         f64* total
@@ -1359,6 +1363,7 @@ cpdef void initLikelihoodP(
             )
     free(total_all)
     free(count)
+    return 0
 
 
 ### Initialize supervised Q
@@ -1420,10 +1425,10 @@ cpdef void estimateFreqPacked(
 
 
 ### Initialize supervised P from packed genotypes
-cpdef void initPPacked(
+cpdef int initPPacked(
         const u8[:, ::1] B, f64[:, ::1] P,
         const u8[::1] y, const Py_ssize_t N
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         f64* x
         f64* x_all
@@ -1454,6 +1459,7 @@ cpdef void initPPacked(
                 P[j, k] = _clampP(a)
                 x[k] = 0.0
     free(x_all)
+    return 0
 
 
 ### Evaluate packed or decoded calls with bounded worker buffers
@@ -1461,7 +1467,7 @@ cdef f64 _calledLoglike(
         const u8[:, ::1] G, const f64[:, ::1] P, const f64[:, ::1] Q,
         const Py_ssize_t N, const bint packed, const bint missing,
         const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
-    ) except * nogil:
+    ) except? -1 nogil:
     cdef:
         f64* h = NULL
         f64* log_h = NULL
@@ -1532,7 +1538,7 @@ cdef f64 _calledLoglike(
 cpdef f64 loglike(
         const u8[:, ::1] G, const f64[:, ::1] P, const f64[:, ::1] Q,
         bint missing=False
-    ) except * nogil:
+    ) except? -1 nogil:
     return _calledLoglike(G, P, Q, G.shape[1], False, missing, -1, 1, 0)
 
 
@@ -1542,7 +1548,7 @@ cpdef f64 loglikePacked(
         const f64[:, ::1] Q, const Py_ssize_t N,
         bint missing=False, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
+    ) except? -1 nogil:
     return _calledLoglike(B, P, Q, N, True, missing, fold, folds, seed)
 
 

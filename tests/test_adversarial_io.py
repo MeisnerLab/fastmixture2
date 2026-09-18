@@ -14,8 +14,8 @@ from unittest.mock import patch
 
 import numpy as np
 
+from fastmixture2 import em, gpu, kernels, shared, utils
 from fastmixture2 import fastmixture2 as app
-from fastmixture2 import gpu, kernels, shared, utils
 from fastmixture2.main import buildParser
 
 
@@ -724,6 +724,36 @@ class AdversarialIoTest(unittest.TestCase):
         self.assertNotIn("abort(", text)
         self.assertNotIn("cimport abort", text)
         self.assertIn('raise MemoryError("Unable to allocate shared kernel workspace")', text)
+
+    def test_native_workspace_overflow_raises_before_writing(self):
+        B = np.zeros((1, 1), dtype=np.uint8)
+        P = np.full((1, 2), 0.5)
+        Q = P.copy()
+        P1 = np.full_like(P, -7.0)
+        T = P1.copy()
+        n = np.full(1, -7.0)
+        N = np.iinfo(np.intp).max
+
+        # Exercise the allocation guards without allocating oversized arrays
+        for fn, args, msg in (
+            (em.accelPacked, (B, P, P1, Q, T, N), "EM workspace"),
+            (shared.countPackedRows, (B, n, N), "shared kernel workspace"),
+            (shared.countPackedRowsFold, (B, n, N, 0, 2, 0), "shared kernel workspace"),
+        ):
+            with self.subTest(kernel=fn.__name__):
+                with self.assertRaisesRegex(MemoryError, msg):
+                    fn(*args)
+                np.testing.assert_array_equal(P1, -7.0)
+                np.testing.assert_array_equal(T, -7.0)
+                np.testing.assert_array_equal(n, -7.0)
+
+    def test_native_em_dimension_error_propagates(self):
+        B = np.zeros((1, 1), dtype=np.uint8)
+        P = np.full((1, 2), 0.5)
+        for N in (0, -1):
+            with self.subTest(N=N):
+                with self.assertRaisesRegex(ValueError, "EM dimensions must be positive"):
+                    em.accelPacked(B, P, P.copy(), P, P.copy(), N)
 
 
 if __name__ == "__main__":

@@ -80,7 +80,7 @@ def checkZalConvergence(test, cuda=False):
         test.assertAlmostEqual(result["like"], expected, places=6)
 
 
-### A small mixed gain starts exact polish; productive exact steps continue
+### A small mixed gain starts exact polish. Productive exact steps continue
 def checkMixedPolish(test):
     m, n, _, g, p0, q0, _ = makeFixture()
     g = packGenotypes(g)

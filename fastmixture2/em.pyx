@@ -412,7 +412,7 @@ cdef inline f64 _clampA(f64 a) noexcept nogil:
 
 
 ### Raise one recoverable native allocation error
-cdef void _memoryError() except * nogil:
+cdef int _memoryError() except -1 nogil:
     with gil:
         raise MemoryError("Unable to allocate EM workspace")
 
@@ -1010,10 +1010,10 @@ cdef inline void _computeB(
 
 
 ### Form one full-data EM map
-cpdef void accelP(
+cpdef int accelP(
         const u8[:, ::1] G, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         const u8* g
         f64* t = &T[0, 0]
@@ -1063,6 +1063,7 @@ cpdef void accelP(
             t[x] += q_all[tid * L + x]
     free(p_all)
     free(q_all)
+    return 0
 
 
 ### Apply the full-data P jump
@@ -1130,11 +1131,11 @@ cpdef void extrapolateQ(
 
 
 ### Form one optionally weighted marker-batch EM map
-cdef void _batchP(
+cdef int _batchP(
         const u8[:, ::1] G, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
         f64[:, ::1] T, const u32[::1] s, const u32* w
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         const u8* g
         f64* t = &T[0, 0]
@@ -1195,24 +1196,25 @@ cdef void _batchP(
             t[x] += q_all[tid * L + x]
     free(p_all)
     free(q_all)
+    return 0
 
 
 ### Form one marker-mini-batch EM map
-cpdef void batchP(
+cpdef int batchP(
         const u8[:, ::1] G, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
         f64[:, ::1] T, const u32[::1] s
-    ) except * nogil:
-    _batchP(G, P, P1, Q, T, s, NULL)
+    ) except -1 nogil:
+    return _batchP(G, P, P1, Q, T, s, NULL)
 
 
 ### Form one multiplicity-weighted marker-bootstrap EM map
-cpdef void batchW(
+cpdef int batchW(
         const u8[:, ::1] G, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
         f64[:, ::1] T, const u32[::1] s, const u32[::1] w
-    ) except * nogil:
-    _batchP(G, P, P1, Q, T, s, &w[0])
+    ) except -1 nogil:
+    return _batchP(G, P, P1, Q, T, s, &w[0])
 
 
 ### Apply the marker-mini-batch P jump
@@ -1261,10 +1263,10 @@ cpdef void acceptRows(
 
 
 ### Form one fixed-P full-data Q map
-cpdef void stepQ(
+cpdef int stepQ(
         const u8[:, ::1] G, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         const u8* g
         f64* t = &T[0, 0]
@@ -1300,14 +1302,15 @@ cpdef void stepQ(
         for tid in range(n_thr):
             t[x] += q_all[tid * L + x]
     free(q_all)
+    return 0
 
 
 ### Form one optionally weighted fixed-P marker-batch Q map
-cdef void _stepBatchQ(
+cdef int _stepBatchQ(
         const u8[:, ::1] G, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
         const u32[::1] s, const u32* w
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         const u8* g
         f64* t = &T[0, 0]
@@ -1350,34 +1353,35 @@ cdef void _stepBatchQ(
         for tid in range(n_thr):
             t[x] += q_all[tid * L + x]
     free(q_all)
+    return 0
 
 
 ### Form one fixed-P marker-mini-batch Q map
-cpdef void stepBatchQ(
+cpdef int stepBatchQ(
         const u8[:, ::1] G, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
         const u32[::1] s
-    ) except * nogil:
-    _stepBatchQ(G, P, Q, T, s, NULL)
+    ) except -1 nogil:
+    return _stepBatchQ(G, P, Q, T, s, NULL)
 
 
 ### Form one multiplicity-weighted fixed-P bootstrap Q map
-cpdef void stepBatchQW(
+cpdef int stepBatchQW(
         const u8[:, ::1] G, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
         const u32[::1] s, const u32[::1] w
-    ) except * nogil:
-    _stepBatchQ(G, P, Q, T, s, &w[0])
+    ) except -1 nogil:
+    return _stepBatchQ(G, P, Q, T, s, &w[0])
 
 
 ### Form one packed full-data EM map
-cdef void _accelPacked(
+cdef int _accelPacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
         f64[:, ::1] T, const Py_ssize_t N, const bint masked,
         const Py_ssize_t fold, const Py_ssize_t folds,
         const uint64_t seed
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         u8* g_thr
         u8* g_all
@@ -1434,26 +1438,27 @@ cdef void _accelPacked(
     free(p_all)
     free(q_all)
     free(g_all)
+    return 0
 
 
 ### Dispatch one packed full-data EM map
-cpdef void accelPacked(
+cpdef int accelPacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
         f64[:, ::1] T, const Py_ssize_t N,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
-    _accelPacked(B, P, P1, Q, T, N, fold >= 0, fold, folds, seed)
+    ) except -1 nogil:
+    return _accelPacked(B, P, P1, Q, T, N, fold >= 0, fold, folds, seed)
 
 
 ### Form one packed marker-batch EM map
-cdef void _batchPacked(
+cdef int _batchPacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
         f64[:, ::1] T, const u32[::1] s, const u32* w,
         const Py_ssize_t N, const bint masked, const Py_ssize_t fold,
         const Py_ssize_t folds, const uint64_t seed
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         u8* g_thr
         u8* g_all
@@ -1528,36 +1533,37 @@ cdef void _batchPacked(
     free(p_all)
     free(q_all)
     free(g_all)
+    return 0
 
 
 ### Dispatch one packed marker-batch EM map
-cpdef void batchPacked(
+cpdef int batchPacked(
         const u8[:, ::1] B, const f64[:, ::1] P, f64[:, ::1] P1,
         const f64[:, ::1] Q, f64[:, ::1] T, const u32[::1] s,
         const Py_ssize_t N, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
-    _batchPacked(B, P, P1, Q, T, s, NULL, N, fold >= 0, fold, folds, seed)
+    ) except -1 nogil:
+    return _batchPacked(B, P, P1, Q, T, s, NULL, N, fold >= 0, fold, folds, seed)
 
 
 ### Form one multiplicity-weighted packed marker-bootstrap EM map
-cpdef void batchPackedW(
+cpdef int batchPackedW(
         const u8[:, ::1] B, const f64[:, ::1] P, f64[:, ::1] P1,
         const f64[:, ::1] Q, f64[:, ::1] T,
         const u32[::1] s, const u32[::1] w,
         const Py_ssize_t N, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
-    _batchPacked(B, P, P1, Q, T, s, &w[0], N, fold >= 0, fold, folds, seed)
+    ) except -1 nogil:
+    return _batchPacked(B, P, P1, Q, T, s, &w[0], N, fold >= 0, fold, folds, seed)
 
 
 ### Form one packed fixed-P Q map
-cdef void _stepQPacked(
+cdef int _stepQPacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
         const Py_ssize_t N, const bint masked, const Py_ssize_t fold,
         const Py_ssize_t folds, const uint64_t seed
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         u8* g_thr
         u8* g_all
@@ -1599,25 +1605,26 @@ cdef void _stepQPacked(
             t[x] += q_all[tid * L + x]
     free(q_all)
     free(g_all)
+    return 0
 
 
 ### Dispatch one packed fixed-P Q map
-cpdef void stepQPacked(
+cpdef int stepQPacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
         const Py_ssize_t N, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
-    _stepQPacked(B, P, Q, T, N, fold >= 0, fold, folds, seed)
+    ) except -1 nogil:
+    return _stepQPacked(B, P, Q, T, N, fold >= 0, fold, folds, seed)
 
 
 ### Form one packed fixed-P marker-batch Q map
-cdef void _stepBatchQPacked(
+cdef int _stepBatchQPacked(
         const u8[:, ::1] B, const f64[:, ::1] P, const f64[:, ::1] Q,
         f64[:, ::1] T, const u32[::1] s, const u32* w,
         const Py_ssize_t N, const bint masked, const Py_ssize_t fold,
         const Py_ssize_t folds, const uint64_t seed
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         u8* g_thr
         u8* g_all
@@ -1671,26 +1678,27 @@ cdef void _stepBatchQPacked(
             t[x] += q_all[tid * L + x]
     free(q_all)
     free(g_all)
+    return 0
 
 
 ### Dispatch one packed fixed-P marker-batch Q map
-cpdef void stepBatchQPacked(
+cpdef int stepBatchQPacked(
         const u8[:, ::1] B, const f64[:, ::1] P, const f64[:, ::1] Q,
         f64[:, ::1] T, const u32[::1] s,
         const Py_ssize_t N, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
-    _stepBatchQPacked(B, P, Q, T, s, NULL, N, fold >= 0, fold, folds, seed)
+    ) except -1 nogil:
+    return _stepBatchQPacked(B, P, Q, T, s, NULL, N, fold >= 0, fold, folds, seed)
 
 
 ### Form one multiplicity-weighted packed fixed-P bootstrap Q map
-cpdef void stepBatchQPackedW(
+cpdef int stepBatchQPackedW(
         const u8[:, ::1] B, const f64[:, ::1] P, const f64[:, ::1] Q,
         f64[:, ::1] T, const u32[::1] s, const u32[::1] w,
         const Py_ssize_t N, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
-    _stepBatchQPacked(B, P, Q, T, s, &w[0], N, fold >= 0, fold, folds, seed)
+    ) except -1 nogil:
+    return _stepBatchQPacked(B, P, Q, T, s, &w[0], N, fold >= 0, fold, folds, seed)
 
 
 ### Compute posterior dosage from a likelihood triplet
@@ -1773,12 +1781,12 @@ cdef inline void _innerLikelihoodW(
 
 
 ### Form one full genotype-likelihood EM map
-cpdef void accelLikelihood(
+cpdef int accelLikelihood(
         const f32[:, :, ::1] G, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
         f64[:, ::1] T, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         const f64* p
         const f64* q
@@ -1840,15 +1848,16 @@ cpdef void accelLikelihood(
             t[x] += q_all[tid * L + x]
     free(p_all)
     free(q_all)
+    return 0
 
 
 ### Form one optionally weighted marker-batch likelihood EM map
-cdef void _batchLikelihood(
+cdef int _batchLikelihood(
         const f32[:, :, ::1] G, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
         f64[:, ::1] T, const u32[::1] s, const u32* w,
         const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         const f64* p
         const f64* q
@@ -1919,37 +1928,38 @@ cdef void _batchLikelihood(
             t[x] += q_all[tid * L + x]
     free(p_all)
     free(q_all)
+    return 0
 
 
 ### Form one marker-batch genotype-likelihood EM map
-cpdef void batchLikelihood(
+cpdef int batchLikelihood(
         const f32[:, :, ::1] G, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
         f64[:, ::1] T, const u32[::1] s,
         Py_ssize_t fold=-1, Py_ssize_t folds=1,
         uint64_t seed=0
-    ) except * nogil:
-    _batchLikelihood(G, P, P1, Q, T, s, NULL, fold, folds, seed)
+    ) except -1 nogil:
+    return _batchLikelihood(G, P, P1, Q, T, s, NULL, fold, folds, seed)
 
 
 ### Form one multiplicity-weighted likelihood-bootstrap EM map
-cpdef void batchLikelihoodW(
+cpdef int batchLikelihoodW(
         const f32[:, :, ::1] G, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T,
         const u32[::1] s, const u32[::1] w,
         Py_ssize_t fold=-1, Py_ssize_t folds=1,
         uint64_t seed=0
-    ) except * nogil:
-    _batchLikelihood(G, P, P1, Q, T, s, &w[0], fold, folds, seed)
+    ) except -1 nogil:
+    return _batchLikelihood(G, P, P1, Q, T, s, &w[0], fold, folds, seed)
 
 
 ### Form one fixed-P genotype-likelihood Q map
-cpdef void stepQLikelihood(
+cpdef int stepQLikelihood(
         const f32[:, :, ::1] G, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
         Py_ssize_t fold=-1, Py_ssize_t folds=1,
         uint64_t seed=0
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         f64* q_thr
         f64* q_all
@@ -1992,15 +2002,16 @@ cpdef void stepQLikelihood(
         for tid in range(n_thr):
             t[x] += q_all[tid * L + x]
     free(q_all)
+    return 0
 
 
 ### Form one optionally weighted marker-batch fixed-P likelihood Q map
-cdef void _stepBatchQLikelihood(
+cdef int _stepBatchQLikelihood(
         const f32[:, :, ::1] G, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
         const u32[::1] s, const u32* w,
         const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         f64* q_thr
         f64* q_all
@@ -2049,36 +2060,37 @@ cdef void _stepBatchQLikelihood(
         for tid in range(n_thr):
             t[x] += q_all[tid * L + x]
     free(q_all)
+    return 0
 
 
 ### Form one marker-batch fixed-P likelihood Q map
-cpdef void stepBatchQLikelihood(
+cpdef int stepBatchQLikelihood(
         const f32[:, :, ::1] G, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
         const u32[::1] s, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
-    _stepBatchQLikelihood(G, P, Q, T, s, NULL, fold, folds, seed)
+    ) except -1 nogil:
+    return _stepBatchQLikelihood(G, P, Q, T, s, NULL, fold, folds, seed)
 
 
 ### Form one multiplicity-weighted fixed-P likelihood-bootstrap Q map
-cpdef void stepBatchQLikelihoodW(
+cpdef int stepBatchQLikelihoodW(
         const f32[:, :, ::1] G, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
         const u32[::1] s, const u32[::1] w,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
-    _stepBatchQLikelihood(G, P, Q, T, s, &w[0], fold, folds, seed)
+    ) except -1 nogil:
+    return _stepBatchQLikelihood(G, P, Q, T, s, &w[0], fold, folds, seed)
 
 
 ### Accumulate one bounded genotype tile with sample-owned Q reductions
-cdef void _tiledEm(
+cdef int _tiledEm(
         const u8[:, ::1] B, const f32[:, :, ::1] L, bint packed,
         const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T,
         const Py_ssize_t N, const u32[::1] s=None, const u32[::1] weights=None,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
+    ) except -1 nogil:
     cdef:
         bint gl = L is not None
         Py_ssize_t M = (L.shape[0] if gl else B.shape[0]) if s is None else s.shape[0]
@@ -2207,32 +2219,33 @@ cdef void _tiledEm(
                     _outerAccelP(&P[marker, 0], &P1[marker, 0], &p_all[j * 2 * K], &p_all[j * 2 * K + K], K)
     free(g_all)
     free(p_all)
+    return 0
 
 
 ### Apply one packed full, indexed, or weighted tiled EM map
-cpdef void tiledPacked(
+cpdef int tiledPacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T,
         const Py_ssize_t N, const u32[::1] s=None, const u32[::1] weights=None,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
-    _tiledEm(B, None, True, P, P1, Q, T, N, s, weights, fold, folds, seed)
+    ) except -1 nogil:
+    return _tiledEm(B, None, True, P, P1, Q, T, N, s, weights, fold, folds, seed)
 
 
 ### Apply one decoded full, indexed, or weighted tiled EM map
-cpdef void tiledDecoded(
+cpdef int tiledDecoded(
         const u8[:, ::1] G, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T,
         const u32[::1] s=None, const u32[::1] weights=None
-    ) except * nogil:
-    _tiledEm(G, None, False, P, P1, Q, T, Q.shape[0], s, weights, -1, 1, 0)
+    ) except -1 nogil:
+    return _tiledEm(G, None, False, P, P1, Q, T, Q.shape[0], s, weights, -1, 1, 0)
 
 
 ### Apply one likelihood full, indexed, or weighted tiled EM map
-cpdef void tiledLikelihood(
+cpdef int tiledLikelihood(
         const f32[:, :, ::1] L, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T,
         const u32[::1] s=None, const u32[::1] weights=None,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
-    ) except * nogil:
-    _tiledEm(None, L, False, P, P1, Q, T, Q.shape[0], s, weights, fold, folds, seed)
+    ) except -1 nogil:
+    return _tiledEm(None, L, False, P, P1, Q, T, Q.shape[0], s, weights, fold, folds, seed)

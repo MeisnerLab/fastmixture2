@@ -40,6 +40,8 @@ python -m pip install 'fastmixture2[gpu-cuda13]'  # Optional NVIDIA GPU support
 
 Source installation compiles the CPU extensions and requires a C compiler with
 OpenMP support. GPU runs also require a compatible NVIDIA CUDA driver.
+CPU parallelism uses OpenMP and BLAS via `--threads`. It does not require a
+free-threaded Python build. Free-threaded Python is not yet validated.
 
 Alternatively, use the supplied Conda environments:
 
@@ -119,13 +121,13 @@ iterations. They proceed directly to safeguarded SQP/ZAL with depth 3 and no
 mini-batch warm-up. CPU SQP statistics use float64 throughout. CUDA uses at most
 8 approximate SQP iterations for `K <= 3` or 32 for larger K before the float64
 tail. CUDA switches to float64 earlier when the likelihood gain reaches the
-stopping tolerance; convergence requires at least two float64 iterations after
+stopping tolerance. Convergence requires at least two float64 iterations after
 mixed-precision updates.
 Before stopping, an exact EM/QN check can recover progress missed by SQP.
 
 For PLINK input, initialization and optimizer proposals clip Q to `[1e-5, 1 - 1e-5]`
-and normalize each row to sum to one. These bounds apply before normalization;
-the final entries remain positive but can fall slightly below `1e-5`.
+and normalize each row to sum to one. These bounds apply before normalization.
+The final entries remain positive but can fall slightly below `1e-5`.
 P remains bounded by `[1e-5, 1 - 1e-5]`. The default `--tole`
 is `1e-9` per observed genotype.
 Beagle input retains its interior Q constraints and default tolerance `1e-9`.
@@ -134,10 +136,10 @@ existing warm-up policy.
 
 Beagle fits use safeguarded observed-information updates with exact likelihood
 checks and EM/QN rescue. Before convergence, an independent plain EM check must
-show no gain above the existing stopping tolerance; an accepted gain restarts
+show no gain above the existing stopping tolerance. An accepted gain restarts
 the convergence window. CUDA applies these updates to both resident and streamed
 likelihoods, so refinement also works when the input exceeds GPU memory.
-Resident CUDA fits first use a bounded float32 EM/QN phase; streamed fits enter
+Resident CUDA fits first use a bounded float32 EM/QN phase. Streamed fits enter
 float64 refinement directly. CPU likelihood scoring uses row and block sums to
 limit rounding drift on large panels.
 
@@ -263,8 +265,8 @@ fastmixture2 --beagle cohort.beagle.gz --K 5 --bootstrap 200 --bootstrap-block 1
 ```
 
 With `--gpu`, both the primary fit and bootstrap refits use CUDA. Packed
-genotypes and Beagle likelihoods stay on the device when memory permits;
-larger inputs stream sampled markers through bounded buffers. Multiplicity
+genotypes and Beagle likelihoods stay on the device when memory permits.
+Larger inputs stream sampled markers through bounded buffers. Multiplicity
 weights avoid duplicating resampled markers. Progress updates after each
 refit iteration and completed replicate.
 Projection errors are conditional on the supplied P matrix. Supervised
@@ -312,7 +314,7 @@ input, it is Beagle allele2. Beagle sample labels are written to both FID and II
 
 The console reports every called-genotype iteration and every fifth likelihood
 iteration, with elapsed time since the previous report. Likelihood totals are
-rounded to one decimal for display; stopping uses the full-precision gains.
+rounded to one decimal for display. Stopping uses the full-precision gains.
 Warm-up is timed separately. A fit is reported as converged only after satisfying its stopping
 criterion. Iteration limits, stalled optimization and numerical failures are
 reported separately, with the best accepted parameters retained. CV summaries
@@ -320,7 +322,7 @@ identify folds that did not converge. Full settings and runtime details are
 retained in the log.
 
 ALS stores P/Q in float32 and forms small Gram matrices and contractions in
-float64. It reuses promoted SVD factors within a 64 MiB cache budget; larger
+float64. It reuses promoted SVD factors within a 64 MiB cache budget. Larger
 factors are promoted in tiles. Ill-conditioned systems use a bounded QR
 reduction and a least-squares solve with relative rank threshold `1e-10`.
 
@@ -351,7 +353,8 @@ The code uses four-space indentation, a 100-character line limit and Ruff for
 lint and import order. Helpers use camelCase names, short local variables and
 concise one-line `###` comments. Comments inside functions have a blank line
 before them, except immediately after the function header. Preserve this
-spacing when formatting; Ruff removes it at the start of nested blocks.
+spacing when formatting. Ruff removes it at the start of nested blocks.
+Avoid semicolons in prose and comments.
 Tests use `unittest.TestCase`, `subTest` for repeated cases and NumPy assertions.
 
 Build a portable wheel and test the installed package:

@@ -635,7 +635,7 @@ def variantRows(bfile=None, beagle=None, meta=None):
         _beagleSamples(src.readline())
         for i, line in enumerate(src, start=2):
 
-            # Beagle counts allele2; PLINK counts A1
+            # Beagle counts allele2. PLINK counts A1
             yield tuple(field.decode() for field in _beagleVariant(line, i))
 
 
