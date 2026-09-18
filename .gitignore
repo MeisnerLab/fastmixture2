@@ -36,6 +36,7 @@ venv/
 *.npz
 *.gl.npy.json
 *.gl.npy.lock
+.fastmixture2.locks/
 *.ckpt
 *.log
 

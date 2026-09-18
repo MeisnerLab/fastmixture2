@@ -9,9 +9,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from helpers import makeFixture, packGenotypes
+from helpers import cudaAux, makeFixture, packGenotypes
 
-from fastmixture2 import defaults, functions, kernels, shared, utils
+from fastmixture2 import defaults, functions, gpu, kernels, shared, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.kernels import isFoldMasked, packedGenotypes
 from fastmixture2.main import buildParser
@@ -22,8 +22,6 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 ### Check GPU planning with CPU test doubles
 class GpuCalledTest(unittest.TestCase):
     def test_gpu_auto_backend_respects_device_memory_budget(self):
-        from fastmixture2 import gpu
-
         ### Emulate the required CuPy memory surface
         def cupy(free, total):
             runtime = SimpleNamespace(memGetInfo=lambda: (free, total))
@@ -49,8 +47,6 @@ class GpuCalledTest(unittest.TestCase):
             streamed.assert_called_once()
 
     def test_gpu_optimizer_storage_accounts_for_mode_and_fixed_p(self):
-        from fastmixture2 import gpu
-
         M, N, K = 1_000, 200, 8
         joint = (M + N) * K
         fixed = N * K
@@ -66,8 +62,6 @@ class GpuCalledTest(unittest.TestCase):
             self.assertEqual(shared_mem, stats * width * 8)
 
     def test_gpu_resident_oom_falls_back_to_streaming(self):
-        from fastmixture2 import gpu
-
         sync = MagicMock()
         runtime = SimpleNamespace(memGetInfo=lambda: (16 << 30, 16 << 30), deviceSynchronize=sync)
         pool = SimpleNamespace(free_all_blocks=MagicMock())
@@ -91,8 +85,6 @@ class GpuCalledTest(unittest.TestCase):
         self.assertEqual(pool.free_all_blocks.call_count, 2)
 
     def test_gpu_fixed_backend_compiles_only_q_statistics(self):
-        from fastmixture2 import gpu
-
         cuda = SimpleNamespace(runtime=SimpleNamespace(deviceSynchronize=lambda: None))
         cp = SimpleNamespace(asarray=np.asarray, empty=np.empty, float64=np.float64, cuda=cuda)
         requested = []
@@ -114,8 +106,6 @@ class GpuCalledTest(unittest.TestCase):
         self.assertTrue(D["map"] is None and D["p_map"] is None and (D["p_map32"] is None))
 
     def test_gpu_kernel_compilation_omits_name_expressions(self):
-        from fastmixture2 import gpu
-
         calls = {}
 
         ### Record one requested kernel symbol
@@ -129,7 +119,9 @@ class GpuCalledTest(unittest.TestCase):
             calls.update(kwargs)
             return SimpleNamespace(get_function=getFunction)
 
-        cp = SimpleNamespace(RawModule=rawModule)
+        cp = SimpleNamespace(
+            RawModule=rawModule, cuda=SimpleNamespace(Device=lambda: SimpleNamespace(id=0))
+        )
         names = ("update_q_packed", "packed_loglike")
         kern, _ = gpu._compileKernels(cp, 3, 128, names)
         gpu._compileKernels(cp, 3, 128, names)
@@ -138,9 +130,8 @@ class GpuCalledTest(unittest.TestCase):
         self.assertEqual(calls["names"], 2 * list(names))
         self.assertEqual(tuple(kern), names)
 
+    @patch.object(gpu, "_auxKernels", new=cudaAux)
     def test_gpu_supervision_precedes_called_p_update(self):
-        from fastmixture2 import gpu
-
         y = np.array([1, 0, 3, 2], dtype=np.uint8)
         q = Q[:4].copy()
         q_out = np.empty_like(q)
@@ -182,9 +173,8 @@ class GpuCalledTest(unittest.TestCase):
         np.testing.assert_array_equal(seen[0][y > 0], expected[y > 0])
         np.testing.assert_array_equal(q_out[y > 0], expected[y > 0])
 
+    @patch.object(gpu, "_auxKernels", new=cudaAux)
     def test_gpu_called_batch_qn_uses_packed_window_kernels(self):
-        from fastmixture2 import gpu
-
         p = P[:10].copy()
         q = Q[:8].copy()
         p0 = p.copy()
@@ -241,8 +231,6 @@ class GpuCalledTest(unittest.TestCase):
         np.testing.assert_array_equal(q[y > 0], expected[y > 0])
 
     def test_gpu_called_warm_phase_restores_checkpoint(self):
-        from fastmixture2 import gpu
-
         p0, q0 = P[:8].copy(), Q[:6].copy()
         p, q = MagicMock(), MagicMock()
         batch = MagicMock()
@@ -272,9 +260,8 @@ class GpuCalledTest(unittest.TestCase):
         p.set.assert_called_once_with(p0)
         q.set.assert_called_once_with(q0)
 
+    @patch.object(gpu, "_auxKernels", new=cudaAux)
     def test_gpu_streamed_q_map_restores_supervision(self):
-        from fastmixture2 import gpu
-
         y = np.array([1, 0, 3, 2], dtype=np.uint8)
         q = Q[:4].copy()
         q_out = np.empty_like(q)
@@ -311,8 +298,6 @@ class GpuCalledTest(unittest.TestCase):
         np.testing.assert_array_equal(q_out[y > 0], expected[y > 0])
 
     def test_gpu_called_projection_uses_only_q_maps(self):
-        from fastmixture2 import gpu
-
         p = P[:10].copy()
         q = Q[:8].copy()
         q1, q2 = np.empty_like(q), np.empty_like(q)
@@ -339,8 +324,6 @@ class GpuCalledTest(unittest.TestCase):
         D["map"].assert_not_called()
 
     def test_gpu_streaming_tile_iterator_preserves_rows(self):
-        from fastmixture2 import gpu
-
         ### Make one sliceable fake device buffer
         def device(shape):
             B = MagicMock()
@@ -367,8 +350,6 @@ class GpuCalledTest(unittest.TestCase):
         np.testing.assert_array_equal(np.concatenate(rows), G)
 
     def test_gpu_streaming_tile_cache_reuses_complete_prefix(self):
-        from fastmixture2 import gpu
-
         cache = np.arange(18).reshape(6, 3)
         tail = np.arange(18, 30).reshape(4, 3)
         D = {
@@ -405,8 +386,6 @@ class GpuCalledTest(unittest.TestCase):
         self.assertTrue(D["cache_ready"])
 
     def test_gpu_streaming_tile_cache_reuses_final_partial_tile(self):
-        from fastmixture2 import gpu
-
         cache = np.arange(30).reshape(10, 3)
         D = {
             "async_tiles": True,
@@ -428,8 +407,6 @@ class GpuCalledTest(unittest.TestCase):
         np.testing.assert_array_equal(np.concatenate([x[3] for x in rows]), cache)
 
     def test_gpu_fold_mask_uses_global_entry_coordinates(self):
-        from fastmixture2 import gpu
-
         mask = MagicMock()
         B = MagicMock()
         D = {
@@ -449,8 +426,6 @@ class GpuCalledTest(unittest.TestCase):
         self.assertEqual(tuple((int(x) for x in args[1:])), (13, 31, 8, 47, 2, 5, 987654321))
 
     def test_gpu_fold_counts_accumulate_training_observations(self):
-        from fastmixture2 import gpu
-
         geno = G[:13, :11].copy()
         geno[::4, ::3] = 9
         packed = packGenotypes(geno)
@@ -481,8 +456,6 @@ class GpuCalledTest(unittest.TestCase):
             np.testing.assert_array_equal(gpu._foldCounts(D), expected)
 
     def test_hybrid_gpu_dispatches_directly_without_cpu_warm_phase(self):
-        from fastmixture2 import gpu
-
         geno = packGenotypes(G)
         p = P.copy()
         q = Q.copy()
@@ -508,8 +481,6 @@ class GpuCalledTest(unittest.TestCase):
         self.assertIs(called[4], None)
 
     def test_hybrid_gpu_dispatches_supervision_and_projection(self):
-        from fastmixture2 import gpu
-
         geno = packGenotypes(G)
         q_nrm = np.full(N, 2.0 * M)
         y = np.resize(np.arange(1, K + 1, dtype=np.uint8), N)
@@ -531,8 +502,6 @@ class GpuCalledTest(unittest.TestCase):
             self.assertIs(mocked.call_args.kwargs["fixed"], True)
 
     def test_entry_cv_dispatches_fold_aware_starts_to_gpu_fits(self):
-        from fastmixture2 import gpu
-
         geno = G.copy()
         geno[::23, ::11] = 9
         packed = packGenotypes(geno)

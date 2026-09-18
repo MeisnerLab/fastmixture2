@@ -4,8 +4,10 @@ __author__ = "Jonas Meisner"
 
 import fcntl
 import gzip
+import hashlib
 import json
 import os
+import stat
 import struct
 import tempfile
 import zlib
@@ -360,11 +362,39 @@ def _saveFrequencyCache(G, f):
                 os.unlink(tmp)
 
 
-### Hold one exclusive file lock until its context closes
-def fileLock(pth, mode=0o666):
+### Name a stable lock beside the target's resolved parent directory
+def lockPath(pth):
+    dr, name = os.path.split(os.path.abspath(pth))
+    dr = os.path.realpath(dr)
+    key = hashlib.sha256(os.fsencode(os.path.join(dr, name))).hexdigest()
+    return os.path.join(dr, ".fastmixture2.locks", key)
+
+
+### Hold an exclusive lock without unlinking its shared inode
+def fileLock(pth):
+    dr = os.path.dirname(os.path.abspath(pth))
+    if os.path.basename(dr) == ".fastmixture2.locks":
+        os.makedirs(os.path.dirname(dr), exist_ok=True)
+        with suppress(FileExistsError):
+            os.mkdir(dr, 0o700)
+        st = os.lstat(dr)
+        if (
+            not stat.S_ISDIR(st.st_mode)
+            or st.st_uid != os.geteuid()
+            or stat.S_IMODE(st.st_mode) & 0o077
+        ):
+            raise OSError("Locks require a private directory owned by this user")
     with ExitStack() as stack:
-        fd = os.open(pth, os.O_CREAT | os.O_RDWR, mode)
+        fd = os.open(pth, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         stack.callback(os.close, fd)
+        st = os.fstat(fd)
+        if (
+            not stat.S_ISREG(st.st_mode)
+            or st.st_nlink != 1
+            or st.st_uid != os.geteuid()
+            or stat.S_IMODE(st.st_mode) & 0o077
+        ):
+            raise OSError("Locks must be private regular files")
         fcntl.flock(fd, fcntl.LOCK_EX)
         stack.callback(fcntl.flock, fd, fcntl.LOCK_UN)
         return stack.pop_all()
@@ -372,9 +402,7 @@ def fileLock(pth, mode=0o666):
 
 ### Serialize cache validation and replacement across local processes
 def _likelihoodCacheLock(cache):
-    pth = f"{cache}.lock"
-    os.makedirs(os.path.dirname(os.path.abspath(pth)), exist_ok=True)
-    return fileLock(pth)
+    return fileLock(lockPath(cache))
 
 
 ### Atomically record one completed likelihood-cache description

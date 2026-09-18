@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from helpers import bootstrapStep, loadCupy
+from helpers import bootstrapStep, cudaAux, loadCupy
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, svd, utils
 from fastmixture2 import fastmixture2 as app
@@ -322,6 +322,7 @@ class LikelihoodsTest(unittest.TestCase):
         self.assertFalse(first)
         self.assertEqual(val, L + 1.0)
 
+    @patch.object(gpu, "_auxKernels", new=cudaAux)
     def test_likelihood_observed_step_backtracks_monotonically(self):
         ### Form one deliberately excessive proposal
         def observed(D, p, q, p_out, q_out):
@@ -557,7 +558,8 @@ class LikelihoodsTest(unittest.TestCase):
         np.testing.assert_allclose(cp.asnumpy(actual), expected, atol=2e-7, rtol=0.0)
         cp.get_default_memory_pool().free_all_blocks()
 
-    def test_likelihood_cuda_supervision_rows_match_cpu(self):
+    @patch.object(gpu, "_auxKernels", new=cudaAux)
+    def test_cuda_supervision_dispatch_preserves_unlabelled_rows(self):
         D = {"np": np, "cp": np, "K": 3}
         y = np.array([1, 0, 3, 2], dtype=np.uint8)
         q = np.full((4, 3), 1.0 / 3.0)

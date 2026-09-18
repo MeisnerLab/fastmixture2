@@ -262,7 +262,11 @@ lacks chromosome and map metadata. Its marker stream is treated as one segment:
 fastmixture2 --beagle cohort.beagle.gz --K 5 --bootstrap 200 --bootstrap-block 1500
 ```
 
-With `--gpu`, the primary fit uses CUDA and bootstrap refits use the CPU.
+With `--gpu`, both the primary fit and bootstrap refits use CUDA. Packed
+genotypes and Beagle likelihoods stay on the device when memory permits;
+larger inputs stream sampled markers through bounded buffers. Multiplicity
+weights avoid duplicating resampled markers. Progress updates after each
+refit iteration and completed replicate.
 Projection errors are conditional on the supplied P matrix. Supervised
 reference rows remain fixed and have zero Q uncertainty. Bootstrap and CV
 cannot be requested together.
@@ -326,6 +330,23 @@ run with the highest log-likelihood.
 
 ## Development and tests
 
+Output and likelihood-cache locks share a private `.fastmixture2.locks/`
+folder beside their targets, following SWERGE's output-lock layout. Each
+target has a stable lock file, so unrelated runs can proceed independently.
+These small files remain after release to prevent races between waiting
+processes. Finish runs from older versions before switching lock layouts.
+
+The main code paths are:
+
+| Module | Role |
+| --- | --- |
+| `main.py`, `fastmixture2.py` | CLI, run setup, CV, checkpoints and output publication |
+| `utils.py` | PLINK/Beagle input, caches, SVD/ALS initialization and file locks |
+| `functions.py`, `kernels.py` | CPU optimization, bootstrap and native-kernel dispatch |
+| `em.pyx`, `sqp.pyx`, `shared.pyx`, `svd.pyx` | Compiled numerical kernels |
+| `gpu.py` | Resident and streamed CUDA fitting and bootstrap |
+| `tests/` | Installed-package numerical, IO and CPU/CUDA regression tests |
+
 The code uses four-space indentation, a 100-character line limit and Ruff for
 lint and import order. Helpers use camelCase names, short local variables and
 concise one-line `###` comments. Comments inside functions have a blank line
@@ -351,12 +372,20 @@ temporary directory to test the installed wheel. CUDA tests skip when no usable
 device is available. With GPU dependencies installed, use
 `python tests/run_tests.py --require-cuda` to require a working CUDA device.
 
-CPU CI covers Linux and macOS with Python 3.10, 3.12 and 3.14. The manual CUDA
-workflow requires a self-hosted Linux runner with the `x64` and `gpu` labels and
-a CUDA 13-compatible NVIDIA driver. It fails if CUDA is unavailable. Before
+Routine CI uses one Ubuntu/Python 3.14 job for pull requests and pushes to
+`main`. It builds and validates the distributions, checks Python/Cython source,
+and runs the full suite with one and two threads. Feature-branch pushes do not
+start a duplicate run. Use **Actions → build-and-test → Run workflow** before
+release or for platform-sensitive changes to test Linux and macOS across
+Python 3.10, 3.12 and 3.14. Source checks run once within that matrix.
+
+The manual CUDA workflow requires a self-hosted Linux runner with the `x64`
+and `gpu` labels and a CUDA 13-compatible NVIDIA driver. It fails if CUDA is unavailable. Before
 release, run this workflow on the exact release commit and require the full
 `--require-cuda` suite, including convergence regressions, to pass. Publishing
-is blocked until a successful manual CUDA run exists for that commit.
+and release builds wait until a successful manual CUDA run exists for that
+commit. Release wheels retain Python 3.10–3.14 coverage on Linux and macOS,
+for both x86-64 and ARM64.
 
 Source code, tests and workflows belong in the repository. Benchmarks, local
 reports and generated files are ignored. Source distributions include the

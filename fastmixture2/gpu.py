@@ -2040,10 +2040,7 @@ def _kernelConfiguration(K):
 ### Compile the requested K-specialized RawKernels
 def _compileKernels(cp, K, block, names, gl=False, opt=False):
     names = tuple(names)
-    try:
-        dev = cp.cuda.Device().id
-    except AttributeError:
-        dev = -1
+    dev = cp.cuda.Device().id
     key = (id(cp), dev, K, block, bool(gl), bool(opt), defaults.LIKELIHOOD_TRUST_RADIUS)
     ts = perf_counter()
     try:
@@ -2189,16 +2186,12 @@ def _eigSVD(cp, X, K=None):
     S = cp.sqrt(cp.maximum(v[s], 0.0))
     tole = cp.finfo(S.dtype).eps * max(X.shape) * S[0]
     bad = S[-1] <= tole
-    if hasattr(bad, "get"):
-        bad = bad.get()
     if bool(bad):
 
         # Retry the source SVD when the Gram matrix loses rank
         U, S, V = cp.linalg.svd(X, full_matrices=False)
         n = S.shape[0] if K is None else K
         bad = S[n - 1] <= cp.finfo(S.dtype).eps * max(X.shape) * S[0]
-        if hasattr(bad, "get"):
-            bad = bad.get()
         if K is not None and bool(bad):
             raise ValueError("Initialization matrix is rank deficient for the selected K")
         return (
@@ -2759,8 +2752,7 @@ def _fitNormalization(D, q_nrm, run, gl=False):
         return float(np.sum(q_nrm) / 2.0)
     nrm_train = _foldCounts(D)
     if bool(cp.any(nrm_train == 0.0).get()):
-        label = "training entries" if gl else "observed genotypes"
-        raise ValueError(f"A CV fold leaves a sample without {label}. Reduce --cv")
+        raise ValueError("A CV fold leaves a sample without observed genotypes. Reduce --cv")
     return float(cp.sum(nrm_train).get() / 2.0)
 
 
@@ -3295,14 +3287,8 @@ def _prepareSupervision(D, y):
 def _superQ(D, q):
     if "y_idx" not in D:
         return
-    cp, np = D["cp"], D["np"]
+    cp = D["cp"]
     idx, val = D["y_idx"], D["y_val"]
-    if not hasattr(cp, "RawModule"):
-        fixed = np.full((idx.size, D["K"]), 1e-5, dtype=np.float64)
-        fixed[np.arange(idx.size), val - 1] = 1.0 - 1e-5
-        fixed /= fixed.sum(axis=1, keepdims=True)
-        q[idx] = fixed
-        return
     threads = 256
     blocks = min(65_535, (idx.size + threads - 1) // threads)
     _auxKernels(cp)["super_q"](
@@ -3312,9 +3298,6 @@ def _superQ(D, q):
 
 ### Blend two device parameter proposals
 def _blend(cp, out, a, b, c):
-    if not hasattr(cp, "RawModule"):
-        cp.add((1.0 - c) * a, c * b, out=out)
-        return
     threads = 256
     blocks = min(65_535, (out.size + threads - 1) // threads)
     _auxKernels(cp)["blend"]((blocks,), (threads,), (out, a, b, cp.int64(out.size), cp.float64(c)))
@@ -3908,3 +3891,352 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
 
     n = off + done
     return _finishCuda(D, P, Q, p, q, L, n, conv, status, ts, save, last, fixed, run)
+
+
+_BOOT_CUDA_SOURCE = r"""
+#define BK %(components)d
+#define GL %(likelihood)d
+#if GL
+#define DATA float
+#else
+#define DATA unsigned char
+#endif
+
+// Reduce one statistic without atomics.
+__device__ double boot_sum(double x) {
+    __shared__ double buf[128];
+    const int t = threadIdx.x;
+    buf[t] = x;
+    __syncthreads();
+    for (int s = 64; s; s >>= 1) {
+        if (t < s) buf[t] += buf[t + s];
+        __syncthreads();
+    }
+    x = buf[0];
+    __syncthreads();
+    return x;
+}
+
+// Decode one entry and retain neutral missing/flat contributions.
+__device__ double boot_entry(const DATA *G, unsigned int row, int i,
+        int N, int stride, double h, bool score) {
+    const double u = 1.0 - h;
+#if GL
+    const float *g = G + ((long long)row * N + i) * 3;
+    if (g[0] == g[1] && g[1] == g[2])
+        return score ? log(fmax((double)g[0], 1e-300)) : 2.0 * h;
+    const double a = g[0] * u * u;
+    const double b = 2.0 * g[1] * h * u;
+    const double c = g[2] * h * h;
+    const double den = fmax(a + b + c, 1e-300);
+    return score ? log(den) : (b + 2.0 * c) / den;
+#else
+    const int code = (G[(long long)row * stride + (i >> 2)] >> (2 * (i & 3))) & 3;
+    if (code == 1) return score ? 0.0 : 2.0 * h;
+    const double d = code == 0 ? 2.0 : (code == 2 ? 1.0 : 0.0);
+    return score ? d * log(h) + (2.0 - d) * log(u) : d;
+#endif
+}
+
+// Preserve exactly neutral likelihood triplets in EM statistics.
+__device__ void boot_ratios(const DATA *G, unsigned int row, int i,
+        int N, int stride, double h, double &a, double &b) {
+#if GL
+    const float *g = G + ((long long)row * N + i) * 3;
+    if (g[0] == g[1] && g[1] == g[2]) {
+        a = b = 2.0;
+        return;
+    }
+#endif
+    const double d = boot_entry(G, row, i, N, stride, h, false);
+    a = d / h;
+    b = (2.0 - d) / (1.0 - h);
+}
+
+// Form compact P maps or weighted row likelihoods.
+extern "C" __global__ void boot_p(const DATA *G, const unsigned int *s,
+        const unsigned int *w, const double *p, const double *q, double *out,
+        int M, int N, int stride, int score) {
+    for (int j = blockIdx.x; j < M; j += gridDim.x) {
+        double a[BK] = {}, b[BK] = {}, L = 0.0;
+        const double *pj = p + (long long)j * BK;
+        for (int i = threadIdx.x; i < N; i += 128) {
+            const double *qi = q + (long long)i * BK;
+            double h = 0.0;
+            for (int k = 0; k < BK; ++k) h += pj[k] * qi[k];
+            h = fmax(1e-5, fmin(h, 1.0 - 1e-5));
+            if (score) L += boot_entry(G, s[j], i, N, stride, h, true);
+            else {
+                double x, y;
+                boot_ratios(G, s[j], i, N, stride, h, x, y);
+                for (int k = 0; k < BK; ++k) {
+                    a[k] += qi[k] * x;
+                    b[k] += qi[k] * y;
+                }
+            }
+        }
+        if (score) {
+            L = boot_sum(L);
+            if (threadIdx.x == 0) out[j] = w[j] * L;
+        } else {
+            for (int k = 0; k < BK; ++k) {
+                const double x = boot_sum(a[k]), y = boot_sum(b[k]);
+                const double z = pj[k] * x / (pj[k] * (x - y) + y);
+                if (threadIdx.x == 0)
+                    out[(long long)j * BK + k] = fmax(1e-5, fmin(z, 1.0 - 1e-5));
+            }
+        }
+    }
+}
+
+// Accumulate weighted Q statistics across streamed marker tiles.
+extern "C" __global__ void boot_q(const DATA *G, const unsigned int *s,
+        const unsigned int *w, const double *p, const double *q, double *out,
+        int M, int N, int stride) {
+    for (int i = blockIdx.x; i < N; i += gridDim.x) {
+        const double *qi = q + (long long)i * BK;
+        double a[BK] = {};
+        for (int j = threadIdx.x; j < M; j += 128) {
+            const double *pj = p + (long long)j * BK;
+            double h = 0.0;
+            for (int k = 0; k < BK; ++k) h += pj[k] * qi[k];
+            h = fmax(1e-5, fmin(h, 1.0 - 1e-5));
+            double x, y;
+            boot_ratios(G, s[j], i, N, stride, h, x, y);
+            for (int k = 0; k < BK; ++k) a[k] += w[j] * (pj[k] * (x - y) + y);
+        }
+        for (int k = 0; k < BK; ++k) {
+            const double x = boot_sum(a[k]);
+            if (threadIdx.x == 0) out[(long long)i * BK + k] += x;
+        }
+    }
+}
+
+// Normalize one Q map with the resampled marker count.
+extern "C" __global__ void boot_solve(const double *q, const double *t,
+        double *out, int N, double den) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
+            i += blockDim.x * gridDim.x) {
+        double sum = 0.0;
+        const long long z = (long long)i * BK;
+        for (int k = 0; k < BK; ++k) {
+            const double x = fmax(1e-5, fmin(q[z+k] * t[z+k] / den, 1.0 - 1e-5));
+            out[z+k] = x;
+            sum += x;
+        }
+        for (int k = 0; k < BK; ++k) out[z+k] /= sum;
+    }
+}
+
+// Weight the P secants by marker multiplicity.
+extern "C" __global__ void boot_products(const double *p, const double *p1,
+        const double *p2, const unsigned int *w, long long size, double *out) {
+    double a = 0.0, b = 0.0;
+    for (long long j = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            j < size; j += (long long)blockDim.x * gridDim.x) {
+        const double u = p1[j] - p[j], v = p2[j] - p1[j] - u;
+        a += w[j / BK] * u * u;
+        b += w[j / BK] * u * v;
+    }
+    a = boot_sum(a);
+    b = boot_sum(b);
+    if (threadIdx.x == 0) {
+        out[2 * blockIdx.x] = a;
+        out[2 * blockIdx.x + 1] = b;
+    }
+}
+"""
+
+
+### Allocate reusable weighted-bootstrap buffers
+def _bootBackend(cp, np, G, P, Q, y, run):
+    M, N = kernels.genotypeShape(G)
+    K, fixed = Q.shape[1], run.get("fixed", False)
+    gl = kernels.isLikelihood(G)
+    key = ("bootstrap", id(cp), cp.cuda.Device().id, K, gl)
+    if key not in _CUDA_MODULES:
+        src = _BOOT_CUDA_SOURCE % {"components": K, "likelihood": int(gl)}
+        _CUDA_MODULES[key] = (cp, cp.RawModule(code=src, options=("--std=c++17",)))
+    mod = _CUDA_MODULES[key][1]
+    D = {"cp": cp, "np": np, "M": M, "N": N, "K": K, "fixed": fixed}
+    D["kern"] = {
+        n: mod.get_function(n) for n in ("boot_p", "boot_q", "boot_solve", "boot_products")
+    }
+    _prepareAux(cp)
+    D["P"] = cp.empty_like(P)
+    if not fixed:
+        D["P1"], D["P2"] = cp.empty_like(P), cp.empty_like(P)
+    D["Q0"] = cp.asarray(Q)
+    for name in ("Q", "Q1", "Q2", "T"):
+        D[name] = cp.empty_like(Q)
+    for name in ("avg", "var"):
+        D[name] = cp.zeros_like(Q)
+    D["w"] = cp.empty(M, cp.uint32)
+    D["L"] = cp.empty(M, cp.float64)
+    D["red"] = cp.empty((513, 2), cp.float64)
+    D["stride"] = np.int32(0 if gl else G["data"].shape[1])
+    _prepareSupervision(D, y)
+
+    # Retain genotypes when they fit, otherwise gather only sampled rows
+    src = G["data"]
+    free = cp.cuda.runtime.memGetInfo()[0]
+    cap = run.get("boot_bytes", min(256 << 20, int(free * 0.25)))
+    if src.nbytes <= int(free * 0.75) and "boot_bytes" not in run:
+        try:
+            D["G"] = cp.asarray(src)
+            D["s"] = cp.empty(M, cp.uint32)
+            return D
+        except cp.cuda.memory.OutOfMemoryError:
+            D.pop("G", None)
+            D.pop("s", None)
+            cp.get_default_memory_pool().free_all_blocks()
+    row = src[0].nbytes
+    if cap < row:
+        raise ValueError("CUDA bootstrap has insufficient memory for one genotype row")
+    chunk = min(M, cap // row)
+    while True:
+        try:
+            D["B"] = cp.empty((chunk, *src.shape[1:]), src.dtype)
+            D["idx"] = cp.arange(chunk, dtype=cp.uint32)
+            break
+        except cp.cuda.memory.OutOfMemoryError:
+            D.pop("B", None)
+            D.pop("idx", None)
+            cp.get_default_memory_pool().free_all_blocks()
+            if chunk == 1:
+                raise
+            chunk = max(1, chunk // 2)
+    D["H"] = np.empty(D["B"].shape, src.dtype)
+    D["src"], D["chunk"] = src, chunk
+    return D
+
+
+### Traverse unique sampled markers using bounded transfer buffers
+def _bootTiles(D):
+    U = len(D["u"])
+    if "G" in D:
+        yield 0, U, D["G"], D["s"][:U]
+        return
+    cp, np = D["cp"], D["np"]
+    for b in range(0, U, D["chunk"]):
+        e = min(U, b + D["chunk"])
+        H, B = D["H"][: e - b], D["B"][: e - b]
+        np.take(D["src"], D["u"][b:e], axis=0, out=H, mode="clip")
+        B.set(H)
+        cp.cuda.get_current_stream().synchronize()
+        yield b, e, B, D["idx"][: e - b]
+
+
+### Score or map one weighted bootstrap state
+def _bootScan(D, p, q, p1=None, q1=None):
+    cp, np = D["cp"], D["np"]
+    score = q1 is None
+    N, kern = D["N"], D["kern"]
+    if not score:
+        D["T"].fill(0)
+    for b, e, G, s in _bootTiles(D):
+        args = (G, s, D["w"][b:e], p[b:e], q)
+        dims = (np.int32(e - b), np.int32(N), D["stride"])
+        if score or p1 is not None:
+            out = D["L"][b:e] if score else p1[b:e]
+            kern["boot_p"]((min(65535, e - b),), (128,), (*args, out, *dims, np.int32(score)))
+        if not score:
+            kern["boot_q"]((min(65535, N),), (128,), (*args, D["T"], *dims))
+    if score:
+        return float(cp.sum(D["L"][: len(D["u"])]).item())
+    kern["boot_solve"](
+        (min(65535, (N + 127) // 128),),
+        (128,),
+        (q, D["T"], q1, np.int32(N), np.float64(2 * D["M"])),
+    )
+    _superQ(D, q1)
+
+
+### Extrapolate compact P and Q with reusable device reductions
+def _bootQN(D, p, p1, p2, q, q1, q2):
+    cp, np = D["cp"], D["np"]
+    kern, red = _auxKernels(cp), D["red"]
+    n_p = 0 if D["fixed"] else min(256, (p.size + 127) // 128)
+    n_q = min(256, (q.size + 255) // 256)
+    c = red[-1]
+    if n_p:
+        D["kern"]["boot_products"]((n_p,), (128,), (p, p1, p2, D["w"], np.int64(p.size), red))
+    kern["qn_products"]((n_q,), (256,), (q, q1, q2, np.int64(q.size), red[n_p:]))
+    kern["qn_coefficients"]((1,), (32,), (red, np.int32(n_p), np.int32(n_q), c))
+    if n_p:
+        kern["qn_update_p"](
+            (min(65535, (p.size + 255) // 256),), (256,), (p1, p1, p2, np.int64(p.size), c)
+        )
+    kern["qn_update_q"]((D["N"],), (32,), (q1, q1, q2, np.int32(D["N"]), np.int32(D["K"]), c[1:]))
+    _superQ(D, q1)
+
+
+### Safeguard CUDA refits with the same weighted acceptance rule as CPU
+def _bootStep(D, L):
+    cp, U = D["cp"], len(D["u"])
+    p, q, q1, q2 = D["P"][:U], D["Q"], D["Q1"], D["Q2"]
+    fixed = D["fixed"]
+    p1, p2 = (None, None) if fixed else (D["P1"][:U], D["P2"][:U])
+    _bootScan(D, p, q, p1, q1)
+    L1 = _bootScan(D, p if fixed else p1, q1)
+    if not isfinite(L1):
+        return L
+    _bootScan(D, p if fixed else p1, q1, p2, q2)
+    L2 = _bootScan(D, p if fixed else p2, q2)
+    first = True
+    if isfinite(L2) and L2 >= L1:
+        _bootQN(D, p, p1, p2, q, q1, q2)
+        L3 = _bootScan(D, p if fixed else p1, q1)
+        first = kernels.scoreImproves(L3, max(L, L2))
+        L1 = L3 if first else L2
+    if kernels.scoreImproves(L1, L):
+        if not fixed:
+            cp.copyto(p, p1 if first else p2)
+        cp.copyto(q, q1 if first else q2)
+        return L1
+    return L
+
+
+### Run moving-block bootstrap on CUDA and release its device buffers
+def bootRun(G, P, Q, y, rng, run):
+    import numpy as np
+
+    M, N = kernels.genotypeShape(G)
+    _validateInputs(
+        G, P, Q, np.full(N, 2.0 * M), y, gl=kernels.isLikelihood(G), fixed=run.get("fixed", False)
+    )
+    if kernels.isFoldMasked(G):
+        raise ValueError("Bootstrap and CV cannot be combined")
+    if run["boot"] < 2:
+        raise ValueError("Bootstrap uncertainty requires at least two replicates")
+    cp = _loadCupy()
+    try:
+        return _bootRun(cp, np, G, P, Q, y, rng, run)
+    finally:
+        _releaseCuda(cp)
+
+
+### Accumulate Q uncertainty online without copying replicates to the host
+def _bootRun(cp, np, G, P, Q, y, rng, run):
+    from fastmixture2.functions import bootLoop
+
+    D = _bootBackend(cp, np, G, P, Q, y, run)
+    S = tuple(D[n] for n in ("Q", "Q1", "Q2", "avg", "var"))
+    mode = "resident" if "G" in D else "streamed"
+
+    ### Upload compact sampled rows and restore the accepted Q
+    def reset(u, w):
+        D["u"] = u
+        if "s" in D:
+            D["s"][: len(u)].set(u)
+        D["w"][: len(u)].set(w)
+        p = D["P"][: len(u)]
+        p.set(P[u])
+        cp.copyto(D["Q"], D["Q0"])
+        return _bootScan(D, p, D["Q"])
+
+    ### Apply one safeguarded device refit
+    def step(L, _u, _w):
+        return _bootStep(D, L)
+
+    return bootLoop(D["M"], S, rng, run, reset, step, cp, f"CUDA ({mode})")

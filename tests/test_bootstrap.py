@@ -7,13 +7,14 @@ import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 from helpers import bootstrapStep, makeFixture, packGenotypes, writePlink
 
 from fastmixture2 import fastmixture2 as app
-from fastmixture2 import functions, utils
+from fastmixture2 import functions, gpu, utils
 from fastmixture2.main import buildParser
 
 M, N, K, G, P, Q, BLOCK = makeFixture()
@@ -21,6 +22,68 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check bootstrap
 class BootstrapTest(unittest.TestCase):
+    def test_shared_bootstrap_loop_matches_materialized_variance(self):
+        values = np.array([[[0.2, 0.8]], [[0.6, 0.4]], [[0.7, 0.3]]])
+        dev = SimpleNamespace(
+            subtract=np.subtract,
+            multiply=np.multiply,
+            add=np.add,
+            maximum=np.maximum,
+            sqrt=np.sqrt,
+            asnumpy=MagicMock(side_effect=np.copy),
+        )
+        for lib in (np, dev):
+            with self.subTest(device=lib is dev):
+                S = tuple(np.zeros((1, 2)) for _ in range(5))
+                rows = iter(values)
+
+                def reset(_u, _w):
+                    S[0][:] = next(rows)
+                    return -10.0
+
+                with redirect_stdout(StringIO()):
+                    se = functions.bootLoop(
+                        5,
+                        S,
+                        np.random.default_rng(7),
+                        {"boot": 3, "block": 2},
+                        reset,
+                        lambda L, _u, _w: L,
+                        lib,
+                    )
+                np.testing.assert_allclose(se, values.std(axis=0, ddof=1), atol=1e-15, rtol=1e-15)
+        dev.asnumpy.assert_called_once()
+
+    def test_bootstrap_reports_every_refit_and_completed_replicate(self):
+        for stall in (False, True):
+            out = StringIO()
+            with (
+                redirect_stdout(out),
+                patch.object(
+                    functions, "_bootstrapStep", side_effect=lambda *a: a[-2] + (not stall)
+                ),
+            ):
+                functions.bootRun(
+                    G,
+                    P,
+                    Q,
+                    None,
+                    np.random.default_rng(5),
+                    {"boot": 2, "block": 17, "boot_iter": 3},
+                )
+            text = out.getvalue()
+            for r in (1, 2):
+                self.assertIn(f"Bootstrap replicates: {r}/2", text)
+                for i in range(1, 2 if stall else 4):
+                    self.assertIn(f"Bootstrap replicate: {r}/2 | Refit: {i}/3 | Log-like:", text)
+            self.assertEqual(text.count("| Refit:"), 2 if stall else 6)
+
+    def test_bootstrap_dispatches_to_cuda(self):
+        rng, run = np.random.default_rng(5), {"gpu": True, "boot": 2, "block": 17}
+        with patch.object(gpu, "bootRun", return_value="CUDA") as call:
+            self.assertEqual(functions.bootRun(G, P, Q, None, rng, run), "CUDA")
+        call.assert_called_once_with(G, P, Q, None, rng, run)
+
     def test_bootstrap_controls_and_map_block_selection(self):
         parser = buildParser()
         with tempfile.TemporaryDirectory() as dr:
@@ -166,7 +229,6 @@ class BootstrapTest(unittest.TestCase):
                     calls += 1
                     within += 1
                     if within == 1:
-
                         # Replay native states to isolate stopping from parallel reductions
                         if keep_going:
                             p, q, gain = accepted[rep]

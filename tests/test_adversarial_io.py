@@ -54,6 +54,55 @@ def _takeLock(cache, pipe):
 
 ### Check adversarial io
 class AdversarialIoTest(unittest.TestCase):
+    def test_locks_share_a_private_directory_and_keep_their_inodes(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            alias = root / "alias"
+            alias.symlink_to(root, target_is_directory=True)
+            cache, txn = root / "cache.npy", root / "run.txn"
+            lock = Path(utils.lockPath(cache))
+            self.assertEqual(utils.lockPath(alias / cache.name), str(lock))
+            self.assertEqual(Path(app._transactionLock(txn)).parent, lock.parent)
+            self.assertNotEqual(app._transactionLock(txn), str(lock))
+            with utils._likelihoodCacheLock(cache):
+                inode = lock.stat().st_ino
+                self.assertEqual(lock.parent.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
+                with app._outputLock(txn):
+                    self.assertEqual(len(list(lock.parent.iterdir())), 2)
+            with utils._likelihoodCacheLock(cache):
+                self.assertEqual(lock.stat().st_ino, inode)
+            self.assertFalse(Path(str(cache) + ".lock").exists())
+
+    def test_locks_reject_links_and_shared_permissions(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            lock = Path(utils.lockPath(root / "cache.npy"))
+            other = root / "other"
+            other.mkdir(mode=0o700)
+            lock.parent.symlink_to(other, target_is_directory=True)
+            with self.assertRaises(OSError):
+                utils.fileLock(lock)
+            lock.parent.unlink()
+            lock.parent.mkdir(mode=0o700)
+            lock.parent.chmod(0o755)
+            with self.assertRaises(OSError):
+                utils.fileLock(lock)
+            lock.parent.chmod(0o700)
+            target = other / "file"
+            target.touch(mode=0o600)
+            for hard in (False, True):
+                if hard:
+                    os.link(target, lock)
+                else:
+                    lock.symlink_to(target)
+                with self.assertRaises(OSError):
+                    utils.fileLock(lock)
+                lock.unlink()
+            lock.touch(mode=0o644)
+            with self.assertRaises(OSError):
+                utils.fileLock(lock)
+
     def test_interrupted_text_write_preserves_output_and_removes_staging(self):
         with tempfile.TemporaryDirectory() as dr:
             pth = Path(dr) / "fit.Q"

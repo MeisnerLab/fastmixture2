@@ -61,6 +61,8 @@ def _samePath(a, b):
 
 ### Protect every immutable input from writable analysis artifacts
 def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
+    from fastmixture2.utils import lockPath
+
     inputs = (
         [
             ("BED input", f"{args.bfile}.bed"),
@@ -93,7 +95,7 @@ def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
             ("Likelihood cache", cache),
             ("Likelihood cache metadata", f"{cache}.json"),
             ("Likelihood frequency cache", f"{cache}.freq.npy"),
-            ("Likelihood cache lock", f"{cache}.lock"),
+            ("Likelihood cache lock", lockPath(cache)),
         ]
     if ckpt is not None:
         writes.append(("Checkpoint", ckpt))
@@ -140,15 +142,16 @@ def _transactionPath(q_path):
 
 ### Derive the hidden transaction lock path
 def _transactionLock(txn):
-    dr, name = os.path.split(txn)
-    return os.path.join(dr, f".{name}.lock")
+    from fastmixture2.utils import lockPath
+
+    return lockPath(txn)
 
 
 ### Serialize publishers sharing one output prefix
 def _outputLock(txn):
     from fastmixture2.utils import fileLock
 
-    return fileLock(_transactionLock(txn), 0o600)
+    return fileLock(_transactionLock(txn))
 
 
 ### Flush one directory after atomic metadata changes
@@ -607,7 +610,7 @@ def methodInfo(args, use_gpu, mode, check):
                 else "Bootstrap layout: Chromosome-stratified from BIM"
             ),
             f"Bootstrap warm refit iterations: {defaults.BOOT_ITERATIONS:,}",
-            "Bootstrap refits: CPU indexed QN from the full-data estimate",
+            f"Bootstrap refits: {'CUDA' if use_gpu else 'CPU'} weighted QN from the full-data estimate",
             "Bootstrap storage: fused multiplicities | online Q variance",
         ]
     return res
@@ -1054,6 +1057,7 @@ def _run(args, stack):
     Q_se = None
     if args.bootstrap is not None:
         boot_run = {
+            "gpu": use_gpu,
             "boot": args.bootstrap,
             "block": boot_h,
             "chrom": b_chr,

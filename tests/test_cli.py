@@ -187,6 +187,11 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         self.assertIn("Bootstrap blocks: Average 10 cM from BIM", boot)
         self.assertIn("Bootstrap layout: Chromosome-stratified from BIM", boot)
         self.assertIn("Bootstrap warm refit iterations: 3", boot)
+        self.assertIn("Bootstrap refits: CPU weighted QN from the full-data estimate", boot)
+        self.assertIn(
+            "Bootstrap refits: CUDA weighted QN from the full-data estimate",
+            app.methodInfo(boot_args, True, "unsupervised", 1),
+        )
         gl_boot_args = buildParser().parse_args(
             ["--beagle", "panel.gz", "--K", "3", "--bootstrap", "--bootstrap-block", "10"]
         )

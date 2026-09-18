@@ -223,9 +223,12 @@ def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False):
 
 ### Estimate Q standard errors from moving-block refits
 def bootRun(G, P0, Q0, y, rng, run):
+    if run.get("gpu", False):
+        from fastmixture2 import gpu
+
+        return gpu.bootRun(G, P0, Q0, y, rng, run)
     M = genotypeShape(G)[0]
-    B, h = run["boot"], run["block"]
-    if B < 2:
+    if run["boot"] < 2:
         raise ValueError("Bootstrap uncertainty requires at least two replicates")
     fixed = run.get("fixed", False)
     if fixed:
@@ -237,53 +240,78 @@ def bootRun(G, P0, Q0, y, rng, run):
     T = np.zeros_like(Q0)
     avg, var = np.zeros_like(Q0), np.zeros_like(Q0)
 
+    ### Restore the full-data estimate before each weighted refit
+    def reset(u, w):
+        np.copyto(Q, Q0)
+        if not fixed:
+            np.copyto(P, P0)
+        return kernels.loglikeWeighted(G, P, Q, u, w)
+
+    ### Apply one safeguarded CPU refit
+    def step(L, u, w):
+        return _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed)
+
+    return bootLoop(M, (Q, Q1, Q2, avg, var), rng, run, reset, step)
+
+
+### Refit sampled blocks and accumulate Q uncertainty on either backend
+def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
+    Q, Q1, Q2, avg, var = S
+    B, h = run["boot"], run["block"]
+    n_it = run.get("boot_iter", defaults.BOOT_ITERATIONS)
+
     # Reuse one genome-length weight buffer
     w_buf = np.empty(M, dtype=np.uint32)
     chrom = run.get("chrom")
 
     print(f"\nBootstrap uncertainty using {B:,} replicates.")
-    print(
-        f"Block length: {h:,} SNPs | Warm refit iterations: "
-        f"{run.get('boot_iter', defaults.BOOT_ITERATIONS):,} | Backend: CPU."
-    )
+    print(f"Block length: {h:,} SNPs | Warm refit iterations: {n_it:,} | Backend: {backend}.")
     print(f"Bootstrap replicates: 0/{B:,}", end="", flush=True)
     ts = time()
     for r in range(1, B + 1):
         u, w = bootWeights(M, h, rng, chrom, w_buf)
-        np.copyto(Q, Q0)
-        if not fixed:
-            np.copyto(P, P0)
-        L = kernels.loglikeWeighted(G, P, Q, u, w)
+        L = reset(u, w)
         if not np.isfinite(L):
             raise ValueError("Bootstrap initial weighted likelihood must be finite")
-        for _ in range(run.get("boot_iter", defaults.BOOT_ITERATIONS)):
-            L1 = _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed)
+        for i in range(1, n_it + 1):
+            L1 = step(L, u, w)
+            bootProgress(r, B, i, n_it, L1)
             if L1 == L:
                 break
             L = L1
 
         # Update Q variance without retaining replicates
-        np.subtract(Q, avg, out=Q1)
-        np.multiply(Q1, 1.0 / r, out=Q2)
-        np.add(avg, Q2, out=avg)
-        np.subtract(Q, avg, out=Q2)
-        np.multiply(Q1, Q2, out=Q1)
-        np.add(var, Q1, out=var)
-        if r % defaults.BOOT_PROGRESS == 0 or r == B:
-            print(f"\rBootstrap replicates: {r:,}/{B:,}", end="", flush=True)
+        lib.subtract(Q, avg, out=Q1)
+        lib.multiply(Q1, 1.0 / r, out=Q2)
+        lib.add(avg, Q2, out=avg)
+        lib.subtract(Q, avg, out=Q2)
+        lib.multiply(Q1, Q2, out=Q1)
+        lib.add(var, Q1, out=var)
+        print(f"\rBootstrap replicates: {r:,}/{B:,}" + " " * 64, end="", flush=True)
 
+    var *= 1.0 / (B - 1)
+    lib.maximum(var, 0.0, out=var)
+    lib.sqrt(var, out=var)
+    if lib is not np:
+        var = lib.asnumpy(var)
     sec = time() - ts
     printTiming("Bootstrap complete.", sec, replace=True)
     layout = "one ordered marker stream" if chrom is None else f"{len(chrom):,} chromosomes"
     logInfo(
         run,
         f"Bootstrap uncertainty: {sec:,.1f} s | {B:,} replicates | {h:,} SNP blocks | "
-        f"{layout} | {run.get('boot_iter', defaults.BOOT_ITERATIONS):,} warm refit iterations | CPU",
+        f"{layout} | {n_it:,} warm refit iterations | {backend}",
     )
-    var *= 1.0 / (B - 1)
-    np.maximum(var, 0.0, out=var)
-    np.sqrt(var, out=var)
     return var
+
+
+### Report each bootstrap refit attempt
+def bootProgress(r, B, i, n_it, L):
+    print(
+        f"\rBootstrap replicate: {r:,}/{B:,} | Refit: {i:,}/{n_it:,} | Log-like: {L:,.6f}",
+        end="",
+        flush=True,
+    )
 
 
 ### Allocate one bounded float32 ZAL multisecant state

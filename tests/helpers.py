@@ -98,3 +98,20 @@ def loadCupy():
         return gpu._loadCupy()
     except ValueError as err:
         raise unittest.SkipTest(str(err)) from err
+
+
+### Use CPU references at mocked CUDA kernel boundaries
+def cudaAux(_cp):
+    def superQ(_grid, _block, args):
+        q, idx, val, n, K = args
+        assert n == idx.size and K == q.shape[1]
+        y = np.zeros(q.shape[0], dtype=np.uint8)
+        y[idx] = val
+        kernels.superQ(q, y)
+
+    def blend(_grid, _block, args):
+        out, a, b, n, c = args
+        assert n == out.size
+        kernels.blend(a, b, out, c)
+
+    return {"super_q": superQ, "blend": blend}

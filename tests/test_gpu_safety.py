@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from helpers import loadCupy
+from helpers import cudaAux, loadCupy
 
 from fastmixture2 import defaults, gpu, kernels
 
@@ -405,6 +405,7 @@ class GpuSafetyTest(unittest.TestCase):
             gpu._likelihoodStreamedQMap(D, p, q, q_out)
         self.assertEqual(calls, [("q", 2, 64), ("q", 3, 64), ("solve",)])
 
+    @patch.object(gpu, "_auxKernels", new=cudaAux)
     def test_gpu_observed_tie_uses_scalar_fallback(self):
         p = np.full((1, 2), 0.4)
         q = np.full((1, 2), 0.5)

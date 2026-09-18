@@ -12,7 +12,7 @@ import numpy as np
 from helpers import _unpack, assertValid, loadCupy, makeFixture, packGenotypes, writePlink
 
 from fastmixture2 import fastmixture2 as app
-from fastmixture2 import functions, kernels
+from fastmixture2 import functions, gpu, kernels
 from fastmixture2.kernels import maskFold, packedGenotypes
 from fastmixture2.main import buildParser
 
@@ -23,7 +23,6 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 class CudaCalledTest(unittest.TestCase):
     def test_cuda_high_k_statistics_match_cpu_when_available(self):
         cp = loadCupy()
-        from fastmixture2 import gpu
 
         rng = np.random.default_rng(618)
         M, N, K = 96, 48, 8
@@ -48,7 +47,6 @@ class CudaCalledTest(unittest.TestCase):
 
     def test_cuda_high_k_run_is_monotone_when_available(self):
         cp = loadCupy()
-        from fastmixture2 import gpu
 
         rng = np.random.default_rng(20260901)
         for K in range(2, 10):
@@ -76,7 +74,6 @@ class CudaCalledTest(unittest.TestCase):
 
     def test_cuda_cv_kernels_match_cpu_when_available(self):
         cp = loadCupy()
-        from fastmixture2 import gpu
 
         geno = G[:37, :19].copy()
         geno[::7, ::5] = 9
@@ -140,7 +137,6 @@ class CudaCalledTest(unittest.TestCase):
 
     def test_cuda_called_modes_are_monotone_when_available(self):
         cp = loadCupy()
-        from fastmixture2 import gpu
 
         geno = packGenotypes(G[:80, :24])
         q_nrm = np.full(24, 160.0)
