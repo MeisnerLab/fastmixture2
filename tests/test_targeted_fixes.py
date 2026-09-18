@@ -96,10 +96,8 @@ class TargetedFixesTest(unittest.TestCase):
         np.testing.assert_allclose(xf, -x, atol=4e-7, rtol=0)
         for flipped, data, p in [(False, G, P), (True, flip, np.ascontiguousarray(1 - P))]:
             S = functions.sqpState(p, Q)
-            po, qo, pt, qt = np.empty_like(p), np.empty_like(Q), np.empty_like(p), np.empty_like(Q)
-            functions._likelihoodObservedCandidate(
-                data, p, Q, po, pt, qo, qt, S, kernels.loglike, -np.inf
-            )
+            po, qo = np.empty_like(p), np.empty_like(Q)
+            functions._likelihoodSqpMap(data, p, Q, po, qo, S)
             if not flipped:
                 p_ref, q_ref = po.copy(), qo.copy()
             else:
@@ -127,7 +125,7 @@ class TargetedFixesTest(unittest.TestCase):
                     return score + 0.01, True
 
                 run = {"iter": 10, "tole": 1e-4, "check": 100, "quiet": True}
-                with patch.object(functions, "_likelihoodObservedCandidate", side_effect=candidate):
+                with patch.object(functions, "_likelihoodSqpCandidate", side_effect=candidate):
                     res0 = functions.likelihoodRun(x, P.copy(), Q.copy(), nrm, None, run, L0=0.0)
                     res1 = functions.likelihoodRun(
                         xp, p_pad.copy(), Q.copy(), nrmp, None, run, L0=0.0
@@ -148,7 +146,7 @@ class TargetedFixesTest(unittest.TestCase):
         for n_it in (win - 1, win):
             with (
                 self.subTest(iterations=n_it),
-                patch.object(functions, "_likelihoodObservedCandidate", side_effect=candidate),
+                patch.object(functions, "_likelihoodSqpCandidate", side_effect=candidate),
             ):
                 res = functions.likelihoodRun(
                     G,
@@ -170,7 +168,7 @@ class TargetedFixesTest(unittest.TestCase):
                     with self.subTest(likelihood=gl, fixed=fixed, rejected=rejected):
                         p, q = P.copy(), Q.copy()
                         runner = functions.likelihoodRun if gl else functions.sqpRun
-                        proposal = "_likelihoodObservedCandidate" if gl else "_sqpCandidate"
+                        proposal = "_likelihoodSqpCandidate" if gl else "_sqpCandidate"
                         calls = 0
 
                         def candidate(data, p, q, p1, p2, q1, q2, *args, **kwargs):

@@ -465,6 +465,8 @@ def _sqpQStreamPacked(G, P, Q, Q_out, S):
 
 ### Apply one bounded sequential Q/P quadratic map
 def sqpMap(G, P, Q, P_out, Q_out, S, y=None):
+    if isLikelihood(G):
+        return _likelihoodSqpMap(G, P, Q, P_out, Q_out, S, y)
     pack = isPacked(G)
     if pack:
         B, N = G["data"], G["samples"]
@@ -513,16 +515,13 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None):
 
 ### Apply two SQP maps and one ZAL proposal
 def sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y=None):
-    # First SQP map
     sqpMap(G, P, Q, P1, Q1, S, y)
-
-    # Second SQP map
     sqpMap(G, P if P1 is None else P1, Q1, P2, Q2, S, y)
 
-    # ZAL extrapolation
+    # Fixed-P fits keep only Q secants
     if P1 is None:
         E = Z["up"][0]
-        return _zalExtrapolate(E, Q, E, E, Q1, Q2, Z)
+        return _zalExtrapolate(E, Q, E, E, Q1, Q2, Z, y)
     return _zalExtrapolate(P, Q, P1, P2, Q1, Q2, Z, y)
 
 
@@ -532,18 +531,26 @@ def _loglike(G, q_nrm):
     return kernels.loglikeMissing if np.min(q_nrm) < 2.0 * float(M) else kernels.loglike
 
 
-### Form and exactly score one safeguarded proposal
-def _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y=None):
-    ok = sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y)
-    A, B = (P, Q1) if fixed else (P1, Q1)
-    L1 = like(G, A, B) if ok else float("-inf")
+### Compare ZAL with the second base map using the exact objective
+def _zalScore(G, P, P1, P2, Q1, Q2, Z, like, L, ok, tol=0.0):
+    L1 = like(G, P if P1 is None else P1, Q1) if ok else float("-inf")
+    first = scoreImproves(L1, L)
+    if first and L1 - L > tol:
+        return L1, True
 
-    # Fall back to SQP if ZAL gives no safe gain
-    if not ok or not scoreImproves(L1, L):
-        A, B = (P, Q2) if fixed else (P2, Q2)
-        L1 = like(G, A, B)
+    # A small accelerated gain must not hide base-map progress
+    L2 = like(G, P if P2 is None else P2, Q2)
+    if not first or scoreImproves(L2, L1):
         zalRestart(Z)
-    return A, B, L1
+        return L2, False
+    return L1, True
+
+
+### Form and exactly score one safeguarded proposal
+def _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y=None, tol=0.0):
+    ok = sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y)
+    L1, first = _zalScore(G, P, P1, P2, Q1, Q2, Z, like, L, ok, tol)
+    return P if fixed else (P1 if first else P2), Q1 if first else Q2, L1
 
 
 ### Run joint or fixed-P SQP/ZAL optimization
@@ -590,15 +597,10 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     status = "iteration limit"
     for it in range(1, n_it + 1):
         rescued = False
-        A1, B1, L1 = _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y)
+        A1, B1, L1 = _sqpCandidate(
+            G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y, tole * nrm
+        )
 
-        # Check the base SQP map before accepting a small ZAL gain
-        if B1 is Q1 and scoreImproves(L1, L) and L1 - L <= tole * nrm:
-            A2 = P if fixed else P2
-            L2 = like(G, A2, Q2)
-            if scoreImproves(L2, L1):
-                A1, B1, L1 = A2, Q2, L2
-                zalRestart(Z)
         if not scoreImproves(L1, L):
 
             # Try the scalar EM/QN map before declaring a quadratic stall
@@ -723,14 +725,14 @@ def _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L, tol=0.0):
     return L1, first
 
 
-### Form and exactly safeguard one CPU observed-information proposal
-def _likelihoodObservedCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fixed=False):
+### Apply one bounded sequential likelihood Q/P map
+def _likelihoodSqpMap(G, P, Q, P1, Q1, S, y=None):
     gl = G["data"]
     r = defaults.LIKELIHOOD_TRUST_RADIUS
     mask = isFoldMasked(G)
-    f, n_fold, seed = (G["fold"], G["folds"], G["fold_seed"]) if mask else (-1, 1, 0)
+    f, nf, s = (G["fold"], G["folds"], G["fold_seed"]) if mask else (-1, 1, 0)
 
-    # Form both parameter blocks from the same accepted state
+    # Update Q before forming P from the new Q
     c = S["n"]
     stream = S["stream"]
     q_map = sqp.updateLikelihoodQStream if stream else sqp.updateLikelihoodQ
@@ -740,30 +742,24 @@ def _likelihoodObservedCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fi
 
         # Keep the source contiguous and select the Q shard with b
         q_map(
-            gl if stream else gl[:, b:e],
-            Q[b:e],
-            Q1[b:e],
-            P,
-            S["hq"][:n],
-            S["gq"][:n],
-            S["B"],
-            r,
-            Q.shape[0],
-            b,
-            f,
-            n_fold,
-            seed,
+            gl, Q[b:e], Q1[b:e], P, S["hq"][:n], S["gq"][:n], S["B"], r,
+            Q.shape[0], b, f, nf, s,
         )
     if y is not None:
         kernels.superQ(Q1, y)
-    if not fixed:
+    if P1 is not None:
         c = S["m"]
         for b in range(0, P.shape[0], c):
             e = min(b + c, P.shape[0])
             m = e - b
             sqp.updateLikelihoodP(
-                gl[b:e], Q, P[b:e], P1[b:e], S["hp"][:m], S["gp"][:m], r, b, f, n_fold, seed
+                gl[b:e], Q1, P[b:e], P1[b:e], S["hp"][:m], S["gp"][:m], r, b, f, nf, s
             )
+
+
+### Backtrack one sequential likelihood map before the scalar fallback
+def _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed):
+    _likelihoodSqpMap(G, P, Q, P1, Q1, S, y)
 
     # Require an exact gain above scoring noise
     L1 = like(G, P if fixed else P1, Q1)
@@ -784,7 +780,17 @@ def _likelihoodObservedCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fi
     return L1, False
 
 
-### Run safeguarded observed-information likelihood optimization
+### Safeguard two sequential likelihood maps and one ZAL proposal
+def _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fixed=False):
+    Z = S["Z"]
+    ok = sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y)
+    L1, first = _zalScore(G, P, P1, P2, Q1, Q2, Z, like, L, ok, S["tol"])
+    if scoreImproves(L1, L):
+        return L1, first
+    return _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed)
+
+
+### Run safeguarded SQP/ZAL likelihood optimization
 def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed, likelihood=True)
     n_it, tole, check = run["iter"], run["tole"], run["check"]
@@ -809,6 +815,9 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
             fixed=fixed,
         )
     )
+    if S is not None:
+        S["Z"] = zalState(P[:0] if fixed else P, Q)
+        S["tol"] = tole * nrm
     L = like(G, P, Q) if L0 is None else float(L0)
     if not np.isfinite(L):
         return finishRun(run, L, off, False, "numerical failure", 0.0)
@@ -818,11 +827,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         save(P, Q, L, off)
         last = off
 
-    method = (
-        "observed-information trust steps | scalar-QN fallback"
-        if S is not None
-        else "likelihood EM/scalar QN"
-    )
+    method = "Q-first SQP/ZAL | scalar-QN fallback" if S is not None else "likelihood EM/scalar QN"
     if fixed:
         method = f"fixed-P {method}"
     quiet = run.get("quiet", False)
@@ -843,8 +848,10 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     for it in range(1, n_it + 1):
         done = it
         if S is not None:
-            L1, first = _likelihoodObservedCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed)
+            L1, first = _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed)
         if S is None or not scoreImproves(L1, L):
+            if S is not None:
+                zalRestart(S["Z"])
             if T is None:
                 T = np.zeros_like(Q)
             if fixed:
@@ -890,6 +897,8 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                         P, P1 = P1, P
                     Q, Q1 = Q1, Q
                     L = L1
+                    if S is not None:
+                        zalRestart(S["Z"])
                     logInfo(run, f"Iteration {off + it:,}: accepted final EM improvement")
                 elif not np.isfinite(L1):
                     status = "numerical failure"

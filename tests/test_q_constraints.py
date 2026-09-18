@@ -97,7 +97,7 @@ def checkMixedPolish(test):
                 modes.append(mixed)
                 return L + gain
 
-            def proposal(_cp, _d, p, q, _p1, p2, _q1, q2, _z, L, mixed, _fixed):
+            def proposal(_cp, _d, p, q, _p1, p2, _q1, q2, _z, L, mixed, _fixed, _tol):
                 return advance(p, q, p2, q2, L, mixed), False
 
             with patch.object(gpu, "_sqpProposal", side_effect=proposal):
@@ -305,6 +305,7 @@ class QConstraintsTest(unittest.TestCase):
             self.assertIsNone(fit.call_args.kwargs["L0"])
 
     def test_called_cuda_default_skips_eligible_warmup(self):
+
         # Early return must precede any device operations or marker-window maps.
         d = {"M": 100_000, "mode": "resident"}
         for fixed in (False, True):

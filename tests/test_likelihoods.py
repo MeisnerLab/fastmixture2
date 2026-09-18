@@ -16,7 +16,7 @@ from helpers import bootstrapStep, cudaAux, loadCupy
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, svd, utils
 from fastmixture2 import fastmixture2 as app
-from fastmixture2.gpu import _likelihoodObservedProposal
+from fastmixture2.gpu import _likelihoodBacktrackProposal
 from fastmixture2.main import buildParser
 
 
@@ -44,6 +44,163 @@ def writeBeagle(path, L):
 
 ### Check likelihoods
 class LikelihoodsTest(unittest.TestCase):
+    def test_likelihood_sqp_uses_updated_supervised_q_for_p(self):
+        _, G, P, Q = makeLikelihoodFixture(M=31, N=19, K=3)
+        y = np.zeros(Q.shape[0], dtype=np.uint8)
+        y[:3] = (1, 2, 3)
+        kernels.superQ(Q, y)
+        for fold in (False, True):
+            X = kernels.foldView(G, 1, 4, 81) if fold else G
+            f, n, seed = (1, 4, 81) if fold else (-1, 1, 0)
+            for stream in (False, True):
+                for fixed in (False, True):
+                    with self.subTest(fold=fold, stream=stream, fixed=fixed):
+                        S = functions.sqpState(P, Q, 31, 19, stream_q=stream, fixed=fixed)
+                        po = None if fixed else np.empty_like(P)
+                        qo, ref = np.empty_like(Q), np.empty_like(Q)
+                        r = defaults.LIKELIHOOD_TRUST_RADIUS
+                        functions.sqp.updateLikelihoodQ(
+                            X["data"], Q, ref, P, S["hq"], S["gq"], S["B"], r,
+                            Q.shape[0], 0, f, n, seed,
+                        )
+                        kernels.superQ(ref, y)
+                        functions._likelihoodSqpMap(X, P, Q, po, qo, S, y)
+                        np.testing.assert_allclose(qo, ref, atol=2e-13, rtol=0)
+                        if not fixed:
+                            expected = np.empty_like(P)
+                            functions.sqp.updateLikelihoodP(
+                                X["data"], ref, P, expected, S["hp"], S["gp"], r, 0, f, n, seed
+                            )
+                            np.testing.assert_allclose(po, expected, atol=2e-13, rtol=0)
+
+    def test_likelihood_sqp_shards_match_full_map(self):
+        _, G, P, Q = makeLikelihoodFixture(M=31, N=19, K=3)
+        for fold in (False, True):
+            X = kernels.foldView(G, 1, 4, 81) if fold else G
+            p_ref, q_ref = np.empty_like(P), np.empty_like(Q)
+            functions.sqpMap(X, P, Q, p_ref, q_ref, functions.sqpState(P, Q))
+            for stream in (False, True):
+                for fixed in (False, True):
+                    with (
+                        self.subTest(fold=fold, stream=stream, fixed=fixed),
+                        patch.object(defaults, "SQP_STREAM_WORKSPACE_BYTES", 5 * 12 * 8),
+                    ):
+                        S = functions.sqpState(P, Q, 7, 5, stream_q=stream, fixed=fixed)
+                        po, qo = None if fixed else np.empty_like(P), np.empty_like(Q)
+                        functions.sqpMap(X, P, Q, po, qo, S)
+                        np.testing.assert_allclose(qo, q_ref, atol=2e-13, rtol=0)
+                        if not fixed:
+                            np.testing.assert_allclose(po, p_ref, atol=2e-13, rtol=0)
+
+    def test_likelihood_zal_safeguards_preserve_accepted_state(self):
+        _, G, P, Q = makeLikelihoodFixture(M=13, N=9, K=3)
+        cases = (
+            (True, (12.0,), (12.0, True), False),
+            (True, (float("nan"), 11.0), (11.0, False), True),
+            (False, (11.0,), (11.0, False), True),
+            (True, (10.1, 10.2), (10.2, False), True),
+            (True, (10.2, 10.1), (10.2, True), False),
+            (True, (9.0, 9.5), (10.3, True), True),
+        )
+        for cuda in (False, True):
+            for fixed in (False, True):
+                for ok, scores, expected, reset in cases:
+                    with self.subTest(cuda=cuda, fixed=fixed, ok=ok, scores=scores):
+                        p1, p2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
+                        q1, q2 = np.empty_like(Q), np.empty_like(Q)
+                        Z = functions.zalState(P[:0] if fixed else P, Q)
+                        Z["n"] = 2
+                        S = functions.sqpState(P, Q, fixed=fixed)
+                        S.update(Z=Z, tol=0.5)
+                        if cuda:
+                            D = {
+                                "cp": np,
+                                "Z": Z,
+                                "sqp": lambda _D, p, q, po, qo: functions._likelihoodSqpMap(
+                                    G, p, q, po, qo, S
+                                ),
+                                "sqp_q": lambda _D, p, q, qo: functions._likelihoodSqpMap(
+                                    G, p, q, None, qo, S
+                                ),
+                                "likelihood": MagicMock(side_effect=scores),
+                            }
+                            mod, name = gpu, "_likelihoodBacktrackProposal"
+                        else:
+                            mod, name = functions, "_likelihoodBacktrack"
+                        p0, q0 = P.copy(), Q.copy()
+                        with (
+                            patch.object(mod, "_zalExtrapolate", return_value=ok),
+                            patch.object(mod, name, return_value=(10.3, True)) as fallback,
+                        ):
+                            if cuda:
+                                out = gpu._likelihoodSqpProposal(
+                                    D, P, Q, p1, p2, q1, q2, 10.0, fixed, 0.5
+                                )
+                            else:
+                                out = functions._likelihoodSqpCandidate(
+                                    G, P, Q, p1, p2, q1, q2, S,
+                                    MagicMock(side_effect=scores), 10.0, fixed=fixed,
+                                )
+                        self.assertEqual(out, expected)
+                        self.assertEqual(Z["n"], 0 if reset else 2)
+                        self.assertEqual(fallback.call_count, int(scores == (9.0, 9.5)))
+                        np.testing.assert_array_equal(P, p0)
+                        np.testing.assert_array_equal(Q, q0)
+
+    def test_likelihood_cuda_zal_refinement_when_available(self):
+        cp = loadCupy()
+        _, G, P, Q = makeLikelihoodFixture(M=83, N=37, K=3)
+        y = np.zeros(Q.shape[0], dtype=np.uint8)
+        y[:3] = (1, 2, 3)
+        kernels.superQ(Q, y)
+        for stream in (False, True):
+            for fold in (False, True):
+                for fixed in (False, True):
+                    with self.subTest(stream=stream, fold=fold, fixed=fixed):
+                        X = kernels.foldView(G, 1, 4, 81) if fold else G
+                        if stream:
+                            D = gpu._likelihoodStreamedBackend(
+                                cp,
+                                np,
+                                X,
+                                P,
+                                Q,
+                                max_bytes=13 * 37 * 12,
+                                prefetch=False,
+                                exact=True,
+                                fixed=fixed,
+                            )
+                        else:
+                            D = gpu._likelihoodResidentBackend(cp, np, X, P, Q, fixed=fixed)
+                        gpu._prepareOptimizer(D, y, fixed)
+                        p, q = D["P"], D["Q"]
+                        p1, p2, q1, q2 = (D[x] for x in ("p1", "p2", "q1", "q2"))
+                        L = D["likelihood"](D, p, q)
+                        for _ in range(5):
+                            val, first = gpu._likelihoodSqpProposal(
+                                D, p, q, p1, p2, q1, q2, L, fixed
+                            )
+                            self.assertGreater(val, L)
+                            if first:
+                                if not fixed:
+                                    p, p1 = p1, p
+                                q, q1 = q1, q
+                            else:
+                                if not fixed:
+                                    p, p2 = p2, p
+                                q, q2 = q2, q
+                            L = val
+                            ph, qh = cp.asnumpy(p), cp.asnumpy(q)
+                            np.testing.assert_allclose(qh.sum(axis=1), 1.0, atol=2e-13)
+                            np.testing.assert_array_equal(qh[:3], Q[:3])
+                            self.assertTrue(np.all((ph >= 1e-5) & (ph <= 1 - 1e-5)))
+                            self.assertTrue(np.all(qh > 0))
+                            self.assertAlmostEqual(L, kernels.loglike(X, ph, qh), delta=2e-8)
+                            if fixed:
+                                np.testing.assert_array_equal(ph, P)
+                        self.assertEqual(D["Z"]["up"].size, 0 if fixed else 3 * P.size)
+        cp.get_default_memory_pool().free_all_blocks()
+
     def test_likelihood_score_bounds_accumulation_error(self):
         M, N = 8193, 257
         x = np.float32(1.0 / 3.0)
@@ -53,7 +210,7 @@ class LikelihoodsTest(unittest.TestCase):
         ref = M * N * np.log(float(x))
         self.assertAlmostEqual(kernels.loglike(G, P, Q), ref, delta=1e-7)
 
-    def test_likelihood_streamed_observed_maps_match_cpu_when_available(self):
+    def test_likelihood_streamed_sqp_maps_match_cpu_when_available(self):
         cp = loadCupy()
         for K in (3, 4, 8, 16):
             _, G, P, Q = makeLikelihoodFixture(M=83, N=37, K=K)
@@ -63,9 +220,7 @@ class LikelihoodsTest(unittest.TestCase):
                 X = kernels.foldView(G, 1, 4, 81) if fold else G
                 S = functions.sqpState(P, Q)
                 p_ref, q_ref = np.empty_like(P), np.empty_like(Q)
-                functions._likelihoodObservedCandidate(
-                    X, P, Q, p_ref, None, q_ref, None, S, kernels.loglike, -np.inf
-                )
+                functions._likelihoodSqpMap(X, P, Q, p_ref, q_ref, S)
                 for fixed in (False, True):
                     with self.subTest(K=K, fold=fold, fixed=fixed):
                         D = gpu._likelihoodStreamedBackend(
@@ -82,9 +237,9 @@ class LikelihoodsTest(unittest.TestCase):
                         p_out, q_out = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
                         for _ in range(2):
                             if fixed:
-                                D["observed_q"](D, D["P"], D["Q"], q_out)
+                                D["sqp_q"](D, D["P"], D["Q"], q_out)
                             else:
-                                D["observed"](D, D["P"], D["Q"], p_out, q_out)
+                                D["sqp"](D, D["P"], D["Q"], p_out, q_out)
                                 np.testing.assert_allclose(
                                     cp.asnumpy(p_out), p_ref, atol=2e-10, rtol=2e-10
                                 )
@@ -323,9 +478,10 @@ class LikelihoodsTest(unittest.TestCase):
         self.assertEqual(val, L + 1.0)
 
     @patch.object(gpu, "_auxKernels", new=cudaAux)
-    def test_likelihood_observed_step_backtracks_monotonically(self):
+    def test_likelihood_sqp_step_backtracks_monotonically(self):
+
         ### Form one deliberately excessive proposal
-        def observed(D, p, q, p_out, q_out):
+        def step(D, p, q, p_out, q_out):
             p_out.fill(1.0)
             q_out[:] = q
 
@@ -337,8 +493,8 @@ class LikelihoodsTest(unittest.TestCase):
         q = np.ones((1, 1))
         p1, p2 = np.empty_like(p), np.empty_like(p)
         q1, q2 = np.empty_like(q), np.empty_like(q)
-        D = {"cp": np, "observed": observed, "likelihood": likelihood}
-        val, first = _likelihoodObservedProposal(D, p, q, p1, p2, q1, q2, -0.09)
+        D = {"cp": np, "sqp": step, "likelihood": likelihood}
+        val, first = _likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, -0.09, False, 0.0)
         self.assertFalse(first)
         np.testing.assert_array_equal(p2, [[0.5]])
         np.testing.assert_allclose(val, -0.04)
@@ -433,12 +589,12 @@ class LikelihoodsTest(unittest.TestCase):
         ):
             D = gpu._likelihoodResidentBackend(cp, np, G, P, Q, fixed=True)
         self.assertIn("update_q_likelihood", requested)
-        self.assertIn("observed_q_likelihood", requested)
+        self.assertIn("sqp_q_likelihood", requested)
         self.assertIn("update_q_likelihood_fp32", requested)
         self.assertNotIn("update_p_likelihood", requested)
-        self.assertNotIn("observed_p_likelihood", requested)
+        self.assertNotIn("sqp_p_likelihood", requested)
         self.assertNotIn("update_p_likelihood_fp32", requested)
-        self.assertTrue("map" not in D and "observed" not in D and ("batch_map" not in D))
+        self.assertTrue("map" not in D and "sqp" not in D and ("batch_map" not in D))
         self.assertTrue("q_stream" not in D and "p_mem" not in D)
 
     def test_likelihood_resident_backend_attaches_fold_mask(self):
@@ -570,19 +726,16 @@ class LikelihoodsTest(unittest.TestCase):
         np.testing.assert_array_equal(q[y > 0], expected[y > 0])
         np.testing.assert_array_equal(q[1], np.full(3, 1.0 / 3.0))
 
-    def test_likelihood_cuda_high_k_observed_map_matches_cpu_when_available(self):
+    def test_likelihood_cuda_high_k_sqp_map_matches_cpu_when_available(self):
         cp = loadCupy()
         _, G, P, Q = makeLikelihoodFixture(M=96, N=48, K=8)
         S = functions.sqpState(P, Q, 96, 48)
         p_ref, q_ref = np.empty_like(P), np.empty_like(Q)
-        p_tmp, q_tmp = np.empty_like(P), np.empty_like(Q)
-        functions._likelihoodObservedCandidate(
-            G, P, Q, p_ref, p_tmp, q_ref, q_tmp, S, kernels.loglike, -np.inf
-        )
+        functions._likelihoodSqpMap(G, P, Q, p_ref, q_ref, S)
 
         D = gpu._likelihoodResidentBackend(cp, np, G, P, Q)
         p_out, q_out = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
-        D["observed"](D, D["P"], D["Q"], p_out, q_out)
+        D["sqp"](D, D["P"], D["Q"], p_out, q_out)
         np.testing.assert_allclose(cp.asnumpy(p_out), p_ref, atol=2e-10, rtol=2e-10)
         np.testing.assert_allclose(cp.asnumpy(q_out), q_ref, atol=2e-10, rtol=2e-10)
         cp.get_default_memory_pool().free_all_blocks()
@@ -622,14 +775,13 @@ class LikelihoodsTest(unittest.TestCase):
         radius = defaults.LIKELIHOOD_TRUST_RADIUS
         beg, end = 3, 27
         q = Q[beg:end]
-        gl = np.ascontiguousarray(G["data"][:, beg:end])
         for fold, folds, seed in ((-1, 1, 0), (2, 5, 1881)):
             out, stream = np.empty_like(q), np.empty_like(q)
             hess = np.empty((q.shape[0], 4, 4))
             grad = np.empty_like(q)
             hess_stream, grad_stream = np.empty_like(hess), np.empty_like(grad)
             functions.sqp.updateLikelihoodQ(
-                gl, q, out, P, hess, grad, B, radius, Q.shape[0], beg, fold, folds, seed
+                G["data"], q, out, P, hess, grad, B, radius, Q.shape[0], beg, fold, folds, seed
             )
             functions.sqp.updateLikelihoodQStream(
                 G["data"],
@@ -682,7 +834,7 @@ class LikelihoodsTest(unittest.TestCase):
 
     def test_likelihood_marker_major_q_dispatch_is_gated(self):
         _, G, P, Q = makeLikelihoodFixture(M=31, N=defaults.LIKELIHOOD_STREAM_MIN_SAMPLES, K=3)
-        work = tuple(np.empty_like(x) for x in (P, P, Q, Q))
+        q_out = np.empty_like(Q)
         for stream in (False, True):
             S = functions.sqpState(P, Q, 31, Q.shape[0], stream_q=stream, fixed=True)
             with (
@@ -695,9 +847,7 @@ class LikelihoodsTest(unittest.TestCase):
                     wraps=functions.sqp.updateLikelihoodQStream,
                 ) as q_stream,
             ):
-                functions._likelihoodObservedCandidate(
-                    G, P, Q, *work, S, kernels.loglike, -np.inf, fixed=True
-                )
+                functions._likelihoodSqpMap(G, P, Q, None, q_out, S)
             self.assertEqual(q.call_count, int(not stream))
             self.assertEqual(q_stream.call_count, int(stream))
 
@@ -894,7 +1044,7 @@ class LikelihoodsTest(unittest.TestCase):
         self.assertTrue(np.all((P >= 1e-05) & (P <= 1.0 - 1e-05)))
         np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12)
 
-    def test_likelihood_observed_path_keeps_scalar_workspace_lazy(self):
+    def test_likelihood_sqp_path_keeps_scalar_workspace_lazy(self):
         _, G, P, Q = makeLikelihoodFixture(M=12, N=7, K=2)
         q_nrm = np.full(Q.shape[0], 2.0 * P.shape[0])
 
@@ -905,7 +1055,7 @@ class LikelihoodsTest(unittest.TestCase):
             return L + 1.0, True
 
         with (
-            patch.object(functions, "_likelihoodObservedCandidate", side_effect=candidate),
+            patch.object(functions, "_likelihoodSqpCandidate", side_effect=candidate),
             patch.object(functions.np, "zeros_like", side_effect=AssertionError("eager workspace")),
         ):
             res = functions.likelihoodRun(
@@ -913,7 +1063,7 @@ class LikelihoodsTest(unittest.TestCase):
             )
         self.assertEqual(res["like"], 1.0)
 
-    def test_likelihood_observed_stall_uses_scalar_fallback(self):
+    def test_likelihood_sqp_stall_uses_scalar_fallback(self):
         M, N = 20, 4
         L = np.zeros((M, N, 3), dtype=np.float32)
         L[..., 0] = 0.5
@@ -1094,7 +1244,7 @@ class LikelihoodsTest(unittest.TestCase):
         nrm = np.sum(q_nrm) / 2.0
         with (
             patch.object(kernels, "loglike", return_value=0.0),
-            patch.object(functions, "_likelihoodObservedCandidate", side_effect=candidate),
+            patch.object(functions, "_likelihoodSqpCandidate", side_effect=candidate),
         ):
             res = functions.likelihoodRun(
                 G, P, Q, q_nrm, None, {"iter": 11, "tole": 0.1 / nrm, "check": 20}
@@ -1114,7 +1264,7 @@ class LikelihoodsTest(unittest.TestCase):
 
         calls = []
         with (
-            patch.object(functions, "_likelihoodObservedCandidate", side_effect=candidate),
+            patch.object(functions, "_likelihoodSqpCandidate", side_effect=candidate),
             patch.object(functions, "time", side_effect=(0.0, 5.0, 11.0, 12.0)),
             patch.object(functions, "printProgress", side_effect=lambda *x: calls.append(x)),
             redirect_stdout(StringIO()),

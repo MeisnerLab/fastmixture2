@@ -229,6 +229,7 @@ class BootstrapTest(unittest.TestCase):
                     calls += 1
                     within += 1
                     if within == 1:
+
                         # Replay native states to isolate stopping from parallel reductions
                         if keep_going:
                             p, q, gain = accepted[rep]

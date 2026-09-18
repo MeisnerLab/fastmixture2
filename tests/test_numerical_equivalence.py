@@ -90,7 +90,7 @@ class CudaEquivalenceTest(unittest.TestCase):
             for supervised in (False, True) if not fixed else (False,):
                 y = np.arange(n, dtype=np.uint8) % (k + 1) if supervised else None
                 d = gpu._residentBackend(cp, np, g, p, q, fixed=fixed)
-                gpu._prepareOptimizer(d, y, False, fixed)
+                gpu._prepareOptimizer(d, y, fixed)
                 p1, p2, q1, q2 = (d[key] for key in ("p1", "p2", "q1", "q2"))
                 for i in range(3):
                     a, b = p.copy(), np.roll(q, i, axis=1).copy()

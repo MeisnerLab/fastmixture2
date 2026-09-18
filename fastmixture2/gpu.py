@@ -7,6 +7,7 @@ from time import perf_counter
 
 from fastmixture2 import defaults, kernels
 from fastmixture2.functions import (
+    _zalScore,
     _zalSolve,
     finishRun,
     logInfo,
@@ -852,7 +853,7 @@ extern "C" __global__ __launch_bounds__(FM_BLOCK) void update_p_packed_fp32(
     }
 }
 
-// Accumulate observed-information likelihood statistics.
+// Accumulate SQP likelihood statistics.
 __device__ __forceinline__ void like_stats(
         const float *gl, const double *p, const double *q,
         const double *feature, double *grad, double *hess) {
@@ -884,7 +885,7 @@ __device__ __forceinline__ void like_stats(
     }
 }
 
-// Bound one observed-information trust proposal.
+// Bound one SQP trust proposal.
 __device__ __forceinline__ void trust_proposal(
         const double *x, double *out) {
     double w = 0.0;
@@ -899,8 +900,8 @@ __device__ __forceinline__ void trust_proposal(
     }
 }
 
-// Apply one observed-information P likelihood step.
-extern "C" __global__ void observed_p_likelihood(
+// Apply one SQP P likelihood step.
+extern "C" __global__ void sqp_p_likelihood(
         const float *gl, int M, int N, const double *P,
         const double *Q, double *P_out) {
     const int m = blockIdx.x;
@@ -914,16 +915,16 @@ extern "C" __global__ void observed_p_likelihood(
             gl + ((long long)m * N + n) * 3, p, q, q, grad, hess
         );
     }
-    extern __shared__ double sh_obs[];
-    reduce_stats(sh_obs, grad, hess);
+    extern __shared__ double sh_stats[];
+    reduce_stats(sh_stats, grad, hess);
     if (threadIdx.x == 0) {
         double g[FM_K];
         double H[FM_K * FM_K];
         double *out = P_out + (long long)m * FM_K;
         for (int k = 0; k < FM_K; ++k) {
-            g[k] = sh_obs[FM_STAT_INDEX(k)];
+            g[k] = sh_stats[FM_STAT_INDEX(k)];
             for (int l = k; l < FM_K; ++l) {
-                const double val = sh_obs[FM_STAT_INDEX(FM_K + hess_idx(k, l))];
+                const double val = sh_stats[FM_STAT_INDEX(FM_K + hess_idx(k, l))];
                 H[k * FM_K + l] = val;
                 H[l * FM_K + k] = val;
             }
@@ -936,8 +937,8 @@ extern "C" __global__ void observed_p_likelihood(
     }
 }
 
-// Apply one observed-information Q likelihood step.
-extern "C" __global__ void observed_q_likelihood(
+// Apply one SQP Q likelihood step.
+extern "C" __global__ void sqp_q_likelihood(
         const float *gl, int M, int N, const double *P,
         const double *Q, const double *basis, double *Q_out) {
     const int n = blockIdx.x;
@@ -951,16 +952,16 @@ extern "C" __global__ void observed_q_likelihood(
             gl + ((long long)m * N + n) * 3, p, q, p, grad, hess
         );
     }
-    extern __shared__ double sh_obs[];
-    reduce_stats(sh_obs, grad, hess);
+    extern __shared__ double sh_stats[];
+    reduce_stats(sh_stats, grad, hess);
     if (threadIdx.x == 0) {
         double g[FM_K];
         double H[FM_K * FM_K];
         double *out = Q_out + (long long)n * FM_K;
         for (int k = 0; k < FM_K; ++k) {
-            g[k] = sh_obs[FM_STAT_INDEX(k)];
+            g[k] = sh_stats[FM_STAT_INDEX(k)];
             for (int l = k; l < FM_K; ++l) {
-                const double val = sh_obs[FM_STAT_INDEX(FM_K + hess_idx(k, l))];
+                const double val = sh_stats[FM_STAT_INDEX(FM_K + hess_idx(k, l))];
                 H[k * FM_K + l] = val;
                 H[l * FM_K + k] = val;
             }
@@ -971,8 +972,8 @@ extern "C" __global__ void observed_q_likelihood(
     }
 }
 
-// Accumulate one tile of observed-information Q statistics.
-extern "C" __global__ void accumulate_q_observed_likelihood(
+// Accumulate one tile of SQP Q statistics.
+extern "C" __global__ void accumulate_q_sqp_likelihood(
         const float *gl, int M, int N, const double *P,
         const double *Q, double *grad_out, double *hess_out) {
     const int n = blockIdx.x;
@@ -984,14 +985,14 @@ extern "C" __global__ void accumulate_q_observed_likelihood(
         const double *p = P + (long long)m * FM_K;
         like_stats(gl + ((long long)m * N + n) * 3, p, q, p, grad, hess);
     }
-    extern __shared__ double sh_obs[];
-    reduce_stats(sh_obs, grad, hess);
+    extern __shared__ double sh_stats[];
+    reduce_stats(sh_stats, grad, hess);
     if (threadIdx.x == 0) {
         for (int k = 0; k < FM_K; ++k) {
-            grad_out[(long long)n * FM_K + k] += sh_obs[FM_STAT_INDEX(k)];
+            grad_out[(long long)n * FM_K + k] += sh_stats[FM_STAT_INDEX(k)];
         }
         for (int k = 0; k < FM_HESSIAN; ++k) {
-            hess_out[(long long)n * FM_HESSIAN + k] += sh_obs[FM_STAT_INDEX(FM_K + k)];
+            hess_out[(long long)n * FM_HESSIAN + k] += sh_stats[FM_STAT_INDEX(FM_K + k)];
         }
     }
 }
@@ -2453,7 +2454,7 @@ def _prepareAsyncTiles(D):
     cp, np = D["cp"], D["np"]
     B = D["B"]
     free, total = cp.cuda.runtime.memGetInfo()
-    work = _optimizerBytes(D["M"], D["N"], D["K"], D.get("gl", False), D["fixed"])
+    work = _optimizerBytes(D["M"], D["N"], D["K"], D["fixed"])
     reserve = (
         work + D.get("supervision_bytes", 0) + max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
     )
@@ -2898,16 +2899,16 @@ def _streamedLikelihood(D, p, q):
 def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False):
     M, K = P.shape
     N = Q.shape[0]
-    block, obs_mem, like_mem = _kernelConfiguration(K)
+    block, sqp_mem, like_mem = _kernelConfiguration(K)
     names = [
         "update_q_likelihood",
         "count_informative_likelihood_samples",
         "likelihood_loglike",
-        "observed_q_likelihood",
+        "sqp_q_likelihood",
         "update_q_likelihood_fp32",
     ]
     if not fixed:
-        names.extend(("update_p_likelihood", "observed_p_likelihood", "update_p_likelihood_fp32"))
+        names.extend(("update_p_likelihood", "sqp_p_likelihood", "update_p_likelihood_fp32"))
     if "fold" in G:
         names.extend(
             ("mask_likelihood_fold", "count_likelihood_samples", "deviance_fold_likelihood")
@@ -2924,12 +2925,12 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False):
         "N": N,
         "K": K,
         "block": block,
-        "obs_mem": obs_mem,
+        "sqp_mem": sqp_mem,
         "like_mem": like_mem,
         "q_mem": K * block * 8,
         "q_map": kern["update_q_likelihood"],
         "q_map32": kern["update_q_likelihood_fp32"],
-        "q_observed": kern["observed_q_likelihood"],
+        "q_sqp": kern["sqp_q_likelihood"],
         "like": kern["likelihood_loglike"],
         "G": cp.asarray(G["data"]),
         "P": cp.asarray(P),
@@ -2940,7 +2941,7 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False):
         "t_compile": t_comp,
         "map_q": _likelihoodResidentQMap,
         "likelihood": _residentLikelihood,
-        "observed_q": _likelihoodResidentObservedQ,
+        "sqp_q": _likelihoodResidentSqpQ,
         "batch_q": _likelihoodResidentBatchQ,
     }
     if not fixed:
@@ -2949,12 +2950,12 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False):
                 "p_mem": 2 * K * block * 8,
                 "p_map": kern["update_p_likelihood"],
                 "p_map32": kern["update_p_likelihood_fp32"],
-                "p_observed": kern["observed_p_likelihood"],
+                "p_sqp": kern["sqp_p_likelihood"],
                 "q_stream": cp.cuda.Stream(non_blocking=True),
                 "map_ready": cp.cuda.Event(disable_timing=True),
                 "q_done": cp.cuda.Event(disable_timing=True),
                 "map": _likelihoodResidentMap,
-                "observed": _likelihoodResidentObserved,
+                "sqp": _likelihoodResidentSqp,
                 "batch_map": _likelihoodResidentBatchMap,
             }
         )
@@ -3052,26 +3053,20 @@ def _likelihoodResidentBatchQ(D, b, e, p, q, q1, q2):
     _superQ(D, q)
 
 
-### Apply one resident observed-information map
-def _likelihoodResidentObserved(D, p, q, p_out, q_out):
-    args = (D["G"], *D["dims"], p, q)
-    _pairedMap(
-        D,
-        D["p_observed"],
-        D["q_observed"],
-        D["M"],
-        (*args, p_out),
-        (*args, D["V"], q_out),
-        D["obs_mem"],
-        D["obs_mem"],
+### Apply one resident sequential likelihood Q/P map
+def _likelihoodResidentSqp(D, p, q, p_out, q_out):
+    _likelihoodResidentSqpQ(D, p, q, q_out)
+    D["p_sqp"](
+        (D["M"],), (D["block"],), (D["G"], *D["dims"], p, q_out, p_out), shared_mem=D["sqp_mem"]
     )
 
 
-### Apply one resident fixed-P observed-information Q map
-def _likelihoodResidentObservedQ(D, p, q, q_out):
-    D["q_observed"](
-        (D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, D["V"], q_out), shared_mem=D["obs_mem"]
+### Apply one resident fixed-P likelihood Q map
+def _likelihoodResidentSqpQ(D, p, q, q_out):
+    D["q_sqp"](
+        (D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, D["V"], q_out), shared_mem=D["sqp_mem"]
     )
+    _superQ(D, q_out)
 
 
 ### Allocate one streamed likelihood backend
@@ -3092,18 +3087,18 @@ def _likelihoodStreamedBackend(
     N = Q.shape[0]
     max_bytes = max(1, int(max_bytes)) if exact else defaults.gpuTileBytes(X.nbytes, max_bytes)
     chunk = max(1, min(M, max_bytes // (12 * N)))
-    block, obs_mem, like_mem = _kernelConfiguration(K)
+    block, sqp_mem, like_mem = _kernelConfiguration(K)
     names = [
         "accumulate_q_likelihood",
         "solve_q_likelihood",
         "likelihood_loglike",
         "count_informative_likelihood_samples",
-        "accumulate_q_observed_likelihood",
+        "accumulate_q_sqp_likelihood",
         "solve_q_statistics",
         "trust_q_likelihood",
     ]
     if not fixed:
-        names.extend(("update_p_likelihood", "observed_p_likelihood"))
+        names.extend(("update_p_likelihood", "sqp_p_likelihood"))
     if "fold" in G:
         names.extend(
             ("mask_likelihood_fold", "count_likelihood_samples", "deviance_fold_likelihood")
@@ -3128,9 +3123,9 @@ def _likelihoodStreamedBackend(
         "block": block,
         "like_mem": like_mem,
         "q_mem": K * block * 8,
-        "obs_mem": obs_mem,
-        "q_obs_acc": kern["accumulate_q_observed_likelihood"],
-        "q_obs_solve": kern["solve_q_statistics"],
+        "sqp_mem": sqp_mem,
+        "q_sqp_acc": kern["accumulate_q_sqp_likelihood"],
+        "q_sqp_solve": kern["solve_q_statistics"],
         "q_trust": kern["trust_q_likelihood"],
         "q_acc": kern["accumulate_q_likelihood"],
         "q_solve": kern["solve_q_likelihood"],
@@ -3146,7 +3141,7 @@ def _likelihoodStreamedBackend(
         "supervision_bytes": supervision,
         "t_compile": t_comp,
         "map_q": _likelihoodStreamedQMap,
-        "observed_q": _likelihoodStreamedObservedQ,
+        "sqp_q": _likelihoodStreamedSqpQ,
         "likelihood": _streamedLikelihood,
     }
     if not fixed:
@@ -3155,8 +3150,8 @@ def _likelihoodStreamedBackend(
                 "p_mem": 2 * K * block * 8,
                 "p_map": kern["update_p_likelihood"],
                 "map": _likelihoodStreamedMap,
-                "p_observed": kern["observed_p_likelihood"],
-                "observed": _likelihoodStreamedObserved,
+                "p_sqp": kern["sqp_p_likelihood"],
+                "sqp": _likelihoodStreamedSqp,
             }
         )
     _prepareFold(D, G, kern)
@@ -3204,36 +3199,33 @@ def _likelihoodStreamedQMap(D, p, q, q_out, mixed=False):
     _likelihoodStreamedStep(D, p, q, q_out, mixed=mixed)
 
 
-### Accumulate and solve one streamed observed-information map
-def _likelihoodStreamedObservedStep(D, p, q, q_out, p_out=None):
+### Accumulate and solve one streamed SQP map
+def _likelihoodStreamedSqpQ(D, p, q, q_out):
     D["q_stat"].fill(0.0)
     D["H_q"].fill(0.0)
     for b, e, m, B in _backendTiles(D, cache=True):
         dims = (D["np"].int32(m), D["np"].int32(D["N"]))
-        D["q_obs_acc"](
+        D["q_sqp_acc"](
             (D["N"],),
             (D["block"],),
             (B, *dims, p[b:e], q, D["q_stat"], D["H_q"]),
-            shared_mem=D["obs_mem"],
+            shared_mem=D["sqp_mem"],
         )
-        if p_out is not None:
-            D["p_observed"](
-                (m,), (D["block"],), (B, *dims, p[b:e], q, p_out[b:e]), shared_mem=D["obs_mem"]
-            )
     n = D["np"].int32(D["N"])
     grid = ((D["N"] + 127) // 128,)
-    D["q_obs_solve"](grid, (128,), (n, q, D["V"], D["q_stat"], D["H_q"], q_out))
+    D["q_sqp_solve"](grid, (128,), (n, q, D["V"], D["q_stat"], D["H_q"], q_out))
     D["q_trust"](grid, (128,), (n, q, q_out))
+    _superQ(D, q_out)
 
 
-### Apply one streamed observed-information P/Q map
-def _likelihoodStreamedObserved(D, p, q, p_out, q_out):
-    _likelihoodStreamedObservedStep(D, p, q, q_out, p_out)
-
-
-### Apply one streamed fixed-P observed-information Q map
-def _likelihoodStreamedObservedQ(D, p, q, q_out):
-    _likelihoodStreamedObservedStep(D, p, q, q_out)
+### Apply one streamed sequential likelihood Q/P map
+def _likelihoodStreamedSqp(D, p, q, p_out, q_out):
+    _likelihoodStreamedSqpQ(D, p, q, q_out)
+    for b, e, m, B in _backendTiles(D, cache=True):
+        dims = (D["np"].int32(m), D["np"].int32(D["N"]))
+        D["p_sqp"](
+            (m,), (D["block"],), (B, *dims, p[b:e], q_out, p_out[b:e]), shared_mem=D["sqp_mem"]
+        )
 
 
 ### Form paired scalar-QN proposals without a host synchronization
@@ -3304,11 +3296,11 @@ def _blend(cp, out, a, b, c):
 
 
 ### Return the future CUDA proposal and acceleration storage
-def _optimizerBytes(M, N, K, gl=False, fixed=False):
+def _optimizerBytes(M, N, K, fixed=False):
     n = N * K + (0 if fixed else M * K)
 
     # Two float64 proposals plus two float32 secant histories per depth
-    return n * (16 if gl else 16 + 8 * defaults.ZAL_DEPTH)
+    return n * (16 + 8 * defaults.ZAL_DEPTH)
 
 
 ### Return compact device supervision storage
@@ -3317,12 +3309,11 @@ def _supervisionBytes(np, y):
 
 
 ### Allocate optimizer state before accepting one CUDA storage plan
-def _prepareOptimizer(D, y, gl, fixed):
+def _prepareOptimizer(D, y, fixed):
     cp, p, q = D["cp"], D["P"], D["Q"]
     D["p1"], D["p2"] = (None, None) if fixed else (cp.empty_like(p), cp.empty_like(p))
     D["q1"], D["q2"] = cp.empty_like(q), cp.empty_like(q)
-    if not gl:
-        D["Z"] = zalState(p[:0] if fixed else p, q, lib=cp)
+    D["Z"] = zalState(p[:0] if fixed else p, q, lib=cp)
     _prepareSupervision(D, y)
     return D
 
@@ -3337,7 +3328,7 @@ def _streamedRetry(cp, np, streamed, G, P, Q, run, gl, fixed, supervision, y=Non
             D = streamed(
                 cp, np, G, P, Q, max_bytes=size, fixed=fixed, supervision=supervision, exact=True
             )
-            return _prepareOptimizer(D, y, gl, fixed)
+            return _prepareOptimizer(D, y, fixed)
         except cp.cuda.memory.OutOfMemoryError:
             D = None
 
@@ -3359,7 +3350,7 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
     free, total = cp.cuda.runtime.memGetInfo()
     reserve = max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
     y_bytes = _supervisionBytes(np, y)
-    params = 8 * (P.size + Q.size) + _optimizerBytes(P.shape[0], Q.shape[0], Q.shape[1], gl, fixed)
+    params = 8 * (P.size + Q.size) + _optimizerBytes(P.shape[0], Q.shape[0], Q.shape[1], fixed)
     fold = 0
     if "fold" in G:
         fold = 8 * Q.shape[0] + 16 * P.shape[0]
@@ -3376,7 +3367,7 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
                 n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
                 mixed = not run.get("off", 0) and run.get("iter", 0) > n_tail
                 D = res(cp, np, G, P, Q, mixed=mixed, fixed=fixed)
-            return _prepareOptimizer(D, y, gl, fixed)
+            return _prepareOptimizer(D, y, fixed)
         except cp.cuda.memory.OutOfMemoryError:
             D = None
 
@@ -3407,7 +3398,7 @@ def _cudaInfo(cp, D, run):
 
 
 ### Form and exactly score one device proposal
-def _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False):
+def _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False, tol=0.0):
     # First and second SQP maps
     if fixed:
         D["map_q"](D, p, q, q1, mixed)
@@ -3421,14 +3412,7 @@ def _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False):
 
     # ZAL extrapolation with exact scoring
     _superQ(D, q1)
-    L1 = D["likelihood"](D, p if fixed else p1, q1) if ok else float("-inf")
-    if ok and kernels.scoreImproves(L1, L):
-        return L1, True
-
-    # Check the base SQP map when ZAL ties
-    L2 = D["likelihood"](D, p if fixed else p2, q2)
-    zalRestart(Z)
-    return L2, False
+    return _zalScore(D, p, p1, p2, q1, q2, Z, D["likelihood"], L, ok, tol)
 
 
 ### Form one exact CPU EM/QN escape from a stalled quadratic map
@@ -3497,13 +3481,12 @@ def _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, mixed, fixed=False, tol=0.0)
     return L1, True
 
 
-### Form and exactly safeguard one observed-information proposal
-def _likelihoodObservedProposal(D, p, q, p1, p2, q1, q2, L, fixed=False, tol=0.0):
+### Form and exactly safeguard one SQP proposal
+def _likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, L, fixed, tol):
     if fixed:
-        D["observed_q"](D, p, q, q1)
+        D["sqp_q"](D, p, q, q1)
     else:
-        D["observed"](D, p, q, p1, q1)
-    _superQ(D, q1)
+        D["sqp"](D, p, q, p1, q1)
     L1 = D["likelihood"](D, p if fixed else p1, q1)
     if kernels.scoreImproves(L1, L):
         return L1, True
@@ -3517,6 +3500,25 @@ def _likelihoodObservedProposal(D, p, q, p1, p2, q1, q2, L, fixed=False, tol=0.0
         if kernels.scoreImproves(L1, L):
             return L1, False
     return _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, False, fixed, tol)
+
+
+### Safeguard two sequential likelihood maps and one ZAL proposal
+def _likelihoodSqpProposal(D, p, q, p1, p2, q1, q2, L, fixed=False, tol=0.0):
+    Z = D["Z"]
+    if fixed:
+        D["sqp_q"](D, p, q, q1)
+        D["sqp_q"](D, p, q1, q2)
+        E = Z["up"][0]
+        ok = _zalExtrapolate(D["cp"], E, q, E, E, q1, q2, Z)
+    else:
+        D["sqp"](D, p, q, p1, q1)
+        D["sqp"](D, p1, q1, p2, q2)
+        ok = _zalExtrapolate(D["cp"], p, q, p1, p2, q1, q2, Z)
+    _superQ(D, q1)
+    L1, first = _zalScore(D, p, p1, p2, q1, q2, Z, D["likelihood"], L, ok, tol)
+    if kernels.scoreImproves(L1, L):
+        return L1, first
+    return _likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, L, fixed, tol)
 
 
 ### Warm one resident fit with shuffled marker-window QN
@@ -3638,7 +3640,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
     n_mixed = min(n_mixed, max(0, n_it - n_tail))
     quiet = run.get("quiet", False)
     target = "fixed-P " if fixed else ""
-    logInfo(run, f"Optimizer: {target}likelihood EM/QN -> observed-information trust steps")
+    logInfo(run, f"Optimizer: {target}likelihood EM/QN -> SQP/ZAL")
     logInfo(run, f"Initial log-likelihood: {L:,.1f}")
     if n_mixed:
         logInfo(run, f"Precision: float32 EM statistics <= {n_mixed:,} iterations")
@@ -3653,25 +3655,17 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
     done = 0
     status = "iteration limit"
     win = defaults.LIKELIHOOD_CONVERGENCE_WINDOW
-    obs = "observed_q" in D if fixed else "observed" in D
     win_n, win_L = 0, L
     mix_n, mix_L = 0, L
     for it in range(1, n_it + 1):
         done = it
         mixed = it <= n_mixed
-        if mixed or not obs:
+        if mixed:
             L1, first = _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, mixed, fixed, tole * nrm)
         else:
-            L1, first = _likelihoodObservedProposal(D, p, q, p1, p2, q1, q2, L, fixed, tole * nrm)
+            L1, first = _likelihoodSqpProposal(D, p, q, p1, p2, q1, q2, L, fixed, tole * nrm)
         if mixed and not kernels.scoreImproves(L1, L):
-            if obs:
-                L1, first = _likelihoodObservedProposal(
-                    D, p, q, p1, p2, q1, q2, L, fixed, tole * nrm
-                )
-            else:
-                L1, first = _likelihoodProposal(
-                    D, p, q, p1, p2, q1, q2, L, False, fixed, tole * nrm
-                )
+            L1, first = _likelihoodSqpProposal(D, p, q, p1, p2, q1, q2, L, fixed, tole * nrm)
             mixed = False
             n_mixed = it - 1
         if not np.isfinite(L1) or L1 < L:
@@ -3718,6 +3712,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
                             p, p1 = p1, p
                         q, q1 = q1, q
                         L = L1
+                        zalRestart(D["Z"])
                         logInfo(run, f"Iteration {off + it:,}: accepted final EM improvement")
                     elif not np.isfinite(L1):
                         status = "numerical failure"
@@ -3802,21 +3797,19 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
         done = it
         mixed = it <= n_mixed
         rescued = False
-        L1, first = _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed)
+        L1, first = _sqpProposal(
+            cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed, tole * nrm
+        )
 
         # Retry an unsafe mixed map using full float64 statistics
         if mixed and not kernels.scoreImproves(L1, L):
             zalRestart(Z)
-            L1, first = _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, False, fixed)
+            L1, first = _sqpProposal(
+                cp, D, p, q, p1, p2, q1, q2, Z, L, False, fixed, tole * nrm
+            )
             mixed = False
             n_mixed = it - 1
 
-        # Check the base SQP map before accepting a small ZAL gain
-        if first and kernels.scoreImproves(L1, L) and L1 - L <= tole * nrm:
-            L2 = D["likelihood"](D, p if fixed else p2, q2)
-            if kernels.scoreImproves(L2, L1):
-                L1, first = L2, False
-                zalRestart(Z)
         if not kernels.scoreImproves(L1, L):
 
             # Try exact EM/QN before declaring an SQP stall

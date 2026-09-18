@@ -22,6 +22,7 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 ### Check GPU planning with CPU test doubles
 class GpuCalledTest(unittest.TestCase):
     def test_gpu_auto_backend_respects_device_memory_budget(self):
+
         ### Emulate the required CuPy memory surface
         def cupy(free, total):
             runtime = SimpleNamespace(memGetInfo=lambda: (free, total))
@@ -53,13 +54,20 @@ class GpuCalledTest(unittest.TestCase):
         called = 16 + 8 * defaults.ZAL_DEPTH
         self.assertEqual(gpu._optimizerBytes(M, N, K), called * joint)
         self.assertEqual(gpu._optimizerBytes(M, N, K, fixed=True), called * fixed)
-        self.assertEqual(gpu._optimizerBytes(M, N, K, gl=True), 16 * joint)
-        self.assertEqual(gpu._optimizerBytes(M, N, K, gl=True, fixed=True), 16 * fixed)
         for k in (7, 8, 9, 10):
             block, shared_mem, _ = gpu._kernelConfiguration(k)
             stats = k + k * (k + 1) // 2
             width = block // 32 if k == 8 or k >= 10 else block
             self.assertEqual(shared_mem, stats * width * 8)
+
+    def test_gpu_optimizer_memory_matches_allocated_history_for_both_inputs(self):
+        for gl in (False, True):
+            for fixed in (False, True):
+                D = {"cp": np, "P": P, "Q": Q, "gl": gl}
+                gpu._prepareOptimizer(D, None, fixed)
+                size = sum(D[k].nbytes for k in ("p1", "p2", "q1", "q2") if D[k] is not None)
+                size += sum(D["Z"][k].nbytes for k in ("up", "vp", "uq", "vq"))
+                self.assertEqual(size, gpu._optimizerBytes(M, N, K, fixed))
 
     def test_gpu_resident_oom_falls_back_to_streaming(self):
         sync = MagicMock()
@@ -324,6 +332,7 @@ class GpuCalledTest(unittest.TestCase):
         D["map"].assert_not_called()
 
     def test_gpu_streaming_tile_iterator_preserves_rows(self):
+
         ### Make one sliceable fake device buffer
         def device(shape):
             B = MagicMock()

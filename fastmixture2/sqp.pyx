@@ -422,7 +422,7 @@ cdef inline void _pStatisticsGeneric(
             hess[k * K + l] += w * q[k] * q[l]
 
 
-### Accumulate one genotype-likelihood observed-information block
+### Accumulate one genotype-likelihood SQP block
 cdef inline void _likelihoodStatistics(
         const f32* gl, const f64* p, const f64* q,
         const f64* x, f64* grad, f64* hess, int K
@@ -709,7 +709,7 @@ cpdef void updateP(
         _solvePRow(P, out, hess, grad, j, K)
 
 
-### Update Q from exact genotype-likelihood observed information
+### Update Q from exact genotype-likelihood SQP curvature
 cpdef void updateLikelihoodQ(
         const f32[:, :, ::1] G, const f64[:, ::1] Q,
         f64[:, ::1] out, const f64[:, ::1] P,
@@ -721,9 +721,9 @@ cpdef void updateLikelihoodQ(
     ) noexcept nogil:
     cdef:
         int M = G.shape[0]
-        int N = G.shape[1]
+        int N = Q.shape[0]
         int K = Q.shape[1]
-        Py_ssize_t N_all = samples if samples > 0 else N
+        Py_ssize_t N_all = samples if samples > 0 else G.shape[1]
         int i, j, k, l
     for i in prange(N, schedule="static"):
 
@@ -736,7 +736,7 @@ cpdef void updateLikelihoodQ(
             if fold >= 0 and heldOut(j, n0 + i, N_all, fold, folds, seed):
                 continue
             _likelihoodStatistics(
-                &G[j, i, 0], &P[j, 0], &Q[i, 0], &P[j, 0],
+                &G[j, n0 + i, 0], &P[j, 0], &Q[i, 0], &P[j, 0],
                 &grad[i, 0], &hess[i, 0, 0], K
             )
         for k in range(K):
@@ -803,7 +803,7 @@ cpdef void updateLikelihoodQStream(
             _trustSimplexRow(&Q[i, 0], &out[i, 0], K, radius, 1e-5)
 
 
-### Update P from exact genotype-likelihood observed information
+### Update P from exact genotype-likelihood SQP curvature
 cpdef void updateLikelihoodP(
         const f32[:, :, ::1] G, const f64[:, ::1] Q,
         const f64[:, ::1] P, f64[:, ::1] out,

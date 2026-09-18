@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 from helpers import cudaAux, loadCupy
 
-from fastmixture2 import defaults, gpu, kernels
+from fastmixture2 import defaults, functions, gpu, kernels
 
 
 ### Build one valid small CUDA optimizer boundary
@@ -38,6 +38,7 @@ def _cupy(free=0, total=16 << 30):
 ### Check GPU validation and allocation fallbacks
 class GpuSafetyTest(unittest.TestCase):
     def test_gpu_aux_cache_tracks_cupy_identity(self):
+
         ### Build one tagged CuPy compilation surface
         def makeCupy(tag):
             mod = SimpleNamespace(get_function=lambda name: f"{tag}:{name}")
@@ -200,7 +201,7 @@ class GpuSafetyTest(unittest.TestCase):
         self.assertEqual(out["size"], 2)
         self.assertEqual(seen, [8, 4, 2])
 
-    def test_gpu_observed_likelihood_skips_cv_sentinel(self):
+    def test_gpu_sqp_likelihood_skips_cv_sentinel(self):
         self.assertIn("if (signbit(g0)) return;", gpu._CUDA_SOURCE)
         self.assertIn("if (gl_flat_triplet(g0, g1, gl[2])) return;", gpu._CUDA_SOURCE)
         self.assertIn("__float_as_uint(gl[3 * z]) | 0x80000000U", gpu._CUDA_SOURCE)
@@ -230,7 +231,7 @@ class GpuSafetyTest(unittest.TestCase):
             gpu._likelihoodResidentMap(D, D["P"], D["Q"], p1, q1, mixed)
             np.testing.assert_allclose(cp.asnumpy(p1), P, atol=2e-15, rtol=0.0)
             np.testing.assert_allclose(cp.asnumpy(q1), Q, atol=2e-15, rtol=0.0)
-        gpu._likelihoodResidentObserved(D, D["P"], D["Q"], p1, q1)
+        gpu._likelihoodResidentSqp(D, D["P"], D["Q"], p1, q1)
         np.testing.assert_allclose(cp.asnumpy(p1), P, atol=2e-15, rtol=0.0)
         np.testing.assert_allclose(cp.asnumpy(q1), Q, atol=2e-15, rtol=0.0)
 
@@ -405,21 +406,74 @@ class GpuSafetyTest(unittest.TestCase):
             gpu._likelihoodStreamedQMap(D, p, q, q_out)
         self.assertEqual(calls, [("q", 2, 64), ("q", 3, 64), ("solve",)])
 
+    def test_gpu_likelihood_sqp_finishes_q_before_updating_p(self):
+        p, q = np.full((5, 2), 0.4), np.full((3, 2), 0.5)
+        po, qo = np.empty_like(p), np.empty_like(q)
+        tiles = ((0, 2, 2, object()), (2, 5, 3, object()))
+        for stream in (False, True):
+            calls = []
+
+            ### Set Q before supervision
+            def updateQ(_grid, _block, args, **_kwargs):
+                calls.append("q")
+                args[-1][:] = (0.3, 0.7)
+
+            def superQ(_D, out):
+                calls.append("super")
+                out[0] = (0.9, 0.1)
+
+            ### Every P tile must see the complete supervised Q
+            def updateP(_grid, _block, args, **_kwargs):
+                calls.append("p")
+                self.assertIs(args[-2], qo)
+                np.testing.assert_array_equal(qo[0], (0.9, 0.1))
+                np.testing.assert_array_equal(qo[1:], np.tile((0.3, 0.7), (2, 1)))
+
+            D = {
+                "np": np,
+                "M": 5,
+                "N": 3,
+                "block": 32,
+                "sqp_mem": 64,
+                "G": object(),
+                "dims": (5, 3),
+                "V": object(),
+                "p_sqp": updateP,
+                "q_sqp": updateQ,
+                "q_sqp_acc": lambda *_args, **_kwargs: calls.append("acc"),
+                "q_sqp_solve": updateQ,
+                "q_trust": lambda *_args: calls.append("trust"),
+                "q_stat": np.empty_like(q),
+                "H_q": np.empty((3, 3)),
+            }
+            with (
+                patch.object(gpu, "_superQ", side_effect=superQ),
+                patch.object(gpu, "_backendTiles", side_effect=lambda *_args, **_kw: iter(tiles)),
+            ):
+                if stream:
+                    gpu._likelihoodStreamedSqp(D, p, q, po, qo)
+                else:
+                    gpu._likelihoodResidentSqp(D, p, q, po, qo)
+            ref = (
+                ["acc", "acc", "q", "trust", "super", "p", "p"] if stream else ["q", "super", "p"]
+            )
+            self.assertEqual(calls, ref)
+
     @patch.object(gpu, "_auxKernels", new=cudaAux)
-    def test_gpu_observed_tie_uses_scalar_fallback(self):
+    def test_gpu_sqp_tie_uses_scalar_fallback(self):
         p = np.full((1, 2), 0.4)
         q = np.full((1, 2), 0.5)
         p1, p2 = np.empty_like(p), np.empty_like(p)
         q1, q2 = np.empty_like(q), np.empty_like(q)
 
         ### Reproduce the accepted state as a tied proposal
-        def observed(_D, p0, q0, po, qo):
+        def step(_D, p0, q0, po, qo):
             po[:] = p0
             qo[:] = q0
 
-        D = {"cp": np, "observed": observed, "likelihood": lambda *_args: 10.0}
+        D = {"cp": np, "sqp": step, "likelihood": lambda *_args: 10.0}
         with patch.object(gpu, "_likelihoodProposal", return_value=(11.0, False)) as fallback:
-            out = gpu._likelihoodObservedProposal(D, p, q, p1, p2, q1, q2, 10.0)
+            out = gpu._likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, 10.0, False, 0.0)
         self.assertEqual(out, (11.0, False))
         fallback.assert_called_once()
 
@@ -436,7 +490,7 @@ class GpuSafetyTest(unittest.TestCase):
         Z = {"n": 0}
         with (
             patch.object(gpu, "_zalExtrapolate", return_value=True),
-            patch.object(gpu, "zalRestart") as restart,
+            patch.object(functions, "zalRestart") as restart,
         ):
             out = gpu._sqpProposal(np, D, p, q, p1, p2, q1, q2, Z, 10.0, False)
         self.assertEqual(out, (11.0, False))

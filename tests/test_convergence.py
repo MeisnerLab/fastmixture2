@@ -41,7 +41,7 @@ def weakQ(_cp, out, q, _q1, q2):
     weak(q, out, q2)
 
 
-### Exercise a real backend with conservative observed-information steps
+### Exercise a real backend with conservative SQP steps
 def checkWindow(test, cuda=False):
     if cuda:
         loadCupy()
@@ -64,7 +64,7 @@ def checkWindow(test, cuda=False):
                     states, log, saves = [], [], []
 
                     def cpuStep(g, p, q, p1, p2, q1, q2, s, like, L, y, fixed):
-                        _, first = observed(g, p, q, p1, p2, q1, q2, s, like, L, y, fixed)
+                        _, first = step(g, p, q, p1, p2, q1, q2, s, like, L, y, fixed)
                         if not fixed:
                             weak(p, p1, p1 if first else p2)
                         weak(q, q1, q1 if first else q2)
@@ -74,7 +74,7 @@ def checkWindow(test, cuda=False):
                         return like(g, p if fixed else p1, q1), True
 
                     def cudaStep(d, p, q, p1, p2, q1, q2, L, fixed=False, tol=0.0):
-                        _, first = observed(d, p, q, p1, p2, q1, q2, L, fixed, tol)
+                        _, first = step(d, p, q, p1, p2, q1, q2, L, fixed, tol)
                         if not fixed:
                             weak(p, p1, p1 if first else p2)
                         weak(q, q1, q1 if first else q2)
@@ -96,14 +96,14 @@ def checkWindow(test, cuda=False):
                             )
                         else:
                             d = gpu._likelihoodResidentBackend(cp, np, g, p, q, fixed=fixed)
-                        return gpu._prepareOptimizer(d, y, gl, fixed)
+                        return gpu._prepareOptimizer(d, y, fixed)
 
                     def save(p, q, L, it):
                         saves.append((p.copy(), q.copy(), L, it))
 
                     module = gpu if cuda else functions
-                    name = "_likelihoodObservedProposal" if cuda else "_likelihoodObservedCandidate"
-                    observed = getattr(module, name)
+                    name = "_likelihoodSqpProposal" if cuda else "_likelihoodSqpCandidate"
+                    step = getattr(module, name)
                     run = {
                         "iter": limit,
                         "off": 1,
@@ -166,7 +166,7 @@ def checkQn(test, cuda=False):
                     )
                 else:
                     d = gpu._likelihoodResidentBackend(cp, np, G, P, q, fixed=fixed)
-                gpu._prepareOptimizer(d, y, True, fixed)
+                gpu._prepareOptimizer(d, y, fixed)
                 p1, p2, q1, q2 = (d[k] for k in ("p1", "p2", "q1", "q2"))
                 with (
                     patch.object(gpu, "_qnPair", side_effect=weakPair),
@@ -270,7 +270,7 @@ class CudaConvergenceTest(unittest.TestCase):
         G = packGenotypes(called)
         for fixed in (False, True):
             d = gpu._residentBackend(cp, np, G, P, Q, fixed=fixed)
-            gpu._prepareOptimizer(d, None, False, fixed)
+            gpu._prepareOptimizer(d, None, fixed)
             a, b = emMap(G, P, Q, fixed=fixed)
             a, b = emMap(G, a, b, fixed=fixed)
             L = kernels.loglike(G, P, Q)

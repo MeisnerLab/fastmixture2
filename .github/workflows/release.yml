@@ -27,7 +27,8 @@ jobs:
             "repos/${GITHUB_REPOSITORY}/actions/workflows/cuda.yml/runs" \
             -f head_sha="$sha" -f status=success -f event=workflow_dispatch \
             --jq '.workflow_runs | length')
-          if [ "$count" -eq 0 ]; then
+          if [ "$count" -eq 0 ]
+          then
             echo "Run cuda-validation successfully on release commit $sha before publishing."
             exit 1
           fi

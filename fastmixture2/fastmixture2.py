@@ -538,7 +538,7 @@ def methodInfo(args, use_gpu, mode, check):
             res.append(f"SVD workspace: <= {defaults.SVD_WORKSPACE_BYTES >> 20:,} MiB")
     if gl:
         res += [
-            "Optimizer: posterior-dosage marginal likelihood",
+            "Optimizer: genotype marginal likelihood",
             f"Convergence window: {defaults.LIKELIHOOD_CONVERGENCE_WINDOW:,}",
             f"Trust radius: {defaults.LIKELIHOOD_TRUST_RADIUS}",
             f"Backtracking steps: <= {defaults.LIKELIHOOD_BACKTRACK_STEPS:,}",
@@ -556,7 +556,9 @@ def methodInfo(args, use_gpu, mode, check):
             res += [
                 f"CPU warm epochs: <= {defaults.HYBRID_WARM_ITERATIONS:,}",
                 f"CPU marker windows: <= {defaults.HYBRID_BATCHES:,}",
-                "CPU tail: observed information with scalar-QN fallback",
+                "CPU tail: Q-first SQP/ZAL with scalar-QN fallback"
+                if args.K <= defaults.SQP_MAX_COMPONENTS
+                else "CPU tail: EM/scalar QN",
             ]
     elif use_gpu:
         prefix = "fixed-P " if fixed else ""
@@ -582,10 +584,11 @@ def methodInfo(args, use_gpu, mode, check):
         res.append("CPU SQP statistics: float64")
     if not gl:
         res.append("Q constraints: clip to [1e-5, 1 - 1e-5], then normalize each row")
-        depth = "Fixed-P SQP/ZAL" if fixed else "SQP/ZAL"
         if fixed:
             ambig = "listed allele order trusted" if args.allow_ambiguous else "rejected"
             res.append(f"Annotated projection A/T and C/G variants: {ambig}")
+    if args.K <= defaults.SQP_MAX_COMPONENTS:
+        depth = "Fixed-P SQP/ZAL" if fixed else "SQP/ZAL"
         res += [f"{depth} depth: {defaults.ZAL_DEPTH:,}", "ZAL secant history: float32"]
     if args.cv is not None:
         start = (
