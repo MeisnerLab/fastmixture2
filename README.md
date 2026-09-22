@@ -65,7 +65,7 @@ arithmetic.
 
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-9`.
 The optimizer scales the tolerance by the number of informative entries.
-Check the log for convergence; run `fastmixture2 --help` for the full CLI.
+Check the log for convergence. Run `fastmixture2 --help` for the full CLI.
 
 ### Beagle cache
 
@@ -121,7 +121,7 @@ rs1 A G 0.02 0.08 0.15 0.04 0.10
 ```
 
 Marker IDs and order must match. Swapped and strand-complemented alleles are
-handled automatically. A/T and C/G variants are rejected by default; use
+handled automatically. A/T and C/G variants are rejected by default. Use
 `--allow-ambiguous` only when both panels share a strand convention. Plain
 numeric P matrices also work, but their marker and allele alignment cannot be
 checked. Use `--write-info` when creating an annotated reference P matrix.
@@ -192,8 +192,8 @@ For `--out cohort --K 5 --seed 42`:
 
 Rows follow input order and columns correspond to components. Use
 `--write-info` for headers and sample or variant IDs, or `--no-freqs` to omit
-P. Projection does not write P. For PLINK, P is the frequency of BIM A1; for
-Beagle, it is the frequency of allele2.
+P. Projection does not write P. For PLINK, P is the frequency of BIM A1.
+For Beagle, it is the frequency of allele2.
 
 The log distinguishes convergence, iteration limits, stalled optimization and
 numerical failure. Unsuccessful fits retain the best accepted parameters.
