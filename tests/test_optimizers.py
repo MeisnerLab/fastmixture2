@@ -337,6 +337,20 @@ class OptimizersTest(unittest.TestCase):
         for name in ("up", "vp", "uq", "vq"):
             self.assertEqual(state[name].dtype, np.float32)
 
+    def test_zal_secants_match_float64_subtraction_before_storage(self):
+        rng = np.random.default_rng(53)
+        for n, k in ((0, 3), (17, 3), (4097, 16)):
+            with self.subTest(rows=n, K=k):
+                x = rng.random((n, k))
+                x1 = x + rng.normal(0.0, 1e-10, x.shape)
+                x2 = x1 + rng.normal(0.0, 1e-10, x.shape)
+                for a in (x, x1, x2):
+                    a.flags.writeable = False
+                u, v = np.empty(x.shape, np.float32), np.empty(x.shape, np.float32)
+                kernels.zalInsert(x, x1, x2, u, v)
+                np.testing.assert_array_equal(u, (x1 - x).astype(np.float32))
+                np.testing.assert_array_equal(v, (x2 - x1).astype(np.float32))
+
     def test_zal_products_match_float64_contractions(self):
         rng = np.random.default_rng(57)
         up = rng.normal(size=(3, 41)).astype(np.float32)

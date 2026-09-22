@@ -219,6 +219,7 @@ cdef extern from *:
     }
 
     #define FM_DEFINE_Q_ROW(K, SUFFIX, QUALIFIER)                                             \
+    FM_DEFINE_Q_WEIGHT(K, SUFFIX, QUALIFIER)                                                  \
     static inline void fm_q_row_##K##SUFFIX(                                                  \
             const double *QUALIFIER p, const double *QUALIFIER Q, double *QUALIFIER q_acc,    \
             const uint8_t *G, size_t N) {                                                     \
@@ -234,7 +235,9 @@ cdef extern from *:
                 t[k] += p[k] * c + b;                                                         \
             }                                                                                 \
         }                                                                                     \
-    }                                                                                         \
+    }
+
+    #define FM_DEFINE_Q_WEIGHT(K, SUFFIX, QUALIFIER)                                          \
     static inline void fm_q_weight_##K##SUFFIX(                                               \
             const double *QUALIFIER p, const double *QUALIFIER Q, double *QUALIFIER q_acc,    \
             const uint8_t *G, size_t N, uint32_t weight) {                                    \
@@ -282,21 +285,21 @@ cdef extern from *:
     FM_DEFINE_Q_ROW(14, , )
     FM_DEFINE_Q_ROW(15, , )
     FM_DEFINE_Q_ROW(16, , )
-    FM_DEFINE_Q_ROW(2, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(3, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(4, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(5, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(6, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(7, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(8, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(9, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(10, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(11, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(12, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(13, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(14, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(15, _tiled, __restrict)
-    FM_DEFINE_Q_ROW(16, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(2, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(3, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(4, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(5, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(6, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(7, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(8, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(9, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(10, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(11, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(12, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(13, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(14, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(15, _tiled, __restrict)
+    FM_DEFINE_Q_WEIGHT(16, _tiled, __restrict)
     """
     void fm_gl_q_row(const f32*, const f64*, const f64*, f64*, size_t, size_t, u32) noexcept nogil
     void fm_em_partial_generic(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32, size_t) noexcept nogil
@@ -430,7 +433,7 @@ cdef inline int _emWorkers(
         with gil:
             raise ValueError("EM dimensions must be positive")
     mem = fm_em_workspace_bytes(<size_t>N, <size_t>K)
-    if mem == <size_t>-1:
+    if mem == <size_t>(-1):
         _memoryError()
     lim = EM_SCRATCH_BYTES // mem
 

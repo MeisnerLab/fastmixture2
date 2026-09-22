@@ -21,6 +21,41 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check GPU planning with CPU test doubles
 class GpuCalledTest(unittest.TestCase):
+    def test_nonfinite_em_confirmation_preserves_accepted_device_state(self):
+        for fixed in (False, True):
+            with self.subTest(fixed=fixed):
+                p, q = P.copy(), Q.copy()
+                D = {
+                    "cp": np, "np": np, "P": p, "Q": q,
+                    "M": M, "N": N, "K": K, "mode": "streamed",
+                }
+                gpu._prepareOptimizer(D, None, fixed)
+
+                def proposal(cp, d, p, q, p1, p2, q1, q2, *args):
+                    if not fixed:
+                        p1[:] = 0.45
+                    q1[:] = 1.0 / K
+                    return -99.999, True
+
+                with (
+                    patch.object(gpu, "_selectBackend", return_value=D),
+                    patch.object(gpu, "_cudaInfo"),
+                    patch.object(gpu, "_sqpProposal", side_effect=proposal),
+                    patch.object(gpu, "_cpuEmProposal", return_value=(np.nan, True)),
+                    patch.object(gpu, "_finishCuda") as finish,
+                ):
+                    gpu._sqpRun(
+                        np, np, packGenotypes(G), P, Q, np.full(N, 2.0 * M), None,
+                        {"iter": 2, "off": 1, "tole": 1.0, "check": 10, "quiet": True},
+                        -100.0, None, fixed,
+                    )
+                args = finish.call_args.args
+                np.testing.assert_array_equal(args[3], P if fixed else 0.45)
+                np.testing.assert_array_equal(args[4], 1.0 / K)
+                self.assertEqual(args[5:9], (-99.999, 2, False, "numerical failure"))
+                np.testing.assert_array_equal(p, P)
+                np.testing.assert_array_equal(q, Q)
+
     def test_gpu_auto_backend_respects_device_memory_budget(self):
 
         ### Emulate the required CuPy memory surface

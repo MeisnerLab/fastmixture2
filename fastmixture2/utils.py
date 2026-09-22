@@ -977,7 +977,9 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None):
             np.dot(Xw, Q, out=Aw)
             np.dot(Xw.T, Aw, out=Ht)
             H += Ht
-        H -= a * Q
+        if a:
+            np.multiply(Q, a, out=Ht)
+            H -= Ht
         Q, S, _ = eigSVD(H)
         H.fill(0.0)
         if S[-1] > a:

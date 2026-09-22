@@ -243,6 +243,52 @@ def checkStationary(test, cuda=False):
 
 ### Test CPU convergence and scalar acceleration with native kernels
 class ConvergenceTest(unittest.TestCase):
+    def test_called_em_rescue_restarts_zal_history(self):
+        G, _, P, Q = makeLikelihoodFixture(M=31, N=13, K=3)
+        seen = []
+
+        def stalled(g, p, q, p1, p2, q1, q2, s, z, like, L, *args):
+            seen.append((z["n"], z["i"]))
+            z["n"], z["i"] = 3, 2
+            return p, q, L - 1.0
+
+        with patch.object(functions, "_sqpCandidate", side_effect=stalled):
+            res = functions.sqpRun(
+                G, P, Q, np.full(13, 62.0), None,
+                {"iter": 2, "tole": 0.0, "check": 10, "quiet": True},
+            )
+        self.assertEqual(seen, [(0, 0), (0, 0)])
+        self.assertEqual(res["status"], "iteration limit")
+        self.assertAlmostEqual(res["like"], kernels.loglike(G, P, Q), places=10)
+
+    def test_called_nonfinite_em_confirmation_preserves_accepted_state(self):
+        G, _, P, Q = makeLikelihoodFixture(M=31, N=13, K=3)
+        for fixed in (False, True):
+            with self.subTest(fixed=fixed):
+                p, q, saved = P.copy(), Q.copy(), []
+                L = kernels.loglike(G, p, q)
+                name = "_likelihoodQCandidate" if fixed else "_likelihoodCandidate"
+
+                def save(p, q, L, it):
+                    saved.append((p.copy(), q.copy(), L, it))
+
+                with patch.object(functions, name, return_value=(np.nan, True)):
+                    res = functions.sqpRun(
+                        G, p, q, np.full(13, 62.0), None,
+                        {"iter": 2, "tole": 1.0, "check": 10, "quiet": True, "save": save},
+                        fixed=fixed,
+                    )
+                self.assertFalse(res["conv"])
+                self.assertEqual(res["status"], "numerical failure")
+                self.assertEqual(res["iter"], 1)
+                self.assertGreater(res["like"], L)
+                self.assertAlmostEqual(res["like"], kernels.loglike(G, p, q), places=10)
+                np.testing.assert_array_equal(saved[-1][0], p)
+                np.testing.assert_array_equal(saved[-1][1], q)
+                self.assertEqual(saved[-1][2], res["like"])
+                if fixed:
+                    np.testing.assert_array_equal(p, P)
+
     def test_independent_em_resets_the_window_and_preserves_the_limit(self):
         checkWindow(self)
 

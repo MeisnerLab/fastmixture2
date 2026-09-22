@@ -72,7 +72,7 @@ cdef extern from *:
     #define FM_H_DOT_15(p, q) (FM_H_DOT_14(p, q) + (p)[14] * (q)[14])
     #define FM_H_DOT_16(p, q) (FM_H_DOT_15(p, q) + (p)[15] * (q)[15])
 
-    #define FM_DEFINE_H_ROW(K)                                              \
+    #define FM_DEFINE_H_ROW(K)                                             \
     static inline void fm_h_row_##K(                                       \
             const double *q_matrix, const double *p,                       \
             double *h, size_t samples) {                                   \
@@ -206,7 +206,7 @@ cdef int _workspaceSize(
         const size_t item
     ) except -1 nogil:
     cdef:
-        size_t top = <size_t>-1
+        size_t top = <size_t>(-1)
         size_t count
     if width != 0 and n > top // width:
         _memoryError()
@@ -223,7 +223,7 @@ cdef inline int _sharedWorkers(
         const size_t item, const size_t copies
     ) except -1 nogil:
     cdef:
-        size_t top = <size_t>-1
+        size_t top = <size_t>(-1)
         size_t mem
         size_t lim
         int n_thr = omp.omp_get_max_threads()
@@ -1612,6 +1612,21 @@ cpdef void devianceFoldPacked(
                 count += 1.0
     res[0] = r
     res[1] = count
+
+
+### Store both ZAL secants in one pass over the parameter maps
+cpdef void zalInsert(
+        const f64[:, ::1] X, const f64[:, ::1] X1, const f64[:, ::1] X2,
+        f32[:, ::1] U, f32[:, ::1] V
+    ) noexcept nogil:
+    cdef:
+        Py_ssize_t N = X.shape[0]
+        Py_ssize_t K = X.shape[1]
+        Py_ssize_t i, k
+    for i in prange(N, schedule="static", use_threads_if=N * K >= 65536):
+        for k in range(K):
+            U[i, k] = <f32>(X1[i, k] - X[i, k])
+            V[i, k] = <f32>(X2[i, k] - X1[i, k])
 
 
 ### Accumulate one fused depth-three ZAL Gram system

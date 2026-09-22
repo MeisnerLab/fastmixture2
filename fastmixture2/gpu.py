@@ -2226,7 +2226,9 @@ def _randomSVD(cp, np, tiles, s, K, power, rng):
             cp.matmul(X, V, out=C)
             cp.matmul(X.T, C, out=T)
             A += T
-        A -= shift * V
+        if shift:
+            cp.multiply(V, shift, out=T)
+            A -= T
         V, S, _ = _eigSVD(cp, A)
         A.fill(0.0)
         v = float(S[-1].get())
@@ -3606,12 +3608,12 @@ def _finishCuda(D, P, Q, p, q, L, n, conv, status, ts, save, last, fixed, run):
     return res
 
 
-### Run likelihood EM/QN with automatic CUDA storage
+### Run likelihood SQP/ZAL with automatic CUDA storage
 def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, rng=None, fixed=False):
     return _cudaRun(_likelihoodRun, G, P, Q, q_nrm, y, run, L0, rng, fixed, gl=True)
 
 
-### Run validated likelihood EM/QN on one CUDA device
+### Run validated likelihood SQP/ZAL on one CUDA device
 def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
     D = _selectBackend(cp, np, G, P, Q, run, gl=True, fixed=fixed, y=y)
     _cudaInfo(cp, D, run)
@@ -3856,6 +3858,9 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
                 L = L1
                 zalRestart(Z)
                 logInfo(run, f"Iteration {off + it:,}: accepted final EM/QN improvement")
+            elif not np.isfinite(L1):
+                status = "numerical failure"
+                break
         n = off + it
         if save is not None and n % defaults.CHECKPOINT_INTERVAL == 0:
             if not fixed:

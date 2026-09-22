@@ -458,3 +458,4 @@ superQ = _shared.superQ
 zalCorrectP = _shared.zalCorrectP
 zalCorrectQ = _shared.zalCorrectQ
 zalProducts = _shared.zalProducts
+zalInsert = _shared.zalInsert

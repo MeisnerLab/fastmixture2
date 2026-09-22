@@ -376,10 +376,9 @@ def _zalSolve(A, b):
 def _zalExtrapolate(P, Q, P1, P2, Q1, Q2, S, y=None):
     # Store the newest secants in the history ring
     i = S["i"]
-    np.subtract(P1, P, out=S["up"][i])
-    np.subtract(P2, P1, out=S["vp"][i])
-    np.subtract(Q1, Q, out=S["uq"][i])
-    np.subtract(Q2, Q1, out=S["vq"][i])
+    if P.size:
+        kernels.zalInsert(P, P1, P2, S["up"][i], S["vp"][i])
+    kernels.zalInsert(Q, Q1, Q2, S["uq"][i], S["vq"][i])
     S["i"] = (i + 1) % S["d"]
     S["n"] = min(S["n"] + 1, S["d"])
 
@@ -605,6 +604,7 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
 
             # Try the scalar EM/QN map before declaring a quadratic stall
             rescued = True
+            zalRestart(Z)
             if T is None:
                 T = np.zeros_like(Q)
             if fixed:
@@ -653,6 +653,9 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                 L = L1
                 zalRestart(Z)
                 logInfo(run, f"Iteration {off + it:,}: accepted final EM/QN improvement")
+            elif not np.isfinite(L1):
+                status = "numerical failure"
+                break
         n = off + it
         if save is not None and n % defaults.CHECKPOINT_INTERVAL == 0:
             save(P, Q, L, n)
