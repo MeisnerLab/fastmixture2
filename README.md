@@ -1,17 +1,17 @@
-# fastmixture2 (v2.0.0)
+# fastmixture2
 
 [![Tests](https://github.com/MeisnerLab/fastmixture2/actions/workflows/ci.yml/badge.svg)](https://github.com/MeisnerLab/fastmixture2/actions/workflows/ci.yml)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-**fastmixture2** estimates individual ancestry proportions (Q) and ancestral
-allele frequencies (P) from PLINK genotypes or ANGSD Beagle likelihoods.
-It combines SVD/ALS initialization with safeguarded maximum-likelihood
-estimation on CPU and NVIDIA GPU, using Q-first SQP/ZAL updates.
+`fastmixture2` estimates ancestry proportions (`Q`) and ancestral allele
+frequencies (`P`) by maximum likelihood. It reads SNP-major PLINK genotypes
+or ANGSD Beagle genotype likelihoods. Fits start with SVD/ALS and continue
+with safeguarded SQP/ZAL updates on CPU or, with `--gpu`, on NVIDIA CUDA.
 
 ## Installation
 
-Requires **Python 3.10+** and a C compiler with OpenMP support.
-On macOS, install OpenMP with `brew install libomp`.
+You need Python 3.10+ and a C compiler with OpenMP support. On macOS,
+install OpenMP with `brew install libomp`.
 
 ```bash
 git clone https://github.com/MeisnerLab/fastmixture2.git
@@ -19,24 +19,24 @@ cd fastmixture2
 python -m pip install .
 ```
 
-For NVIDIA GPU support, install the CUDA 13 extra instead. A compatible NVIDIA
-driver is required:
+To use an NVIDIA GPU, install the CUDA 13 extra instead. You also need a
+compatible driver:
 
 ```bash
 python -m pip install '.[gpu-cuda13]'
 ```
 
-Conda environments are provided in [environment-cpu.yml](environment-cpu.yml)
-and [environment-gpu.yml](environment-gpu.yml):
+Conda environments are also available for [CPU](environment-cpu.yml) and
+[GPU](environment-gpu.yml) use:
 
 ```bash
 conda env create --file environment-cpu.yml
 conda activate fastmixture2-cpu
 ```
 
-## Usage
+## Quick start
 
-Estimate five ancestry components with eight CPU threads:
+Run an unsupervised fit with five ancestry components:
 
 ```bash
 fastmixture2 --bfile cohort --K 5 --threads 8 --out cohort
@@ -48,50 +48,51 @@ fastmixture2 --beagle cohort.beagle.gz --K 5 --threads 8 --out cohort.gl
 - `--beagle` takes a gzipped ANGSD Beagle file. Likelihood triplets are normalized
   internally. Exactly uniform triplets contribute no ancestry information.
 
-Apply sample and variant QC before fitting. Use multiple `--seed` values and
-retain the converged run with the highest log-likelihood for each K. Components
-are not ordered, so match them before comparing runs.
+Perform sample and variant QC first. For each K, try several seeds and keep
+the converged fit with the highest log-likelihood. Component labels may change
+between runs, so align them before comparing Q or P.
 
-Add `--gpu` with either input format for CUDA estimation:
+Add `--gpu` to use CUDA with either input format:
 
 ```bash
 fastmixture2 --bfile cohort --K 5 --threads 8 --gpu --out cohort.gpu
 ```
 
-CUDA supports `2 <= K <= 16` for unsupervised estimation, supervision,
-projection, CV and bootstrap. Data stay on the device when memory permits and
-stream in blocks otherwise. CPU PLINK fits support `2 <= K <= 128`.
-CPU and GPU results can differ through floating-point arithmetic.
+CUDA supports `2 <= K <= 16` in all modes. Input data stay on the GPU when
+they fit and stream in blocks otherwise. CPU PLINK fits support
+`2 <= K <= 128`. Small CPU/GPU differences can arise from floating-point
+arithmetic.
 
-Defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-9`.
-The tolerance is scaled by informative sample–variant entries. Check the log
-for convergence before using a fit. See `fastmixture2 --help` for all options.
+The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-9`.
+The optimizer scales the tolerance by the number of informative entries.
+Check the log for convergence; run `fastmixture2 --help` for the full CLI.
 
-### Likelihood caching
+### Beagle cache
 
-Reuse a Beagle cache across K and seed runs to avoid repeated decompression:
+A cache avoids decompressing the Beagle file again for each K or seed:
 
 ```bash
 fastmixture2 --beagle cohort.beagle.gz --K 5 --threads 8 \
   --gl-cache cohort.gl.npy --out cohort.gl
 ```
 
-The cache stores all three normalized likelihoods as float32 and needs about
-`12 × variants × samples` bytes. It is rebuilt if invalid or its source changes.
-Caching is optional.
+The cache stores three normalized float32 likelihoods per sample and variant,
+using about `12 × variants × samples` bytes. An invalid or outdated cache is
+rebuilt. The cache is optional.
 
 ### Supervised estimation
 
-Fix reference ancestry while estimating P and the remaining Q rows:
+Use known reference assignments to fix their Q rows while estimating P and
+the Q rows of unassigned samples:
 
 ```bash
 fastmixture2 --bfile cohort --K 5 --threads 8 \
   --supervised populations.txt --out cohort.supervised
 ```
 
-Supply one population label per sample in input order. Labels `1` through `K`
-identify reference populations, and `0` leaves a sample unassigned. At least
-one reference sample is required. Include identifiers to verify sample order:
+Supply one label per sample in input order: `1` through `K` for reference
+populations, or `0` for an unassigned sample. At least one reference sample is
+required. Include IDs so the program can check sample order:
 
 ```text
 FID IID POP
@@ -99,45 +100,46 @@ family1 sample1 1
 family2 sample2 0
 ```
 
-A one-column label file is also accepted, but its sample order cannot be
-verified. For Beagle input, use each sample label as both FID and IID.
+A one-column label file also works, but sample order cannot then be checked.
+For Beagle input, use each sample label as both FID and IID.
 
 ### Projection
 
-Estimate Q for new samples while keeping reference allele frequencies fixed:
+Given reference allele frequencies, estimate Q for new samples while keeping
+P fixed:
 
 ```bash
 fastmixture2 --bfile new_samples --K 5 --threads 8 \
   --projection reference.P --out new_samples.projected
 ```
 
-Use an annotated P matrix to verify marker order and allele alignment:
+An annotated P matrix lets the program check marker order and alleles:
 
 ```text
 SNP A1 A2 POP1 POP2 POP3 POP4 POP5
 rs1 A G 0.02 0.08 0.15 0.04 0.10
 ```
 
-Marker IDs and order must match exactly. Swapped and strand-complemented
-alleles are handled automatically. A/T and C/G variants are rejected by
-default. Use `--allow-ambiguous` only when both panels share a strand convention.
-A plain numeric P matrix is accepted, but marker and allele alignment cannot
-be checked. Generate annotated reference matrices with `--write-info`.
+Marker IDs and order must match. Swapped and strand-complemented alleles are
+handled automatically. A/T and C/G variants are rejected by default; use
+`--allow-ambiguous` only when both panels share a strand convention. Plain
+numeric P matrices also work, but their marker and allele alignment cannot be
+checked. Use `--write-info` when creating an annotated reference P matrix.
 
 Supervision and projection also accept `--beagle` and `--gpu`.
 
 ### Cross-validation
 
-Compare K values using the same seed and fold count. Lower error is better:
+To compare K values, use the same seed and number of folds. Lower scores are
+better:
 
 ```bash
 fastmixture2 --bfile cohort --K 5 --threads 8 --seed 42 --cv 5 --out cohort.cv
 ```
 
-CV is available for unsupervised fits with either input format. Default CV
-refits each training fold from the full-data estimate. It is approximate
-because held-out entries influenced initialization. Add `--exact-cv` for
-independent initialization from each training fold.
+CV works with either input format in unsupervised mode. By default, each fold
+starts from the full-data fit, so held-out entries have influenced its starting
+point. Use `--exact-cv` to initialize each fold from its training entries.
 
 PLINK CV reports one-half binomial deviance. Beagle CV withholds complete
 triplets and reports mean held-out negative log marginal likelihood. The log
@@ -146,16 +148,16 @@ With `--gpu`, refits run on CUDA. Exact CV initialization remains on CPU.
 
 ### Bootstrap uncertainty
 
-Estimate Q standard errors by resampling consecutive SNP blocks:
+Estimate Q standard errors by resampling blocks of neighboring SNPs:
 
 ```bash
 fastmixture2 --bfile cohort --K 5 --threads 8 \
   --bootstrap 200 --bootstrap-block 1500 --out cohort
 ```
 
-`--bootstrap` defaults to 200 replicates. Each replicate takes three
-safeguarded refit iterations from the full-data estimate. These are local
-uncertainty estimates, not fully converged bootstrap estimates.
+`--bootstrap` defaults to 200 replicates. Each replicate starts from the
+full-data fit and takes three safeguarded refit iterations, giving a local
+estimate of uncertainty.
 
 For PLINK input, blocks stay within chromosomes. Without `--bootstrap-block`,
 block lengths average 10 cM using BIM genetic-map spans. Set a block length in
@@ -188,10 +190,10 @@ For `--out cohort --K 5 --seed 42`:
 | `cohort.K5.s42.Q_se` | Q standard errors when bootstrap is requested |
 | `cohort.K5.s42.log` | Settings, likelihood, convergence and CV/bootstrap summaries |
 
-Matrices follow input order, with one column per component. Add `--write-info`
-for headers and sample/variant identifiers. Use `--no-freqs` to omit P output.
-Projection does not write P. P represents the frequency of BIM A1 for PLINK
-input and allele2 for Beagle input.
+Rows follow input order and columns correspond to components. Use
+`--write-info` for headers and sample or variant IDs, or `--no-freqs` to omit
+P. Projection does not write P. For PLINK, P is the frequency of BIM A1; for
+Beagle, it is the frequency of allele2.
 
 The log distinguishes convergence, iteration limits, stalled optimization and
 numerical failure. Unsuccessful fits retain the best accepted parameters.
