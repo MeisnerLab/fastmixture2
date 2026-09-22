@@ -2245,10 +2245,13 @@ def _randomSVD(cp, np, tiles, s, K, power, rng):
 ### Project all marker tiles onto the sample basis
 def _projectSVD(cp, np, tiles, S, V):
     A = cp.asarray(np.ascontiguousarray(V * (1.0 / S)))
-    U = cp.empty((tiles["M"], V.shape[1]), dtype=cp.float32)
+    U = np.empty((tiles["M"], V.shape[1]), dtype=np.float32)
+    B = cp.empty((tiles["chunk"], V.shape[1]), dtype=cp.float32)
     for b, e, X in _svdRows(tiles):
-        cp.matmul(X, A, out=U[b:e])
-    return cp.asnumpy(U)
+        Y = B[: e - b]
+        cp.matmul(X, A, out=Y)
+        Y.get(out=U[b:e])
+    return U
 
 
 ### Initialize P/Q with tiled CUDA SVD and CPU ALS

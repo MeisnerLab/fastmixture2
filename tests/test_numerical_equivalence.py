@@ -233,6 +233,29 @@ class CudaEquivalenceTest(unittest.TestCase):
         for a, b in zip(*out, strict=True):
             np.testing.assert_array_equal(a, b)
 
+    def test_full_svd_projection_uses_bounded_device_tiles(self):
+        cp = self.cp
+        rng = np.random.default_rng(754)
+        g = rng.integers(0, 3, (137, 53), dtype=np.uint8)
+        packed = packGenotypes(g)
+        f = np.empty(137, dtype=np.float32)
+        kernels.estimateFreq(packed, f)
+        tiles = gpu._svdTiles(cp, np, packed, f, 4, 6 << 10)
+        self.assertLess(tiles["chunk"], 137)
+        S = np.array([1.0, 2.0, 3.0], dtype=np.float32)
+        V = rng.standard_normal((53, 3), dtype=np.float32)
+        A = cp.asarray(np.ascontiguousarray(V * (1.0 / S)))
+        ref = np.concatenate([cp.matmul(X, A).get() for _, _, X in gpu._svdRows(tiles)])
+        empty = cp.empty
+
+        def bounded(shape, *args, **kwargs):
+            self.assertNotEqual(tuple(shape), (137, 3))
+            return empty(shape, *args, **kwargs)
+
+        with patch.object(cp, "empty", side_effect=bounded):
+            out = gpu._projectSVD(cp, np, tiles, S, V)
+        np.testing.assert_array_equal(out, ref)
+
 
 if __name__ == "__main__":
     unittest.main()
