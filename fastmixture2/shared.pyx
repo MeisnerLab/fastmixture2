@@ -19,6 +19,7 @@ ctypedef double f64
 
 cdef extern from *:
     """
+    #include <math.h>
     #include <stddef.h>
     #include <stdint.h>
     #include <string.h>
@@ -109,7 +110,6 @@ cdef extern from *:
         vvlog(log_c, h, &count);
     }
     #elif defined(__linux__)
-    #include <math.h>
     static inline int fm_vector_log_available(void) { return 1; }
     static inline void fm_vector_logs(
             double *h, double *log_h, double *log_c, size_t n) {
@@ -130,6 +130,16 @@ cdef extern from *:
         (void)n;
     }
     #endif
+
+    static inline void fm_log_values(const double *x, double *out, size_t n) {
+        #ifdef __APPLE__
+        const int count = (int)n;
+        vvlog(out, x, &count);
+        #else
+        #pragma omp simd
+        for (size_t i = 0; i < n; ++i) out[i] = log(x[i]);
+        #endif
+    }
 
     static inline void fm_zal_products(
             const float *up, const float *vp, size_t jp,
@@ -182,10 +192,17 @@ cdef extern from *:
     void fm_h_row_16(const f64*, const f64*, f64*, size_t) noexcept nogil
     int fm_vector_log_available() noexcept nogil
     void fm_vector_logs(f64*, f64*, f64*, size_t) noexcept nogil
+    void fm_log_values(const f64*, f64*, size_t) noexcept nogil
     void fm_zal_products(
         const f32*, const f32*, size_t, const f32*, const f32*, size_t,
         int, int, f64*, f64*
     ) noexcept nogil
+
+# Cache decimal scales once for scientific-notation likelihoods
+cdef f64[617] _DECIMAL_SCALE
+for _exp in range(-308, 309):
+    _DECIMAL_SCALE[_exp + 308] = pow(10.0, <f64>_exp)
+del _exp
 
 cdef const f64 PRO_MIN = 1e-5
 cdef const f64 PRO_MAX = 1.0 - 1e-5
@@ -1782,7 +1799,7 @@ cdef inline char* _parseLikelihoodFloat(char* pos, f64* value) noexcept nogil:
                 return NULL
             x = 0.0
         else:
-            x *= pow(10.0, <f64>(exp_sign * exp))
+            x *= _DECIMAL_SCALE[308 + exp_sign * exp]
     if x > 1e300:
         return NULL
     value[0] = sign * x
@@ -1942,6 +1959,41 @@ cpdef void estimateLikelihoodFreq(
         f[j] = <f32>_likelihoodFreqRow(&L[j, 0, 0], j, N, fold, folds, seed, empty)
 
 
+### Score one likelihood row with fixed-size log buffers
+cdef inline f64 _likelihoodLogRow(
+        const f32* gl, const f64* p, const f64* Q,
+        const Py_ssize_t N, const Py_ssize_t K, const Py_ssize_t j,
+        const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
+    ) noexcept nogil:
+    cdef:
+        f64[512] h
+        f64[512] v
+        Py_ssize_t b, n, i
+        f64 u, l0, l1, l2
+        f64 r = 0.0
+    for b in range(0, N, 512):
+        n = min(512, N - b)
+        if not _specializedH(&Q[b * K], p, h, n, K):
+            _computeH(&Q[b * K], p, h, n, K)
+        for i in range(n):
+            if fold >= 0 and heldOut(j, b + i, N, fold, folds, seed):
+                h[i] = 1.0
+                continue
+            l0 = <f64>gl[3 * (b + i)]
+            l1 = <f64>gl[3 * (b + i) + 1]
+            l2 = <f64>gl[3 * (b + i) + 2]
+            if flatLikelihood(<f32>l0, <f32>l1, <f32>l2):
+                h[i] = fmax(l0, 1e-300)
+            else:
+                h[i] = _clampP(h[i])
+                u = 1.0 - h[i]
+                h[i] = fmax(l0 * u * u + 2.0 * l1 * h[i] * u + l2 * h[i] * h[i], 1e-300)
+        fm_log_values(h, v, n)
+        for i in range(n):
+            r = r + v[i]
+    return r
+
+
 ### Evaluate the exact genotype-likelihood objective
 cpdef f64 loglikeLikelihood(
         const f32[:, :, ::1] L, const f64[:, ::1] P,
@@ -1952,31 +2004,17 @@ cpdef f64 loglikeLikelihood(
         Py_ssize_t M = L.shape[0]
         Py_ssize_t N = L.shape[1]
         Py_ssize_t K = Q.shape[1]
-        Py_ssize_t i, j, b
-        bint flat
-        f64 h, u, l0, l1, l2, den, v, t
+        Py_ssize_t j, b
+        f64 t
         f64 r = 0.0
 
     # Bound accumulation error with private row and block sums
     for b in prange(0, M, 256, schedule="guided"):
         t = 0.0
         for j in range(b, min(b + 256, M)):
-            v = 0.0
-            for i in range(N):
-                if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
-                    continue
-                l0 = <f64>L[j, i, 0]
-                l1 = <f64>L[j, i, 1]
-                l2 = <f64>L[j, i, 2]
-                flat = flatLikelihood(<f32>l0, <f32>l1, <f32>l2)
-                if flat:
-                    v = v + log(fmax(l0, 1e-300))
-                    continue
-                h = _clampP(_computeI(&P[j, 0], &Q[i, 0], K))
-                u = 1.0 - h
-                den = l0 * u * u + 2.0 * l1 * h * u + l2 * h * h
-                v = v + log(fmax(den, 1e-300))
-            t = t + v
+            t = t + _likelihoodLogRow(
+                &L[j, 0, 0], &P[j, 0], &Q[0, 0], N, K, j, fold, folds, seed
+            )
         r += t
     return r
 

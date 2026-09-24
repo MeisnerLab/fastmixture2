@@ -130,6 +130,19 @@ class AdversarialIoTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.fstat(close.call_args.args[0])
 
+    def test_scientific_notation_preserves_normalized_triplets(self):
+        x = np.empty((1, 3), dtype=np.float32)
+        for e in (-308, -300, -150, -50, -10, -1, 0, 1, 10, 100, 295, 298, 308):
+            for mark in ("e", "E"):
+                vals = ("1", "2", "7")
+                if e == 308:
+                    vals = ("0.00000000001", "0.00000000002", "0.00000000007")
+                row = " ".join(f"{v}{mark}{e:+d}" for v in vals)
+                line = f"m A C {row}\n".encode()
+                with self.subTest(exponent=e, marker=mark):
+                    self.assertEqual(shared.parseLikelihoodLine(x, line), 0)
+                    np.testing.assert_array_equal(x, np.array([[0.1, 0.2, 0.7]], np.float32))
+
     def test_adversarial_beagle_numbers_are_rejected(self):
         X = np.empty((1, 3), dtype=np.float32)
         self.assertNotEqual(shared.parseLikelihoodLine(X, b"m A C 1+2+3\n"), 0)

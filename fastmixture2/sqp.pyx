@@ -31,114 +31,125 @@ cdef extern from *:
     """
     #include <math.h>
 
-    #define FM_DEFINE_Q_STATS(K)                                          \
-    static inline void fm_q_statistics_##K(                               \
-            const double *__restrict q, const double *__restrict p,       \
-            double *__restrict grad, double *__restrict hess,             \
-            double geno) {                                                \
-        double prob = 0.0;                                                \
-        for (int k = 0; k < K; ++k) prob += q[k] * p[k];                  \
-        prob = fmax(fmin(prob, 1.0 - 1e-10), 1e-10);                      \
-        const double s1 = geno / prob;                                    \
-        const double s0 =                                                 \
-            (2.0 - geno) / (1.0 - prob);                                  \
-        const double s = s1 - s0;                                         \
-        const double w = s1 / prob + s0 / (1.0 - prob);                   \
-    \
-        /* Drop normal terms because every feasible Q step sums to zero. */\
-        for (int k = 0; k < K; ++k) {                                     \
-            grad[k] += s * p[k];                                          \
-            for (int l = k; l < K; ++l) {                                 \
-                hess[k * K + l] += w * p[k] * p[l];                       \
-            }                                                             \
-        }                                                                 \
+    #define FM_DEFINE_STATS(K)                                              \
+    static inline void fm_statistics_##K(                                   \
+            const double *__restrict q, const double *__restrict p,         \
+            double *__restrict grad, double *__restrict hess,               \
+            double geno) {                                                  \
+        double prob = 0.0;                                                  \
+        for (int k = 0; k < K; ++k) prob += q[k] * p[k];                    \
+        prob = fmax(fmin(prob, 1.0 - 1e-10), 1e-10);                        \
+        const double s1 = geno / prob;                                      \
+        const double s0 =                                                   \
+            (2.0 - geno) / (1.0 - prob);                                    \
+        const double s = s1 - s0;                                           \
+        const double w = s1 / prob + s0 / (1.0 - prob);                     \
+                                                                            \
+        /* Drop normal terms because every feasible Q step sums to zero. */ \
+        for (int k = 0; k < K; ++k) {                                       \
+            grad[k] += s * p[k];                                            \
+            for (int l = k; l < K; ++l) {                                   \
+                hess[k * K + l] += w * p[k] * p[l];                         \
+            }                                                               \
+        }                                                                   \
     }
 
-    #define FM_DEFINE_P_STATS(K)                                          \
-    static inline void fm_p_statistics_##K(                               \
-            const double *__restrict q, const double *__restrict p,       \
-            double *__restrict grad, double *__restrict hess,             \
-            double geno) {                                                \
-        double prob = 0.0;                                                \
-        for (int k = 0; k < K; ++k) prob += q[k] * p[k];                  \
-        prob = fmax(fmin(prob, 1.0 - 1e-10), 1e-10);                      \
-        const double s1 = geno / prob;                                    \
-        const double s0 =                                                 \
-            (2.0 - geno) / (1.0 - prob);                                  \
-        const double s = s1 - s0;                                         \
-        const double w = s1 / prob + s0 / (1.0 - prob);                   \
-        for (int k = 0; k < K; ++k) {                                     \
-            grad[k] += s * q[k];                                          \
-            for (int l = k; l < K; ++l) {                                 \
-                hess[k * K + l] += w * q[k] * q[l];                       \
-            }                                                             \
-        }                                                                 \
+    #define FM_DEFINE_GL_STATS(K)                                           \
+    static inline void fm_gl_statistics_##K(                                \
+            const float *gl, const double *p, const double *q,              \
+            const double *x, double *__restrict grad,                       \
+            double *__restrict hess) {                                      \
+        double h = 0.0;                                                     \
+        for (int k = 0; k < K; ++k) h += p[k] * q[k];                       \
+        h = fmin(fmax(h, 1e-5), 1.0 - 1e-5);                                \
+        const double u = 1.0 - h;                                           \
+        const double l0 = gl[0], l1 = gl[1], l2 = gl[2];                    \
+        const double a = l0 - 2.0 * l1 + l2;                                \
+        const double den = fmax(                                            \
+            l0 * u * u + 2.0 * l1 * h * u + l2 * h * h, 1e-300);            \
+        const double s = (2.0 * (l1 - l0) + 2.0 * a * h) / den;             \
+        const double w = s * s - 2.0 * a / den;                             \
+        for (int k = 0; k < K; ++k) {                                       \
+            grad[k] += s * x[k];                                            \
+            for (int l = k; l < K; ++l) {                                   \
+                hess[k * K + l] += w * x[k] * x[l];                         \
+            }                                                               \
+        }                                                                   \
     }
 
-    FM_DEFINE_Q_STATS(2)
-    FM_DEFINE_Q_STATS(3)
-    FM_DEFINE_Q_STATS(4)
-    FM_DEFINE_Q_STATS(5)
-    FM_DEFINE_Q_STATS(6)
-    FM_DEFINE_Q_STATS(7)
-    FM_DEFINE_Q_STATS(8)
-    FM_DEFINE_Q_STATS(9)
-    FM_DEFINE_Q_STATS(10)
-    FM_DEFINE_Q_STATS(11)
-    FM_DEFINE_Q_STATS(12)
-    FM_DEFINE_Q_STATS(13)
-    FM_DEFINE_Q_STATS(14)
-    FM_DEFINE_Q_STATS(15)
-    FM_DEFINE_Q_STATS(16)
+    FM_DEFINE_GL_STATS(2)
+    FM_DEFINE_GL_STATS(3)
+    FM_DEFINE_GL_STATS(4)
+    FM_DEFINE_GL_STATS(5)
+    FM_DEFINE_GL_STATS(6)
+    FM_DEFINE_GL_STATS(7)
+    FM_DEFINE_GL_STATS(8)
+    FM_DEFINE_GL_STATS(9)
+    FM_DEFINE_GL_STATS(10)
+    FM_DEFINE_GL_STATS(11)
+    FM_DEFINE_GL_STATS(12)
+    FM_DEFINE_GL_STATS(13)
+    FM_DEFINE_GL_STATS(14)
+    FM_DEFINE_GL_STATS(15)
+    FM_DEFINE_GL_STATS(16)
 
+    static inline int fm_gl_statistics(
+            const float *gl, const double *p, const double *q,
+            const double *x, double *grad, double *hess, int K) {
+        switch (K) {
+            case 2: fm_gl_statistics_2(gl, p, q, x, grad, hess); return 1;
+            case 3: fm_gl_statistics_3(gl, p, q, x, grad, hess); return 1;
+            case 4: fm_gl_statistics_4(gl, p, q, x, grad, hess); return 1;
+            case 5: fm_gl_statistics_5(gl, p, q, x, grad, hess); return 1;
+            case 6: fm_gl_statistics_6(gl, p, q, x, grad, hess); return 1;
+            case 7: fm_gl_statistics_7(gl, p, q, x, grad, hess); return 1;
+            case 8: fm_gl_statistics_8(gl, p, q, x, grad, hess); return 1;
+            case 9: fm_gl_statistics_9(gl, p, q, x, grad, hess); return 1;
+            case 10: fm_gl_statistics_10(gl, p, q, x, grad, hess); return 1;
+            case 11: fm_gl_statistics_11(gl, p, q, x, grad, hess); return 1;
+            case 12: fm_gl_statistics_12(gl, p, q, x, grad, hess); return 1;
+            case 13: fm_gl_statistics_13(gl, p, q, x, grad, hess); return 1;
+            case 14: fm_gl_statistics_14(gl, p, q, x, grad, hess); return 1;
+            case 15: fm_gl_statistics_15(gl, p, q, x, grad, hess); return 1;
+            case 16: fm_gl_statistics_16(gl, p, q, x, grad, hess); return 1;
+            default: return 0;
+        }
+    }
 
-    FM_DEFINE_P_STATS(2)
-    FM_DEFINE_P_STATS(3)
-    FM_DEFINE_P_STATS(4)
-    FM_DEFINE_P_STATS(5)
-    FM_DEFINE_P_STATS(6)
-    FM_DEFINE_P_STATS(7)
-    FM_DEFINE_P_STATS(8)
-    FM_DEFINE_P_STATS(9)
-    FM_DEFINE_P_STATS(10)
-    FM_DEFINE_P_STATS(11)
-    FM_DEFINE_P_STATS(12)
-    FM_DEFINE_P_STATS(13)
-    FM_DEFINE_P_STATS(14)
-    FM_DEFINE_P_STATS(15)
-    FM_DEFINE_P_STATS(16)
-
+    FM_DEFINE_STATS(2)
+    FM_DEFINE_STATS(3)
+    FM_DEFINE_STATS(4)
+    FM_DEFINE_STATS(5)
+    FM_DEFINE_STATS(6)
+    FM_DEFINE_STATS(7)
+    FM_DEFINE_STATS(8)
+    FM_DEFINE_STATS(9)
+    FM_DEFINE_STATS(10)
+    FM_DEFINE_STATS(11)
+    FM_DEFINE_STATS(12)
+    FM_DEFINE_STATS(13)
+    FM_DEFINE_STATS(14)
+    FM_DEFINE_STATS(15)
+    FM_DEFINE_STATS(16)
     """
-    void fm_q_statistics_2(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_3(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_4(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_5(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_6(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_7(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_8(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_9(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_10(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_11(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_12(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_13(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_14(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_15(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_q_statistics_16(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_2(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_3(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_4(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_5(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_6(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_7(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_8(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_9(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_10(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_11(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_12(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_13(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_14(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_15(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
-    void fm_p_statistics_16(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    int fm_gl_statistics(
+        const f32*, const f64*, const f64*, const f64*, f64*, f64*, int
+    ) noexcept nogil
+    void fm_statistics_2(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_3(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_4(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_5(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_6(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_7(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_8(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_9(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_10(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_11(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_12(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_13(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_14(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_15(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
+    void fm_statistics_16(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
 
 
 ### Sweep one quadratic-program tableau pivot
@@ -376,8 +387,8 @@ cdef inline void _solvePRow(
         out[row, k] = fmin(fmax(P[row, k] + dlt[k], 1e-5), 1.0 - 1e-5)
 
 
-### Accumulate generic Q score statistics
-cdef inline void _qStatisticsGeneric(
+### Accumulate generic genotype score statistics
+cdef inline void _statisticsGeneric(
         const f64* q, const f64* p, f64* grad,
         f64* hess, int K, f64 geno
     ) noexcept nogil:
@@ -400,28 +411,6 @@ cdef inline void _qStatisticsGeneric(
             hess[k * K + l] += w * p[k] * p[l]
 
 
-### Accumulate generic P score statistics
-cdef inline void _pStatisticsGeneric(
-        const f64* q, const f64* p, f64* grad,
-        f64* hess, int K, f64 geno
-    ) noexcept nogil:
-    cdef:
-        int k, l
-        f64 prob = 0.0
-        f64 s1, s0, s, w
-    for k in range(K):
-        prob += q[k] * p[k]
-    prob = fmax(fmin(prob, 1.0 - 1e-10), 1e-10)
-    s1 = geno / prob
-    s0 = (2.0 - geno) / (1.0 - prob)
-    s = s1 - s0
-    w = s1 / prob + s0 / (1.0 - prob)
-    for k in range(K):
-        grad[k] += s * q[k]
-        for l in range(k, K):
-            hess[k * K + l] += w * q[k] * q[l]
-
-
 ### Accumulate one genotype-likelihood SQP block
 cdef inline void _likelihoodStatistics(
         const f32* gl, const f64* p, const f64* q,
@@ -434,6 +423,8 @@ cdef inline void _likelihoodStatistics(
         f64 h = 0.0
         f64 u, l0, l1, l2, a, den, s, w
     if flatLikelihood(g0, g1, gl[2]):
+        return
+    if fm_gl_statistics(gl, p, q, x, grad, hess, K):
         return
     for k in range(K):
         h += p[k] * q[k]
@@ -484,82 +475,43 @@ cdef inline void _trustSimplexRow(
     _projectSimplexShifted(out, idx, K, floor)
 
 
-### Dispatch K-specialized Q score statistics
-cdef inline void _qStatistics(
+### Dispatch K-specialized genotype score statistics
+cdef inline void _statistics(
         const f64* q, const f64* p, f64* grad,
         f64* hess, int K, f64 geno
     ) noexcept nogil:
     if K == 5:
-        fm_q_statistics_5(q, p, grad, hess, geno)
+        fm_statistics_5(q, p, grad, hess, geno)
     elif K == 2:
-        fm_q_statistics_2(q, p, grad, hess, geno)
+        fm_statistics_2(q, p, grad, hess, geno)
     elif K == 3:
-        fm_q_statistics_3(q, p, grad, hess, geno)
+        fm_statistics_3(q, p, grad, hess, geno)
     elif K == 4:
-        fm_q_statistics_4(q, p, grad, hess, geno)
+        fm_statistics_4(q, p, grad, hess, geno)
     elif K == 6:
-        fm_q_statistics_6(q, p, grad, hess, geno)
+        fm_statistics_6(q, p, grad, hess, geno)
     elif K == 7:
-        fm_q_statistics_7(q, p, grad, hess, geno)
+        fm_statistics_7(q, p, grad, hess, geno)
     elif K == 8:
-        fm_q_statistics_8(q, p, grad, hess, geno)
+        fm_statistics_8(q, p, grad, hess, geno)
     elif K == 9:
-        fm_q_statistics_9(q, p, grad, hess, geno)
+        fm_statistics_9(q, p, grad, hess, geno)
     elif K == 10:
-        fm_q_statistics_10(q, p, grad, hess, geno)
+        fm_statistics_10(q, p, grad, hess, geno)
     elif K == 11:
-        fm_q_statistics_11(q, p, grad, hess, geno)
+        fm_statistics_11(q, p, grad, hess, geno)
     elif K == 12:
-        fm_q_statistics_12(q, p, grad, hess, geno)
+        fm_statistics_12(q, p, grad, hess, geno)
     elif K == 13:
-        fm_q_statistics_13(q, p, grad, hess, geno)
+        fm_statistics_13(q, p, grad, hess, geno)
     elif K == 14:
-        fm_q_statistics_14(q, p, grad, hess, geno)
+        fm_statistics_14(q, p, grad, hess, geno)
     elif K == 15:
-        fm_q_statistics_15(q, p, grad, hess, geno)
+        fm_statistics_15(q, p, grad, hess, geno)
     elif K == 16:
-        fm_q_statistics_16(q, p, grad, hess, geno)
+        fm_statistics_16(q, p, grad, hess, geno)
     else:
-        _qStatisticsGeneric(q, p, grad, hess, K, geno)
-
-
-### Dispatch K-specialized P score statistics
-cdef inline void _pStatistics(
-        const f64* q, const f64* p, f64* grad,
-        f64* hess, int K, f64 geno
-    ) noexcept nogil:
-    if K == 5:
-        fm_p_statistics_5(q, p, grad, hess, geno)
-    elif K == 2:
-        fm_p_statistics_2(q, p, grad, hess, geno)
-    elif K == 3:
-        fm_p_statistics_3(q, p, grad, hess, geno)
-    elif K == 4:
-        fm_p_statistics_4(q, p, grad, hess, geno)
-    elif K == 6:
-        fm_p_statistics_6(q, p, grad, hess, geno)
-    elif K == 7:
-        fm_p_statistics_7(q, p, grad, hess, geno)
-    elif K == 8:
-        fm_p_statistics_8(q, p, grad, hess, geno)
-    elif K == 9:
-        fm_p_statistics_9(q, p, grad, hess, geno)
-    elif K == 10:
-        fm_p_statistics_10(q, p, grad, hess, geno)
-    elif K == 11:
-        fm_p_statistics_11(q, p, grad, hess, geno)
-    elif K == 12:
-        fm_p_statistics_12(q, p, grad, hess, geno)
-    elif K == 13:
-        fm_p_statistics_13(q, p, grad, hess, geno)
-    elif K == 14:
-        fm_p_statistics_14(q, p, grad, hess, geno)
-    elif K == 15:
-        fm_p_statistics_15(q, p, grad, hess, geno)
-    elif K == 16:
-        fm_p_statistics_16(q, p, grad, hess, geno)
-    else:
-        _pStatisticsGeneric(q, p, grad, hess, K, geno)
+        _statisticsGeneric(q, p, grad, hess, K, geno)
 
 
 ### Accumulate one packed marker into Q statistics
@@ -582,7 +534,7 @@ cdef inline void _accumulatePackedQMarker(
         if not masked or not heldOut(m, sample, N, fold, folds, seed):
             geno = decodePacked(row, sample)
             if geno != 9:
-                _qStatistics(
+                _statistics(
                     &Q[i, 0], p, &grad[i, 0], &hess[i, 0, 0],
                     K, <f64>geno
                 )
@@ -597,14 +549,14 @@ cdef inline void _accumulatePackedQMarker(
                 not masked
                 or not heldOut(m, sample, N, fold, folds, seed)
             ):
-            _qStatistics(&Q[i, 0], p, &grad[i, 0], &hess[i, 0, 0], K, <f64>geno)
+            _statistics(&Q[i, 0], p, &grad[i, 0], &hess[i, 0, 0], K, <f64>geno)
 
         geno = decodeCode((byte >> 2) & 3)
         if geno != 9 and (
                 not masked
                 or not heldOut(m, sample + 1, N, fold, folds, seed)
             ):
-            _qStatistics(
+            _statistics(
                 &Q[i + 1, 0], p, &grad[i + 1, 0], &hess[i + 1, 0, 0],
                 K, <f64>geno
             )
@@ -614,7 +566,7 @@ cdef inline void _accumulatePackedQMarker(
                 not masked
                 or not heldOut(m, sample + 2, N, fold, folds, seed)
             ):
-            _qStatistics(
+            _statistics(
                 &Q[i + 2, 0], p, &grad[i + 2, 0], &hess[i + 2, 0, 0],
                 K, <f64>geno
             )
@@ -624,7 +576,7 @@ cdef inline void _accumulatePackedQMarker(
                 not masked
                 or not heldOut(m, sample + 3, N, fold, folds, seed)
             ):
-            _qStatistics(
+            _statistics(
                 &Q[i + 3, 0], p, &grad[i + 3, 0], &hess[i + 3, 0, 0],
                 K, <f64>geno
             )
@@ -636,7 +588,7 @@ cdef inline void _accumulatePackedQMarker(
         if not masked or not heldOut(m, sample, N, fold, folds, seed):
             geno = decodePacked(row, sample)
             if geno != 9:
-                _qStatistics(
+                _statistics(
                     &Q[i, 0], p, &grad[i, 0], &hess[i, 0, 0],
                     K, <f64>geno
                 )
@@ -674,7 +626,7 @@ cpdef void updateQ(
                 d = <f64>g[i]
                 if d == 9.0:
                     continue
-                _qStatistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d)
+                _statistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d)
         for i in range(beg, end):
             for k in range(K):
                 for l in range(k):
@@ -702,7 +654,7 @@ cpdef void updateP(
             d = <f64>G[j, i]
             if d == 9.0:
                 continue
-            _pStatistics(&Q[i, 0], &P[j, 0], &grad[j, 0], &hess[j, 0, 0], K, d)
+            _statistics(&P[j, 0], &Q[i, 0], &grad[j, 0], &hess[j, 0, 0], K, d)
         for k in range(K):
             for l in range(k):
                 hess[j, k, l] = hess[j, l, k]
@@ -864,7 +816,7 @@ cpdef void updateQPacked(
             d = <f64>decodePacked(&B[j, 0], s)
             if d == 9.0:
                 continue
-            _qStatistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d)
+            _statistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d)
         for k in range(K):
             for l in range(k):
                 hess[i, k, l] = hess[i, l, k]
@@ -936,21 +888,21 @@ cdef inline void _packedPStatistics(
         byte = row[i >> 2]
         geno = decodeCode(byte & 3)
         if geno != 9:
-            _pStatistics(&Q[i, 0], p, grad, hess, K, <f64>geno)
+            _statistics(p, &Q[i, 0], grad, hess, K, <f64>geno)
         geno = decodeCode((byte >> 2) & 3)
         if geno != 9:
-            _pStatistics(&Q[i + 1, 0], p, grad, hess, K, <f64>geno)
+            _statistics(p, &Q[i + 1, 0], grad, hess, K, <f64>geno)
         geno = decodeCode((byte >> 4) & 3)
         if geno != 9:
-            _pStatistics(&Q[i + 2, 0], p, grad, hess, K, <f64>geno)
+            _statistics(p, &Q[i + 2, 0], grad, hess, K, <f64>geno)
         geno = decodeCode(byte >> 6)
         if geno != 9:
-            _pStatistics(&Q[i + 3, 0], p, grad, hess, K, <f64>geno)
+            _statistics(p, &Q[i + 3, 0], grad, hess, K, <f64>geno)
         i += 4
     while i < N:
         geno = decodePacked(row, i)
         if geno != 9:
-            _pStatistics(&Q[i, 0], p, grad, hess, K, <f64>geno)
+            _statistics(p, &Q[i, 0], grad, hess, K, <f64>geno)
         i += 1
 
 
@@ -968,21 +920,21 @@ cdef inline void _packedPFoldStatistics(
         byte = row[i >> 2]
         geno = decodeCode(byte & 3)
         if geno != 9 and not heldOut(marker, i, N, fold, folds, seed):
-            _pStatistics(&Q[i, 0], p, grad, hess, K, <f64>geno)
+            _statistics(p, &Q[i, 0], grad, hess, K, <f64>geno)
         geno = decodeCode((byte >> 2) & 3)
         if geno != 9 and not heldOut(marker, i + 1, N, fold, folds, seed):
-            _pStatistics(&Q[i + 1, 0], p, grad, hess, K, <f64>geno)
+            _statistics(p, &Q[i + 1, 0], grad, hess, K, <f64>geno)
         geno = decodeCode((byte >> 4) & 3)
         if geno != 9 and not heldOut(marker, i + 2, N, fold, folds, seed):
-            _pStatistics(&Q[i + 2, 0], p, grad, hess, K, <f64>geno)
+            _statistics(p, &Q[i + 2, 0], grad, hess, K, <f64>geno)
         geno = decodeCode(byte >> 6)
         if geno != 9 and not heldOut(marker, i + 3, N, fold, folds, seed):
-            _pStatistics(&Q[i + 3, 0], p, grad, hess, K, <f64>geno)
+            _statistics(p, &Q[i + 3, 0], grad, hess, K, <f64>geno)
         i += 4
     while i < N:
         geno = decodePacked(row, i)
         if geno != 9 and not heldOut(marker, i, N, fold, folds, seed):
-            _pStatistics(&Q[i, 0], p, grad, hess, K, <f64>geno)
+            _statistics(p, &Q[i, 0], grad, hess, K, <f64>geno)
         i += 1
 
 
@@ -1038,7 +990,7 @@ cpdef void updateQPackedFold(
             d = <f64>decodePacked(&B[j, 0], s)
             if d == 9.0:
                 continue
-            _qStatistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d)
+            _statistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d)
         for k in range(K):
             for l in range(k):
                 hess[i, k, l] = hess[i, l, k]

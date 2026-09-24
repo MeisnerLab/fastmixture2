@@ -1,4 +1,4 @@
-"""Numerical equivalence of cached factors and accelerated CUDA kernels."""
+"""Numerical equivalence of CPU and CUDA kernels."""
 
 __author__ = "Jonas Meisner"
 
@@ -9,11 +9,73 @@ from unittest.mock import patch
 import numpy as np
 from helpers import loadCupy, makeFixture, packGenotypes
 
-from fastmixture2 import defaults, functions, gpu, kernels, utils
+from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp, utils
 
 
-### Check bounded ALS reuse and full-panel SVD indexing
+### Check native arithmetic and bounded initialization
 class CpuEquivalenceTest(unittest.TestCase):
+    def test_likelihood_statistics_match_dense_derivatives(self):
+        rng = np.random.default_rng(701)
+        m, n = 19, 23
+        x = rng.uniform(0.01, 1.0, (m, n, 3)).astype(np.float32)
+        x /= x.sum(axis=2, keepdims=True)
+        x[::5, ::3] = np.float32(1 / 3)
+        l0, l1, l2 = np.moveaxis(x.astype(float), 2, 0)
+        a = l0 - 2 * l1 + l2
+        flat = (l0 == l1) & (l0 == l2)
+        for k in range(2, 18):
+            p = rng.uniform(0.1, 0.9, (m, k))
+            q = rng.dirichlet(np.ones(k), n)
+            h = p @ q.T
+            u = 1 - h
+            den = l0 * u * u + 2 * l1 * h * u + l2 * h * h
+            s = (2 * (l1 - l0) + 2 * a * h) / den
+            w = s * s - 2 * a / den
+            s[flat] = w[flat] = 0.0
+            hp, gp, po = np.empty((m, k, k)), np.empty_like(p), np.empty_like(p)
+            hq, gq, qo = np.empty((n, k, k)), np.empty_like(q), np.empty_like(q)
+            with self.subTest(K=k):
+                sqp.updateLikelihoodP(x, q, p, po, hp, gp, 0.02)
+                np.testing.assert_allclose(gp, s @ q, atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(
+                    hp, np.einsum("mn,nk,nl->mkl", w, q, q), atol=2e-13, rtol=2e-13
+                )
+                for fn in (sqp.updateLikelihoodQ, sqp.updateLikelihoodQStream):
+                    fn(x, q, qo, p, hq, gq, functions.simplexBasis(k), 0.02)
+                    np.testing.assert_allclose(gq, s.T @ p, atol=2e-13, rtol=2e-13)
+                    np.testing.assert_allclose(
+                        hq, np.einsum("mn,mk,ml->nkl", w, p, p), atol=2e-13, rtol=2e-13
+                    )
+
+    def test_likelihood_scores_match_extended_precision_across_tiles(self):
+        rng = np.random.default_rng(703)
+        for k in (3, 16, 17):
+            for n in (1, 31, 64, 511, 512, 513, 1_027):
+                m = 17
+                p = rng.uniform(1e-5, 1 - 1e-5, (m, k))
+                p[0], p[1] = 1e-5, 1 - 1e-5
+                q = np.eye(k)[np.arange(n) % k]
+                x = rng.uniform(0.01, 1.0, (m, n, 3)).astype(np.float32)
+                x /= x.sum(axis=2, keepdims=True)
+                x[::5, ::3] = np.float32(1 / 3)
+                x[0, ::2], x[1, ::2] = (0, 0, 1), (1, 0, 0)
+                g = kernels.likelihoodData(x)
+                h = p.astype(np.longdouble) @ q.astype(np.longdouble).T
+                h = np.clip(h, 1e-5, 1 - 1e-5)
+                l0, l1, l2 = np.moveaxis(x.astype(np.longdouble), 2, 0)
+                den = l0 * (1 - h) ** 2 + 2 * l1 * h * (1 - h) + l2 * h ** 2
+                flat = (l0 == l1) & (l0 == l2)
+                den[flat] = l0[flat]
+                for fold in (False, True):
+                    mask = np.zeros((m, n), dtype=np.uint8)
+                    if fold:
+                        shared.maskFold(mask, 1, 4, 71)
+                    ref = float(np.log(den[mask != 9]).sum())
+                    data = kernels.foldView(g, 1, 4, 71) if fold else g
+                    with self.subTest(K=k, N=n, fold=fold):
+                        obs = kernels.loglike(data, p, q)
+                        self.assertLessEqual(abs(obs - ref), 64 * np.finfo(float).eps * abs(ref))
+
     def test_cached_als_matches_tiled_promotion(self):
         rng = np.random.default_rng(712)
         x = rng.normal(size=(8_203, 5)).astype(np.float32)
