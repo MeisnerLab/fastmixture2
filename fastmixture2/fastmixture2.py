@@ -47,7 +47,7 @@ def inputKey(args):
     return json.dumps(key, sort_keys=True, separators=(",", ":"))
 
 
-### Test paths by resolved name and existing filesystem identity
+### Compare resolved paths and file identities
 def _samePath(a, b):
     a = os.path.realpath(os.path.abspath(a))
     b = os.path.realpath(os.path.abspath(b))
@@ -59,7 +59,7 @@ def _samePath(a, b):
         return False
 
 
-### Protect every immutable input from writable analysis artifacts
+### Check input and output paths for aliases
 def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
     from fastmixture2.utils import lockPath
 
@@ -118,13 +118,13 @@ def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
                 raise ValueError(f"{name} path aliases {source}: {pth}")
 
 
-### Remove one temporary file when it still exists
+### Remove a temporary file if present
 def _removeFile(pth):
     with suppress(FileNotFoundError):
         os.unlink(pth)
 
 
-### Reserve one same-filesystem staging path for grouped output
+### Reserve a staging path beside the output
 def _stagePath(stack, pth):
     pth = os.path.abspath(pth)
     dr = os.path.dirname(pth)
@@ -160,7 +160,6 @@ def _syncDir(dr):
     try:
         os.fsync(fd)
     except OSError as err:
-
         # Some network and non-POSIX filesystems do not fsync directories
         if err.errno not in {errno.EINVAL, errno.ENOTSUP}:
             raise
@@ -168,7 +167,7 @@ def _syncDir(dr):
         os.close(fd)
 
 
-### Flush one regular staged output before publication
+### Flush a staged output before publication
 def _syncFile(pth):
     try:
         fd = os.open(pth, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -273,7 +272,7 @@ def _readTransaction(txn, allowed):
     return dat
 
 
-### Restore one backup while retaining it until recovery is complete
+### Restore a backup and keep it until recovery finishes
 def _restoreOutput(old, pth):
     tmp = os.path.join(os.path.dirname(pth), f".{os.path.basename(pth)}.{uuid.uuid4().hex}.restore")
     try:
@@ -316,7 +315,7 @@ def _finishTransaction(txn, dat, strict):
         print(f"Warning: {msg}", file=sys.stderr)
 
 
-### Recover one interrupted prepare, publish, or cleanup phase
+### Recover an interrupted output transaction
 def _recoverOutputs(txn, allowed):
     if not os.path.lexists(txn):
         return
@@ -369,7 +368,6 @@ def _publishOutputs(pairs, recovery=None):
         dat = {"version": OUTPUT_TRANSACTION_VERSION, "state": "preparing", "files": rows}
         _writeTransaction(txn, dat)
         try:
-
             # Prefer hard links for rollback copies
             for row in rows:
                 if row["backup"] is not None:
@@ -414,7 +412,7 @@ def _writeSection(out, name, rows):
         out.write(f"\t{_capitalizeValue(row)}\n")
 
 
-### Atomically save one accepted optimizer state
+### Atomically save the accepted optimizer state
 def saveCheckpoint(pth, P, Q, L, it, mode, seed, source=""):
     import numpy as np
 
@@ -517,7 +515,7 @@ def methodInfo(args, use_gpu, mode, check):
     inp = "Genotype likelihoods" if gl else "Called genotypes"
     prog = "Every accepted iteration" if check == 1 else f"Every {check:,} accepted iterations"
     res = [f"Input: {inp}", f"Mode: {mode.capitalize()}", f"Device: {dev}", f"Progress: {prog}"]
-    epochs = defaults.hybridWarmIterations(gl)
+    epochs = defaults.HYBRID_WARM_ITERATIONS if gl else 0
     warm = (
         [f"CUDA warm epochs: <= {epochs:,}", f"CUDA marker windows: <= {defaults.HYBRID_BATCHES:,}"]
         if epochs
@@ -563,24 +561,13 @@ def methodInfo(args, use_gpu, mode, check):
     elif use_gpu:
         prefix = "fixed-P " if fixed else ""
         res += warm + [
-            (
-                f"CUDA float32 {prefix}SQP iterations: "
-                f"<= {defaults.gpuSqpIterations(args.K):,}"
-            ),
+            (f"CUDA float32 {prefix}SQP iterations: <= {defaults.gpuSqpIterations(args.K):,}"),
             f"CUDA float64 polish iterations: >= {defaults.GPU_SQP_EXACT_POLISH_ITERATIONS:,}",
             "Streamed and resumed CUDA statistics: float64",
         ]
     else:
         name = "Projection" if fixed else "CPU"
-        res += (
-            [
-                f"{name} warm-up: shuffled contiguous marker-window QN",
-                f"{name} warm epochs: <= {epochs:,}",
-                f"{name} marker windows: <= {defaults.HYBRID_BATCHES:,}",
-            ]
-            if epochs
-            else [f"{name} warm-up: disabled"]
-        )
+        res.append(f"{name} warm-up: disabled")
         res.append("CPU SQP statistics: float64")
     if not gl:
         res.append("Q constraints: clip to [1e-5, 1 - 1e-5], then normalize each row")
@@ -665,7 +652,6 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
             np.copyto(P, P0)
             np.copyto(Q, Q0)
         else:
-
             # Initialize from training entries even when fitting on CUDA
             P, Q = utils.initializeUnsupervised(X, K, rng, strict=False)
         f_run = dict(run)
@@ -713,7 +699,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     return {"avg": avg, "std": std, "metric": metric, "folds": res, "conv": not failed}
 
 
-### Validate command-line arguments before creating analysis state
+### Validate command-line arguments before setup
 def _validateArgs(args, use_gpu):
     if args.K <= 1:
         raise ValueError("Please select K > 1")
@@ -778,7 +764,7 @@ def _validateArgs(args, use_gpu):
         raise FileNotFoundError(args.beagle)
 
 
-### Scope temporary resources around one ancestry analysis
+### Release temporary resources after the analysis
 def main(args):
     with ExitStack() as stack:
         return _run(args, stack)
@@ -794,7 +780,6 @@ def _run(args, stack):
     gl = args.beagle is not None
     _validateArgs(args, use_gpu)
     if use_gpu:
-
         # Check CUDA before reading inputs
         from fastmixture2 import gpu
 
@@ -819,7 +804,6 @@ def _run(args, stack):
     os.makedirs(out_dir, exist_ok=True)
     txn = _transactionPath(q_path)
     with _outputLock(txn):
-
         # Recover outputs previously grouped with this Q
         _recoverOutputs(txn, (q_path, p_path, se_path, log_path))
     ts0 = time()
@@ -982,7 +966,6 @@ def _run(args, stack):
             f"Projection initialization: {sec:,.1f} s | P matrix {args.projection} | {meta}"
         )
     else:
-
         # Initialize with the selected SVD/ALS profile
         if resumed is None:
             print("SVD/ALS initialization.", end="", flush=True)
@@ -1004,7 +987,7 @@ def _run(args, stack):
     if kernels.isPacked(G):
         G.pop("freq", None)
 
-    # Reject a source generation changed during parsing or initialization
+    # Reject input changes during parsing or initialization
     if inputKey(args) != src_key:
         raise ValueError("Analysis inputs changed while reading")
 
@@ -1030,7 +1013,6 @@ def _run(args, stack):
         run["off"] = resumed[3]
     ckpt = args.checkpoint or args.resume
     if ckpt is not None:
-
         ### Persist the latest accepted optimizer state
         def saveAccepted(P1, Q1, L, it):
             if inputKey(args) != src_key:
@@ -1126,7 +1108,7 @@ def _run(args, stack):
         rows.append(f"Log file: {log_path}")
         _writeSection(log, "Output", rows)
 
-    # Reject a memory-mapped source generation changed during a long fit
+    # Reject changes to mapped input during fitting
     if inputKey(args) != src_key:
         raise ValueError("Analysis inputs changed during optimization")
     pairs = [(q_tmp, q_path)]

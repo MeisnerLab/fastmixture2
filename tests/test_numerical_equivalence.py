@@ -63,7 +63,7 @@ class CpuEquivalenceTest(unittest.TestCase):
                 h = p.astype(np.longdouble) @ q.astype(np.longdouble).T
                 h = np.clip(h, 1e-5, 1 - 1e-5)
                 l0, l1, l2 = np.moveaxis(x.astype(np.longdouble), 2, 0)
-                den = l0 * (1 - h) ** 2 + 2 * l1 * h * (1 - h) + l2 * h ** 2
+                den = l0 * (1 - h) ** 2 + 2 * l1 * h * (1 - h) + l2 * h**2
                 flat = (l0 == l1) & (l0 == l2)
                 den[flat] = l0[flat]
                 for fold in (False, True):

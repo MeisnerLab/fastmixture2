@@ -42,7 +42,7 @@ cdef inline u8 decodePacked(
     return decodeCode((row[i >> 2] >> ((i & 3) << 1)) & 3)
 
 
-### Identify one exactly uniform genotype-likelihood triplet
+### Identify exactly uniform likelihood triplets
 cdef inline bint flatLikelihood(const f32 l0, const f32 l1, const f32 l2) noexcept nogil:
     return l0 == l1 and l1 == l2
 

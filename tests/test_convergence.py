@@ -189,14 +189,20 @@ def checkQn(test, cuda=False):
                     patch.object(kernels, "extrapolateP", side_effect=weak),
                     patch.object(kernels, "extrapolateQ", side_effect=weak),
                 ):
-                    if fixed:
-                        val, first = functions._likelihoodQCandidate(
-                            G, P, q, q1, q2, t, kernels.loglike, L, 1e-3
-                        )
-                    else:
-                        val, first = functions._likelihoodCandidate(
-                            G, P, q, p1, p2, q1, q2, t, kernels.loglike, L, y, 1e-3
-                        )
+                    val, first = functions._emCandidate(
+                        G,
+                        P,
+                        q,
+                        None if fixed else p1,
+                        None if fixed else p2,
+                        q1,
+                        q2,
+                        t,
+                        kernels.loglike,
+                        L,
+                        y,
+                        1e-3,
+                    )
                 tiny = kernels.loglike(G, P if fixed else p1, q1)
                 po, qo = P if fixed else p2, q2
             test.assertTrue(kernels.scoreImproves(tiny, L))
@@ -254,7 +260,11 @@ class ConvergenceTest(unittest.TestCase):
 
         with patch.object(functions, "_sqpCandidate", side_effect=stalled):
             res = functions.sqpRun(
-                G, P, Q, np.full(13, 62.0), None,
+                G,
+                P,
+                Q,
+                np.full(13, 62.0),
+                None,
                 {"iter": 2, "tole": 0.0, "check": 10, "quiet": True},
             )
         self.assertEqual(seen, [(0, 0), (0, 0)])
@@ -267,14 +277,17 @@ class ConvergenceTest(unittest.TestCase):
             with self.subTest(fixed=fixed):
                 p, q, saved = P.copy(), Q.copy(), []
                 L = kernels.loglike(G, p, q)
-                name = "_likelihoodQCandidate" if fixed else "_likelihoodCandidate"
 
                 def save(p, q, L, it):
                     saved.append((p.copy(), q.copy(), L, it))
 
-                with patch.object(functions, name, return_value=(np.nan, True)):
+                with patch.object(functions, "_emCandidate", return_value=(np.nan, True)):
                     res = functions.sqpRun(
-                        G, p, q, np.full(13, 62.0), None,
+                        G,
+                        p,
+                        q,
+                        np.full(13, 62.0),
+                        None,
                         {"iter": 2, "tole": 1.0, "check": 10, "quiet": True, "save": save},
                         fixed=fixed,
                     )

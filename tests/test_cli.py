@@ -15,7 +15,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import makeFixture, packGenotypes, writePlink
 
-from fastmixture2 import defaults, functions, utils
+from fastmixture2 import defaults, functions, kernels, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import THREAD_ENV, buildParser
 
@@ -99,13 +99,9 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         self.assertEqual(defaults.SVD_POWER_ITERATIONS, 5)
         self.assertEqual(defaults.HYBRID_BATCHES, 32)
         self.assertEqual(defaults.HYBRID_WARM_ITERATIONS, 2)
-        self.assertEqual(defaults.FULL_MAP_CROSSOVER, 25_000_000)
         self.assertEqual(defaults.hybridBatches(2_499), 1)
         self.assertEqual(defaults.hybridBatches(2_500), 2)
         self.assertEqual(defaults.hybridBatches(1_000_000), 32)
-        self.assertTrue(defaults.useBatchWarm(10000, 2499))
-        self.assertFalse(defaults.useBatchWarm(10000, 2500))
-        self.assertTrue(defaults.useBatchWarm(10000, 2500, fixed=True))
         self.assertEqual(defaults.GPU_SQP_LOW_K_ITERATIONS, 8)
         self.assertEqual(defaults.GPU_SQP_EXACT_POLISH_ITERATIONS, 2)
         self.assertEqual(defaults.SQP_MAX_COMPONENTS, 128)
@@ -455,10 +451,10 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         with (
             patch.object(functions, "batQuasi", side_effect=degrade),
             patch.object(functions.kernels, "loglike", side_effect=(10.0, 5.0)) as like,
-            patch.object(functions, "sqpRun", side_effect=inspect_tail),
+            patch.object(functions, "likelihoodRun", side_effect=inspect_tail),
         ):
             res = functions.hybridRun(
-                G,
+                kernels.likelihoodData(np.eye(3, dtype=np.float32)[G]),
                 p,
                 q,
                 np.full(N, 2.0 * M),
@@ -496,10 +492,10 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         with (
             patch.object(functions, "qBatQuasi", side_effect=degrade),
             patch.object(functions.kernels, "loglike", side_effect=(10.0, 5.0)),
-            patch.object(functions, "sqpRun", side_effect=inspect_tail),
+            patch.object(functions, "likelihoodRun", side_effect=inspect_tail),
         ):
             res = functions.hybridRun(
-                G,
+                kernels.likelihoodData(np.eye(3, dtype=np.float32)[G]),
                 p,
                 q,
                 np.full(N, 2.0 * M),

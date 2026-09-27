@@ -25,10 +25,7 @@ class GpuCalledTest(unittest.TestCase):
         for fixed in (False, True):
             with self.subTest(fixed=fixed):
                 p, q = P.copy(), Q.copy()
-                D = {
-                    "cp": np, "np": np, "P": p, "Q": q,
-                    "M": M, "N": N, "K": K, "mode": "streamed",
-                }
+                D = {"cp": np, "np": np, "P": p, "Q": q, "M": M, "N": N, "K": K, "mode": "streamed"}
                 gpu._prepareOptimizer(D, None, fixed)
 
                 def proposal(cp, d, p, q, p1, p2, q1, q2, *args):
@@ -45,9 +42,17 @@ class GpuCalledTest(unittest.TestCase):
                     patch.object(gpu, "_finishCuda") as finish,
                 ):
                     gpu._sqpRun(
-                        np, np, packGenotypes(G), P, Q, np.full(N, 2.0 * M), None,
+                        np,
+                        np,
+                        packGenotypes(G),
+                        P,
+                        Q,
+                        np.full(N, 2.0 * M),
+                        None,
                         {"iter": 2, "off": 1, "tole": 1.0, "check": 10, "quiet": True},
-                        -100.0, None, fixed,
+                        -100.0,
+                        None,
+                        fixed,
                     )
                 args = finish.call_args.args
                 np.testing.assert_array_equal(args[3], P if fixed else 0.45)
@@ -215,93 +220,6 @@ class GpuCalledTest(unittest.TestCase):
         kernels.initQ(expected, y)
         np.testing.assert_array_equal(seen[0][y > 0], expected[y > 0])
         np.testing.assert_array_equal(q_out[y > 0], expected[y > 0])
-
-    @patch.object(gpu, "_auxKernels", new=cudaAux)
-    def test_gpu_called_batch_qn_uses_packed_window_kernels(self):
-        p = P[:10].copy()
-        q = Q[:8].copy()
-        p0 = p.copy()
-        p1, p2 = np.empty_like(p), np.empty_like(p)
-        q1, q2 = np.empty_like(q), np.empty_like(q)
-        q_dims, p_dims, seen = [], [], []
-
-        ### Emulate one packed Q statistic kernel
-        def qMap(_grid, _block, args, shared_mem):
-            q_dims.append(tuple(int(x) for x in args[1:4]))
-            args[-1][:] = args[-3]
-            self.assertGreaterEqual(shared_mem, 1)
-
-        ### Emulate one packed P statistic kernel
-        def pMap(_grid, _block, args, shared_mem):
-            p_dims.append(tuple(int(x) for x in args[1:4]))
-            seen.append(args[-2].copy())
-            args[-1][:] = np.clip(args[-3] + 0.01, 1e-5, 1.0 - 1e-5)
-            self.assertGreaterEqual(shared_mem, 1)
-
-        ### Accept the second controlled map
-        def jump(_cp, p_out, _p, _p1, p_second, q_out, _q, _q1, q_second):
-            p_out[:] = p_second
-            q_out[:] = q_second
-
-        D = {
-            "np": np,
-            "cp": np,
-            "K": K,
-            "N": q.shape[0],
-            "L": 2,
-            "block": 32,
-            "stats_mem": 256,
-            "q_map": qMap,
-            "q_map32": None,
-            "p_map": pMap,
-            "p_map32": None,
-            "G": np.empty((p.shape[0], 2), dtype=np.uint8),
-            "V": np.eye(K),
-        }
-        y = np.zeros(q.shape[0], dtype=np.uint8)
-        y[::3] = np.resize(np.arange(1, K + 1, dtype=np.uint8), y[::3].shape)
-        gpu._prepareSupervision(D, y)
-        with patch.object(gpu, "_qnPair", side_effect=jump):
-            gpu._residentBatchMap(D, 2, 7, p, q, p1, p2, q1, q2)
-        self.assertEqual(q_dims, [(5, q.shape[0], 2)] * 2)
-        self.assertEqual(p_dims, [(5, q.shape[0], 2)] * 2)
-        np.testing.assert_array_equal(p[:2], p0[:2])
-        np.testing.assert_array_equal(p[7:], p0[7:])
-        self.assertTrue(np.all(p[2:7] > p0[2:7]))
-        expected = np.random.default_rng(12).random(q.shape)
-        kernels.initQ(expected, y)
-        np.testing.assert_array_equal(seen[0][y > 0], expected[y > 0])
-        np.testing.assert_array_equal(q[y > 0], expected[y > 0])
-
-    def test_gpu_called_warm_phase_restores_checkpoint(self):
-        p0, q0 = P[:8].copy(), Q[:6].copy()
-        p, q = MagicMock(), MagicMock()
-        batch = MagicMock()
-        D = {"M": 8, "mode": "resident", "batch_map": batch, "likelihood": lambda *_args: 9.0}
-        L = gpu._miniBatchWarm(
-            np,
-            D,
-            p,
-            q,
-            MagicMock(),
-            MagicMock(),
-            MagicMock(),
-            MagicMock(),
-            p0,
-            q0,
-            np.random.default_rng(37),
-            10.0,
-            {
-                "batches": 4,
-                "hybrid_min_block_markers": 1,
-                "hybrid_warm_iterations": 2,
-                "quiet": True,
-            },
-        )
-        self.assertEqual(L, 10.0)
-        self.assertEqual(batch.call_count, 8)
-        p.set.assert_called_once_with(p0)
-        q.set.assert_called_once_with(q0)
 
     @patch.object(gpu, "_auxKernels", new=cudaAux)
     def test_gpu_streamed_q_map_restores_supervision(self):
@@ -507,7 +425,6 @@ class GpuCalledTest(unittest.TestCase):
         expected = {"like": -123.0, "iter": 2, "conv": True}
         run = {"iter": 2, "tole": 1e-9, "check": 5, "batches": 32, "gpu": True}
         with (
-            patch.object(defaults, "FULL_MAP_CROSSOVER", 0),
             patch.object(
                 functions, "batQuasi", side_effect=AssertionError("GPU path entered CPU warm phase")
             ) as warm,

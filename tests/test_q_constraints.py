@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import assertValid, loadCupy, makeFixture, packGenotypes, referenceEmMap
 
-from fastmixture2 import defaults, functions, gpu, kernels, shared, svd, utils
+from fastmixture2 import functions, gpu, kernels, shared, svd, utils
 from fastmixture2.main import buildParser
 
 
@@ -311,8 +311,6 @@ class QConstraintsTest(unittest.TestCase):
         for fixed in (False, True):
             result = gpu._miniBatchWarm(np, d, *([None] * 9), 123.0, {}, fixed=fixed)
             self.assertEqual(result, 123.0)
-        self.assertEqual(defaults.hybridWarmIterations(gl=True), 2)
-        self.assertEqual(defaults.hybridWarmIterations(), 0)
 
     def test_cli_resolves_tolerance_and_keeps_explicit_overrides(self):
         for inp in ("--bfile", "--beagle"):

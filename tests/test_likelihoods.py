@@ -60,8 +60,19 @@ class LikelihoodsTest(unittest.TestCase):
                         qo, ref = np.empty_like(Q), np.empty_like(Q)
                         r = defaults.LIKELIHOOD_TRUST_RADIUS
                         functions.sqp.updateLikelihoodQ(
-                            X["data"], Q, ref, P, S["hq"], S["gq"], S["B"], r,
-                            Q.shape[0], 0, f, n, seed,
+                            X["data"],
+                            Q,
+                            ref,
+                            P,
+                            S["hq"],
+                            S["gq"],
+                            S["B"],
+                            r,
+                            Q.shape[0],
+                            0,
+                            f,
+                            n,
+                            seed,
                         )
                         kernels.superQ(ref, y)
                         functions._likelihoodSqpMap(X, P, Q, po, qo, S, y)
@@ -138,8 +149,17 @@ class LikelihoodsTest(unittest.TestCase):
                                 )
                             else:
                                 out = functions._likelihoodSqpCandidate(
-                                    G, P, Q, p1, p2, q1, q2, S,
-                                    MagicMock(side_effect=scores), 10.0, fixed=fixed,
+                                    G,
+                                    P,
+                                    Q,
+                                    p1,
+                                    p2,
+                                    q1,
+                                    q2,
+                                    S,
+                                    MagicMock(side_effect=scores),
+                                    10.0,
+                                    fixed=fixed,
                                 )
                         self.assertEqual(out, expected)
                         self.assertEqual(Z["n"], 0 if reset else 2)
@@ -459,7 +479,7 @@ class LikelihoodsTest(unittest.TestCase):
             patch.object(kernels, "extrapolateQ"),
         ):
             score = MagicMock(side_effect=(tiny, L + 1.0))
-            val, first = functions._likelihoodCandidate(
+            val, first = functions._emCandidate(
                 np.zeros((2, 3), dtype=np.uint8), p, q, p1, p2, q1, q2, T, score, L, None
             )
         self.assertFalse(first)
@@ -471,8 +491,8 @@ class LikelihoodsTest(unittest.TestCase):
             patch.object(kernels, "extrapolateQ"),
         ):
             score = MagicMock(side_effect=(tiny, L + 1.0))
-            val, first = functions._likelihoodQCandidate(
-                np.zeros((2, 3), dtype=np.uint8), p, q, q1, q2, T, score, L
+            val, first = functions._emCandidate(
+                np.zeros((2, 3), dtype=np.uint8), p, q, None, None, q1, q2, T, score, L, None
             )
         self.assertFalse(first)
         self.assertEqual(val, L + 1.0)
@@ -548,6 +568,42 @@ class LikelihoodsTest(unittest.TestCase):
                 ("current", "wait", "done"),
             ],
         )
+
+    def test_gpu_likelihood_warm_phase_restores_checkpoint(self):
+        _, _, p0, q0 = makeLikelihoodFixture(M=8, N=6)
+        p, q = MagicMock(), MagicMock()
+        batch = MagicMock()
+        D = {
+            "M": 8,
+            "gl": True,
+            "mode": "resident",
+            "batch_map": batch,
+            "likelihood": lambda *_args: 9.0,
+        }
+        L = gpu._miniBatchWarm(
+            np,
+            D,
+            p,
+            q,
+            MagicMock(),
+            MagicMock(),
+            MagicMock(),
+            MagicMock(),
+            p0,
+            q0,
+            np.random.default_rng(37),
+            10.0,
+            {
+                "batches": 4,
+                "hybrid_min_block_markers": 1,
+                "hybrid_warm_iterations": 2,
+                "quiet": True,
+            },
+        )
+        self.assertEqual(L, 10.0)
+        self.assertEqual(batch.call_count, 8)
+        p.set.assert_called_once_with(p0)
+        q.set.assert_called_once_with(q0)
 
     def test_likelihood_resident_backend_compiles_warm_kernels(self):
         _, G, P, Q = makeLikelihoodFixture(M=12, N=5)

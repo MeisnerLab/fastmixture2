@@ -21,7 +21,7 @@ THREAD_ENV = (
 )
 
 
-### Set every numerical thread limit before importing numerical libraries
+### Set thread limits before importing numerical libraries
 def setThreads(n):
     if n <= 0:
         raise ValueError("Please select at least one thread")
@@ -163,7 +163,7 @@ def main(argv=None):
     except ValueError as err:
         parser.error(str(err))
 
-    # Keep NumPy, BLAS, OpenMP, and CuPy below the thread setup boundary
+    # Import numerical libraries after setting thread limits
     from fastmixture2 import fastmixture2
 
     try:

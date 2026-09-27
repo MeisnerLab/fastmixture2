@@ -63,7 +63,7 @@ def genotypeShape(G):
     return G.shape
 
 
-### Identify one memory-mapped storage wrapper
+### Identify memory-mapped storage
 def isMemoryMapped(G):
     return (isPacked(G) or isLikelihood(G)) and G.get("mapped", False)
 
@@ -80,7 +80,7 @@ def isFoldMasked(G):
     return (isPacked(G) or isLikelihood(G)) and "fold" in G
 
 
-### Validate one optional entry-fold description
+### Validate optional CV fold metadata
 def _validateFold(G, label):
     if not isinstance(G, dict):
         return
@@ -163,7 +163,7 @@ def validateStorage(G, likelihood=None, packed_only=False, label="Optimizer"):
     return M, N, gl
 
 
-### Validate one caller-owned optimizer state
+### Validate optimizer arrays and labels
 def validateOptimizerState(
     G,
     P,
@@ -256,7 +256,6 @@ def maskFold(G, f, n, s, lazy=False):
     M, N = genotypeShape(G)
     q_nrm = np.empty(N)
     if isLikelihood(G) or (isPacked(G) and (isMemoryMapped(G) or lazy)):
-
         # Likelihood and mapped BED folds remain zero-copy inside native kernels
         X = foldView(G, f, n, s)
         if isLikelihood(G):
@@ -275,7 +274,7 @@ def maskFold(G, f, n, s, lazy=False):
     return X, q_nrm
 
 
-### Construct one zero-copy fold view without counting entries
+### Create a fold view without copying data or counting entries
 def foldView(G, f, n, s):
     if not (isPacked(G) or isLikelihood(G)):
         raise ValueError("Lazy CV folds require packed genotypes or likelihoods")
@@ -291,12 +290,12 @@ def foldView(G, f, n, s):
     return X
 
 
-### Return packed fold parameters or the unmasked sentinel
+### Return CV fold parameters or the unmasked sentinel
 def _mask(G):
     return (G["fold"], G["folds"], G["fold_seed"]) if isFoldMasked(G) else (-1, 1, 0)
 
 
-### Dispatch one sample-owned EM map with bounded per-worker storage
+### Dispatch EM with bounded sample tiles
 def _tiledEM(G, P, P1, Q, T, s=None, w=None):
     if isLikelihood(G):
         return _em.tiledLikelihood(G["data"], P, P1, Q, T, s, w, *_mask(G))
@@ -377,7 +376,7 @@ def stepBatchW(G, *a):
     return _em.stepBatchQPackedW(G["data"], *a, G["samples"], f, n, s)
 
 
-### Estimate marker frequencies with one configurable empty-marker value
+### Estimate marker frequencies with a fallback for empty markers
 def estimateFreq(G, f, empty=0.5):
     if (isPacked(G) or isLikelihood(G)) and not isFoldMasked(G) and "freq" in G:
         np.copyto(f, G["freq"])

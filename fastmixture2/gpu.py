@@ -1913,7 +1913,7 @@ def _zalProducts(cp, up, vp, uq, vq, j):
     return res[: n * n].reshape(n, n), res[n * n :]
 
 
-### Apply and project one bounded device multisecant correction
+### Apply and project the device ZAL correction
 def _zalCorrect(cp, X, V, a, nrm=False):
     x = X.reshape(-1)
     if x.size == 0:
@@ -1990,7 +1990,7 @@ def _loadCupy():
     return cp
 
 
-### Release cached CUDA allocations after one fit or failed construction
+### Release cached CUDA allocations
 def _releaseCuda(cp, sync=True):
     if sync:
         try:
@@ -2007,12 +2007,12 @@ def _releaseCuda(cp, sync=True):
         pass
 
 
-### Validate storage metadata before dimension-specialized kernels
+### Validate storage before compiling CUDA kernels
 def _validateStorage(G, gl=None):
     return kernels.validateStorage(G, gl, packed_only=True, label="CUDA")
 
 
-### Validate caller-owned optimizer arrays before raw kernel launches
+### Validate optimizer arrays before CUDA kernel launches
 def _validateInputs(G, P, Q, q_nrm, y, gl=False, fixed=False):
     kernels.validateOptimizerState(
         G,
@@ -2188,7 +2188,6 @@ def _eigSVD(cp, X, K=None):
     tole = cp.finfo(S.dtype).eps * max(X.shape) * S[0]
     bad = S[-1] <= tole
     if bool(bad):
-
         # Retry the source SVD when the Gram matrix loses rank
         U, S, V = cp.linalg.svd(X, full_matrices=False)
         n = S.shape[0] if K is None else K
@@ -2360,10 +2359,7 @@ def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False):
         "map": None if fixed else _residentMap,
         "map_q": _residentQMap,
         "likelihood": _residentLikelihood,
-        "batch_q": _residentBatchQ,
     }
-    if not fixed:
-        D["batch_map"] = _residentBatchMap
     _prepareFold(D, G, kern)
     _maskFoldTile(D, 0, M, D["G"])
     cp.cuda.runtime.deviceSynchronize()
@@ -2385,54 +2381,6 @@ def _residentMap(D, p, q, p_out, q_out, mixed=False):
     p_map = D["p_map32"] if mixed else D["p_map"]
     shared = D["stats_mem"] // 2 if mixed else D["stats_mem"]
     p_map((D["M"],), (D["block"],), (D["G"], *D["dims"], p, q_out, p_out), shared_mem=shared)
-
-
-### Apply one packed marker-window Q map
-def _residentBatchQMap(D, G, dims, p, q, q_out, mixed):
-    shared = D["stats_mem"] // 2 if mixed else D["stats_mem"]
-    q_map = D["q_map32"] if mixed else D["q_map"]
-    q_map((D["N"],), (D["block"],), (G, *dims, p, q, D["V"], q_out), shared_mem=shared)
-    _superQ(D, q_out)
-
-
-### Apply one sequential packed marker-window map
-def _residentBatchOnce(D, G, dims, p, q, p_out, q_out, mixed):
-    shared = D["stats_mem"] // 2 if mixed else D["stats_mem"]
-    p_map = D["p_map32"] if mixed else D["p_map"]
-    _residentBatchQMap(D, G, dims, p, q, q_out, mixed)
-    p_map((p.shape[0],), (D["block"],), (G, *dims, p, q_out, p_out), shared_mem=shared)
-
-
-### Apply one packed marker-window scalar-QN update
-def _residentBatchMap(D, b, e, p, q, p1, p2, q1, q2):
-    m = e - b
-    G = D["G"][b:e]
-    dims = (D["np"].int32(m), D["np"].int32(D["N"]), D["np"].int32(D["L"]))
-    p, p1, p2 = p[b:e], p1[b:e], p2[b:e]
-    mixed = D["q_map32"] is not None
-
-    # First and second sequential SQP maps
-    _residentBatchOnce(D, G, dims, p, q, p1, q1, mixed)
-    _residentBatchOnce(D, G, dims, p1, q1, p2, q2, mixed)
-
-    # QN jump into the accepted window and Q matrix
-    _qnPair(D["cp"], p, p, p1, p2, q, q, q1, q2)
-    _superQ(D, q)
-
-
-### Apply one fixed-P packed marker-window QN update
-def _residentBatchQ(D, b, e, p, q, q1, q2):
-    m = e - b
-    G = D["G"][b:e]
-    dims = (D["np"].int32(m), D["np"].int32(D["N"]), D["np"].int32(D["L"]))
-    p = p[b:e]
-    mixed = D["q_map32"] is not None
-
-    # Two fixed-P SQP maps followed by one QN jump
-    _residentBatchQMap(D, G, dims, p, q, q1, mixed)
-    _residentBatchQMap(D, G, dims, p, q1, q2, mixed)
-    _qnQ(D["cp"], q, q, q1, q2)
-    _superQ(D, q)
 
 
 ### Evaluate one resident data likelihood
@@ -2464,7 +2412,6 @@ def _prepareAsyncTiles(D):
         work + D.get("supervision_bytes", 0) + max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
     )
     if free < B.nbytes + reserve:
-
         # Fall back to the direct buffer when prefetch is unavailable
         return
     try:
@@ -2504,7 +2451,6 @@ def _prepareAsyncTiles(D):
             except cp.cuda.memory.OutOfMemoryError:
                 n_tiles //= 2
     except (MemoryError, RuntimeError):
-
         # A late stream/event failure must not leave a half-async backend
         for key in (
             "async_tiles",
@@ -2983,7 +2929,7 @@ def _pairedMap(D, p_fn, q_fn, m, p_args, q_args, p_mem, q_mem):
     cur.wait_event(D["q_done"])
 
 
-### Apply one resident likelihood-EM P/Q map
+### Apply resident likelihood EM updates
 def _likelihoodResidentMap(D, p, q, p_out, q_out, mixed=False):
     scale = 2 if mixed else 1
     args = (D["G"], *D["dims"], p, q)
@@ -2999,7 +2945,7 @@ def _likelihoodResidentMap(D, p, q, p_out, q_out, mixed=False):
     )
 
 
-### Apply one resident fixed-P likelihood Q map
+### Apply a resident fixed-P likelihood EM update
 def _likelihoodResidentQMap(D, p, q, q_out, mixed=False):
     fn = D["q_map32"] if mixed else D["q_map"]
     mem = D["q_mem"] // (2 if mixed else 1)
@@ -3058,7 +3004,7 @@ def _likelihoodResidentBatchQ(D, b, e, p, q, q1, q2):
     _superQ(D, q)
 
 
-### Apply one resident sequential likelihood Q/P map
+### Apply resident likelihood SQP updates in Q/P order
 def _likelihoodResidentSqp(D, p, q, p_out, q_out):
     _likelihoodResidentSqpQ(D, p, q, q_out)
     D["p_sqp"](
@@ -3066,7 +3012,7 @@ def _likelihoodResidentSqp(D, p, q, p_out, q_out):
     )
 
 
-### Apply one resident fixed-P likelihood Q map
+### Apply a resident fixed-P likelihood SQP update
 def _likelihoodResidentSqpQ(D, p, q, q_out):
     D["q_sqp"](
         (D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, D["V"], q_out), shared_mem=D["sqp_mem"]
@@ -3194,17 +3140,17 @@ def _likelihoodStreamedStep(D, p, q, q_out, p_out=None, mixed=False):
     )
 
 
-### Apply one streamed likelihood-EM P/Q map
+### Apply streamed likelihood EM updates
 def _likelihoodStreamedMap(D, p, q, p_out, q_out, mixed=False):
     _likelihoodStreamedStep(D, p, q, q_out, p_out, mixed)
 
 
-### Apply one streamed fixed-P likelihood Q map
+### Apply a streamed fixed-P likelihood EM update
 def _likelihoodStreamedQMap(D, p, q, q_out, mixed=False):
     _likelihoodStreamedStep(D, p, q, q_out, mixed=mixed)
 
 
-### Accumulate and solve one streamed SQP map
+### Accumulate and solve streamed likelihood Q statistics
 def _likelihoodStreamedSqpQ(D, p, q, q_out):
     D["q_stat"].fill(0.0)
     D["H_q"].fill(0.0)
@@ -3223,7 +3169,7 @@ def _likelihoodStreamedSqpQ(D, p, q, q_out):
     _superQ(D, q_out)
 
 
-### Apply one streamed sequential likelihood Q/P map
+### Apply streamed likelihood SQP updates in Q/P order
 def _likelihoodStreamedSqp(D, p, q, p_out, q_out):
     _likelihoodStreamedSqpQ(D, p, q, q_out)
     for b, e, m, B in _backendTiles(D, cache=True):
@@ -3233,7 +3179,7 @@ def _likelihoodStreamedSqp(D, p, q, p_out, q_out):
         )
 
 
-### Form paired scalar-QN proposals without a host synchronization
+### Form paired QN proposals without host synchronization
 def _qnPair(cp, p_out, p, p1, p2, q_out, q, q1, q2):
     threads = 256
     n_p = min(256, (p.size + threads - 1) // threads)
@@ -3253,7 +3199,7 @@ def _qnPair(cp, p_out, p, p1, p2, q_out, q, q1, q2):
     )
 
 
-### Form one fixed-P scalar-QN proposal entirely on the device
+### Form a fixed-P QN proposal on the device
 def _qnQ(cp, q_out, q, q1, q2):
     threads = 256
     n = min(256, (q.size + threads - 1) // threads)
@@ -3300,7 +3246,7 @@ def _blend(cp, out, a, b, c):
     _auxKernels(cp)["blend"]((blocks,), (threads,), (out, a, b, cp.int64(out.size), cp.float64(c)))
 
 
-### Return the future CUDA proposal and acceleration storage
+### Estimate CUDA proposal and acceleration storage
 def _optimizerBytes(M, N, K, fixed=False):
     n = N * K + (0 if fixed else M * K)
 
@@ -3426,8 +3372,7 @@ def _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed=False, tol=0.0):
 
     cp, np = D["cp"], D["np"]
     try:
-
-        # Fixed P already has an unchanged host copy.
+        # Fixed P already has an unchanged host copy
         P0, Q0 = P if fixed else cp.asnumpy(p), cp.asnumpy(q)
         Q1, Q2 = np.empty_like(Q0), np.empty_like(Q0)
         T = np.zeros_like(Q0)
@@ -3526,20 +3471,19 @@ def _likelihoodSqpProposal(D, p, q, p1, p2, q1, q2, L, fixed=False, tol=0.0):
     return _likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, L, fixed, tol)
 
 
-### Warm one resident fit with shuffled marker-window QN
+### Warm one resident likelihood fit with marker-window QN
 def _miniBatchWarm(np, D, p, q, p1, p2, q1, q2, P, Q, rng, L, run, fixed=False):
     M = D["M"]
     m0 = run.get("hybrid_min_block_markers", defaults.HYBRID_MIN_BLOCK_MARKERS)
     B = defaults.hybridBatches(M, run.get("batches", defaults.HYBRID_BATCHES), m0)
-    W = run.get("hybrid_warm_iterations", defaults.hybridWarmIterations(D.get("gl", False)))
-    if D["mode"] != "resident" or B <= 1 or W == 0:
+    W = run.get("hybrid_warm_iterations", defaults.HYBRID_WARM_ITERATIONS)
+    if not D.get("gl", False) or D["mode"] != "resident" or B <= 1 or W == 0:
         return L
 
     unit = "epoch" if W == 1 else "epochs"
     desc = f"CUDA mini-batch QN warm-up ({W:,} {unit})"
     quiet = run.get("quiet", False)
-    kind = "likelihood" if D.get("gl", False) else "packed"
-    logInfo(run, f"Warm-up: CUDA {kind} marker-window QN | {B:,} windows | {W:,} {unit}")
+    logInfo(run, f"Warm-up: CUDA likelihood marker-window QN | {B:,} windows | {W:,} {unit}")
     if not quiet:
         print(f"{desc}.", end="", flush=True)
     order = np.arange(B)
@@ -3562,7 +3506,6 @@ def _miniBatchWarm(np, D, p, q, p1, p2, q1, q2, P, Q, rng, L, run, fixed=False):
     if not quiet:
         printTiming(f"{desc}.", sec, replace=True)
     if not np.isfinite(L1) or L1 < L:
-
         # Restore from host without allocating a second device checkpoint
         if not fixed:
             p.set(P)
@@ -3704,7 +3647,6 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
             win_n += 1
             if win_n == win:
                 if exact >= n_tail and L - win_L <= win * tole * nrm:
-
                     # Confirm a quiet window with a float64 plain EM map
                     if fixed:
                         D["map_q"](D, p, q, q1, False)
@@ -3775,13 +3717,6 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
         save(P, Q, L, off)
         last = off
 
-    if rng is None:
-        rng = np.random.default_rng(0)
-
-    # Use resident marker windows only below the full-map crossover
-    if not off and defaults.useBatchWarm(D["M"], D["N"], fixed):
-        L = _miniBatchWarm(np, D, p, q, p1, p2, q1, q2, P, Q, rng, L, run, fixed)
-
     quiet = run.get("quiet", False)
     mode = "Q" if fixed else "Q and P"
     logInfo(run, f"Optimizer: CUDA bounded SQP/ZAL | {mode} | depth {Z['d']:,}")
@@ -3802,21 +3737,16 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
         done = it
         mixed = it <= n_mixed
         rescued = False
-        L1, first = _sqpProposal(
-            cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed, tole * nrm
-        )
+        L1, first = _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed, tole * nrm)
 
         # Retry an unsafe mixed map using full float64 statistics
         if mixed and not kernels.scoreImproves(L1, L):
             zalRestart(Z)
-            L1, first = _sqpProposal(
-                cp, D, p, q, p1, p2, q1, q2, Z, L, False, fixed, tole * nrm
-            )
+            L1, first = _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, False, fixed, tole * nrm)
             mixed = False
             n_mixed = it - 1
 
         if not kernels.scoreImproves(L1, L):
-
             # Try exact EM/QN before declaring an SQP stall
             rescued = True
             logInfo(run, f"Iteration {off + it:,}: testing exact CPU EM/QN fallback")
@@ -3845,7 +3775,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
         L = L1
         exact = 0 if mixed else exact + 1
 
-        # Confirm convergence with the exact EM/QN escape map.
+        # Check convergence against the exact EM/QN map
         if not mixed and not rescued and exact >= n_exact and dL <= tole * nrm:
             L1, first = _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed, tole * nrm)
             if kernels.scoreImproves(L1, L):
@@ -3878,7 +3808,6 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
             lap = now
         below = dL <= tole * nrm
         if mixed:
-
             # Confirm small gains with float64 statistics
             if below:
                 n_mixed = it

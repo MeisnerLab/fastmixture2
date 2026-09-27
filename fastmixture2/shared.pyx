@@ -211,13 +211,13 @@ cdef const Py_ssize_t LIKELIHOOD_SAMPLE_BLOCK = 65_536
 cdef const size_t SHARED_SCRATCH_BYTES = 536_870_912
 
 
-### Raise one recoverable native-workspace allocation error
+### Raise a native allocation error
 cdef int _memoryError() except -1 nogil:
     with gil:
         raise MemoryError("Unable to allocate shared kernel workspace")
 
 
-### Check one thread-workspace size without unsigned overflow
+### Check thread workspace size without overflow
 cdef int _workspaceSize(
         size_t* out, const size_t n, const size_t width,
         const size_t item
@@ -1031,7 +1031,7 @@ cdef inline void _countPackedRowFoldMissing(
         i += 1
 
 
-### Inspect packed rows with one optional frequency output
+### Inspect packed rows and optionally estimate frequencies
 cdef int _inspectPackedRows(
         const u8[:, ::1] B, f32* f, f64[::1] q_nrm,
         const Py_ssize_t N, const f32 empty
@@ -1631,7 +1631,7 @@ cpdef void devianceFoldPacked(
     res[1] = count
 
 
-### Store both ZAL secants in one pass over the parameter maps
+### Store both ZAL secants in one pass
 cpdef void zalInsert(
         const f64[:, ::1] X, const f64[:, ::1] X1, const f64[:, ::1] X2,
         f32[:, ::1] U, f32[:, ::1] V
@@ -1737,7 +1737,7 @@ cpdef void blend(
         x[j] = d * a[j] + c * b[j]
 
 
-### Parse one finite decimal without locale or allocation overhead
+### Parse a finite decimal without locale calls or allocations
 cdef inline char* _parseLikelihoodFloat(char* pos, f64* value) noexcept nogil:
     cdef:
         unsigned char c

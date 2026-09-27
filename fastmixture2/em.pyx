@@ -17,7 +17,7 @@ ctypedef uint32_t u32
 ctypedef float f32
 ctypedef double f64
 
-# Bound the active genotype window and per-worker Q working set.
+# Bound genotype tiles and each worker's Q statistics
 cdef Py_ssize_t _EM_DATA_TILE_BYTES = 16 << 20
 cdef Py_ssize_t _EM_STATS_TILE_BYTES = 512 << 10
 
@@ -414,7 +414,7 @@ cdef inline f64 _clampA(f64 a) noexcept nogil:
     return fmax(ACC_MIN, fmin(a, ACC_MAX))
 
 
-### Raise one recoverable native allocation error
+### Raise a native allocation error
 cdef int _memoryError() except -1 nogil:
     with gil:
         raise MemoryError("Unable to allocate EM workspace")
@@ -447,7 +447,7 @@ cdef inline int _emWorkers(
     return n_thr
 
 
-### Accumulate one K-specialized partial marker into sample-owned Q statistics
+### Accumulate a marker slice into P/Q statistics
 cdef inline bint _partialEmRow(
         const u8* g, const f64* p, const f64* q, f64* t,
         f64* a, f64* b, Py_ssize_t n, Py_ssize_t K, u32 w
@@ -2086,7 +2086,7 @@ cpdef int stepBatchQLikelihoodW(
     return _stepBatchQLikelihood(G, P, Q, T, s, &w[0], fold, folds, seed)
 
 
-### Accumulate one bounded genotype tile with sample-owned Q reductions
+### Accumulate a genotype tile with sample-owned Q reductions
 cdef int _tiledEm(
         const u8[:, ::1] B, const f32[:, :, ::1] L, bint packed,
         const f64[:, ::1] P,

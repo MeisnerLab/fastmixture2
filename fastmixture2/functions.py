@@ -254,7 +254,7 @@ def bootRun(G, P0, Q0, y, rng, run):
     return bootLoop(M, (Q, Q1, Q2, avg, var), rng, run, reset, step)
 
 
-### Refit sampled blocks and accumulate Q uncertainty on either backend
+### Refit sampled blocks and accumulate Q variance
 def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
     Q, Q1, Q2, avg, var = S
     B, h = run["boot"], run["block"]
@@ -314,7 +314,7 @@ def bootProgress(r, B, i, n_it, L):
     )
 
 
-### Allocate one bounded float32 ZAL multisecant state
+### Allocate bounded float32 ZAL history
 def zalState(P, Q, depth=defaults.ZAL_DEPTH, lib=np):
     if not 1 <= depth <= 3:
         raise ValueError("ZAL history depth must be within 1..3")
@@ -462,7 +462,7 @@ def _sqpQStreamPacked(G, P, Q, Q_out, S):
         )
 
 
-### Apply one bounded sequential Q/P quadratic map
+### Apply bounded SQP updates in Q/P order
 def sqpMap(G, P, Q, P_out, Q_out, S, y=None):
     if isLikelihood(G):
         return _likelihoodSqpMap(G, P, Q, P_out, Q_out, S, y)
@@ -545,7 +545,7 @@ def _zalScore(G, P, P1, P2, Q1, Q2, Z, like, L, ok, tol=0.0):
     return L1, True
 
 
-### Form and exactly score one safeguarded proposal
+### Form and score a safeguarded SQP/ZAL proposal
 def _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y=None, tol=0.0):
     ok = sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y)
     L1, first = _zalScore(G, P, P1, P2, Q1, Q2, Z, like, L, ok, tol)
@@ -596,23 +596,17 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     status = "iteration limit"
     for it in range(1, n_it + 1):
         rescued = False
-        A1, B1, L1 = _sqpCandidate(
-            G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y, tole * nrm
-        )
+        A1, B1, L1 = _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y, tole * nrm)
 
         if not scoreImproves(L1, L):
-
             # Try the scalar EM/QN map before declaring a quadratic stall
             rescued = True
             zalRestart(Z)
             if T is None:
                 T = np.zeros_like(Q)
-            if fixed:
-                L1, first = _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L, tole * nrm)
-                A1, B1 = P, Q1 if first else Q2
-            else:
-                L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
-                A1, B1 = (P1, Q1) if first else (P2, Q2)
+            L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
+            A1 = P if fixed else (P1 if first else P2)
+            B1 = Q1 if first else Q2
         if not np.isfinite(L1) or L1 < L:
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
@@ -632,14 +626,11 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                 P2 = A0
         L = L1
 
-        # Confirm a small SQP gain against the independent EM/QN map.
+        # Check a small SQP gain against the EM/QN map
         if not rescued and dL <= tole * nrm:
             if T is None:
                 T = np.zeros_like(Q)
-            if fixed:
-                L1, first = _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L, tole * nrm)
-            else:
-                L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
+            L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
             if scoreImproves(L1, L):
                 if first:
                     if not fixed:
@@ -682,53 +673,43 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     return finishRun(run, L, n, conv, status, sec)
 
 
-### Form and score one safeguarded scalar EM/QN proposal
-def _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tol=0.0):
+### Form and score a safeguarded EM/QN proposal
+def _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tol=0.0):
     M = genotypeShape(G)[0]
-    kernels.accelP(G, P, P1, Q, T)
+    fixed = P1 is None
+    if fixed:
+        y = None
+        kernels.stepQ(G, P, Q, T)
+    else:
+        kernels.accelP(G, P, P1, Q, T)
     kernels.accelQ(Q, Q1, T, M)
     if y is not None:
         kernels.superQ(Q1, y)
-    kernels.accelP(G, P1, P2, Q1, T)
+    if fixed:
+        kernels.stepQ(G, P, Q1, T)
+    else:
+        kernels.accelP(G, P1, P2, Q1, T)
     kernels.accelQ(Q1, Q2, T, M)
     if y is not None:
         kernels.superQ(Q2, y)
 
-    kernels.extrapolateP(P, P1, P2)
+    if not fixed:
+        kernels.extrapolateP(P, P1, P2)
     kernels.extrapolateQ(Q, Q1, Q2)
     if y is not None:
         kernels.superQ(Q1, y)
-    L1 = like(G, P1, Q1)
+    L1 = like(G, P if fixed else P1, Q1)
     first = scoreImproves(L1, L)
 
     # Check the second EM map before accepting a small accelerated gain
     if not first or L1 - L <= tol:
-        L2 = like(G, P2, Q2)
+        L2 = like(G, P if fixed else P2, Q2)
         if not first or (np.isfinite(L2) and L2 > L1):
             return L2, False
     return L1, first
 
 
-### Form and score one safeguarded fixed-P scalar proposal
-def _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L, tol=0.0):
-    M = genotypeShape(G)[0]
-    kernels.stepQ(G, P, Q, T)
-    kernels.accelQ(Q, Q1, T, M)
-    kernels.stepQ(G, P, Q1, T)
-    kernels.accelQ(Q1, Q2, T, M)
-    kernels.extrapolateQ(Q, Q1, Q2)
-    L1 = like(G, P, Q1)
-    first = scoreImproves(L1, L)
-
-    # Check the second EM map before accepting a small accelerated gain
-    if not first or L1 - L <= tol:
-        L2 = like(G, P, Q2)
-        if not first or (np.isfinite(L2) and L2 > L1):
-            return L2, False
-    return L1, first
-
-
-### Apply one bounded sequential likelihood Q/P map
+### Apply likelihood SQP updates in Q/P order
 def _likelihoodSqpMap(G, P, Q, P1, Q1, S, y=None):
     gl = G["data"]
     r = defaults.LIKELIHOOD_TRUST_RADIUS
@@ -744,10 +725,7 @@ def _likelihoodSqpMap(G, P, Q, P1, Q1, S, y=None):
         n = e - b
 
         # Keep the source contiguous and select the Q shard with b
-        q_map(
-            gl, Q[b:e], Q1[b:e], P, S["hq"][:n], S["gq"][:n], S["B"], r,
-            Q.shape[0], b, f, nf, s,
-        )
+        q_map(gl, Q[b:e], Q1[b:e], P, S["hq"][:n], S["gq"][:n], S["B"], r, Q.shape[0], b, f, nf, s)
     if y is not None:
         kernels.superQ(Q1, y)
     if P1 is not None:
@@ -760,7 +738,7 @@ def _likelihoodSqpMap(G, P, Q, P1, Q1, S, y=None):
             )
 
 
-### Backtrack one sequential likelihood map before the scalar fallback
+### Backtrack likelihood SQP before falling back to EM
 def _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed):
     _likelihoodSqpMap(G, P, Q, P1, Q1, S, y)
 
@@ -857,10 +835,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                 zalRestart(S["Z"])
             if T is None:
                 T = np.zeros_like(Q)
-            if fixed:
-                L1, first = _likelihoodQCandidate(G, P, Q, Q1, Q2, T, like, L, tole * nrm)
-            else:
-                L1, first = _likelihoodCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
+            L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
         if not np.isfinite(L1) or L1 < L:
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
@@ -936,19 +911,25 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
 
 ### Run joint or fixed-frequency ancestry optimization
 def hybridRun(G, P, Q, q_nrm, y, rng, run, fixed=False):
-    M = genotypeShape(G)[0]
-    resumed = bool(run.get("off", 0))
     gl = isLikelihood(G)
-    warm = gl or defaults.useBatchWarm(M, Q.shape[0], fixed)
+    L0 = run.get("L0")
+    if run.get("gpu"):
+        from fastmixture2 import gpu
+
+        fit = gpu.likelihoodRun if gl else gpu.sqpRun
+        return fit(G, P, Q, q_nrm, y, run, L0=L0, rng=rng, fixed=fixed)
+    if not gl:
+        return sqpRun(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
+
+    M = genotypeShape(G)[0]
     W = (
         0
-        if resumed or run.get("gpu") or not warm
-        else run.get("hybrid_warm_iterations", defaults.hybridWarmIterations(gl))
+        if run.get("off", 0)
+        else run.get("hybrid_warm_iterations", defaults.HYBRID_WARM_ITERATIONS)
     )
     m0 = run.get("hybrid_min_block_markers", defaults.HYBRID_MIN_BLOCK_MARKERS)
     B = defaults.hybridBatches(M, run.get("batches", defaults.HYBRID_BATCHES), m0)
     like = _loglike(G, q_nrm)
-    L = None
     quiet = run.get("quiet", False)
     if W > 0 and B > 1:
         P1, P2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
@@ -1002,15 +983,6 @@ def hybridRun(G, P, Q, q_nrm, y, rng, run, fixed=False):
             L = L1
             logInfo(run, f"Warm-up result: accepted | log-likelihood {L:,.1f}")
         del P1, P2, Q1, Q2, T, P0, Q0, s, order
+        L0 = L
 
-    # Reuse the accepted warm-up score
-    L0 = L if L is not None else run.get("L0")
-    if run.get("gpu"):
-        from fastmixture2 import gpu
-
-        if gl:
-            return gpu.likelihoodRun(G, P, Q, q_nrm, y, run, L0=L0, rng=rng, fixed=fixed)
-        return gpu.sqpRun(G, P, Q, q_nrm, y, run, L0=L0, rng=rng, fixed=fixed)
-    if gl:
-        return likelihoodRun(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
-    return sqpRun(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
+    return likelihoodRun(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)

@@ -33,14 +33,13 @@ class OptimizersTest(unittest.TestCase):
         self.assertTrue(preferStreamedQ(threshold))
         self.assertTrue(preferStreamedQ(mapped))
 
-    def test_hybrid_cpu_dispatches_directly_above_full_map_crossover(self):
+    def test_called_cpu_dispatches_directly_to_sqp(self):
         p = P.copy()
         q = Q.copy()
         q_nrm = np.full(N, 2.0 * M)
         expected = {"like": -123.0, "iter": 2, "conv": True}
         run = {"iter": 2, "tole": 1e-9, "check": 5, "batches": 32}
         with (
-            patch.object(defaults, "FULL_MAP_CROSSOVER", 0),
             patch.object(
                 functions, "batQuasi", side_effect=AssertionError("CPU path entered warm phase")
             ) as warm,
@@ -387,24 +386,16 @@ class OptimizersTest(unittest.TestCase):
             np.full(N, 2.0 * M),
             None,
             np.random.default_rng(71),
-            {
-                "iter": 3,
-                "tole": 0.0,
-                "check": 10,
-                "batches": 4,
-                "hybrid_warm_iterations": 1,
-                "hybrid_min_block_markers": 1,
-                "m_chunk": 64,
-                "n_chunk": 13,
-            },
+            {"iter": 3, "tole": 0.0, "check": 10, "m_chunk": 64, "n_chunk": 13},
         )
         self.assertGreaterEqual(res["like"], before)
         assertValid(p, q)
 
     def test_hybrid_warm_phase_uses_contiguous_shuffled_windows(self):
-        mapped = packGenotypes(G)
+        gl = kernels.likelihoodData(np.eye(3, dtype=np.float32)[G])
+        mapped = dict(gl)
         mapped["mapped"] = True
-        for geno in (G, mapped):
+        for geno in (gl, mapped):
             blocks = []
 
             ### Capture one selected marker window
@@ -415,7 +406,7 @@ class OptimizersTest(unittest.TestCase):
                 patch.object(functions, "batQuasi", side_effect=capture),
                 patch.object(functions.kernels, "loglike", side_effect=(10.0, 11.0)),
                 patch.object(
-                    functions, "sqpRun", return_value={"like": 11.0, "iter": 0, "conv": True}
+                    functions, "likelihoodRun", return_value={"like": 11.0, "iter": 0, "conv": True}
                 ),
             ):
                 functions.hybridRun(
@@ -461,7 +452,7 @@ class OptimizersTest(unittest.TestCase):
         with (
             patch.object(functions, "sqpZal", nonfinite_proposal),
             patch.object(functions.kernels, "loglike", side_effect=(np.nan, 9.0)),
-            patch.object(functions, "_likelihoodQCandidate", return_value=(9.0, False)),
+            patch.object(functions, "_emCandidate", return_value=(9.0, False)),
         ):
             res = functions.sqpRun(
                 G,
@@ -497,15 +488,7 @@ class OptimizersTest(unittest.TestCase):
                 q_nrm,
                 None,
                 np.random.default_rng(79),
-                {
-                    "iter": 4,
-                    "tole": 0.0,
-                    "check": 10,
-                    "batches": 4,
-                    "hybrid_warm_iterations": 1,
-                    "hybrid_min_block_markers": 1,
-                    "n_chunk": 13,
-                },
+                {"iter": 4, "tole": 0.0, "check": 10, "n_chunk": 13},
                 fixed=True,
             )
             np.testing.assert_array_equal(p, p_ref)

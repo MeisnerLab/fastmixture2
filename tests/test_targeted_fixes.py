@@ -182,12 +182,7 @@ class TargetedFixesTest(unittest.TestCase):
 
                         with (
                             patch.object(functions, proposal, side_effect=candidate),
-                            patch.object(
-                                functions, "_likelihoodCandidate", return_value=(rejected, True)
-                            ),
-                            patch.object(
-                                functions, "_likelihoodQCandidate", return_value=(rejected, True)
-                            ),
+                            patch.object(functions, "_emCandidate", return_value=(rejected, True)),
                         ):
                             res = runner(
                                 G if gl else called,

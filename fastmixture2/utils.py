@@ -173,7 +173,7 @@ def bootBlock(bfile, M, block=None):
     return block, tuple(chrom)
 
 
-### Stream byte tokens without copying an unused likelihood payload
+### Stream metadata tokens without copying likelihoods
 def _byteFields(line, limit=None):
     n = len(line)
     i = 0
@@ -247,7 +247,7 @@ def _beagleKey(beagle):
     return key
 
 
-### Describe the cache generation authenticated by its metadata
+### Record the cache file identity
 def _likelihoodCacheKey(cache):
     st = os.stat(cache)
     return {
@@ -319,7 +319,7 @@ def _readFrequencyCache(cache, M, key):
         return None
 
 
-### Save optional pooled frequencies without changing the likelihood payload
+### Cache pooled frequencies separately from likelihoods
 def _saveFrequencyCache(G, f):
     info = G.get("frequency_cache") if isLikelihood(G) else None
     if info is None or isFoldMasked(G):
@@ -353,7 +353,6 @@ def _saveFrequencyCache(G, f):
             }
             _writeLikelihoodMeta(cache, saved)
     except (OSError, ValueError, TypeError, AttributeError):
-
         # Frequency reuse is optional even when an existing cache is read-only
         pass
     finally:
@@ -405,7 +404,7 @@ def _likelihoodCacheLock(cache):
     return fileLock(lockPath(cache))
 
 
-### Atomically record one completed likelihood-cache description
+### Atomically save likelihood-cache metadata
 def _writeLikelihoodMeta(cache, key):
     meta = f"{cache}.json"
     dr = os.path.dirname(os.path.abspath(meta))
@@ -512,7 +511,7 @@ def _temporaryBeagle(beagle, meta=None):
         return L, M, N
 
 
-### Parse one Beagle file into an atomic cache in a single pass
+### Parse and atomically cache Beagle input in one pass
 def _cacheBeagle(beagle, cache, meta=None):
     dr = os.path.dirname(os.path.abspath(cache))
     os.makedirs(dr, exist_ok=True)
@@ -634,7 +633,6 @@ def variantRows(bfile=None, beagle=None, meta=None):
     with gzip.open(beagle, "rb") as src:
         _beagleSamples(src.readline())
         for i, line in enumerate(src, start=2):
-
             # Beagle counts allele2. PLINK counts A1
             yield tuple(field.decode() for field in _beagleVariant(line, i))
 
@@ -663,7 +661,7 @@ def _isProjectionHeader(header):
     return len(header) >= 3 and tuple(x.upper() for x in header[:3]) == ("SNP", "A1", "A2")
 
 
-### Detect one metadata-annotated projection file
+### Detect an annotated projection file
 def projectionAnnotated(pth):
     header, _ = _textHeader(pth)
     return _isProjectionHeader(header)
@@ -927,7 +925,6 @@ def eigSVD(C, K=None):
     S = np.sqrt(np.maximum(D[s], 0.0))
     tole = np.finfo(S.dtype).eps * max(C.shape) * S[0]
     if S[-1] <= tole:
-
         # Fall back when the Gram route cannot recover numerical rank
         U, S, V = np.linalg.svd(C, full_matrices=False)
         n = S.shape[0] if K is None else K
@@ -1088,7 +1085,7 @@ def _alsQ(P, X, W):
     return Q
 
 
-### Fuse one full-marker ALS sweep without an augmented genome matrix
+### Fuse the full ALS sweep without storing the augmented matrix
 def _fullALS(Q, U, S, W, f):
     X = (U, 0.5 * S.astype(np.float64), f)
     P = _alsApply(X, _alsRegression(Q, W).T)
@@ -1117,7 +1114,7 @@ def _finishALS(P, Q, gl=False):
 
 ### Alternate the two augmented least-squares maps
 def _factorALS(X, W, iter, tole, rng):
-    # Reuse promoted factors across sweeps without unbounded extra storage.
+    # Reuse float64 factors across sweeps within the memory limit
     if X.size + W.size <= defaults.ALS_CACHE_BYTES // 8:
         try:
             X, W = X.astype(np.float64, copy=False), W.astype(np.float64, copy=False)

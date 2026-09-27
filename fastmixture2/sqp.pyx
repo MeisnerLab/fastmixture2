@@ -15,7 +15,7 @@ ctypedef uint8_t u8
 ctypedef float f32
 ctypedef double f64
 
-# Bound input windows and keep each worker's active Q statistics in cache.
+# Bound input tiles and keep each worker's Q statistics in cache
 cdef Py_ssize_t _Q_DATA_TILE_BYTES = 16 << 20
 cdef Py_ssize_t _Q_STATS_TILE_BYTES = 512 << 10
 
@@ -24,7 +24,7 @@ cdef enum:
     K_MAX = 128
     QP_MAX = K_MAX + 2
 
-# Expose the compiled stack limit for Python-side consistency checks
+# Expose the stack limit for Python validation
 COMPILED_MAX_COMPONENTS = K_MAX
 
 cdef extern from *:

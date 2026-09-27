@@ -152,9 +152,7 @@ class CpuScalingTest(unittest.TestCase):
                         actual = np.empty_like(Q)
                         S = functions.sqpState(P, Q, stream_q=True, fixed=True)
                         functions._sqpQStreamPacked(X, P, Q, actual, S)
-                        np.testing.assert_allclose(
-                            actual, expected, atol=2e-12, rtol=1e-7
-                        )
+                        np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=1e-7)
 
     def test_likelihood_q_tiles_match_sample_scans_with_masks_and_tails(self):
         with tempfile.TemporaryDirectory() as dr:

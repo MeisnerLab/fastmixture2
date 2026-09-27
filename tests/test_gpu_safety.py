@@ -454,9 +454,7 @@ class GpuSafetyTest(unittest.TestCase):
                     gpu._likelihoodStreamedSqp(D, p, q, po, qo)
                 else:
                     gpu._likelihoodResidentSqp(D, p, q, po, qo)
-            ref = (
-                ["acc", "acc", "q", "trust", "super", "p", "p"] if stream else ["q", "super", "p"]
-            )
+            ref = ["acc", "acc", "q", "trust", "super", "p", "p"] if stream else ["q", "super", "p"]
             self.assertEqual(calls, ref)
 
     @patch.object(gpu, "_auxKernels", new=cudaAux)
@@ -513,7 +511,6 @@ class GpuSafetyTest(unittest.TestCase):
 
     def test_gpu_cpu_em_fallback_zeros_statistics(self):
         class Array:
-
             ### Copy one host array into the fake device wrapper
             def __init__(self, x):
                 self.x = np.array(x, copy=True)
