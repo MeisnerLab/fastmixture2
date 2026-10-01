@@ -30,7 +30,7 @@ def setThreads(n):
         os.environ[key] = val
     os.environ["OMP_DYNAMIC"] = "FALSE"
     os.environ["OMP_MAX_ACTIVE_LEVELS"] = "1"
-    os.environ["OMP_NESTED"] = "FALSE"
+    os.environ.pop("OMP_NESTED", None)
     os.environ["MKL_DYNAMIC"] = "FALSE"
     os.environ.pop("MKL_DOMAIN_NUM_THREADS", None)
     loaded = (

@@ -12,14 +12,41 @@ from fastmixture2.main import THREAD_ENV
 
 ### Isolate native runtime settings from the rest of the suite
 class ThreadsTest(unittest.TestCase):
-    def runCode(self, code):
+    def runCode(self, code, nested=None):
         env = os.environ.copy()
         for key in THREAD_ENV:
             env[key] = "8"
         env["OMP_MAX_ACTIVE_LEVELS"] = "4"
         env["OMP_DYNAMIC"] = "TRUE"
+        env.pop("OMP_NESTED", None)
+        if nested is not None:
+            env["OMP_NESTED"] = nested
         res = subprocess.run([sys.executable, "-c", code], env=env, text=True, capture_output=True)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertNotIn("OMP: Info #268", res.stderr)
+
+    def test_deprecated_nesting_setting_is_removed_before_native_imports(self):
+        code = """
+import ctypes
+import os
+from fastmixture2.main import setThreads
+
+setThreads(2)
+assert 'OMP_NESTED' not in os.environ
+assert os.environ['OMP_MAX_ACTIVE_LEVELS'] == '1'
+from fastmixture2 import shared
+from threadpoolctl import threadpool_info
+
+libs = [p for p in threadpool_info() if p['user_api'] == 'openmp']
+assert libs
+for p in libs:
+    lib = ctypes.CDLL(p['filepath'])
+    assert lib.omp_get_max_active_levels() == 1
+    assert lib.omp_get_max_threads() == 2
+"""
+        for nested in ("TRUE", "FALSE"):
+            with self.subTest(nested=nested):
+                self.runCode(code, nested)
 
     def test_limits_update_after_numerical_imports(self):
         self.runCode("""
