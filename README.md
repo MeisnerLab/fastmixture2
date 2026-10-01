@@ -63,7 +63,11 @@ they fit and stream in blocks otherwise. CPU PLINK fits support
 `2 <= K <= 128`. Small CPU/GPU differences can arise from floating-point
 arithmetic.
 
+CPU fits use tiled BLAS statistics for `K >= 5` with 64+ samples, or `K >= 8`
+on smaller panels, with at most 64 MiB of additional tile scratch.
+
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-9`.
+`--threads` caps CPU computation, including BLAS and GPU host copies.
 The optimizer scales the tolerance by the number of informative entries.
 Check the log for convergence. Run `fastmixture2 --help` for the full CLI.
 

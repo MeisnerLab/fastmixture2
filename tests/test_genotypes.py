@@ -19,76 +19,70 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 ### Check genotypes
 class GenotypesTest(unittest.TestCase):
     def test_specialized_and_generic_em_maps_match_reference(self):
-        from fastmixture2 import kernels
-
         rng = np.random.default_rng(101)
-        markers, samples = 9, 67
-        geno = rng.integers(0, 3, (markers, samples), dtype=np.uint8)
-        geno[::3, ::11] = 9
-        packed = packGenotypes(geno)
-        for components in (*range(2, 17), 17):
-            p = rng.uniform(0.1, 0.9, (markers, components))
-            q = rng.dirichlet(np.ones(components), samples)
-            p_ref, q_ref = referenceEmMap(geno, p, q)
-            for kernel, data in ((em.accelP, geno), (kernels.accelP, packed)):
-                p_next = np.empty_like(p)
-                q_next = np.empty_like(q)
-                workspace = np.zeros_like(q)
-                kernel(data, p.copy(), p_next, q, workspace)
-                em.accelQ(q, q_next, workspace, markers)
-                np.testing.assert_allclose(p_next, p_ref, atol=2e-13, rtol=2e-13)
-                np.testing.assert_allclose(q_next, q_ref, atol=2e-13, rtol=2e-13)
-            for kernel, data in ((em.stepQ, geno), (kernels.stepQ, packed)):
-                q_next = np.empty_like(q)
-                workspace = np.zeros_like(q)
-                kernel(data, p, q, workspace)
-                em.accelQ(q, q_next, workspace, markers)
-                np.testing.assert_allclose(q_next, q_ref, atol=2e-13, rtol=2e-13)
+        M, N = 9, 67
+        G = rng.integers(0, 3, (M, N), dtype=np.uint8)
+        G[::3, ::11] = 9
+        B = packGenotypes(G)
+        for K in (*range(2, 17), 17):
+            P = rng.uniform(0.1, 0.9, (M, K))
+            Q = rng.dirichlet(np.ones(K), N)
+            P_ref, Q_ref = referenceEmMap(G, P, Q)
+            for fn, X in ((em.accelP, G), (kernels.accelP, B)):
+                P1 = np.empty_like(P)
+                Q1 = np.empty_like(Q)
+                T = np.zeros_like(Q)
+                fn(X, P.copy(), P1, Q, T)
+                em.accelQ(Q, Q1, T, M)
+                np.testing.assert_allclose(P1, P_ref, atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(Q1, Q_ref, atol=2e-13, rtol=2e-13)
+            for fn, X in ((em.stepQ, G), (kernels.stepQ, B)):
+                Q1 = np.empty_like(Q)
+                T = np.zeros_like(Q)
+                fn(X, P, Q, T)
+                em.accelQ(Q, Q1, T, M)
+                np.testing.assert_allclose(Q1, Q_ref, atol=2e-13, rtol=2e-13)
 
     def test_specialized_and_generic_likelihood_match_reference(self):
         rng = np.random.default_rng(103)
-        markers, samples = 7, 67
-        geno = rng.integers(0, 3, (markers, samples), dtype=np.uint8)
-        missing = geno.copy()
-        missing[::2, ::9] = 9
-        for components in (*range(2, 17), 17):
-            p = rng.uniform(0.1, 0.9, (markers, components))
-            q = rng.dirichlet(np.ones(components), samples)
-            h = p @ q.T
-            expected = np.sum(geno * np.log(h) + (2.0 - geno) * np.log1p(-h))
-            observed = missing != 9
-            expected_missing = np.sum(
-                missing[observed] * np.log(h[observed])
-                + (2.0 - missing[observed]) * np.log1p(-h[observed])
-            )
-            np.testing.assert_almost_equal(shared.loglike(geno, p, q), expected, decimal=10)
+        M, N = 7, 67
+        G = rng.integers(0, 3, (M, N), dtype=np.uint8)
+        G_m = G.copy()
+        G_m[::2, ::9] = 9
+        for K in (*range(2, 17), 17):
+            P = rng.uniform(0.1, 0.9, (M, K))
+            Q = rng.dirichlet(np.ones(K), N)
+            H = P @ Q.T
+            ref = np.sum(G * np.log(H) + (2.0 - G) * np.log1p(-H))
+            obs = G_m != 9
+            ref_m = np.sum(G_m[obs] * np.log(H[obs]) + (2.0 - G_m[obs]) * np.log1p(-H[obs]))
+            np.testing.assert_almost_equal(shared.loglike(G, P, Q), ref, decimal=10)
+            np.testing.assert_almost_equal(kernels.loglike(packGenotypes(G), P, Q), ref, decimal=10)
+            np.testing.assert_almost_equal(shared.loglike(G_m, P, Q, True), ref_m, decimal=10)
             np.testing.assert_almost_equal(
-                kernels.loglike(packGenotypes(geno), p, q), expected, decimal=10
-            )
-            np.testing.assert_almost_equal(
-                shared.loglike(missing, p, q, True), expected_missing, decimal=10
-            )
-            np.testing.assert_almost_equal(
-                kernels.loglikeMissing(packGenotypes(missing), p, q), expected_missing, decimal=10
+                kernels.loglikeMissing(packGenotypes(G_m), P, Q), ref_m, decimal=10
             )
 
     def test_packed_likelihood_sample_blocking_matches_decoded_reference(self):
         rng = np.random.default_rng(314)
-        M, N, components = 7, 70_003, 5
-        p = rng.uniform(0.1, 0.9, (M, components))
-        q = rng.dirichlet(np.ones(components), N)
-        geno = rng.integers(0, 3, size=(M, N), dtype=np.uint8)
-        geno[::3, ::997] = 9
-        packed = packGenotypes(geno)
-        h = p @ q.T
-        observed = geno != 9
-        expected = np.sum(
-            geno[observed] * np.log(h[observed]) + (2.0 - geno[observed]) * np.log1p(-h[observed])
-        )
-        np.testing.assert_allclose(shared.loglike(geno, p, q, True), expected, atol=1e-8, rtol=0.0)
-        np.testing.assert_allclose(
-            kernels.loglikeMissing(packed, p, q), expected, atol=1e-8, rtol=0.0
-        )
+        M, K = 7, 5
+        P = rng.uniform(0.1, 0.9, (M, K))
+        for N in (1, 3, 4, 5, 63, 64, 65, 65_535, 65_536, 65_537, 70_003):
+            Q = rng.dirichlet(np.ones(K), N)
+            G = rng.integers(0, 3, size=(M, N), dtype=np.uint8)
+            H = P @ Q.T
+            for missing in (False, True):
+                with self.subTest(N=N, missing=missing):
+                    if missing:
+                        G[::3, ::997] = 9
+                    B = packGenotypes(G)
+                    obs = G != 9
+                    ref = np.sum(G[obs] * np.log(H[obs]) + (2.0 - G[obs]) * np.log1p(-H[obs]))
+                    like = kernels.loglikeMissing if missing else kernels.loglike
+                    np.testing.assert_allclose(
+                        shared.loglike(G, P, Q, missing), ref, atol=1e-8, rtol=0.0
+                    )
+                    np.testing.assert_allclose(like(B, P, Q), ref, atol=1e-8, rtol=0.0)
 
     def test_packed_em_reduction_is_reproducible(self):
         packed = packGenotypes(G)
@@ -185,8 +179,6 @@ class GenotypesTest(unittest.TestCase):
         p1_decoded, p1_packed = np.empty_like(P), np.empty_like(P)
 
         em.accelP(G, p_decoded, p1_decoded, q_decoded, work_dec)
-        from fastmixture2 import kernels
-
         kernels.accelP(packed, p_packed, p1_packed, q_packed, work_pack)
         np.testing.assert_allclose(p1_packed, p1_decoded, atol=1e-12)
         np.testing.assert_allclose(work_pack, work_dec, atol=1e-10)

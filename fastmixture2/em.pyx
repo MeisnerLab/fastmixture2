@@ -302,8 +302,12 @@ cdef extern from *:
     FM_DEFINE_Q_WEIGHT(16, _tiled, __restrict)
     """
     void fm_gl_q_row(const f32*, const f64*, const f64*, f64*, size_t, size_t, u32) noexcept nogil
-    void fm_em_partial_generic(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32, size_t) noexcept nogil
-    void fm_q_weight_generic(const f64*, const f64*, f64*, const u8*, size_t, u32, size_t) noexcept nogil
+    void fm_em_partial_generic(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32, size_t
+    ) noexcept nogil
+    void fm_q_weight_generic(
+        const f64*, const f64*, f64*, const u8*, size_t, u32, size_t
+    ) noexcept nogil
     void fm_gl_q(const f64*, f64*, size_t, f64, f64, u32) noexcept nogil
     void fm_q_weight_2_tiled(const f64*, const f64*, f64*, const u8*, size_t, u32) noexcept nogil
     void fm_q_weight_3_tiled(const f64*, const f64*, f64*, const u8*, size_t, u32) noexcept nogil
@@ -320,21 +324,51 @@ cdef extern from *:
     void fm_q_weight_14_tiled(const f64*, const f64*, f64*, const u8*, size_t, u32) noexcept nogil
     void fm_q_weight_15_tiled(const f64*, const f64*, f64*, const u8*, size_t, u32) noexcept nogil
     void fm_q_weight_16_tiled(const f64*, const f64*, f64*, const u8*, size_t, u32) noexcept nogil
-    void fm_em_partial_2(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_3(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_4(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_5(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_6(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_7(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_8(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_9(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_10(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_11(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_12(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_13(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_14(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_15(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
-    void fm_em_partial_16(const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32) noexcept nogil
+    void fm_em_partial_2(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_3(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_4(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_5(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_6(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_7(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_8(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_9(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_10(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_11(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_12(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_13(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_14(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_15(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
+    void fm_em_partial_16(
+        const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32
+    ) noexcept nogil
     void fm_em_row_2(const f64*, const f64*, f64*, f64*, const u8*, size_t) noexcept nogil
     void fm_em_row_3(const f64*, const f64*, f64*, f64*, const u8*, size_t) noexcept nogil
     void fm_em_row_4(const f64*, const f64*, f64*, f64*, const u8*, size_t) noexcept nogil
@@ -2162,7 +2196,9 @@ cdef int _tiledEm(
                     w = weights[j] if weighted else 1
                     if gl:
                         if fixed and not masked:
-                            fm_gl_q_row(&L[marker, z, 0], &P[marker, 0], &Q[z, 0], &T[z, 0], r, K, w)
+                            fm_gl_q_row(
+                                &L[marker, z, 0], &P[marker, 0], &Q[z, 0], &T[z, 0], r, K, w
+                            )
                             continue
                         if not fixed:
                             pa = &p_all[(tid * c + j - b) * 2 * K]
@@ -2189,7 +2225,10 @@ cdef int _tiledEm(
                                 _innerFlatLikelihood(&Q[z + i, 0], pa, pb, &T[z + i, 0], K, w)
                             else:
                                 h = _clampP(_computeH(&P[marker, 0], &Q[z + i, 0], K))
-                                _innerLikelihoodW(&L[marker, z + i, 0], &P[marker, 0], &Q[z + i, 0], pa, pb, &T[z + i, 0], w, K, h)
+                                _innerLikelihoodW(
+                                    &L[marker, z + i, 0], &P[marker, 0], &Q[z + i, 0],
+                                    pa, pb, &T[z + i, 0], w, K, h
+                                )
                         continue
                     if not packed:
                         g = &B[marker, z]
@@ -2208,7 +2247,9 @@ cdef int _tiledEm(
                         pa = &p_all[(tid * c + j - b) * 2 * K]
                         pb = pa + K
                         if not _partialEmRow(g, &P[marker, 0], &Q[z, 0], &T[z, 0], pa, pb, r, K, w):
-                            fm_em_partial_generic(&P[marker, 0], &Q[z, 0], &T[z, 0], g, r, pa, pb, w, K)
+                            fm_em_partial_generic(
+                                &P[marker, 0], &Q[z, 0], &T[z, 0], g, r, pa, pb, w, K
+                            )
         if not fixed:
             for j in prange(e - b, schedule="static", num_threads=min(n_use, e - b)):
                 marker = b + j if s is None else s[b + j]
@@ -2219,7 +2260,10 @@ cdef int _tiledEm(
                     for k in range(K):
                         P1[marker, k] = P[marker, k]
                 else:
-                    _outerAccelP(&P[marker, 0], &P1[marker, 0], &p_all[j * 2 * K], &p_all[j * 2 * K + K], K)
+                    _outerAccelP(
+                        &P[marker, 0], &P1[marker, 0],
+                        &p_all[j * 2 * K], &p_all[j * 2 * K + K], K
+                    )
     free(g_all)
     free(p_all)
     return 0

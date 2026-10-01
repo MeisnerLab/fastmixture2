@@ -2,6 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
+from contextlib import nullcontext
 from time import perf_counter as time
 
 import numpy as np
@@ -9,7 +10,6 @@ import numpy as np
 from fastmixture2 import defaults, kernels, sqp
 from fastmixture2.kernels import (
     genotypeShape,
-    isFoldMasked,
     isLikelihood,
     isPacked,
     preferStreamedQ,
@@ -66,78 +66,38 @@ def finishRun(run, L, n, conv, status, sec):
     }
 
 
-### Apply two full EM maps and one QN jump
-def quasi(G, P0, Q0, T, P1, P2, Q1, Q2, y):
-    M = genotypeShape(G)[0]
+### Form two joint or fixed-P EM maps over all markers or one batch
+def _emMaps(G, P0, Q0, T, P1, P2, Q1, Q2, y=None, s=None):
+    M = genotypeShape(G)[0] if s is None else s.shape[0]
+    fixed = P1 is None
+    args = () if s is None else (s,)
+    if fixed:
+        scan = kernels.stepQ if s is None else kernels.stepBatchQ
+    else:
+        scan = kernels.accelP if s is None else kernels.batchP
 
-    # First EM map
-    kernels.accelP(G, P0, P1, Q0, T)
-    kernels.accelQ(Q0, Q1, T, M)
-    if y is not None:
-        kernels.superQ(Q1, y)
+    # Preserve supervision between the two EM maps
+    for p, q, po, qo in ((P0, Q0, P1, Q1), (P1, Q1, P2, Q2)):
+        if fixed:
+            scan(G, P0, q, T, *args)
+        else:
+            scan(G, p, po, q, T, *args)
+        kernels.accelQ(q, qo, T, M)
+        if y is not None:
+            kernels.superQ(qo, y)
 
-    # Second EM map
-    kernels.accelP(G, P1, P2, Q1, T)
-    kernels.accelQ(Q1, Q2, T, M)
-    if y is not None:
-        kernels.superQ(Q2, y)
 
-    # QN jump
-    kernels.jumpP(P0, P1, P2)
+### Apply two EM maps and one joint or fixed-P QN jump
+def quasi(G, P0, Q0, T, P1, P2, Q1, Q2, y=None, s=None):
+    _emMaps(G, P0, Q0, T, P1, P2, Q1, Q2, y, s)
+    if P1 is not None:
+        if s is None:
+            kernels.jumpP(P0, P1, P2)
+        else:
+            kernels.jumpB(P0, P1, P2, s)
     kernels.jumpQ(Q0, Q1, Q2)
     if y is not None:
         kernels.superQ(Q0, y)
-
-
-### Apply one QN jump to a shuffled marker batch
-def batQuasi(G, P0, Q0, T, P1, P2, Q1, Q2, s, y):
-    M = s.shape[0]
-
-    # First marker-batch EM map
-    kernels.batchP(G, P0, P1, Q0, T, s)
-    kernels.accelQ(Q0, Q1, T, M)
-    if y is not None:
-        kernels.superQ(Q1, y)
-
-    # Second marker-batch EM map
-    kernels.batchP(G, P1, P2, Q1, T, s)
-    kernels.accelQ(Q1, Q2, T, M)
-    if y is not None:
-        kernels.superQ(Q2, y)
-
-    # QN jump
-    kernels.jumpB(P0, P1, P2, s)
-    kernels.jumpQ(Q0, Q1, Q2)
-    if y is not None:
-        kernels.superQ(Q0, y)
-
-
-### Apply one full-data QN map with fixed P
-def qQuasi(G, P, Q, T, Q1, Q2):
-    M = genotypeShape(G)[0]
-
-    # First fixed-P EM map
-    kernels.stepQ(G, P, Q, T)
-    kernels.accelQ(Q, Q1, T, M)
-
-    # Second fixed-P EM map and QN jump
-    kernels.stepQ(G, P, Q1, T)
-    kernels.accelQ(Q1, Q2, T, M)
-    kernels.jumpQ(Q, Q1, Q2)
-
-
-### Apply one marker-batch QN map with fixed P
-def qBatQuasi(G, P, Q, T, Q1, Q2, s):
-    M = s.shape[0]
-
-    # First marker-batch EM map
-    kernels.stepBatchQ(G, P, Q, T, s)
-    kernels.accelQ(Q, Q1, T, M)
-
-    # Second marker-batch EM map and QN jump
-    kernels.stepBatchQ(G, P, Q1, T, s)
-    kernels.accelQ(Q1, Q2, T, M)
-    kernels.jumpQ(Q, Q1, Q2)
 
 
 ### Draw marker multiplicities within chromosome segments
@@ -424,6 +384,9 @@ def sqpState(
     if K > defaults.SQP_MAX_COMPONENTS:
         raise ValueError(f"SQP currently supports K <= {defaults.SQP_MAX_COMPONENTS}")
     m_chunk = defaults.sqpMarkerChunk(P.shape[0], K, m_chunk)
+    blas = K >= defaults.SQP_BLAS_MIN_COMPONENTS and (
+        K >= defaults.SQP_BLAS_SMALL_COMPONENTS or Q.shape[0] >= defaults.SQP_BLAS_MIN_SAMPLES
+    )
 
     # Bound Q statistics when their full workspace would be excessive
     if stream_q:
@@ -441,6 +404,11 @@ def sqpState(
         "m": m_chunk,
         "n": n_chunk,
         "stream": stream_q,
+        "blas": (
+            sqp.blasWorkspace(K, m_chunk, n_chunk, fixed, defaults.SQP_BLAS_WORKSPACE_BYTES)
+            if blas
+            else None
+        ),
         "B": B,
         "hp": None if fixed else np.empty((m_chunk, K, K)),
         "gp": None if fixed else np.empty((m_chunk, K)),
@@ -449,40 +417,41 @@ def sqpState(
     }
 
 
-### Apply marker-major Q updates in sample shards
-def _sqpQStreamPacked(G, P, Q, Q_out, S):
-    B, N = G["data"], G["samples"]
-    f, n, s = (G["fold"], G["folds"], G["fold_seed"]) if isFoldMasked(G) else (-1, 1, 0)
-    c = S["n"]
-    for b in range(0, Q.shape[0], c):
-        e = min(b + c, Q.shape[0])
-        q = e - b
-        sqp.updateQStreamPacked(
-            B, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], N, b, f, n, s
-        )
-
-
 ### Apply bounded SQP updates in Q/P order
 def sqpMap(G, P, Q, P_out, Q_out, S, y=None):
-    if isLikelihood(G):
-        return _likelihoodSqpMap(G, P, Q, P_out, Q_out, S, y)
-    pack = isPacked(G)
-    if pack:
-        B, N = G["data"], G["samples"]
-        mask = isFoldMasked(G)
-        if mask:
-            f, n, s = G["fold"], G["folds"], G["fold_seed"]
+    T = S.get("blas")
+    ctx = nullcontext() if T is None else T[0].limit(limits=1, user_api="blas")
+    with ctx:
+        gl, pack = isLikelihood(G), isPacked(G)
+        f, n, s = kernels._mask(G)
+        N = Q.shape[0]
+        B = G["data"] if gl or pack else G
+        r = defaults.LIKELIHOOD_TRUST_RADIUS
+        if T is not None:
+            g = np.empty((0, 0), dtype=np.uint8) if gl else B
+            L = B if gl else np.empty((0, 0, 3), dtype=np.float32)
+        elif gl:
+            q_map = sqp.updateLikelihoodQStream if S["stream"] else sqp.updateLikelihoodQ
 
-    # Update Q in sample shards before updating P in marker shards
-    if pack and S["stream"]:
-        _sqpQStreamPacked(G, P, Q, Q_out, S)
-    else:
+        # Update Q in sample shards before updating P in marker shards
         c = S["n"]
-        for b in range(0, Q.shape[0], c):
-            e = min(b + c, Q.shape[0])
+        for b in range(0, N, c):
+            e = min(b + c, N)
             q = e - b
-            if pack:
-                if mask:
+            if T is not None:
+                sqp.updateBlas(
+                    g, L, P, Q[b:e], Q_out[b:e],
+                    S["hq"][:q], S["gq"][:q], S["B"], T[1], True, pack, gl, N,
+                    n0=b, fold=f, folds=n, seed=s, radius=r
+                )
+            elif gl:
+                q_map(B, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], r, N, b, f, n, s)
+            elif pack:
+                if S["stream"]:
+                    sqp.updateQStreamPacked(
+                        B, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], N, b, f, n, s
+                    )
+                elif f >= 0:
                     sqp.updateQPackedFold(
                         B, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], N, b, f, n, s
                     )
@@ -492,24 +461,36 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None):
                     )
             else:
                 sqp.updateQ(G, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], b)
-    if y is not None:
-        kernels.superQ(Q_out, y)
-    if P_out is None:
-        return
+        if y is not None:
+            kernels.superQ(Q_out, y)
+        if P_out is None:
+            return
 
-    c = S["m"]
-    for b in range(0, P.shape[0], c):
-        e = min(b + c, P.shape[0])
-        m = e - b
-        if pack:
-            if mask:
-                sqp.updatePPackedFold(
-                    B[b:e], Q_out, P[b:e], P_out[b:e], S["hp"][:m], S["gp"][:m], N, b, f, n, s
+        c = S["m"]
+        for b in range(0, P.shape[0], c):
+            e = min(b + c, P.shape[0])
+            m = e - b
+            if T is not None:
+                sqp.updateBlas(
+                    g if gl else g[b:e], L[b:e], P[b:e], Q_out, P_out[b:e],
+                    S["hp"][:m], S["gp"][:m], S["B"], T[1], False, pack, gl, N,
+                    m0=b, fold=f, folds=n, seed=s, radius=r
                 )
+            elif gl:
+                sqp.updateLikelihoodP(
+                    B[b:e], Q_out, P[b:e], P_out[b:e], S["hp"][:m], S["gp"][:m], r, b, f, n, s
+                )
+            elif pack:
+                if f >= 0:
+                    sqp.updatePPackedFold(
+                        B[b:e], Q_out, P[b:e], P_out[b:e], S["hp"][:m], S["gp"][:m], N, b, f, n, s
+                    )
+                else:
+                    sqp.updatePPacked(
+                        B[b:e], Q_out, P[b:e], P_out[b:e], S["hp"][:m], S["gp"][:m], N
+                    )
             else:
-                sqp.updatePPacked(B[b:e], Q_out, P[b:e], P_out[b:e], S["hp"][:m], S["gp"][:m], N)
-        else:
-            sqp.updateP(G[b:e], Q_out, P[b:e], P_out[b:e], S["hp"][:m], S["gp"][:m])
+                sqp.updateP(G[b:e], Q_out, P[b:e], P_out[b:e], S["hp"][:m], S["gp"][:m])
 
 
 ### Apply two SQP maps and one ZAL proposal
@@ -675,24 +656,10 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
 
 ### Form and score a safeguarded EM/QN proposal
 def _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tol=0.0):
-    M = genotypeShape(G)[0]
     fixed = P1 is None
     if fixed:
         y = None
-        kernels.stepQ(G, P, Q, T)
-    else:
-        kernels.accelP(G, P, P1, Q, T)
-    kernels.accelQ(Q, Q1, T, M)
-    if y is not None:
-        kernels.superQ(Q1, y)
-    if fixed:
-        kernels.stepQ(G, P, Q1, T)
-    else:
-        kernels.accelP(G, P1, P2, Q1, T)
-    kernels.accelQ(Q1, Q2, T, M)
-    if y is not None:
-        kernels.superQ(Q2, y)
-
+    _emMaps(G, P, Q, T, P1, P2, Q1, Q2, y)
     if not fixed:
         kernels.extrapolateP(P, P1, P2)
     kernels.extrapolateQ(Q, Q1, Q2)
@@ -709,38 +676,9 @@ def _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tol=0.0):
     return L1, first
 
 
-### Apply likelihood SQP updates in Q/P order
-def _likelihoodSqpMap(G, P, Q, P1, Q1, S, y=None):
-    gl = G["data"]
-    r = defaults.LIKELIHOOD_TRUST_RADIUS
-    mask = isFoldMasked(G)
-    f, nf, s = (G["fold"], G["folds"], G["fold_seed"]) if mask else (-1, 1, 0)
-
-    # Update Q before forming P from the new Q
-    c = S["n"]
-    stream = S["stream"]
-    q_map = sqp.updateLikelihoodQStream if stream else sqp.updateLikelihoodQ
-    for b in range(0, Q.shape[0], c):
-        e = min(b + c, Q.shape[0])
-        n = e - b
-
-        # Keep the source contiguous and select the Q shard with b
-        q_map(gl, Q[b:e], Q1[b:e], P, S["hq"][:n], S["gq"][:n], S["B"], r, Q.shape[0], b, f, nf, s)
-    if y is not None:
-        kernels.superQ(Q1, y)
-    if P1 is not None:
-        c = S["m"]
-        for b in range(0, P.shape[0], c):
-            e = min(b + c, P.shape[0])
-            m = e - b
-            sqp.updateLikelihoodP(
-                gl[b:e], Q1, P[b:e], P1[b:e], S["hp"][:m], S["gp"][:m], r, b, f, nf, s
-            )
-
-
 ### Backtrack likelihood SQP before falling back to EM
 def _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed):
-    _likelihoodSqpMap(G, P, Q, P1, Q1, S, y)
+    sqpMap(G, P, Q, P1, Q1, S, y)
 
     # Require an exact gain above scoring noise
     L1 = like(G, P if fixed else P1, Q1)
@@ -961,10 +899,7 @@ def hybridRun(G, P, Q, q_nrm, y, rng, run, fixed=False):
                 s += np.uint32((i - off) % (1 << 32))
                 off = i
                 x = s[: j - i]
-                if fixed:
-                    qBatQuasi(G, P, Q, T, Q1, Q2, x)
-                else:
-                    batQuasi(G, P, Q, T, P1, P2, Q1, Q2, x, y)
+                quasi(G, P, Q, T, P1, P2, Q1, Q2, None if fixed else y, s=x)
             logInfo(run, f"Warm epoch {w:,}: {time() - lap:,.1f} s")
 
         # Accept the complete warm phase only after one exact full-data score

@@ -1,6 +1,7 @@
 # cython: language_level=3
 # cython: boundscheck=False, wraparound=False, initializedcheck=False
 # cython: cdivision=True
+
 # Shared genotype decoding, likelihood, and reproducible CV helpers
 
 from libc.stdint cimport uint8_t, uint64_t

@@ -1,0 +1,127 @@
+"""Regression tests for loaded runtimes and nested BLAS thread limits."""
+
+__author__ = "Jonas Meisner"
+
+import os
+import subprocess
+import sys
+import unittest
+
+from fastmixture2.main import THREAD_ENV
+
+
+### Isolate native runtime settings from the rest of the suite
+class ThreadsTest(unittest.TestCase):
+    def runCode(self, code):
+        env = os.environ.copy()
+        for key in THREAD_ENV:
+            env[key] = "8"
+        env["OMP_MAX_ACTIVE_LEVELS"] = "4"
+        env["OMP_DYNAMIC"] = "TRUE"
+        res = subprocess.run([sys.executable, "-c", code], env=env, text=True, capture_output=True)
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+    def test_limits_update_after_numerical_imports(self):
+        self.runCode("""
+import ctypes
+import numpy as np
+from scipy.linalg import cython_blas
+from threadpoolctl import threadpool_info
+from fastmixture2 import shared, sqp
+from fastmixture2.main import setThreads
+
+np.linalg.svd(np.eye(8))
+for n in (1, 2, 1):
+    setThreads(n)
+    info = threadpool_info()
+    assert info and all(p['num_threads'] <= n for p in info), info
+    for p in info:
+        if p['user_api'] == 'openmp':
+            lib = ctypes.CDLL(p['filepath'])
+            assert lib.omp_get_dynamic() == 0
+            assert lib.omp_get_max_active_levels() == 1
+    _, work = sqp.blasWorkspace(8, 513, 513)
+    assert work.shape[0] <= n, work.shape
+""")
+
+    def test_limits_update_after_native_imports(self):
+        self.runCode("""
+import sys
+from fastmixture2 import em, sqp, svd
+from fastmixture2.main import setThreads
+from threadpoolctl import threadpool_info
+
+assert any(p['num_threads'] > 1 for p in threadpool_info())
+assert 'numpy' not in sys.modules
+setThreads(1)
+info = threadpool_info()
+assert info and all(p['num_threads'] <= 1 for p in info), info
+_, work = sqp.blasWorkspace(8, 513, 513)
+assert work.shape[0] == 1, work.shape
+""")
+
+    def test_tiled_blas_calls_use_the_requested_team(self):
+        self.runCode("""
+import ctypes as ct
+import sys
+import numpy as np
+from scipy.linalg import cython_blas
+from threadpoolctl import threadpool_info
+from fastmixture2 import functions, sqp
+from fastmixture2.main import setThreads
+
+cap = cython_blas.__pyx_capi__['dgemm']
+get_name, get_ptr = ct.pythonapi.PyCapsule_GetName, ct.pythonapi.PyCapsule_GetPointer
+get_name.argtypes, get_name.restype = [ct.py_object], ct.c_char_p
+get_ptr.argtypes, get_ptr.restype = [ct.py_object, ct.c_char_p], ct.c_void_p
+name = get_name(cap)
+sig = ct.CFUNCTYPE(None, *([ct.c_void_p] * 13))
+gemm = sig(get_ptr(cap, name))
+libs = [ct.CDLL(p['filepath']) for p in threadpool_info() if p['user_api'] == 'openmp']
+apple = None
+if sys.platform == 'darwin':
+    lib = ct.CDLL('/System/Library/Frameworks/Accelerate.framework/Accelerate')
+    if hasattr(lib, 'BLASGetThreading'):
+        apple = lib
+seen = []
+
+@sig
+def scan(*args):
+    seen.append((max(lib.omp_get_num_threads() for lib in libs),
+                 None if apple is None else apple.BLASGetThreading()))
+    gemm(*args)
+
+new_cap = ct.pythonapi.PyCapsule_New
+new_cap.argtypes, new_cap.restype = [ct.c_void_p, ct.c_char_p, ct.c_void_p], ct.py_object
+cython_blas.__pyx_capi__['dgemm'] = new_cap(ct.cast(scan, ct.c_void_p), name, None)
+rng = np.random.default_rng(19)
+G = rng.integers(0, 3, (259, 269), dtype=np.uint8)
+P = rng.uniform(0.1, 0.9, (259, 8))
+Q = rng.dirichlet(np.ones(8), 269)
+V = functions.simplexBasis(8)
+L = np.empty((0, 0, 3), np.float32)
+for n in (1, 2):
+    setThreads(n)
+    pool, work = sqp.blasWorkspace(8, 259, 269)
+    for q_side in (True, False):
+        X = Q if q_side else P
+        out, H, grad = np.empty_like(X), np.empty((len(X), 8, 8)), np.empty_like(X)
+        seen.clear()
+        old = None
+        if apple is not None:
+            apple.BLASSetThreading(0)
+            old = apple.BLASGetThreading()
+        with pool.limit(limits='sequential_blas_under_openmp'):
+            sqp.updateBlas(G, L, P, Q, out, H, grad, V, work,
+                           q_side, False, False, len(Q))
+        assert seen and all(1 <= t <= n for t, _ in seen), seen
+        expected = 1 if sys.platform == 'darwin' and apple is None else n
+        assert max(t for t, _ in seen) == expected, seen
+        assert apple is None or all(mode == 1 for _, mode in seen), seen
+        assert apple is None or apple.BLASGetThreading() == old
+        assert np.isfinite(out).all()
+""")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from helpers import _unpack, makeFixture, packGenotypes, writePlink
+from helpers import _unpack, makeFixture, makeLikelihoodFixture, packGenotypes, writePlink
 
 from fastmixture2 import fastmixture2 as app
 from fastmixture2 import functions, kernels, utils
@@ -242,6 +242,20 @@ class CrossValidationTest(unittest.TestCase):
         np.testing.assert_array_equal(q0, Q)
         self.assertIn("CV initialization: Full-data P/Q warm start (approximate)", runtime)
         self.assertTrue(np.isfinite(res["avg"]))
+
+    def test_cv_reports_unsuccessful_fold_termination(self):
+        G, _, P, Q = makeLikelihoodFixture(M=23, N=11)
+        run = {"cv": 2, "iter": 1, "tole": 0.0, "check": 100, "quiet": True}
+        fits = [
+            {"conv": True, "status": "converged", "iter": 3},
+            {"conv": False, "status": "numerical failure", "iter": 2},
+        ]
+        out = StringIO()
+        with patch.object(functions, "hybridRun", side_effect=fits), redirect_stdout(out):
+            res = app.cvRun(G, P, Q, np.full(11, 46.0), 3, np.random.default_rng(8419), run)
+        self.assertFalse(res["conv"])
+        self.assertEqual(res["folds"][1]["status"], "numerical failure")
+        self.assertIn("2 (numerical failure)", out.getvalue())
 
 
 if __name__ == "__main__":

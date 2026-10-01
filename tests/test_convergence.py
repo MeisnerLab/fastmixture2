@@ -6,8 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from helpers import assertValid, loadCupy, packGenotypes
-from test_likelihoods import makeLikelihoodFixture
+from helpers import assertValid, loadCupy, makeLikelihoodFixture, packGenotypes
 
 from fastmixture2 import defaults, functions, gpu, kernels
 
@@ -73,8 +72,8 @@ def checkWindow(test, cuda=False):
                         states.append(((p if fixed else p1).copy(), q1.copy()))
                         return like(g, p if fixed else p1, q1), True
 
-                    def cudaStep(d, p, q, p1, p2, q1, q2, L, fixed=False, tol=0.0):
-                        _, first = step(d, p, q, p1, p2, q1, q2, L, fixed, tol)
+                    def cudaStep(cp, d, p, q, p1, p2, q1, q2, z, L, mixed, fixed=False, tol=0.0):
+                        _, first = step(cp, d, p, q, p1, p2, q1, q2, z, L, mixed, fixed, tol)
                         if not fixed:
                             weak(p, p1, p1 if first else p2)
                         weak(q, q1, q1 if first else q2)
@@ -102,7 +101,7 @@ def checkWindow(test, cuda=False):
                         saves.append((p.copy(), q.copy(), L, it))
 
                     module = gpu if cuda else functions
-                    name = "_likelihoodSqpProposal" if cuda else "_likelihoodSqpCandidate"
+                    name = "_sqpProposal" if cuda else "_likelihoodSqpCandidate"
                     step = getattr(module, name)
                     run = {
                         "iter": limit,
@@ -310,6 +309,77 @@ class ConvergenceTest(unittest.TestCase):
 
     def test_stationary_em_allows_convergence(self):
         checkStationary(self)
+
+    def test_convergence_requires_the_full_likelihood_window(self):
+        _, G, P, Q = makeLikelihoodFixture(M=23, N=11)
+
+        def candidate(data, p, q, p1, p2, q1, q2, state, like, score, *args):
+            np.copyto(p1, p)
+            np.copyto(q1, q)
+            return score + 0.01, True
+
+        win = defaults.LIKELIHOOD_CONVERGENCE_WINDOW
+        for n_it in (win - 1, win):
+            with (
+                self.subTest(iterations=n_it),
+                patch.object(functions, "_likelihoodSqpCandidate", side_effect=candidate),
+            ):
+                res = functions.likelihoodRun(
+                    G,
+                    P.copy(),
+                    Q.copy(),
+                    np.full(11, 46.0),
+                    None,
+                    {"iter": n_it, "tole": 1e-4, "check": 100, "quiet": True},
+                    L0=0.0,
+                )
+            self.assertEqual(res["conv"], n_it == win)
+            self.assertEqual(res["status"], "converged" if n_it == win else "iteration limit")
+
+    def test_rejected_steps_report_failure_and_preserve_accepted_parameters(self):
+        called, G, P, Q = makeLikelihoodFixture(M=23, N=11)
+        for gl in (False, True):
+            for fixed in (False, True):
+                for rejected in (-1.0, np.nan, np.inf, -np.inf):
+                    with self.subTest(likelihood=gl, fixed=fixed, rejected=rejected):
+                        p, q = P.copy(), Q.copy()
+                        runner = functions.likelihoodRun if gl else functions.sqpRun
+                        proposal = "_likelihoodSqpCandidate" if gl else "_sqpCandidate"
+                        calls = 0
+
+                        def candidate(data, p, q, p1, p2, q1, q2, *args, **kwargs):
+                            nonlocal calls
+                            calls += 1
+                            if not fixed:
+                                p1[:] = P + 0.001
+                            q1[:] = Q[:, ::-1]
+                            score = 1.0 if calls == 1 else rejected
+                            return (score, True) if gl else (p if fixed else p1, q1, score)
+
+                        with (
+                            patch.object(functions, proposal, side_effect=candidate),
+                            patch.object(functions, "_emCandidate", return_value=(rejected, True)),
+                        ):
+                            res = runner(
+                                G if gl else called,
+                                p,
+                                q,
+                                np.full(11, 46.0),
+                                None,
+                                {"iter": 5, "tole": 0.0, "check": 100, "quiet": True},
+                                L0=0.0,
+                                fixed=fixed,
+                            )
+                        self.assertFalse(res["conv"])
+                        self.assertEqual(
+                            res["status"],
+                            "stalled optimization"
+                            if np.isfinite(rejected)
+                            else "numerical failure",
+                        )
+                        self.assertEqual(res["like"], 1.0)
+                        np.testing.assert_array_equal(p, P if fixed else P + 0.001)
+                        np.testing.assert_array_equal(q, Q[:, ::-1])
 
 
 ### Require native CUDA kernels for convergence regressions

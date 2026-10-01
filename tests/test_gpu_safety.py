@@ -38,7 +38,6 @@ def _cupy(free=0, total=16 << 30):
 ### Check GPU validation and allocation fallbacks
 class GpuSafetyTest(unittest.TestCase):
     def test_gpu_aux_cache_tracks_cupy_identity(self):
-
         ### Build one tagged CuPy compilation surface
         def makeCupy(tag):
             mod = SimpleNamespace(get_function=lambda name: f"{tag}:{name}")
@@ -92,8 +91,11 @@ class GpuSafetyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "within \\(0, 2M\\]"):
             gpu._validateInputs(G, P, Q, q_nrm, None)
         G["samples"] = True
-        with self.assertRaisesRegex(ValueError, "sample count"):
-            gpu._validateStorage(G)
+        with (
+            patch.object(gpu, "_loadCupy", side_effect=AssertionError("CuPy loaded")),
+            self.assertRaisesRegex(ValueError, "sample count"),
+        ):
+            gpu.initializeUnsupervised(G, 3, np.random.default_rng(1))
 
     def test_optimizer_boundaries_share_fold_validation(self):
         G, P, Q, q_nrm = _state()
@@ -156,10 +158,7 @@ class GpuSafetyTest(unittest.TestCase):
         def compileKernels(_cp, _K, _block, names, **_kwargs):
             return {name: MagicMock() for name in names}, 0.0
 
-        with (
-            patch.object(gpu, "_compileKernels", side_effect=compileKernels),
-            patch.object(gpu, "_prepareAux", return_value=0.0),
-        ):
+        with patch.object(gpu, "_compileKernels", side_effect=compileKernels):
             D = gpu._streamedBackend(cp, np, G, P, Q, max_bytes=2, exact=True)
         self.assertTrue(D["chunk"] == 1 and D["B"].nbytes == 2)
 
@@ -209,7 +208,7 @@ class GpuSafetyTest(unittest.TestCase):
     def test_gpu_flat_likelihood_primitive_covers_all_phases(self):
         src = gpu._CUDA_SOURCE + gpu._LIKELIHOOD_CUDA_SOURCE
         self.assertIn("return l0 == l1 && l1 == l2;", src)
-        self.assertIn("val += flat ? log((double)x[0])", src)
+        self.assertIn("const double v = flat ? (double)x[0]", src)
         self.assertIn("dev -= flat ? log((double)l0f)", src)
         self.assertIn("X[z] = gl_flat(x) ? 0.0f", src)
         self.assertTrue("2.0 * observed" in src and ": -1.0;" in src)
@@ -457,7 +456,6 @@ class GpuSafetyTest(unittest.TestCase):
             ref = ["acc", "acc", "q", "trust", "super", "p", "p"] if stream else ["q", "super", "p"]
             self.assertEqual(calls, ref)
 
-    @patch.object(gpu, "_auxKernels", new=cudaAux)
     def test_gpu_sqp_tie_uses_scalar_fallback(self):
         p = np.full((1, 2), 0.4)
         q = np.full((1, 2), 0.5)
@@ -470,7 +468,10 @@ class GpuSafetyTest(unittest.TestCase):
             qo[:] = q0
 
         D = {"cp": np, "sqp": step, "likelihood": lambda *_args: 10.0}
-        with patch.object(gpu, "_likelihoodProposal", return_value=(11.0, False)) as fallback:
+        with (
+            patch.object(gpu, "_auxKernels", new=cudaAux),
+            patch.object(gpu, "_likelihoodProposal", return_value=(11.0, False)) as fallback,
+        ):
             out = gpu._likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, 10.0, False, 0.0)
         self.assertEqual(out, (11.0, False))
         fallback.assert_called_once()

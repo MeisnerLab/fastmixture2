@@ -296,7 +296,7 @@ class QConstraintsTest(unittest.TestCase):
         run = {"iter": 1, "tole": 0.0, "hybrid_min_block_markers": 1, "quiet": True}
         for fixed in (False, True):
             with (
-                patch.object(functions, "qBatQuasi" if fixed else "batQuasi") as warm,
+                patch.object(functions, "quasi") as warm,
                 patch.object(functions, "sqpRun", return_value={"like": 0.0}) as fit,
             ):
                 functions.hybridRun(g, p, q, np.full(n, 2.0 * m), None, None, run, fixed=fixed)
@@ -305,7 +305,6 @@ class QConstraintsTest(unittest.TestCase):
             self.assertIsNone(fit.call_args.kwargs["L0"])
 
     def test_called_cuda_default_skips_eligible_warmup(self):
-
         # Early return must precede any device operations or marker-window maps.
         d = {"M": 100_000, "mode": "resident"}
         for fixed in (False, True):

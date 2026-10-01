@@ -2,6 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
+import gzip
 import unittest
 
 import numpy as np
@@ -115,3 +116,40 @@ def cudaAux(_cp):
         kernels.blend(a, b, out, c)
 
     return {"super_q": superQ, "blend": blend}
+
+
+### Build deterministic EM inputs for each storage layout
+def makeEmFixture(kind, M, N, K):
+    rng = np.random.default_rng(7301)
+    G = rng.integers(0, 3, (M, N), dtype=np.uint8)
+    G[::7, ::9] = 9
+    if kind == "packed":
+        G = packGenotypes(G)
+    elif kind == "likelihood":
+        L = rng.random((M, N, 3), dtype=np.float32)
+        L /= L.sum(axis=2, keepdims=True)
+        L[::5, ::3] = np.float32(1 / 3)
+        G = kernels.likelihoodData(L, check=False)
+    return G, rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N), rng
+
+
+### Construct one informative likelihood fixture
+def makeLikelihoodFixture(M=120, N=30, K=3):
+    rng = np.random.default_rng(71)
+    P = rng.uniform(0.1, 0.9, (M, K))
+    Q = rng.dirichlet(np.ones(K), N)
+    G = rng.binomial(2, P @ Q.T).astype(np.uint8)
+    L = np.full((M, N, 3), 0.01, dtype=np.float32)
+    np.put_along_axis(L, G[..., None], 0.98, axis=2)
+    return G, kernels.likelihoodData(np.ascontiguousarray(L)), P, Q
+
+
+### Write one small gzipped ANGSD Beagle file
+def writeBeagle(path, L):
+    M, N = L.shape[:2]
+    with gzip.open(path, "wt") as out:
+        labels = " ".join(f"i{i} i{i} i{i}" for i in range(N))
+        out.write(f"marker allele1 allele2 {labels}\n")
+        for j in range(M):
+            values = " ".join(str(x) for x in L[j].reshape(-1))
+            out.write(f"m{j} A C {values}\n")

@@ -100,7 +100,7 @@ def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
     if ckpt is not None:
         writes.append(("Checkpoint", ckpt))
     txn = _transactionPath(q_path)
-    writes += [("Output transaction", txn), ("Output transaction lock", _transactionLock(txn))]
+    writes += [("Output transaction", txn), ("Output transaction lock", lockPath(txn))]
 
     for i, (name, pth) in enumerate(writes):
         if os.path.isdir(pth):
@@ -140,18 +140,11 @@ def _transactionPath(q_path):
     return f"{os.path.abspath(q_path)}.transaction"
 
 
-### Derive the hidden transaction lock path
-def _transactionLock(txn):
-    from fastmixture2.utils import lockPath
-
-    return lockPath(txn)
-
-
 ### Serialize publishers sharing one output prefix
 def _outputLock(txn):
-    from fastmixture2.utils import fileLock
+    from fastmixture2.utils import fileLock, lockPath
 
-    return fileLock(_transactionLock(txn))
+    return fileLock(lockPath(txn))
 
 
 ### Flush one directory after atomic metadata changes
@@ -432,7 +425,7 @@ def saveCheckpoint(pth, P, Q, L, it, mode, seed, source=""):
                 "source": np.asarray(source),
             }
 
-            # Projection checkpoints reattach immutable source-bound P on resume
+            # Reload fixed P from the validated projection input on resume
             if mode != "projection":
                 dat["P"] = np.ascontiguousarray(P)
             np.savez(out, **dat)
@@ -600,7 +593,8 @@ def methodInfo(args, use_gpu, mode, check):
                 else "Bootstrap layout: Chromosome-stratified from BIM"
             ),
             f"Bootstrap warm refit iterations: {defaults.BOOT_ITERATIONS:,}",
-            f"Bootstrap refits: {'CUDA' if use_gpu else 'CPU'} weighted QN from the full-data estimate",
+            f"Bootstrap refits: {'CUDA' if use_gpu else 'CPU'} weighted QN "
+            "from the full-data estimate",
             "Bootstrap storage: fused multiplicities | online Q variance",
         ]
     return res
@@ -1006,7 +1000,7 @@ def _run(args, stack):
             if not np.isfinite(L_resume):
                 raise ValueError("Checkpoint estimates have a non-finite data likelihood")
 
-            # CPU acceptance starts from the recomputed exact data objective
+            # Recompute the CPU likelihood before resuming
             run["L0"] = L_resume
 
         # CUDA scores resumed estimates after their single host-to-device transfer

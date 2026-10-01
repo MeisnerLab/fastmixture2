@@ -24,11 +24,11 @@ class OptimizersTest(unittest.TestCase):
             np.testing.assert_allclose(B.T @ B, np.eye(k), atol=1e-14)
             np.testing.assert_allclose(B[:, 0], -1.0 / np.sqrt(k), atol=2e-16)
 
-    def test_production_streaming_q_dispatch_targets_large_or_mapped_panels(self):
-        below = packedGenotypes(np.zeros((1, 500), dtype=np.uint8), 1_999)
-        threshold = packedGenotypes(np.zeros((1, 500), dtype=np.uint8), 2_000)
+    def test_production_streaming_q_dispatch_targets_medium_or_mapped_panels(self):
+        below = packedGenotypes(np.zeros((1, 32), dtype=np.uint8), 127)
+        threshold = packedGenotypes(np.zeros((1, 32), dtype=np.uint8), 128)
         mapped = packedGenotypes(np.zeros((1, 1), dtype=np.uint8), 4, mapped=True)
-        self.assertFalse(preferStreamedQ(np.zeros((1, 2000), dtype=np.uint8)))
+        self.assertFalse(preferStreamedQ(np.zeros((1, 128), dtype=np.uint8)))
         self.assertFalse(preferStreamedQ(below))
         self.assertTrue(preferStreamedQ(threshold))
         self.assertTrue(preferStreamedQ(mapped))
@@ -41,7 +41,7 @@ class OptimizersTest(unittest.TestCase):
         run = {"iter": 2, "tole": 1e-9, "check": 5, "batches": 32}
         with (
             patch.object(
-                functions, "batQuasi", side_effect=AssertionError("CPU path entered warm phase")
+                functions, "quasi", side_effect=AssertionError("CPU path entered warm phase")
             ) as warm,
             patch.object(functions, "sqpRun", return_value=expected) as mocked,
         ):
@@ -63,8 +63,8 @@ class OptimizersTest(unittest.TestCase):
             np.empty_like(Q),
         )
         pack = tuple(x.copy() for x in dec)
-        functions.batQuasi(G, *dec, BLOCK, None)
-        functions.batQuasi(packed, *pack, BLOCK, None)
+        functions.quasi(G, *dec, s=BLOCK)
+        functions.quasi(packed, *pack, s=BLOCK)
         for x, y in zip(pack, dec, strict=True):
             np.testing.assert_allclose(x, y, atol=1e-10, rtol=1e-12)
 
@@ -399,11 +399,11 @@ class OptimizersTest(unittest.TestCase):
             blocks = []
 
             ### Capture one selected marker window
-            def capture(_g, *_args):
-                blocks.append(_args[-2].copy())
+            def capture(_g, *_args, s):
+                blocks.append(s.copy())
 
             with (
-                patch.object(functions, "batQuasi", side_effect=capture),
+                patch.object(functions, "quasi", side_effect=capture),
                 patch.object(functions.kernels, "loglike", side_effect=(10.0, 11.0)),
                 patch.object(
                     functions, "likelihoodRun", return_value={"like": 11.0, "iter": 0, "conv": True}
@@ -433,8 +433,16 @@ class OptimizersTest(unittest.TestCase):
 
     def test_projection_batch_qn_uses_current_accel_q_api(self):
         q = Q.copy()
-        functions.qBatQuasi(
-            G, P.copy(), q, np.zeros_like(q), np.empty_like(q), np.empty_like(q), BLOCK
+        functions.quasi(
+            G,
+            P.copy(),
+            q,
+            np.zeros_like(q),
+            None,
+            None,
+            np.empty_like(q),
+            np.empty_like(q),
+            s=BLOCK,
         )
         np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-12)
 

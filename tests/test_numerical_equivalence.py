@@ -14,6 +14,97 @@ from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp, utils
 
 ### Check native arithmetic and bounded initialization
 class CpuEquivalenceTest(unittest.TestCase):
+    def test_called_scores_match_extended_precision_across_groups_and_tiles(self):
+        rng = np.random.default_rng(711)
+        for k in (3, 17):
+            for n in (1, 63, 64, 65, 513, 65_537):
+                m = 7
+                p = rng.uniform(1e-5, 1 - 1e-5, (m, k))
+                p[0], p[1] = 1e-5, 1 - 1e-5
+                q = rng.dirichlet(np.ones(k), n)
+                g = rng.integers(0, 3, (m, n), dtype=np.uint8)
+                h = p.astype(np.longdouble) @ q.astype(np.longdouble).T
+                for missing in (False, True):
+                    if missing:
+                        g[::3, ::7] = 9
+                    obs = g != 9
+                    d = g[obs]
+                    ref = np.sum(d * np.log(h[obs]) + (2 - d) * np.log1p(-h[obs]))
+                    like = kernels.loglikeMissing if missing else kernels.loglike
+                    with self.subTest(K=k, N=n, missing=missing):
+                        np.testing.assert_allclose(like(g, p, q), ref, atol=1e-8, rtol=3e-14)
+
+    def test_grouped_called_scores_preserve_tiny_products(self):
+        g = np.full((3, 513), 2, dtype=np.uint8)
+        p, q = np.full((3, 3), 1e-12), np.full((513, 3), 1 / 3)
+        ref = 2 * g.size * np.log(np.longdouble(p[0, 0]))
+        np.testing.assert_allclose(shared.loglike(g, p, q), ref, atol=1e-8, rtol=3e-14)
+
+    def test_weighted_scores_match_extended_precision_across_tiles(self):
+        rng = np.random.default_rng(709)
+        for k in (3, 17):
+            for n in (31, 65, 513, 1_027):
+                m = 19
+                p = rng.uniform(1e-5, 1 - 1e-5, (m, k))
+                p[0], p[1] = 1e-5, 1 - 1e-5
+                q = rng.dirichlet(np.ones(k), n)
+                g = rng.integers(0, 3, (m, n), dtype=np.uint8)
+                g[::3, ::7] = 9
+                u = np.arange(0, m, 2, dtype=np.uint32)
+                w = rng.integers(1, 5, u.size, dtype=np.uint32)
+                h = np.clip(p.astype(np.longdouble) @ q.astype(np.longdouble).T, 1e-5, 1 - 1e-5)
+                for fold in (False, True):
+                    mask = np.zeros_like(g)
+                    if fold:
+                        shared.maskFold(mask, 1, 5, 42)
+                    obs = (g != 9) & (mask != 9)
+                    d = np.where(obs, g, 0)
+                    ll = np.where(obs, d * np.log(h) + (2 - d) * np.log(1 - h), 0)
+                    ref = np.sum(ll[u] * w[:, None], dtype=np.longdouble)
+                    for data in (g, packGenotypes(g)):
+                        if fold:
+                            if kernels.isPacked(data):
+                                data = kernels.foldView(data, 1, 5, 42)
+                            else:
+                                data = data.copy()
+                                shared.maskFold(data, 1, 5, 42)
+                        with self.subTest(K=k, N=n, fold=fold, packed=kernels.isPacked(data)):
+                            got = kernels.loglikeWeighted(data, p, q, u, w)
+                            np.testing.assert_allclose(got, ref, atol=1e-8, rtol=3e-14)
+
+    def test_grouped_likelihood_scores_preserve_tiny_terms(self):
+        x = np.full((3, 513, 3), np.float32(1e-36))
+        p, q = np.full((3, 3), 0.5), np.full((513, 3), 1 / 3)
+        ref = x.shape[0] * x.shape[1] * np.log(np.longdouble(x[0, 0, 0]))
+        np.testing.assert_allclose(shared.loglikeLikelihood(x, p, q), ref, atol=1e-8, rtol=3e-14)
+
+    def test_sqp_p_step_matches_dense_quadratic_solution(self):
+        rng = np.random.default_rng(699)
+        for k in (2, 3, 4, 5, 6, 7, 8, 16, 32, 64, 128):
+            q = np.vstack((np.eye(k), rng.dirichlet(np.ones(k), k + 3)))
+            p = rng.uniform(0.43, 0.47, (5, k))
+            g = np.ones((5, q.shape[0]), dtype=np.uint8)
+
+            # Last two rows reach the lower and upper bounds
+            p[-2], p[-1] = 0.3, 0.7
+            g[-2], g[-1] = 0, 2
+            h = p @ q.T
+            s = g / h - (2 - g) / (1 - h)
+            w = g / h**2 + (2 - g) / (1 - h) ** 2
+            ref = np.empty_like(p)
+            for j in range(p.shape[0]):
+                ref[j] = p[j] + np.linalg.solve(q.T @ (w[j, :, None] * q), s[j] @ q)
+            np.clip(ref, 1e-5, 1 - 1e-5, out=ref)
+            with self.subTest(K=k):
+                for data in (g, packGenotypes(g)):
+                    out = np.empty_like(p)
+                    hp, gp = np.empty((5, k, k)), np.empty_like(p)
+                    if data is g:
+                        sqp.updateP(g, q, p, out, hp, gp)
+                    else:
+                        sqp.updatePPacked(data["data"], q, p, out, hp, gp, q.shape[0])
+                    np.testing.assert_allclose(out, ref, atol=5e-13, rtol=5e-13)
+
     def test_likelihood_statistics_match_dense_derivatives(self):
         rng = np.random.default_rng(701)
         m, n = 19, 23
@@ -59,6 +150,7 @@ class CpuEquivalenceTest(unittest.TestCase):
                 x /= x.sum(axis=2, keepdims=True)
                 x[::5, ::3] = np.float32(1 / 3)
                 x[0, ::2], x[1, ::2] = (0, 0, 1), (1, 0, 0)
+                x[2::4, ::7] = (1e-38, 0, 1)
                 g = kernels.likelihoodData(x)
                 h = p.astype(np.longdouble) @ q.astype(np.longdouble).T
                 h = np.clip(h, 1e-5, 1 - 1e-5)
@@ -74,6 +166,12 @@ class CpuEquivalenceTest(unittest.TestCase):
                     data = kernels.foldView(g, 1, 4, 71) if fold else g
                     with self.subTest(K=k, N=n, fold=fold):
                         obs = kernels.loglike(data, p, q)
+                        self.assertLessEqual(abs(obs - ref), 64 * np.finfo(float).eps * abs(ref))
+                        u = np.array([16, 0, 5, 5, 8], dtype=np.uint32)
+                        w = np.array([0, 2, 7, 1, 3], dtype=np.uint32)
+                        row = np.where(mask != 9, np.log(den), 0).sum(axis=1)
+                        ref = float(row[u] @ w.astype(np.longdouble))
+                        obs = kernels.loglikeWeighted(data, p, q, u, w)
                         self.assertLessEqual(abs(obs - ref), 64 * np.finfo(float).eps * abs(ref))
 
     def test_cached_als_matches_tiled_promotion(self):
@@ -107,6 +205,44 @@ class CudaEquivalenceTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.cp = loadCupy()
+
+    def test_grouped_scores_match_cpu_at_bounds_and_partial_groups(self):
+        cp = self.cp
+        rng = np.random.default_rng(711)
+        k, m = 3, 7
+        block, _, mem = gpu._kernelConfiguration(k)
+        kern, _ = gpu._compileKernels(
+            cp, k, block, ("packed_loglike", "likelihood_loglike"), gl=True, opt=True
+        )
+        for n in (31, 128, 257, 1_024, 1_027):
+            p = rng.uniform(1e-5, 1 - 1e-5, (m, k))
+            p[0], p[1] = 1e-5, 1 - 1e-5
+            q = rng.dirichlet(np.ones(k), n)
+            g = rng.integers(0, 3, (m, n), dtype=np.uint8)
+            g[::2, ::7] = 9
+            data = packGenotypes(g)
+            out = cp.empty(m, dtype=cp.float64)
+            dp, dq = cp.asarray(p), cp.asarray(q)
+            dims = tuple(np.int32(i) for i in (m, n, data["data"].shape[1]))
+            kern["packed_loglike"](
+                (m,), (block,), (cp.asarray(data["data"]), *dims, dp, dq, out), shared_mem=mem
+            )
+            with self.subTest(N=n, input="called"):
+                np.testing.assert_allclose(
+                    cp.sum(out).get(), kernels.loglikeMissing(data, p, q), atol=1e-8, rtol=3e-14
+                )
+            x = rng.uniform(0, 1, (m, n, 3)).astype(np.float32)
+            x /= x.sum(axis=2, keepdims=True)
+            x[::3, ::5] = np.float32(1 / 3)
+            x[0, ::2], x[1, ::2] = (0, 0, 1), (1, 0, 0)
+            x[2] = np.float32(1e-36)
+            kern["likelihood_loglike"](
+                (m,), (block,), (cp.asarray(x), *dims[:2], dp, dq, out), shared_mem=mem
+            )
+            with self.subTest(N=n, input="likelihood"):
+                np.testing.assert_allclose(
+                    cp.sum(out).get(), shared.loglikeLikelihood(x, p, q), atol=1e-8, rtol=3e-14
+                )
 
     def test_async_tile_schedule_is_bounded_and_preserves_partial_rows(self):
         cp = self.cp
@@ -162,7 +298,7 @@ class CudaEquivalenceTest(unittest.TestCase):
                     d["Q"].set(b)
                     x, z, t = np.empty_like(b), np.empty_like(b), np.zeros_like(b)
                     if fixed:
-                        functions.qQuasi(g, a, b, t, x, z)
+                        functions.quasi(g, a, b, t, None, None, x, z)
                     else:
                         c, e = np.empty_like(a), np.empty_like(a)
                         functions.quasi(g, a, b, t, c, e, x, z, y)

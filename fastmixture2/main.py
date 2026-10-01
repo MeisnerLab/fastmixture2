@@ -21,7 +21,7 @@ THREAD_ENV = (
 )
 
 
-### Set thread limits before importing numerical libraries
+### Set thread limits before imports and update already loaded runtimes
 def setThreads(n):
     if n <= 0:
         raise ValueError("Please select at least one thread")
@@ -29,8 +29,25 @@ def setThreads(n):
     for key in THREAD_ENV:
         os.environ[key] = val
     os.environ["OMP_DYNAMIC"] = "FALSE"
+    os.environ["OMP_MAX_ACTIVE_LEVELS"] = "1"
+    os.environ["OMP_NESTED"] = "FALSE"
     os.environ["MKL_DYNAMIC"] = "FALSE"
     os.environ.pop("MKL_DOMAIN_NUM_THREADS", None)
+    loaded = (
+        "numpy",
+        "scipy",
+        "fastmixture2.em",
+        "fastmixture2.svd",
+        "fastmixture2.shared",
+        "fastmixture2.sqp",
+    )
+    if any(key in sys.modules for key in loaded):
+        from threadpoolctl import threadpool_limits
+
+        from fastmixture2 import shared
+
+        threadpool_limits(limits=n)
+        shared.setThreads(n)
 
 
 ### Build the fastmixture2 command-line parser

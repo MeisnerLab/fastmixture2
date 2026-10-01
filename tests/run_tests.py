@@ -31,12 +31,21 @@ def main():
 
     print(f"Installed package: {package}", flush=True)
     print(f"Native threads: {args.threads}", flush=True)
+
+    # CLI tests can change the loaded runtimes for subsequent tests
+    class Result(unittest.TextTestResult):
+        def startTest(self, test):
+            setThreads(args.threads)
+            super().startTest(test)
+
     cwd = Path.cwd()
     with tempfile.TemporaryDirectory() as directory:
         try:
             os.chdir(directory)
             suite = unittest.defaultTestLoader.discover(str(tests))
-            result = unittest.TextTestRunner(verbosity=2, buffer=True).run(suite)
+            result = unittest.TextTestRunner(verbosity=2, buffer=True, resultclass=Result).run(
+                suite
+            )
         finally:
             os.chdir(cwd)
     raise SystemExit(not result.wasSuccessful())

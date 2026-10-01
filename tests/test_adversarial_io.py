@@ -13,6 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+from helpers import writePlink
 
 from fastmixture2 import em, gpu, kernels, shared, utils
 from fastmixture2 import fastmixture2 as app
@@ -29,25 +30,10 @@ def _writeBeagle(pth, M=4, N=3):
             out.write(f"m{j} A C {vals}\n")
 
 
-### Write one valid small SNP-major PLINK source
-def _writePlink(pfx, G):
-    M, N = G.shape
-    code = np.ones((M, (N + 3) // 4, 4), dtype=np.uint8)
-    recode = np.zeros(10, dtype=np.uint8)
-    recode[[0, 1, 2, 9]] = (3, 2, 0, 1)
-    code.reshape(M, -1)[:, :N] = recode[G]
-    B = code[:, :, 0] | code[:, :, 1] << 2 | code[:, :, 2] << 4 | code[:, :, 3] << 6
-    pfx.with_suffix(".bed").write_bytes(b"\x6c\x1b\x01" + B.tobytes())
-    pfx.with_suffix(".fam").write_text("".join(f"F{i} I{i} 0 0 0 -9\n" for i in range(G.shape[1])))
-    pfx.with_suffix(".bim").write_text(
-        "".join(f"1 rs{j} 0 {j + 1} A C\n" for j in range(G.shape[0]))
-    )
-
-
 ### Attempt to take one cache lock in a child process
 def _takeLock(cache, pipe):
     pipe.send("waiting")
-    with utils._likelihoodCacheLock(cache):
+    with utils.fileLock(utils.lockPath(cache)):
         pipe.send("acquired")
     pipe.close()
 
@@ -62,15 +48,15 @@ class AdversarialIoTest(unittest.TestCase):
             cache, txn = root / "cache.npy", root / "run.txn"
             lock = Path(utils.lockPath(cache))
             self.assertEqual(utils.lockPath(alias / cache.name), str(lock))
-            self.assertEqual(Path(app._transactionLock(txn)).parent, lock.parent)
-            self.assertNotEqual(app._transactionLock(txn), str(lock))
-            with utils._likelihoodCacheLock(cache):
+            self.assertEqual(Path(utils.lockPath(txn)).parent, lock.parent)
+            self.assertNotEqual(utils.lockPath(txn), str(lock))
+            with utils.fileLock(utils.lockPath(cache)):
                 inode = lock.stat().st_ino
                 self.assertEqual(lock.parent.stat().st_mode & 0o777, 0o700)
                 self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
                 with app._outputLock(txn):
                     self.assertEqual(len(list(lock.parent.iterdir())), 2)
-            with utils._likelihoodCacheLock(cache):
+            with utils.fileLock(utils.lockPath(cache)):
                 self.assertEqual(lock.stat().st_ino, inode)
             self.assertFalse(Path(str(cache) + ".lock").exists())
 
@@ -252,7 +238,7 @@ class AdversarialIoTest(unittest.TestCase):
             cache = str(Path(dr) / "tiny.gl.npy")
             recv, send = multiprocessing.Pipe(False)
             ctx = multiprocessing.get_context("spawn")
-            with utils._likelihoodCacheLock(cache):
+            with utils.fileLock(utils.lockPath(cache)):
                 proc = ctx.Process(target=_takeLock, args=(cache, send))
                 proc.start()
                 self.assertEqual(recv.recv(), "waiting")
@@ -341,7 +327,7 @@ class AdversarialIoTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
             pfx, out, ckpt = root / "tiny", root / "fit", root / "fit.npz"
-            _writePlink(pfx, G)
+            writePlink(pfx, G)
             args = parser.parse_args(
                 [
                     "--bfile",
@@ -383,7 +369,7 @@ class AdversarialIoTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
             pfx, out, ckpt = root / "tiny", root / "fit", root / "fit.npz"
-            _writePlink(pfx, G)
+            writePlink(pfx, G)
             args = parser.parse_args(
                 [
                     "--bfile",
@@ -428,7 +414,7 @@ class AdversarialIoTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
             pfx, out = root / "tiny", root / "fit"
-            _writePlink(pfx, G)
+            writePlink(pfx, G)
             args = parser.parse_args(["--bfile", str(pfx), "-k", "2", "--out", str(out)])
             stem = Path(f"{out}.K2.s42")
             qth, pth, log = Path(f"{stem}.Q"), Path(f"{stem}.P"), Path(f"{stem}.log")
@@ -679,7 +665,7 @@ class AdversarialIoTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
             pfx, y = root / "tiny", root / "labels.txt"
-            _writePlink(pfx, G)
+            writePlink(pfx, G)
             y.write_text("0\n0\n0\n")
             args = parser.parse_args(
                 ["--bfile", str(pfx), "-k", "2", "--supervised", str(y), "--out", str(root / "fit")]

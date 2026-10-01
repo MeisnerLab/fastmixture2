@@ -175,7 +175,9 @@ class InitializationTest(unittest.TestCase):
         np.testing.assert_allclose(p_obs, p_ref, atol=2e-7, rtol=2e-7)
 
         q_obs = utils._alsQ(p_ref, x, w)
-        fused_p, fused_q = utils._fullALS(q, z, np.ones(rank, dtype=np.float32), w, f)
+        factors = (z, np.full(rank, 0.5, dtype=np.float64), f)
+        fused_p = utils._alsP(q, factors, w)
+        fused_q = utils._alsQ(fused_p, factors, w)
         np.testing.assert_allclose(fused_p, p_ref, atol=2e-7, rtol=2e-7)
 
         # Promote each accepted P before forming its Q reference
@@ -188,6 +190,40 @@ class InitializationTest(unittest.TestCase):
                 np.clip(q_ref, 1e-5, 1.0 - 1e-5, out=q_ref)
                 q_ref /= np.sum(q_ref, axis=1, keepdims=True)
                 np.testing.assert_allclose(q_out, q_ref, atol=2e-7, rtol=2e-7)
+
+    def test_als_rank_fallback_matches_double_precision_least_squares(self):
+        rng = np.random.default_rng(8423)
+        for eps in (1e-4, 1e-7, 0.0):
+            with self.subTest(separation=eps):
+                A = rng.uniform(0.1, 0.9, (137, 3)).astype(np.float32)
+                A[:, 2] = A[:, 0] + eps * rng.normal(size=137).astype(np.float32)
+                B = rng.normal(size=(137, 4)).astype(np.float32)
+                ref = np.linalg.lstsq(
+                    A.astype(np.float64), B.astype(np.float64), rcond=defaults.ALS_RCOND
+                )[0]
+                for chunk in (17, 8192):
+                    C = utils._alsRegression(A, B, chunk)
+                    self.assertEqual(C.dtype, np.float64)
+                    np.testing.assert_allclose(C, ref, atol=1e-6, rtol=1e-6)
+                    np.testing.assert_allclose(
+                        A.astype(np.float64) @ C, A.astype(np.float64) @ ref, atol=2e-7, rtol=1e-6
+                    )
+
+    def test_als_q_matches_double_precision_reference_with_collinear_components(self):
+        rng = np.random.default_rng(8429)
+        P = rng.uniform(0.1, 0.9, (137, 3)).astype(np.float32)
+        P[:, 2] = P[:, 0]
+        X = rng.normal(size=(137, 3)).astype(np.float32)
+        W = rng.normal(size=(19, 3)).astype(np.float32)
+        ref = (
+            W.astype(np.float64)
+            @ np.linalg.lstsq(P.astype(np.float64), X.astype(np.float64), rcond=defaults.ALS_RCOND)[
+                0
+            ].T
+        )
+        np.clip(ref, 1e-5, 1.0 - 1e-5, out=ref)
+        ref /= ref.sum(axis=1, keepdims=True)
+        np.testing.assert_allclose(utils._alsQ(P, X, W), ref, atol=2e-7, rtol=2e-7)
 
 
 if __name__ == "__main__":

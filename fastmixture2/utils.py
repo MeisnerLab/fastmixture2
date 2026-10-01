@@ -328,7 +328,7 @@ def _saveFrequencyCache(G, f):
     pth = f"{cache}.freq.npy"
     tmp = None
     try:
-        with _likelihoodCacheLock(cache):
+        with fileLock(lockPath(cache)):
             if _likelihoodCacheKey(cache) != key:
                 return
             with open(f"{cache}.json") as src:
@@ -397,11 +397,6 @@ def fileLock(pth):
         fcntl.flock(fd, fcntl.LOCK_EX)
         stack.callback(fcntl.flock, fd, fcntl.LOCK_UN)
         return stack.pop_all()
-
-
-### Serialize cache validation and replacement across local processes
-def _likelihoodCacheLock(cache):
-    return fileLock(lockPath(cache))
 
 
 ### Atomically save likelihood-cache metadata
@@ -542,7 +537,7 @@ def readBeagle(beagle, cache=None, meta=None):
             meta.seek(0)
             meta.truncate()
 
-        lock = nullcontext() if cache is None else _likelihoodCacheLock(cache)
+        lock = nullcontext() if cache is None else fileLock(lockPath(cache))
         with lock:
             src_key = _beagleKey(beagle)
             L = _openLikelihoodCache(cache, src_key)
@@ -1085,16 +1080,6 @@ def _alsQ(P, X, W):
     return Q
 
 
-### Fuse the full ALS sweep without storing the augmented matrix
-def _fullALS(Q, U, S, W, f):
-    X = (U, 0.5 * S.astype(np.float64), f)
-    P = _alsApply(X, _alsRegression(Q, W).T)
-    svd.projectP(P)
-    Q = _alsApply(W, _alsRegression(P, X).T)
-    svd.projectQ(Q)
-    return P, Q
-
-
 ### Convert ALS estimates to constrained float64 arrays
 def _finishALS(P, Q, gl=False):
     e = 1e-5
@@ -1147,7 +1132,9 @@ def factorSub(U_sub, U_all, S, V, f, s, iter, tole, rng, gl=False):
     P0, Q = _factorALS(X, W, iter, tole, rng)
     del X, P0
 
-    P, Q = _fullALS(Q, U_all, S, W, f)
+    X = (U_all, 0.5 * S.astype(np.float64), f)
+    P = _alsP(Q, X, W)
+    Q = _alsQ(P, X, W)
     return _finishALS(P, Q, gl)
 
 

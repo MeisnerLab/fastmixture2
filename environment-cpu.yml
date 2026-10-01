@@ -4,6 +4,8 @@ channels:
 dependencies:
   - python>=3.10
   - numpy>=2.0.0
+  - scipy>=1.14
+  - threadpoolctl>=3.5
   - blas
   - c-compiler
   - cython>=3.0

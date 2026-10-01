@@ -256,7 +256,10 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             text = console.getvalue()
             self.assertTrue(
                 text.startswith(
-                    "------------------------------------------------------\nfastmixture2 v2.0.0\nUnsupervised mode\nK=3, seed=42, threads=1, device=CPU\n------------------------------------------------------\n"
+                    "------------------------------------------------------\n"
+                    "fastmixture2 v2.0.0\nUnsupervised mode\n"
+                    "K=3, seed=42, threads=1, device=CPU\n"
+                    "------------------------------------------------------\n"
                 )
             )
             self.assertNotIn("J. Meisner", text)
@@ -434,7 +437,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         p_ref, q_ref = p.copy(), q.copy()
 
         ### Degrade one warm state deliberately
-        def degrade(_g, p0, q0, *_args):
+        def degrade(_g, p0, q0, *_args, s):
             p0.fill(0.25)
             q0.fill(1.0 / q0.shape[1])
 
@@ -449,7 +452,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             return {"like": L0, "iter": 0, "conv": True}
 
         with (
-            patch.object(functions, "batQuasi", side_effect=degrade),
+            patch.object(functions, "quasi", side_effect=degrade),
             patch.object(functions.kernels, "loglike", side_effect=(10.0, 5.0)) as like,
             patch.object(functions, "likelihoodRun", side_effect=inspect_tail),
         ):
@@ -479,7 +482,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         p_ref, q_ref = p.copy(), q.copy()
 
         ### Degrade one projected warm state deliberately
-        def degrade(_g, _p, q0, *_args):
+        def degrade(_g, _p, q0, *_args, s):
             q0.fill(1.0 / q0.shape[1])
 
         ### Check the restored projected state
@@ -490,7 +493,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             return {"like": L0, "iter": 0, "conv": True}
 
         with (
-            patch.object(functions, "qBatQuasi", side_effect=degrade),
+            patch.object(functions, "quasi", side_effect=degrade),
             patch.object(functions.kernels, "loglike", side_effect=(10.0, 5.0)),
             patch.object(functions, "likelihoodRun", side_effect=inspect_tail),
         ):
@@ -593,7 +596,8 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             text = console.getvalue()
             self.assertIn("fastmixture2 v2.0.0\nProjection mode\n", text)
             self.assertIn(
-                "\n\nVariant metadata: variants validated (0 flipped, 1 strand-ambiguous trusted).\n\n",
+                "\n\nVariant metadata: variants validated "
+                "(0 flipped, 1 strand-ambiguous trusted).\n\n",
                 text,
             )
             q_path = Path(f"{projection}.K3.s42.Q")

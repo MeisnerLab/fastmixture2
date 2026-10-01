@@ -110,7 +110,6 @@ cdef inline void _fillLikelihoodRow(
         f32 l0, l1, l2, w0, w1, w2, den
     for i in range(N):
         if fold >= 0 and heldOut(marker, i, N, fold, folds, seed):
-
             # Held-out entries contribute zero to the centered matrix
             out[i] = 0.0
             continue
