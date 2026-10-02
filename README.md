@@ -61,6 +61,9 @@ fastmixture2 --bfile cohort --K 5 --threads 8 --gpu --out cohort.gpu
 CPU and CUDA support `2 <= K <= 128` for both input formats in all modes.
 CUDA keeps input data on the GPU when they fit and streams in blocks otherwise.
 Small CPU/GPU differences can arise from floating-point arithmetic.
+Resident CUDA fits use float32 statistics while gains remain material, then
+switch to float64 refinement. There is no fixed float32 iteration cap.
+Likelihood checks stay in float64, and `--iter` still limits the total run.
 
 CPU SQP uses tiled BLAS statistics for Q and P at every supported K.
 This applies to PLINK and genotype likelihoods in all modes.

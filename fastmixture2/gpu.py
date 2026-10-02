@@ -4199,16 +4199,13 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
     if not off:
         L = _miniBatchWarm(np, D, p, q, p1, p2, q1, q2, P, Q, rng, L, run, fixed)
     ts = perf_counter()
-    n_mixed = defaults.gpuLikelihoodIterations(D["K"])
-    if D["mode"] != "resident" or off:
-        n_mixed = 0
-    n_mixed = min(n_mixed, max(0, n_it - n_tail))
+    n_mixed = max(0, n_it - n_tail) if D["mode"] == "resident" and not off else 0
     quiet = run.get("quiet", False)
     target = "fixed-P " if fixed else ""
     logInfo(run, f"Optimizer: {target}likelihood EM/QN -> SQP/ZAL")
     logInfo(run, f"Initial log-likelihood: {L:,.1f}")
     if n_mixed:
-        logInfo(run, f"Precision: float32 EM statistics <= {n_mixed:,} iterations")
+        logInfo(run, "Precision: adaptive float32 EM statistics with float64 refinement")
     if not quiet:
         print(f"Initial log-like: {L:,.1f}")
         print()
@@ -4237,6 +4234,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
             )
             mixed = False
             n_mixed = it - 1
+            logInfo(run, f"Iteration {off + it:,}: switching to float64 SQP statistics (no gain)")
         if not np.isfinite(L1) or L1 < L:
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
@@ -4259,6 +4257,10 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
             if mix_n == win:
                 if L - mix_L <= win * tole * nrm:
                     n_mixed = it
+                    logInfo(
+                        run,
+                        f"Iteration {off + it:,}: switching to float64 SQP statistics (small gain)",
+                    )
                 mix_n = 0
             win_n, win_L = 0, L
         else:
@@ -4320,11 +4322,8 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
 
     n_it, tole, check = run["iter"], run["tole"], run["check"]
     off = run.get("off", 0)
-    n_mixed = defaults.gpuSqpIterations(D["K"])
     n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
-    if D["mode"] != "resident" or off:
-        n_mixed = 0
-    n_mixed = min(n_mixed, max(0, n_it - n_tail))
+    n_mixed = max(0, n_it - n_tail) if D["mode"] == "resident" and not off else 0
     n_exact = n_tail if n_mixed else 1
     nrm = _fitNormalization(D, q_nrm, run)
     p, q = D["P"], D["Q"]
@@ -4343,7 +4342,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
     logInfo(run, f"Optimizer: CUDA bounded SQP/ZAL | {mode} | depth {Z['d']:,}")
     logInfo(run, f"Initial log-likelihood: {L:,.1f}")
     if n_mixed:
-        logInfo(run, f"Precision: float32 SQP statistics <= {n_mixed:,} iterations")
+        logInfo(run, "Precision: adaptive float32 SQP statistics with float64 refinement")
     if W is not None and W["hq"] is not None:
         logInfo(
             run,
@@ -4385,6 +4384,8 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
             L1, first = _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, False, fixed, tole * nrm)
             mixed = False
             n_mixed = it - 1
+
+            logInfo(run, f"Iteration {off + it:,}: switching to float64 SQP statistics (no gain)")
 
         if not kernels.scoreImproves(L1, L):
             # Try exact EM/QN before declaring an SQP stall

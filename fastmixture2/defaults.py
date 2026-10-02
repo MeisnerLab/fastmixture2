@@ -29,16 +29,12 @@ ALS_RCOND = 1e-10
 ALS_MAX_ITERATIONS = 1_000
 ALS_TOLERANCE = 1e-4
 
-# CUDA float32 and float64 iteration limits
-GPU_SQP_APPROXIMATE_ITERATIONS = 32
-GPU_SQP_LOW_K_ITERATIONS = 8
+# CUDA refinement
 GPU_SQP_EXACT_POLISH_ITERATIONS = 2
 GPU_SQP_BLAS_MIN_VALUES = 8 << 20
 GPU_SQP_Q_REUSE_MIN_K = 10
 GPU_SQP_Q_REUSE_DELAY = 8
 GPU_SQP_Q_CACHE_BYTES = 64 << 20
-GPU_LIKELIHOOD_APPROXIMATE_ITERATIONS = 1_000
-GPU_LIKELIHOOD_LOW_K_ITERATIONS = 50
 GPU_LIKELIHOOD_EXACT_POLISH_ITERATIONS = 10
 LIKELIHOOD_TRUST_RADIUS = 0.02
 # Halve the step before falling back to EM
@@ -108,20 +104,6 @@ def svdWidth(M, N, K):
 def sqpMarkerChunk(M, K, chunk=SQP_MARKER_CHUNK):
     b = (K * K + K) * 8
     return max(1, min(M, chunk, SQP_MARKER_WORKSPACE_BYTES // b))
-
-
-### Select the CUDA float32 likelihood iteration limit
-def gpuLikelihoodIterations(K):
-    if K <= 3:
-        return GPU_LIKELIHOOD_LOW_K_ITERATIONS
-    return GPU_LIKELIHOOD_APPROXIMATE_ITERATIONS
-
-
-### Select the CUDA float32 SQP iteration limit
-def gpuSqpIterations(K):
-    if K <= 3:
-        return GPU_SQP_LOW_K_ITERATIONS
-    return GPU_SQP_APPROXIMATE_ITERATIONS
 
 
 ### Select the marker-window count

@@ -36,6 +36,76 @@ def weakQn(_cp, q, _q1, q2, qo, p=None, _p1=None, p2=None, po=None):
     weak(q, qo, q2)
 
 
+### Keep real CUDA maps productive beyond the former precision caps
+def checkAdaptive(test, gl=False):
+    loadCupy()
+    for K, limit in ((3, 66), (4, 1_012)) if gl else ((2, 14), (5, 38)):
+        called, G, P, Q = makeLikelihoodFixture(M=120, N=30, K=K)
+        if not gl:
+            G = packGenotypes(called)
+        modes = ("joint",) if limit > 1_000 else ("joint", "fixed", "supervised")
+        for mode in modes:
+            with test.subTest(gl=gl, K=K, mode=mode):
+                fixed = mode == "fixed"
+                y = np.arange(30, dtype=np.uint8) % (K + 1) if mode == "supervised" else None
+                p, q = P.copy(), Q.copy()
+                if y is not None:
+                    kernels.superQ(q, y)
+                pinned = q[y > 0].copy() if y is not None else None
+                seen = []
+                sqp, em = gpu._sqpProposal, gpu._likelihoodProposal
+
+                def slow(d, p, q, p1, p2, q1, q2, L, mixed, fixed, first):
+                    po, qo = (p1, q1) if first else (p2, q2)
+                    a = 0.001 if limit > 1_000 else 0.01
+                    if not fixed:
+                        po[:] = p + a * (po - p)
+                    qo[:] = q + a * (qo - q)
+                    gpu._superQ(d, qo)
+                    val = d["likelihood"](d, p if fixed else po, qo)
+                    test.assertTrue(kernels.scoreImproves(val, L))
+                    seen.append(mixed)
+                    return val, first
+
+                def sqpStep(cp, d, p, q, p1, p2, q1, q2, z, L, mixed, fixed, tol):
+                    _, first = sqp(cp, d, p, q, p1, p2, q1, q2, z, L, mixed, fixed, tol)
+                    return slow(d, p, q, p1, p2, q1, q2, L, mixed, fixed, first)
+
+                def emStep(d, p, q, p1, p2, q1, q2, L, mixed, fixed, tol):
+                    _, first = em(d, p, q, p1, p2, q1, q2, L, mixed, fixed, tol)
+                    return slow(d, p, q, p1, p2, q1, q2, L, mixed, fixed, first)
+
+                fn = gpu.likelihoodRun if gl else gpu.sqpRun
+                with (
+                    patch.object(gpu, "_sqpProposal", side_effect=sqpStep),
+                    patch.object(gpu, "_likelihoodProposal", side_effect=emStep),
+                ):
+                    res = fn(
+                        G,
+                        p,
+                        q,
+                        np.full(30, 240.0),
+                        y,
+                        {"iter": limit, "tole": 0.0, "check": 100, "quiet": True},
+                        fixed=fixed,
+                    )
+                tail = (
+                    defaults.GPU_LIKELIHOOD_EXACT_POLISH_ITERATIONS
+                    if gl
+                    else defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
+                )
+                test.assertEqual(seen, [True] * (limit - tail) + [False] * tail)
+                test.assertEqual(res["iter"], limit)
+                test.assertEqual(res["status"], "iteration limit")
+                test.assertFalse(res["conv"])
+                test.assertAlmostEqual(res["like"], kernels.loglike(G, p, q), places=8)
+                assertValid(p, q)
+                if fixed:
+                    np.testing.assert_array_equal(p, P)
+                if y is not None:
+                    np.testing.assert_allclose(q[y > 0], pinned, atol=1e-15, rtol=0.0)
+
+
 ### Exercise a real backend with conservative SQP steps
 def checkWindow(test, cuda=False):
     if cuda:
@@ -377,6 +447,12 @@ class ConvergenceTest(unittest.TestCase):
 
 ### Require native CUDA kernels for convergence regressions
 class CudaConvergenceTest(unittest.TestCase):
+    def test_productive_sqp_keeps_float32_until_final_refinement(self):
+        checkAdaptive(self)
+
+    def test_productive_em_keeps_float32_until_final_refinement(self):
+        checkAdaptive(self, gl=True)
+
     def test_independent_em_resets_the_window_and_preserves_the_limit(self):
         checkWindow(self, cuda=True)
 

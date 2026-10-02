@@ -539,7 +539,7 @@ def methodInfo(args, use_gpu, mode, check):
         ]
         if use_gpu:
             res += warm + [
-                f"CUDA float32 EM iterations: <= {defaults.gpuLikelihoodIterations(args.K):,}",
+                "CUDA float32 EM statistics: adaptive",
                 "CUDA float64 polish iterations: "
                 f">= {defaults.GPU_LIKELIHOOD_EXACT_POLISH_ITERATIONS:,}",
                 "Streamed and resumed CUDA statistics: float64",
@@ -553,7 +553,7 @@ def methodInfo(args, use_gpu, mode, check):
     elif use_gpu:
         prefix = "fixed-P " if fixed else ""
         res += warm + [
-            (f"CUDA float32 {prefix}SQP iterations: <= {defaults.gpuSqpIterations(args.K):,}"),
+            f"CUDA float32 {prefix}SQP statistics: adaptive",
             f"CUDA float64 polish iterations: >= {defaults.GPU_SQP_EXACT_POLISH_ITERATIONS:,}",
             "Streamed and resumed CUDA statistics: float64",
         ]
