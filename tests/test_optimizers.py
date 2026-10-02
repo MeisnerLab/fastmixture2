@@ -9,7 +9,6 @@ import numpy as np
 from helpers import assertValid, makeFixture, packGenotypes
 
 from fastmixture2 import defaults, functions, kernels, shared, sqp
-from fastmixture2.kernels import packedGenotypes, preferStreamedQ
 
 M, N, K, G, P, Q, BLOCK = makeFixture()
 
@@ -23,15 +22,6 @@ class OptimizersTest(unittest.TestCase):
             np.testing.assert_allclose(B, B.T, atol=2e-15)
             np.testing.assert_allclose(B.T @ B, np.eye(k), atol=1e-14)
             np.testing.assert_allclose(B[:, 0], -1.0 / np.sqrt(k), atol=2e-16)
-
-    def test_production_streaming_q_dispatch_targets_medium_or_mapped_panels(self):
-        below = packedGenotypes(np.zeros((1, 32), dtype=np.uint8), 127)
-        threshold = packedGenotypes(np.zeros((1, 32), dtype=np.uint8), 128)
-        mapped = packedGenotypes(np.zeros((1, 1), dtype=np.uint8), 4, mapped=True)
-        self.assertFalse(preferStreamedQ(np.zeros((1, 128), dtype=np.uint8)))
-        self.assertFalse(preferStreamedQ(below))
-        self.assertTrue(preferStreamedQ(threshold))
-        self.assertTrue(preferStreamedQ(mapped))
 
     def test_called_cpu_dispatches_directly_to_sqp(self):
         p = P.copy()
@@ -82,20 +72,18 @@ class OptimizersTest(unittest.TestCase):
             np.testing.assert_allclose(p_packed, p_decoded, atol=1e-12)
             np.testing.assert_allclose(q_packed, q_decoded, atol=1e-12)
 
-    def test_marker_major_streaming_q_sqp_matches_chunked_packed_sqp(self):
+    def test_sample_shards_match_chunked_packed_sqp(self):
         geno = G.copy()
         geno[::13, ::7] = 9
         packed = packGenotypes(geno)
         p_chunked, q_chunked = np.empty_like(P), np.empty_like(Q)
         p_streamed, q_streamed = np.empty_like(P), np.empty_like(Q)
         functions.sqpMap(packed, P, Q, p_chunked, q_chunked, functions.sqpState(P, Q, 47, 11))
-        functions.sqpMap(
-            packed, P, Q, p_streamed, q_streamed, functions.sqpState(P, Q, 47, 11, stream_q=True)
-        )
+        functions.sqpMap(packed, P, Q, p_streamed, q_streamed, functions.sqpState(P, Q, 47, 7))
         np.testing.assert_allclose(p_streamed, p_chunked, atol=1e-12)
         np.testing.assert_allclose(q_streamed, q_chunked, atol=1e-12)
 
-    def test_specialized_sqp_statistics_match_all_genotype_layouts(self):
+    def test_blas_sqp_maps_match_packed_and_decoded_genotypes(self):
         rng = np.random.default_rng(409)
         markers, samples = 23, 19
         geno = rng.integers(0, 3, (markers, samples), dtype=np.uint8)
@@ -108,33 +96,21 @@ class OptimizersTest(unittest.TestCase):
             q_ref = np.empty_like(q)
             packed_p = np.empty_like(p)
             packed_q = np.empty_like(q)
-            stream_p = np.empty_like(p)
-            stream_q = np.empty_like(q)
             functions.sqpMap(geno, p, q, p_ref, q_ref, functions.sqpState(p, q, markers, samples))
             functions.sqpMap(packed, p, q, packed_p, packed_q, functions.sqpState(p, q, markers, 7))
-            functions.sqpMap(
-                packed,
-                p,
-                q,
-                stream_p,
-                stream_q,
-                functions.sqpState(p, q, markers, 7, stream_q=True),
-            )
             np.testing.assert_allclose(packed_p, p_ref, atol=2e-12)
             np.testing.assert_allclose(packed_q, q_ref, atol=2e-12)
-            np.testing.assert_allclose(stream_p, p_ref, atol=2e-12)
-            np.testing.assert_allclose(stream_q, q_ref, atol=2e-12)
 
-    def test_marker_major_sqp_automatically_sample_shards_under_memory_bound(self):
+    def test_sqp_automatically_sample_shards_under_memory_bound(self):
         packed = packGenotypes(G)
         p_ref, p_obs = np.empty_like(P), np.empty_like(P)
         q_ref, q_obs = np.empty_like(Q), np.empty_like(Q)
-        full = functions.sqpState(P, Q, M, N, stream_q=True)
+        full = functions.sqpState(P, Q, M, N)
         functions.sqpMap(packed, P, Q, p_ref, q_ref, full)
 
         n_byte = (K * K + K) * 8
-        with patch.object(defaults, "SQP_STREAM_WORKSPACE_BYTES", 11 * n_byte):
-            sharded = functions.sqpState(P, Q, M, N, stream_q=True)
+        with patch.object(defaults, "SQP_SAMPLE_WORKSPACE_BYTES", 11 * n_byte):
+            sharded = functions.sqpState(P, Q, M, N)
         self.assertEqual(sharded["n"], 11)
         functions.sqpMap(packed, P, Q, p_obs, q_obs, sharded)
         np.testing.assert_allclose(p_obs, p_ref, atol=1e-12)

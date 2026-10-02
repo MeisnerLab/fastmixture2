@@ -13,7 +13,14 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from helpers import bootstrapStep, cudaAux, loadCupy, makeLikelihoodFixture, writeBeagle
+from helpers import (
+    blasLikelihoodQ,
+    bootstrapStep,
+    cudaAux,
+    loadCupy,
+    makeLikelihoodFixture,
+    writeBeagle,
+)
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, svd, utils
 from fastmixture2 import fastmixture2 as app
@@ -31,37 +38,24 @@ class LikelihoodsTest(unittest.TestCase):
         for fold in (False, True):
             X = kernels.foldView(G, 1, 4, 81) if fold else G
             f, n, seed = (1, 4, 81) if fold else (-1, 1, 0)
-            for stream in (False, True):
-                for fixed in (False, True):
-                    with self.subTest(fold=fold, stream=stream, fixed=fixed):
-                        S = functions.sqpState(P, Q, 31, 19, stream_q=stream, fixed=fixed)
-                        po = None if fixed else np.empty_like(P)
-                        qo, ref = np.empty_like(Q), np.empty_like(Q)
-                        r = defaults.LIKELIHOOD_TRUST_RADIUS
-                        functions.sqp.updateLikelihoodQ(
-                            X["data"],
-                            Q,
-                            ref,
-                            P,
-                            S["hq"],
-                            S["gq"],
-                            S["B"],
-                            r,
-                            Q.shape[0],
-                            0,
-                            f,
-                            n,
-                            seed,
+            for fixed in (False, True):
+                with self.subTest(fold=fold, fixed=fixed):
+                    S = functions.sqpState(P, Q, 31, 19, fixed=fixed)
+                    po = None if fixed else np.empty_like(P)
+                    qo, ref = np.empty_like(Q), np.empty_like(Q)
+                    r = defaults.LIKELIHOOD_TRUST_RADIUS
+                    functions.sqp.updateLikelihoodQ(
+                        X["data"], Q, ref, P, S["hq"], S["gq"], S["B"], r, Q.shape[0], 0, f, n, seed
+                    )
+                    kernels.superQ(ref, y)
+                    functions.sqpMap(X, P, Q, po, qo, S, y)
+                    np.testing.assert_allclose(qo, ref, atol=2e-13, rtol=0)
+                    if not fixed:
+                        expected = np.empty_like(P)
+                        functions.sqp.updateLikelihoodP(
+                            X["data"], ref, P, expected, S["hp"], S["gp"], r, 0, f, n, seed
                         )
-                        kernels.superQ(ref, y)
-                        functions.sqpMap(X, P, Q, po, qo, S, y)
-                        np.testing.assert_allclose(qo, ref, atol=2e-13, rtol=0)
-                        if not fixed:
-                            expected = np.empty_like(P)
-                            functions.sqp.updateLikelihoodP(
-                                X["data"], ref, P, expected, S["hp"], S["gp"], r, 0, f, n, seed
-                            )
-                            np.testing.assert_allclose(po, expected, atol=2e-13, rtol=0)
+                        np.testing.assert_allclose(po, expected, atol=2e-13, rtol=0)
 
     def test_likelihood_sqp_shards_match_full_map(self):
         _, G, P, Q = makeLikelihoodFixture(M=31, N=19, K=3)
@@ -69,18 +63,17 @@ class LikelihoodsTest(unittest.TestCase):
             X = kernels.foldView(G, 1, 4, 81) if fold else G
             p_ref, q_ref = np.empty_like(P), np.empty_like(Q)
             functions.sqpMap(X, P, Q, p_ref, q_ref, functions.sqpState(P, Q))
-            for stream in (False, True):
-                for fixed in (False, True):
-                    with (
-                        self.subTest(fold=fold, stream=stream, fixed=fixed),
-                        patch.object(defaults, "SQP_STREAM_WORKSPACE_BYTES", 5 * 12 * 8),
-                    ):
-                        S = functions.sqpState(P, Q, 7, 5, stream_q=stream, fixed=fixed)
-                        po, qo = None if fixed else np.empty_like(P), np.empty_like(Q)
-                        functions.sqpMap(X, P, Q, po, qo, S)
-                        np.testing.assert_allclose(qo, q_ref, atol=2e-13, rtol=0)
-                        if not fixed:
-                            np.testing.assert_allclose(po, p_ref, atol=2e-13, rtol=0)
+            for fixed in (False, True):
+                with (
+                    self.subTest(fold=fold, fixed=fixed),
+                    patch.object(defaults, "SQP_SAMPLE_WORKSPACE_BYTES", 5 * 12 * 8),
+                ):
+                    S = functions.sqpState(P, Q, 7, 5, fixed=fixed)
+                    po, qo = None if fixed else np.empty_like(P), np.empty_like(Q)
+                    functions.sqpMap(X, P, Q, po, qo, S)
+                    np.testing.assert_allclose(qo, q_ref, atol=2e-13, rtol=0)
+                    if not fixed:
+                        np.testing.assert_allclose(po, p_ref, atol=2e-13, rtol=0)
 
     def test_likelihood_zal_safeguards_preserve_accepted_state(self):
         _, G, P, Q = makeLikelihoodFixture(M=13, N=9, K=3)
@@ -156,7 +149,7 @@ class LikelihoodsTest(unittest.TestCase):
         for stream in (False, True):
             for fold in (False, True):
                 for fixed in (False, True):
-                    with self.subTest(stream=stream, fold=fold, fixed=fixed):
+                    with self.subTest(fold=fold, fixed=fixed):
                         X = kernels.foldView(G, 1, 4, 81) if fold else G
                         if stream:
                             D = gpu._likelihoodStreamedBackend(
@@ -318,24 +311,22 @@ class LikelihoodsTest(unittest.TestCase):
             np.testing.assert_allclose(Q1, Q, atol=2e-15, rtol=0.0)
 
             B = functions.simplexBasis(K)
-            p_out, q_out, q_stream = np.empty_like(P), np.empty_like(Q), np.empty_like(Q)
+            p_out, q_out, q_blas = np.empty_like(P), np.empty_like(Q), np.empty_like(Q)
             p_hess, p_grad = np.empty((M, K, K)), np.empty_like(P)
             q_hess, q_grad = np.empty((N, K, K)), np.empty_like(Q)
-            hess_stream, grad_stream = np.empty_like(q_hess), np.empty_like(q_grad)
+            hess_blas, grad_blas = np.empty_like(q_hess), np.empty_like(q_grad)
             functions.sqp.updateLikelihoodP(L, Q, P, p_out, p_hess, p_grad, 0.02)
             functions.sqp.updateLikelihoodQ(L, Q, q_out, P, q_hess, q_grad, B, 0.02)
-            functions.sqp.updateLikelihoodQStream(
-                L, Q, q_stream, P, hess_stream, grad_stream, B, 0.02
-            )
+            blasLikelihoodQ(L, Q, q_blas, P, hess_blas, grad_blas, B, 0.02)
             np.testing.assert_array_equal(p_hess, 0.0)
             np.testing.assert_array_equal(p_grad, 0.0)
             np.testing.assert_array_equal(q_hess, 0.0)
             np.testing.assert_array_equal(q_grad, 0.0)
-            np.testing.assert_array_equal(hess_stream, q_hess)
-            np.testing.assert_array_equal(grad_stream, q_grad)
+            np.testing.assert_array_equal(hess_blas, q_hess)
+            np.testing.assert_array_equal(grad_blas, q_grad)
             np.testing.assert_allclose(p_out, P, atol=2e-15, rtol=0.0)
             np.testing.assert_allclose(q_out, Q, atol=2e-15, rtol=0.0)
-            np.testing.assert_array_equal(q_stream, q_out)
+            np.testing.assert_array_equal(q_blas, q_out)
 
             f = np.empty(M, dtype=np.float32)
             empty = np.empty_like(f)
@@ -356,21 +347,22 @@ class LikelihoodsTest(unittest.TestCase):
             Q[1] /= Q[1].sum()
             B = functions.simplexBasis(K)
             for radius in (0.0, 1e-12, 0.02, 1.0, np.inf):
-                out, stream = np.empty_like(Q), np.empty_like(Q)
+                out, blas = np.empty_like(Q), np.empty_like(Q)
                 hess, grad = np.empty((4, K, K)), np.empty_like(Q)
-                hess_stream, grad_stream = np.empty_like(hess), np.empty_like(grad)
+                hess_blas, grad_blas = np.empty_like(hess), np.empty_like(grad)
                 functions.sqp.updateLikelihoodQ(
                     G["data"], Q, out, P, hess, grad, B, radius, 4, 0, 1, 5, 1881
                 )
-                functions.sqp.updateLikelihoodQStream(
-                    G["data"], Q, stream, P, hess_stream, grad_stream, B, radius, 4, 0, 1, 5, 1881
+                blasLikelihoodQ(
+                    G["data"], Q, blas, P, hess_blas, grad_blas, B, radius, 4, 0, 1, 5, 1881
                 )
-                np.testing.assert_array_equal(stream, out)
-                np.testing.assert_array_equal(hess_stream, hess)
-                np.testing.assert_array_equal(grad_stream, grad)
-                self.assertGreaterEqual(np.min(out), 1e-05 - 2e-16)
-                self.assertLessEqual(np.max(out), 1.0 - (K - 1) * 1e-05 + 2e-15)
-                np.testing.assert_allclose(out.sum(axis=1), 1.0, atol=2e-15, rtol=0.0)
+                np.testing.assert_allclose(blas, out, atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(hess_blas, hess, atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(grad_blas, grad, atol=2e-13, rtol=2e-13)
+                for q_out in (out, blas):
+                    self.assertGreaterEqual(np.min(q_out), 1e-05 - 2e-16)
+                    self.assertLessEqual(np.max(q_out), 1.0 - (K - 1) * 1e-05 + 2e-15)
+                    np.testing.assert_allclose(q_out.sum(axis=1), 1.0, atol=2e-15, rtol=0.0)
 
     def test_likelihood_bootstrap_map_matches_materialized_markers(self):
         _, G, P, Q = makeLikelihoodFixture(M=60, N=20)
@@ -796,27 +788,27 @@ class LikelihoodsTest(unittest.TestCase):
         np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12)
         cp.get_default_memory_pool().free_all_blocks()
 
-    def test_likelihood_marker_major_q_map_matches_sample_major_map(self):
+    def test_likelihood_blas_q_matches_native_with_shard_offset(self):
         _, G, P, Q = makeLikelihoodFixture(M=83, N=29, K=4)
         B = functions.simplexBasis(4)
         radius = defaults.LIKELIHOOD_TRUST_RADIUS
         beg, end = 3, 27
         q = Q[beg:end]
         for fold, folds, seed in ((-1, 1, 0), (2, 5, 1881)):
-            out, stream = np.empty_like(q), np.empty_like(q)
+            out, blas = np.empty_like(q), np.empty_like(q)
             hess = np.empty((q.shape[0], 4, 4))
             grad = np.empty_like(q)
-            hess_stream, grad_stream = np.empty_like(hess), np.empty_like(grad)
+            hess_blas, grad_blas = np.empty_like(hess), np.empty_like(grad)
             functions.sqp.updateLikelihoodQ(
                 G["data"], q, out, P, hess, grad, B, radius, Q.shape[0], beg, fold, folds, seed
             )
-            functions.sqp.updateLikelihoodQStream(
+            blasLikelihoodQ(
                 G["data"],
                 q,
-                stream,
+                blas,
                 P,
-                hess_stream,
-                grad_stream,
+                hess_blas,
+                grad_blas,
                 B,
                 radius,
                 Q.shape[0],
@@ -825,9 +817,9 @@ class LikelihoodsTest(unittest.TestCase):
                 folds,
                 seed,
             )
-            np.testing.assert_array_equal(stream, out)
-            np.testing.assert_array_equal(grad_stream, grad)
-            np.testing.assert_array_equal(hess_stream, hess)
+            np.testing.assert_allclose(blas, out, atol=2e-13, rtol=2e-13)
+            np.testing.assert_allclose(grad_blas, grad, atol=2e-13, rtol=2e-13)
+            np.testing.assert_allclose(hess_blas, hess, atol=2e-13, rtol=2e-13)
 
     def test_likelihood_p_map_retains_empty_training_row(self):
         L = np.array([[[0.8, 0.1, 0.1]]], dtype=np.float32)
@@ -859,39 +851,28 @@ class LikelihoodsTest(unittest.TestCase):
             seen |= q_nrm[0] == 0.0
         self.assertTrue(seen)
 
-    def test_likelihood_marker_major_q_dispatch_is_gated(self):
-        _, G, P, Q = makeLikelihoodFixture(M=31, N=defaults.LIKELIHOOD_STREAM_MIN_SAMPLES, K=3)
+    def test_likelihood_projection_uses_blas_at_low_k(self):
+        _, G, P, Q = makeLikelihoodFixture(M=31, N=19, K=3)
         q_out = np.empty_like(Q)
-        for stream in (False, True):
-            S = functions.sqpState(P, Q, 31, Q.shape[0], stream_q=stream, fixed=True)
-            with (
-                patch.object(
-                    functions.sqp, "updateLikelihoodQ", wraps=functions.sqp.updateLikelihoodQ
-                ) as q,
-                patch.object(
-                    functions.sqp,
-                    "updateLikelihoodQStream",
-                    wraps=functions.sqp.updateLikelihoodQStream,
-                ) as q_stream,
-            ):
-                functions.sqpMap(G, P, Q, None, q_out, S)
-            self.assertEqual(q.call_count, int(not stream))
-            self.assertEqual(q_stream.call_count, int(stream))
+        S = functions.sqpState(P, Q, 31, Q.shape[0], fixed=True)
+        with patch.object(functions.sqp, "updateBlas", wraps=functions.sqp.updateBlas) as update:
+            functions.sqpMap(G, P, Q, None, q_out, S)
+        self.assertEqual(update.call_count, 1)
+        self.assertTrue(update.call_args.args[9])
+        self.assertTrue(np.isfinite(q_out).all())
+        np.testing.assert_allclose(q_out.sum(axis=1), 1.0, atol=1e-12)
 
-    def test_likelihood_run_uses_gl_stream_threshold(self):
-        for N in (
-            defaults.LIKELIHOOD_STREAM_MIN_SAMPLES - 1,
-            defaults.LIKELIHOOD_STREAM_MIN_SAMPLES,
-        ):
+    def test_likelihood_run_uses_blas_at_low_k(self):
+        for N in (3, 64):
             _, G, P, Q = makeLikelihoodFixture(M=7, N=N, K=2)
             q_nrm = np.full(N, 2.0 * P.shape[0])
-            with patch.object(functions, "sqpState", wraps=functions.sqpState) as state:
+            with patch.object(
+                functions.sqp, "updateBlas", wraps=functions.sqp.updateBlas
+            ) as update:
                 functions.likelihoodRun(
                     G, P, Q, q_nrm, None, {"iter": 1, "tole": 0.0, "check": 10, "quiet": True}
                 )
-            self.assertIs(
-                state.call_args.kwargs["stream_q"], N >= defaults.LIKELIHOOD_STREAM_MIN_SAMPLES
-            )
+            self.assertTrue(update.called)
 
     def test_beagle_cache_roundtrip(self):
         _, X, _, _ = makeLikelihoodFixture(M=12, N=5)

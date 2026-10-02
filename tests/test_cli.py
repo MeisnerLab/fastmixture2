@@ -7,12 +7,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import run_tests
 from helpers import makeFixture, packGenotypes, writePlink
 
 from fastmixture2 import defaults, functions, kernels, utils
@@ -24,6 +25,30 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check command-line settings and outputs
 class CliTest(unittest.TestCase):
+    def test_require_cuda_rejects_skipped_tests(self):
+        def skipped():
+            raise unittest.SkipTest("CUDA became unavailable")
+
+        for required in (False, True):
+            args = ["run_tests.py"] + (["--require-cuda"] if required else [])
+            suite = unittest.TestSuite([unittest.FunctionTestCase(skipped)])
+            out, err = StringIO(), StringIO()
+            with (
+                self.subTest(required=required),
+                patch.object(sys, "argv", args),
+                patch.object(run_tests, "setThreads"),
+                patch.object(run_tests.unittest.defaultTestLoader, "discover", return_value=suite),
+                patch("fastmixture2.gpu._loadCupy"),
+                redirect_stdout(out),
+                redirect_stderr(err),
+                self.assertRaises(SystemExit) as res,
+            ):
+                run_tests.main()
+            self.assertEqual(res.exception.code, int(required))
+            self.assertEqual(
+                "Required CUDA validation has skipped tests" in err.getvalue(), required
+            )
+
     def test_cli_sets_threads_before_numerical_imports(self):
         code = """
 import os

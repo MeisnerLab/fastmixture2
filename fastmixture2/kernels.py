@@ -68,13 +68,6 @@ def isMemoryMapped(G):
     return (isPacked(G) or isLikelihood(G)) and G.get("mapped", False)
 
 
-### Select bounded Q workspaces for large stored panels
-def preferStreamedQ(G):
-    return (isPacked(G) or isLikelihood(G)) and (
-        isMemoryMapped(G) or G["samples"] >= defaults.SQP_STREAM_MIN_SAMPLES
-    )
-
-
 ### Identify a lazy entry-masked CV view
 def isFoldMasked(G):
     return (isPacked(G) or isLikelihood(G)) and "fold" in G
@@ -312,8 +305,7 @@ def accelP(G, *a):
         return _em.accelLikelihood(G["data"], *a, *_mask(G))
     if not isPacked(G):
         return _em.accelP(G, *a)
-    f, n, s = _mask(G)
-    return _em.accelPacked(G["data"], *a, G["samples"], f, n, s)
+    return _em.accelPacked(G["data"], *a, G["samples"], *_mask(G))
 
 
 ### Dispatch one marker-mini-batch EM P update
@@ -324,8 +316,7 @@ def batchP(G, *a):
         return _em.batchLikelihood(G["data"], *a, *_mask(G))
     if not isPacked(G):
         return _em.batchP(G, *a)
-    f, n, s = _mask(G)
-    return _em.batchPacked(G["data"], *a, G["samples"], f, n, s)
+    return _em.batchPacked(G["data"], *a, G["samples"], *_mask(G))
 
 
 ### Dispatch a weighted marker-bootstrap EM update
@@ -336,8 +327,7 @@ def batchW(G, *a):
         return _em.batchLikelihoodW(G["data"], *a, *_mask(G))
     if not isPacked(G):
         return _em.batchW(G, *a)
-    f, n, s = _mask(G)
-    return _em.batchPackedW(G["data"], *a, G["samples"], f, n, s)
+    return _em.batchPackedW(G["data"], *a, G["samples"], *_mask(G))
 
 
 ### Dispatch one full-data fixed-P Q scan
@@ -348,8 +338,7 @@ def stepQ(G, *a):
         return _em.stepQLikelihood(G["data"], *a, *_mask(G))
     if not isPacked(G):
         return _em.stepQ(G, *a)
-    f, n, s = _mask(G)
-    return _em.stepQPacked(G["data"], *a, G["samples"], f, n, s)
+    return _em.stepQPacked(G["data"], *a, G["samples"], *_mask(G))
 
 
 ### Dispatch one marker-mini-batch fixed-P Q scan
@@ -360,8 +349,7 @@ def stepBatchQ(G, *a):
         return _em.stepBatchQLikelihood(G["data"], *a, *_mask(G))
     if not isPacked(G):
         return _em.stepBatchQ(G, *a)
-    f, n, s = _mask(G)
-    return _em.stepBatchQPacked(G["data"], *a, G["samples"], f, n, s)
+    return _em.stepBatchQPacked(G["data"], *a, G["samples"], *_mask(G))
 
 
 ### Dispatch a weighted fixed-P bootstrap Q scan
@@ -372,8 +360,7 @@ def stepBatchW(G, *a):
         return _em.stepBatchQLikelihoodW(G["data"], *a, *_mask(G))
     if not isPacked(G):
         return _em.stepBatchQW(G, *a)
-    f, n, s = _mask(G)
-    return _em.stepBatchQPackedW(G["data"], *a, G["samples"], f, n, s)
+    return _em.stepBatchQPackedW(G["data"], *a, G["samples"], *_mask(G))
 
 
 ### Estimate marker frequencies with a fallback for empty markers
@@ -384,12 +371,10 @@ def estimateFreq(G, f, empty=0.5):
             np.copyto(f, empty, where=f == -1.0)
         return
     if isLikelihood(G):
-        x, n, s = _mask(G)
-        return _shared.estimateLikelihoodFreq(G["data"], f, x, n, s, empty)
+        return _shared.estimateLikelihoodFreq(G["data"], f, *_mask(G), empty)
     if not isPacked(G):
         return _shared.estimateFreq(G, f, empty)
-    x, n, s = _mask(G)
-    return _shared.estimateFreqPacked(G["data"], f, G["samples"], x, n, s, empty)
+    return _shared.estimateFreqPacked(G["data"], f, G["samples"], *_mask(G), empty)
 
 
 ### Initialize supervised P from fixed labels
@@ -416,8 +401,7 @@ def loglike(G, P, Q):
         return _shared.loglikeLikelihood(G["data"], P, Q, *_mask(G))
     if not isPacked(G):
         return _shared.loglike(G, P, Q)
-    f, n, s = _mask(G)
-    return _shared.loglikePacked(G["data"], P, Q, G["samples"], False, f, n, s)
+    return _shared.loglikePacked(G["data"], P, Q, G["samples"], False, *_mask(G))
 
 
 ### Evaluate likelihood while skipping missing genotypes
@@ -426,8 +410,7 @@ def loglikeMissing(G, P, Q):
         return _shared.loglikeLikelihood(G["data"], P, Q, *_mask(G))
     if not isPacked(G):
         return _shared.loglike(G, P, Q, True)
-    f, n, s = _mask(G)
-    return _shared.loglikePacked(G["data"], P, Q, G["samples"], True, f, n, s)
+    return _shared.loglikePacked(G["data"], P, Q, G["samples"], True, *_mask(G))
 
 
 ### Return held-out CV deviance and observation count

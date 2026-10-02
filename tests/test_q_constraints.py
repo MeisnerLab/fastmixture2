@@ -323,9 +323,10 @@ class QConstraintsTest(unittest.TestCase):
 
 ### Check CUDA constraints against CPU and independent references
 class CudaQConstraintsTest(unittest.TestCase):
-    @classmethod
     def setUpClass(cls):
         cls.cp = loadCupy()
+
+    setUpClass = classmethod(setUpClass)
 
     def test_small_sqp_gain_checks_independent_em_progress(self):
         checkFinalRescue(self, cuda=True)

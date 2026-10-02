@@ -30,14 +30,10 @@ def weak(x, out, end):
 
 
 ### Keep QN deliberately weaker than its real second EM map
-def weakPair(_cp, po, p, _p1, p2, qo, q, _q1, q2):
-    weak(p, po, p2)
+def weakQn(_cp, q, _q1, q2, qo, p=None, _p1=None, p2=None, po=None):
+    if p is not None:
+        weak(p, po, p2)
     weak(q, qo, q2)
-
-
-### Keep a fixed-P QN proposal deliberately conservative
-def weakQ(_cp, out, q, _q1, q2):
-    weak(q, out, q2)
 
 
 ### Exercise a real backend with conservative SQP steps
@@ -167,10 +163,7 @@ def checkQn(test, cuda=False):
                     d = gpu._likelihoodResidentBackend(cp, np, G, P, q, fixed=fixed)
                 gpu._prepareOptimizer(d, y, fixed)
                 p1, p2, q1, q2 = (d[k] for k in ("p1", "p2", "q1", "q2"))
-                with (
-                    patch.object(gpu, "_qnPair", side_effect=weakPair),
-                    patch.object(gpu, "_qnQ", side_effect=weakQ),
-                ):
+                with patch.object(gpu, "_qn", side_effect=weakQn):
                     val, first = gpu._likelihoodProposal(
                         d, d["P"], d["Q"], p1, p2, q1, q2, L, False, fixed, 1e-3
                     )

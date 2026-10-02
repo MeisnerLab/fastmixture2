@@ -28,13 +28,13 @@ cdef extern from *:
         return fm_blas_set(1) == 0 ? old : -1;
     }
 
-    static CYTHON_UNUSED inline void fm_blas_restore(int old) {
+    static inline void fm_blas_restore(int old) {
         if (old >= 0) fm_blas_set(old);
     }
     #else
     static inline int fm_blas_init(void) { return 1; }
     static inline int fm_blas_serial(void) { return -1; }
-    static CYTHON_UNUSED inline void fm_blas_restore(int old) { (void)old; }
+    static inline void fm_blas_restore(int old) { (void)old; }
     #endif
     """
     int fm_blas_init() noexcept nogil

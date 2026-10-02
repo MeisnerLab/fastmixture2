@@ -63,12 +63,23 @@ they fit and stream in blocks otherwise. CPU PLINK fits support
 `2 <= K <= 128`. Small CPU/GPU differences can arise from floating-point
 arithmetic.
 
-CPU fits use tiled BLAS statistics for `K >= 5` with 64+ samples, or `K >= 8`
-on smaller panels, with at most 64 MiB of additional tile scratch.
+CPU SQP uses tiled BLAS statistics for Q and P at every supported K.
+This applies to PLINK and genotype likelihoods in all modes.
+Additional tile scratch is capped at 64 MiB.
+
+For larger PLINK panels at K >= 4, CUDA uses tiled cuBLAS for float32
+statistics. Small panels retain native kernels. The cuBLAS tiles share at most
+64 MiB of scratch and keep float32 copies of P and Q. Solves, likelihood
+checks and final refinement remain in float64.
+Unsupervised resident PLINK fits at K >= 10 keep the first eight iterations
+fresh, then alternate Q-Hessian reuse during float32 refinement. The cache is
+capped at 64 MiB. Weak cached proposals retry with fresh curvature, and
+float64 refinement always uses fresh curvature.
 
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-9`.
 `--threads` caps CPU computation, including BLAS and GPU host copies.
-The optimizer scales the tolerance by the number of informative entries.
+The optimizer scales the tolerance by observed genotypes or informative
+likelihood triplets.
 Check the log for convergence. Run `fastmixture2 --help` for the full CLI.
 
 ### Beagle cache
@@ -160,7 +171,7 @@ fastmixture2 --bfile cohort --K 5 --threads 8 \
 ```
 
 `--bootstrap` defaults to 200 replicates. Each replicate starts from the
-full-data fit and takes three safeguarded refit iterations, giving a local
+full-data fit and takes up to three safeguarded refit iterations, giving a local
 estimate of uncertainty.
 
 For PLINK input, blocks stay within chromosomes. Without `--bootstrap-block`,

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from helpers import assertValid, makeEmFixture, packGenotypes
+from helpers import assertValid, blasLikelihoodQ, makeEmFixture, nativeSqpMap, packGenotypes
 
 from fastmixture2 import defaults, functions, kernels, shared, sqp
 
@@ -109,7 +109,7 @@ class CpuScalingTest(unittest.TestCase):
         else:
             self.fail("Expected one fold to hold out the only observation")
 
-    def test_streamed_q_tiles_match_sample_scans_with_masks_and_tails(self):
+    def test_blas_q_tiles_match_sample_scans_with_masks_and_tails(self):
         for K in (2, 3, 4, 7, 16, 17):
             with self.subTest(K=K):
                 with tempfile.TemporaryDirectory() as dr:
@@ -123,10 +123,9 @@ class CpuScalingTest(unittest.TestCase):
                         X = kernels.foldView(G, 1, 3, 1881) if masked else G
                         expected = np.empty_like(Q)
                         actual = np.empty_like(Q)
-                        with patch.object(defaults, "SQP_BLAS_MIN_COMPONENTS", 129):
-                            T = functions.sqpState(P, Q, fixed=True)
-                            S = functions.sqpState(P, Q, stream_q=True, fixed=True)
-                        functions.sqpMap(X, P, Q, None, expected, T)
+                        T = functions.sqpState(P, Q, fixed=True)
+                        S = functions.sqpState(P, Q, fixed=True)
+                        nativeSqpMap(X, P, Q, None, expected, T)
                         functions.sqpMap(X, P, Q, None, actual, S)
                         np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=1e-7)
 
@@ -136,28 +135,27 @@ class CpuScalingTest(unittest.TestCase):
             G, P, Q, _ = makeEmFixture("likelihood", 1031, 1021, 16)
             np.save(tmp_path / "likelihoods.npy", G["data"])
             L = np.load(tmp_path / "likelihoods.npy", mmap_mode="r")
-            S = functions.sqpState(P, Q, stream_q=True, fixed=True)
+            S = functions.sqpState(P, Q, fixed=True)
             expected, actual = np.empty_like(Q), np.empty_like(Q)
             H = np.empty((Q.shape[0], Q.shape[1], Q.shape[1]))
             grad = np.empty_like(Q)
             sqp.updateLikelihoodQ(L, Q, expected, P, H, grad, S["B"], 0.02, 0, 0, 1, 3, 1881)
-            sqp.updateLikelihoodQStream(
-                L, Q, actual, P, S["hq"], S["gq"], S["B"], 0.02, 0, 0, 1, 3, 1881
-            )
+            blasLikelihoodQ(L, Q, actual, P, S["hq"], S["gq"], S["B"], 0.02, 0, 0, 1, 3, 1881)
             np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=1e-12)
 
 
 ### Compare the production BLAS path with independent native statistics
 class BlasTest(unittest.TestCase):
-    def test_dispatch_starts_at_five_components(self):
+    def test_all_components_and_panel_sizes_use_blas(self):
         for k in (2, 3, 4, 5, 6, 7, 8, 16, 128):
-            p, q = np.empty((19, k)), np.empty((137, k))
-            S = functions.sqpState(p, q)
-            self.assertEqual(S["blas"] is not None, k >= 5)
-        for k, n, use in ((5, 33, False), (7, 63, False), (7, 64, True), (8, 33, True)):
-            p, q = np.empty((19, k)), np.empty((n, k))
-            S = functions.sqpState(p, q)
-            self.assertEqual(S["blas"] is not None, use)
+            for n in (1, 33, 63, 64, 137, 256):
+                for fixed in (False, True):
+                    with self.subTest(K=k, N=n, fixed=fixed):
+                        p, q = np.empty((19, k)), np.empty((n, k))
+                        S = functions.sqpState(p, q, fixed=fixed)
+                        self.assertIsNotNone(S["blas"])
+                        self.assertEqual(S["hp"] is None, fixed)
+                        self.assertLessEqual(S["blas"][1].nbytes, defaults.SQP_BLAS_WORKSPACE_BYTES)
 
     def test_scratch_is_bounded_independently_of_panel_size(self):
         limit = 20 << 20
@@ -178,7 +176,7 @@ class BlasTest(unittest.TestCase):
                 sqp.blasWorkspace(k, m, n)
 
     def test_statistics_match_native_shards_masks_and_tile_tails(self):
-        for k in (2, 3, 5, 6, 7, 8, 17, 32, 128):
+        for k in (2, 3, 4, 5, 6, 7, 8, 17, 32, 128):
             for kind in ("decoded", "packed", "likelihood"):
                 G, P, Q, _ = makeEmFixture(kind, 259, 269, k)
                 for masked in (False, True):
@@ -232,7 +230,7 @@ class BlasTest(unittest.TestCase):
                                 )
                             else:
                                 sqp.updateP(data[5:254], q, p, ref[0], ref[1], ref[2])
-                            with pool.limit(limits="sequential_blas_under_openmp"):
+                            with pool.limit(limits=1, user_api="blas"):
                                 sqp.updateBlas(
                                     g if side == "q" or gl else g[5:254],
                                     lks if side == "q" else lks[5:254],
@@ -258,40 +256,62 @@ class BlasTest(unittest.TestCase):
                             np.testing.assert_allclose(out, ref[0], atol=2e-10, rtol=2e-9)
 
     def test_maps_preserve_modes_with_readonly_storage_and_small_shards(self):
-        for kind in ("decoded", "packed", "likelihood"):
-            for masked in (False, True):
-                with tempfile.TemporaryDirectory() as dr:
-                    G, P, Q, _ = makeEmFixture(kind, 259, 269, 16)
-                    X = kernels.maskFold(G, 1, 3, 1881)[0] if masked else G
-                    data = X if kind == "decoded" else X["data"]
-                    np.save(Path(dr) / "data.npy", data)
-                    data = np.load(Path(dr) / "data.npy", mmap_mode="r")
-                    X = data if kind == "decoded" else {**X, "data": data, "mapped": True}
-                    for mode in ("unsupervised", "projection", "supervised"):
-                        y = None
-                        if mode == "supervised":
-                            y = np.zeros(Q.shape[0], np.uint8)
-                            y[::11] = 1
-                            kernels.superQ(Q, y)
-                        fixed = mode == "projection"
-                        results = []
-                        for cut in (129, 8):
-                            p = None if fixed else np.empty_like(P)
-                            q = np.empty_like(Q)
-                            with patch.object(defaults, "SQP_BLAS_MIN_COMPONENTS", cut):
-                                S = functions.sqpState(P, Q, 73, 65, fixed=fixed)
-                            functions.sqpMap(X, P, Q, p, q, S, y)
-                            results.append((p, q))
-                        with self.subTest(kind=kind, masked=masked, mode=mode):
-                            if not fixed:
-                                np.testing.assert_allclose(
-                                    results[0][0], results[1][0], atol=2e-11, rtol=2e-10
+        for k in (2, 3, 4, 16):
+            for kind in ("decoded", "packed", "likelihood"):
+                for masked in (False, True):
+                    with tempfile.TemporaryDirectory() as dr:
+                        G, P, Q, _ = makeEmFixture(kind, 259, 269, k)
+                        X = kernels.maskFold(G, 1, 3, 1881)[0] if masked else G
+                        data = X if kind == "decoded" else X["data"]
+                        np.save(Path(dr) / "data.npy", data)
+                        data = np.load(Path(dr) / "data.npy", mmap_mode="r")
+                        X = data if kind == "decoded" else {**X, "data": data, "mapped": True}
+                        for mode in ("unsupervised", "projection", "supervised"):
+                            y = None
+                            if mode == "supervised":
+                                y = np.zeros(Q.shape[0], np.uint8)
+                                y[::11] = 1
+                                kernels.superQ(Q, y)
+                            fixed = mode == "projection"
+                            S = functions.sqpState(P, Q, 73, 65, fixed=fixed)
+                            p, pr = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
+                            q, qr = np.empty_like(Q), np.empty_like(Q)
+                            nativeSqpMap(X, P, Q, pr, qr, S, y)
+                            with patch.object(sqp, "updateBlas", wraps=sqp.updateBlas) as update:
+                                functions.sqpMap(X, P, Q, p, q, S, y)
+                            with self.subTest(K=k, kind=kind, masked=masked, mode=mode):
+                                self.assertTrue(any(c.args[9] for c in update.call_args_list))
+                                self.assertEqual(
+                                    any(not c.args[9] for c in update.call_args_list), not fixed
                                 )
-                            np.testing.assert_allclose(
-                                results[0][1], results[1][1], atol=2e-11, rtol=2e-10
-                            )
-                            if y is not None:
-                                np.testing.assert_array_equal(results[1][1][y > 0], Q[y > 0])
+                                if not fixed:
+                                    np.testing.assert_allclose(p, pr, atol=2e-11, rtol=2e-10)
+                                np.testing.assert_allclose(q, qr, atol=2e-11, rtol=2e-10)
+                                if y is not None:
+                                    np.testing.assert_array_equal(q[y > 0], Q[y > 0])
+
+    def test_packed_low_k_optimizer_matches_native_with_fold_masks(self):
+        opts = {"iter": 3, "tole": 1e-9, "check": 1, "quiet": True, "m_chunk": 73, "n_chunk": 65}
+        for k in range(2, 8):
+            G, P, Q, _ = makeEmFixture("packed", 259, 269, k)
+            count = np.empty(Q.shape[0])
+            shared.countPackedRows(G["data"], count, Q.shape[0])
+            for masked in (False, True):
+                X, nr = kernels.maskFold(G, 1, 3, 1881) if masked else (G, count)
+                results = []
+                for fn in (nativeSqpMap, functions.sqpMap):
+                    p, q = P.copy(), Q.copy()
+                    with patch.object(functions, "sqpMap", side_effect=fn):
+                        res = functions.sqpRun(X, p, q, nr, None, opts)
+                    results.append((p, q, res))
+                with self.subTest(K=k, masked=masked):
+                    for i in (0, 1):
+                        np.testing.assert_allclose(
+                            results[0][i], results[1][i], atol=2e-9, rtol=2e-9
+                        )
+                    self.assertAlmostEqual(results[0][2]["like"], results[1][2]["like"], places=6)
+                    self.assertEqual(results[0][2]["status"], results[1][2]["status"])
+                    self.assertEqual(results[0][2]["iter"], results[1][2]["iter"])
 
     def test_nested_blas_preserves_workers_and_restores_limits(self):
         G, P, Q, _ = makeEmFixture("packed", 131, 137, 8)
@@ -327,11 +347,10 @@ class BlasTest(unittest.TestCase):
         G[:, 9] = 9
         for X in (G, packGenotypes(G)):
             maps = []
-            for cut in (129, 8):
-                with patch.object(defaults, "SQP_BLAS_MIN_COMPONENTS", cut):
-                    S = functions.sqpState(P, Q, 73, 65)
+            for fn in (nativeSqpMap, functions.sqpMap):
+                S = functions.sqpState(P, Q, 73, 65)
                 p, q = np.empty_like(P), np.empty_like(Q)
-                functions.sqpMap(X, P, Q, p, q, S)
+                fn(X, P, Q, p, q, S)
                 maps.append((p, q))
                 np.testing.assert_array_equal(p[4], P[4])
             for a, b in zip(maps[0], maps[1], strict=True):

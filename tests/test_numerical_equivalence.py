@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from helpers import loadCupy, makeFixture, packGenotypes
+from helpers import blasLikelihoodQ, loadCupy, makeFixture, packGenotypes
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp, utils
 
@@ -102,7 +102,9 @@ class CpuEquivalenceTest(unittest.TestCase):
                     if data is g:
                         sqp.updateP(g, q, p, out, hp, gp)
                     else:
-                        sqp.updatePPacked(data["data"], q, p, out, hp, gp, q.shape[0])
+                        sqp.updatePPackedFold(
+                            data["data"], q, p, out, hp, gp, q.shape[0], 0, -1, 1, 0
+                        )
                     np.testing.assert_allclose(out, ref, atol=5e-13, rtol=5e-13)
 
     def test_likelihood_statistics_match_dense_derivatives(self):
@@ -131,7 +133,7 @@ class CpuEquivalenceTest(unittest.TestCase):
                 np.testing.assert_allclose(
                     hp, np.einsum("mn,nk,nl->mkl", w, q, q), atol=2e-13, rtol=2e-13
                 )
-                for fn in (sqp.updateLikelihoodQ, sqp.updateLikelihoodQStream):
+                for fn in (sqp.updateLikelihoodQ, blasLikelihoodQ):
                     fn(x, q, qo, p, hq, gq, functions.simplexBasis(k), 0.02)
                     np.testing.assert_allclose(gq, s.T @ p, atol=2e-13, rtol=2e-13)
                     np.testing.assert_allclose(
@@ -202,9 +204,10 @@ class CpuEquivalenceTest(unittest.TestCase):
 
 ### Compare CUDA proposals and scores with independent CPU calculations
 class CudaEquivalenceTest(unittest.TestCase):
-    @classmethod
     def setUpClass(cls):
         cls.cp = loadCupy()
+
+    setUpClass = classmethod(setUpClass)
 
     def test_grouped_scores_match_cpu_at_bounds_and_partial_groups(self):
         cp = self.cp
@@ -384,10 +387,10 @@ class CudaEquivalenceTest(unittest.TestCase):
                 kernels.jumpQ(qr, x, y)
                 pd, qd, ad, bd, xd, yd = map(cp.asarray, (p, q, a, b, x, y))
                 po, qo = cp.empty_like(pd), cp.empty_like(qd)
-                gpu._qnPair(cp, po, pd, ad, bd, qo, qd, xd, yd)
+                gpu._qn(cp, qd, xd, yd, qo, pd, ad, bd, po)
                 np.testing.assert_allclose(po.get(), pr, atol=1e-12, rtol=1e-12)
                 np.testing.assert_allclose(qo.get(), qr, atol=1e-12, rtol=1e-12)
-                gpu._qnQ(cp, qo, qd, xd, yd)
+                gpu._qn(cp, qd, xd, yd, qo)
                 np.testing.assert_allclose(qo.get(), qr, atol=1e-12, rtol=1e-12)
                 expected = np.clip(np.eye(k), 1e-5, 1.0 - 1e-5)
                 expected /= expected.sum(axis=1, keepdims=True)

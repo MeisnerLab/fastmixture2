@@ -16,7 +16,6 @@ from fastmixture2.threads cimport fm_blas_init, fm_blas_restore, fm_blas_serial
 ctypedef uint8_t u8
 ctypedef float f32
 ctypedef double f64
-ctypedef void (*stats)(const f64*, const f64*, f64*, f64*, f64) noexcept nogil
 ctypedef void (*gemm32)(
     char*, char*, int*, int*, int*, f64*, f64*, int*, f64*, int*, f64*, f64*, int*
 ) noexcept nogil
@@ -30,10 +29,6 @@ cdef gemm64 _blas64 = NULL
 cdef object _blas_pool = None
 cdef bint _blas_parallel = True
 
-# Bound input tiles and keep each worker's Q statistics in cache
-cdef Py_ssize_t _Q_DATA_TILE_BYTES = 16 << 20
-cdef Py_ssize_t _Q_STATS_TILE_BYTES = 512 << 10
-
 # Cython requires anonymous enum constants for fixed-size stack arrays
 cdef enum:
     K_MAX = 128
@@ -41,131 +36,6 @@ cdef enum:
 
 # Expose the stack limit for Python validation
 COMPILED_MAX_COMPONENTS = K_MAX
-
-cdef extern from *:
-    """
-    #include <math.h>
-
-    #define FM_DEFINE_STATS(K)                                              \
-    static inline void fm_statistics_##K(                                   \
-            const double *__restrict q, const double *__restrict p,         \
-            double *__restrict grad, double *__restrict hess,               \
-            double geno) {                                                  \
-        double prob = 0.0;                                                  \
-        for (int k = 0; k < K; ++k) prob += q[k] * p[k];                    \
-        prob = fmax(fmin(prob, 1.0 - 1e-10), 1e-10);                        \
-        const double s1 = geno / prob;                                      \
-        const double s0 =                                                   \
-            (2.0 - geno) / (1.0 - prob);                                    \
-        const double s = s1 - s0;                                           \
-        const double w = s1 / prob + s0 / (1.0 - prob);                     \
-                                                                            \
-        /* Drop normal terms because every feasible Q step sums to zero. */ \
-        for (int k = 0; k < K; ++k) {                                       \
-            grad[k] += s * p[k];                                            \
-            for (int l = k; l < K; ++l) {                                   \
-                hess[k * K + l] += w * p[k] * p[l];                         \
-            }                                                               \
-        }                                                                   \
-    }
-
-    #define FM_DEFINE_GL_STATS(K)                                           \
-    static inline void fm_gl_statistics_##K(                                \
-            const float *gl, const double *p, const double *q,              \
-            const double *x, double *__restrict grad,                       \
-            double *__restrict hess) {                                      \
-        double h = 0.0;                                                     \
-        for (int k = 0; k < K; ++k) h += p[k] * q[k];                       \
-        h = fmin(fmax(h, 1e-5), 1.0 - 1e-5);                                \
-        const double u = 1.0 - h;                                           \
-        const double l0 = gl[0], l1 = gl[1], l2 = gl[2];                    \
-        const double a = l0 - 2.0 * l1 + l2;                                \
-        const double den = fmax(                                            \
-            l0 * u * u + 2.0 * l1 * h * u + l2 * h * h, 1e-300);            \
-        const double s = (2.0 * (l1 - l0) + 2.0 * a * h) / den;             \
-        const double w = s * s - 2.0 * a / den;                             \
-        for (int k = 0; k < K; ++k) {                                       \
-            grad[k] += s * x[k];                                            \
-            for (int l = k; l < K; ++l) {                                   \
-                hess[k * K + l] += w * x[k] * x[l];                         \
-            }                                                               \
-        }                                                                   \
-    }
-
-    FM_DEFINE_GL_STATS(2)
-    FM_DEFINE_GL_STATS(3)
-    FM_DEFINE_GL_STATS(4)
-    FM_DEFINE_GL_STATS(5)
-    FM_DEFINE_GL_STATS(6)
-    FM_DEFINE_GL_STATS(7)
-    FM_DEFINE_GL_STATS(8)
-    FM_DEFINE_GL_STATS(9)
-    FM_DEFINE_GL_STATS(10)
-    FM_DEFINE_GL_STATS(11)
-    FM_DEFINE_GL_STATS(12)
-    FM_DEFINE_GL_STATS(13)
-    FM_DEFINE_GL_STATS(14)
-    FM_DEFINE_GL_STATS(15)
-    FM_DEFINE_GL_STATS(16)
-
-    static inline int fm_gl_statistics(
-            const float *gl, const double *p, const double *q,
-            const double *x, double *grad, double *hess, int K) {
-        switch (K) {
-            case 2: fm_gl_statistics_2(gl, p, q, x, grad, hess); return 1;
-            case 3: fm_gl_statistics_3(gl, p, q, x, grad, hess); return 1;
-            case 4: fm_gl_statistics_4(gl, p, q, x, grad, hess); return 1;
-            case 5: fm_gl_statistics_5(gl, p, q, x, grad, hess); return 1;
-            case 6: fm_gl_statistics_6(gl, p, q, x, grad, hess); return 1;
-            case 7: fm_gl_statistics_7(gl, p, q, x, grad, hess); return 1;
-            case 8: fm_gl_statistics_8(gl, p, q, x, grad, hess); return 1;
-            case 9: fm_gl_statistics_9(gl, p, q, x, grad, hess); return 1;
-            case 10: fm_gl_statistics_10(gl, p, q, x, grad, hess); return 1;
-            case 11: fm_gl_statistics_11(gl, p, q, x, grad, hess); return 1;
-            case 12: fm_gl_statistics_12(gl, p, q, x, grad, hess); return 1;
-            case 13: fm_gl_statistics_13(gl, p, q, x, grad, hess); return 1;
-            case 14: fm_gl_statistics_14(gl, p, q, x, grad, hess); return 1;
-            case 15: fm_gl_statistics_15(gl, p, q, x, grad, hess); return 1;
-            case 16: fm_gl_statistics_16(gl, p, q, x, grad, hess); return 1;
-            default: return 0;
-        }
-    }
-
-    FM_DEFINE_STATS(2)
-    FM_DEFINE_STATS(3)
-    FM_DEFINE_STATS(4)
-    FM_DEFINE_STATS(5)
-    FM_DEFINE_STATS(6)
-    FM_DEFINE_STATS(7)
-    FM_DEFINE_STATS(8)
-    FM_DEFINE_STATS(9)
-    FM_DEFINE_STATS(10)
-    FM_DEFINE_STATS(11)
-    FM_DEFINE_STATS(12)
-    FM_DEFINE_STATS(13)
-    FM_DEFINE_STATS(14)
-    FM_DEFINE_STATS(15)
-    FM_DEFINE_STATS(16)
-
-    typedef void (*fm_stats)(
-        const double *, const double *, double *, double *, double);
-
-    static inline fm_stats fm_statistics_fn(int K) {
-        static const fm_stats fn[] = {
-            fm_statistics_2, fm_statistics_3, fm_statistics_4,
-            fm_statistics_5, fm_statistics_6, fm_statistics_7,
-            fm_statistics_8, fm_statistics_9, fm_statistics_10,
-            fm_statistics_11, fm_statistics_12, fm_statistics_13,
-            fm_statistics_14, fm_statistics_15, fm_statistics_16
-        };
-        return K >= 2 && K <= 16 ? fn[K - 2] : NULL;
-    }
-    """
-    stats fm_statistics_fn(int) noexcept nogil
-    int fm_gl_statistics(
-        const f32*, const f64*, const f64*, const f64*, f64*, f64*, int
-    ) noexcept nogil
-
 
 ### Sweep one quadratic-program tableau pivot
 cdef void _sweep(f64* tab, f64* tmp, int n, int piv, bint undo) noexcept nogil:
@@ -412,8 +282,8 @@ cdef inline void _solvePRow(
         out[row, k] = fmin(fmax(P[row, k] + dlt[k], 1e-5), 1.0 - 1e-5)
 
 
-### Accumulate generic genotype score statistics
-cdef inline void _statisticsGeneric(
+### Accumulate reference genotype score statistics
+cdef inline void _statistics(
         const f64* q, const f64* p, f64* grad,
         f64* hess, int K, f64 geno
     ) noexcept nogil:
@@ -448,8 +318,6 @@ cdef inline void _likelihoodStatistics(
         f64 h = 0.0
         f64 u, l0, l1, l2, a, den, s, w
     if flatLikelihood(g0, g1, gl[2]):
-        return
-    if fm_gl_statistics(gl, p, q, x, grad, hess, K):
         return
     for k in range(K):
         h += p[k] * q[k]
@@ -500,100 +368,6 @@ cdef inline void _trustSimplexRow(
     _projectSimplexShifted(out, idx, K, floor)
 
 
-### Accumulate one genotype score
-cdef inline void _statistics(
-        const f64* q, const f64* p, f64* grad,
-        f64* hess, int K, f64 geno, stats fn
-    ) noexcept nogil:
-    if fn != NULL:
-        fn(q, p, grad, hess, geno)
-    else:
-        _statisticsGeneric(q, p, grad, hess, K, geno)
-
-
-### Accumulate one packed marker into Q statistics
-cdef inline void _accumulatePackedQMarker(
-        const f64[:, ::1] Q, f64[:, :, ::1] hess,
-        f64[:, ::1] grad, const u8* row, const f64* p,
-        int beg, int end, int K,
-        const Py_ssize_t n0, const Py_ssize_t m,
-        const Py_ssize_t N, bint masked,
-        const Py_ssize_t fold, const Py_ssize_t folds,
-        const uint64_t seed
-    ) noexcept nogil:
-    cdef:
-        stats fn = fm_statistics_fn(K)
-        u8 byte, geno
-        int i = beg
-        Py_ssize_t sample
-
-    sample = n0 + i
-    while i < end and (sample & 3):
-        if not masked or not heldOut(m, sample, N, fold, folds, seed):
-            geno = decodePacked(row, sample)
-            if geno != 9:
-                _statistics(
-                    &Q[i, 0], p, &grad[i, 0], &hess[i, 0, 0],
-                    K, <f64>geno, fn
-                )
-        i += 1
-        sample += 1
-
-    while i + 4 <= end:
-        byte = row[sample >> 2]
-
-        geno = decodeCode(byte & 3)
-        if geno != 9 and (
-                not masked
-                or not heldOut(m, sample, N, fold, folds, seed)
-            ):
-            _statistics(&Q[i, 0], p, &grad[i, 0], &hess[i, 0, 0], K, <f64>geno, fn)
-
-        geno = decodeCode((byte >> 2) & 3)
-        if geno != 9 and (
-                not masked
-                or not heldOut(m, sample + 1, N, fold, folds, seed)
-            ):
-            _statistics(
-                &Q[i + 1, 0], p, &grad[i + 1, 0], &hess[i + 1, 0, 0],
-                K, <f64>geno, fn
-            )
-
-        geno = decodeCode((byte >> 4) & 3)
-        if geno != 9 and (
-                not masked
-                or not heldOut(m, sample + 2, N, fold, folds, seed)
-            ):
-            _statistics(
-                &Q[i + 2, 0], p, &grad[i + 2, 0], &hess[i + 2, 0, 0],
-                K, <f64>geno, fn
-            )
-
-        geno = decodeCode((byte >> 6) & 3)
-        if geno != 9 and (
-                not masked
-                or not heldOut(m, sample + 3, N, fold, folds, seed)
-            ):
-            _statistics(
-                &Q[i + 3, 0], p, &grad[i + 3, 0], &hess[i + 3, 0, 0],
-                K, <f64>geno, fn
-            )
-
-        i += 4
-        sample += 4
-
-    while i < end:
-        if not masked or not heldOut(m, sample, N, fold, folds, seed):
-            geno = decodePacked(row, sample)
-            if geno != 9:
-                _statistics(
-                    &Q[i, 0], p, &grad[i, 0], &hess[i, 0, 0],
-                    K, <f64>geno, fn
-                )
-        i += 1
-        sample += 1
-
-
 ### Update Q from one decoded genotype sample shard
 cpdef void updateQ(
         const u8[:, ::1] G, const f64[:, ::1] Q, f64[:, ::1] out,
@@ -606,7 +380,6 @@ cpdef void updateQ(
         int M = G.shape[0]
         int N = Q.shape[0]
         int K = Q.shape[1]
-        stats fn = fm_statistics_fn(K)
         int i, j, k, l, blk, beg, end
         f64 d
     for blk in prange((<Py_ssize_t>N + 15) // 16, schedule="static"):
@@ -625,7 +398,7 @@ cpdef void updateQ(
                 d = <f64>g[i]
                 if d == 9.0:
                     continue
-                _statistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d, fn)
+                _statistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d)
         for i in range(beg, end):
             for k in range(K):
                 for l in range(k):
@@ -642,7 +415,6 @@ cpdef void updateP(
         int M = G.shape[0]
         int N = G.shape[1]
         int K = P.shape[1]
-        stats fn = fm_statistics_fn(K)
         int i, j, k, l
         f64 d
     for j in prange(M, schedule="static"):
@@ -654,7 +426,7 @@ cpdef void updateP(
             d = <f64>G[j, i]
             if d == 9.0:
                 continue
-            _statistics(&P[j, 0], &Q[i, 0], &grad[j, 0], &hess[j, 0, 0], K, d, fn)
+            _statistics(&P[j, 0], &Q[i, 0], &grad[j, 0], &hess[j, 0, 0], K, d)
         for k in range(K):
             for l in range(k):
                 hess[j, k, l] = hess[j, l, k]
@@ -697,62 +469,6 @@ cpdef void updateLikelihoodQ(
         _trustSimplexRow(&Q[i, 0], &out[i, 0], K, radius, 1e-5)
 
 
-### Update Q from exact likelihood information in one marker-major pass
-cpdef void updateLikelihoodQStream(
-        const f32[:, :, ::1] G, const f64[:, ::1] Q,
-        f64[:, ::1] out, const f64[:, ::1] P,
-        f64[:, :, ::1] hess, f64[:, ::1] grad,
-        const f64[:, ::1] basis, f64 radius,
-        Py_ssize_t samples=0, Py_ssize_t n0=0,
-        Py_ssize_t fold=-1, Py_ssize_t folds=1,
-        uint64_t seed=0
-    ) noexcept nogil:
-    cdef:
-        int M = G.shape[0]
-        int N = Q.shape[0]
-        int K = Q.shape[1]
-        Py_ssize_t N_all = samples if samples > 0 else G.shape[1]
-        int i, j, k, l, beg, end, tid, n_thr, n_use
-        Py_ssize_t b, e, m, m_end, m_blk, n_blk, mb, nb
-    i = j = k = l = beg = end = tid = 0
-    b = e = m = m_end = mb = nb = 0
-    m_blk = max(1, min(512, _Q_DATA_TILE_BYTES // (8 * G.shape[1])))
-    n_blk = max(16, _Q_STATS_TILE_BYTES // (8 * (K * K + K)))
-    n_thr = 1
-    n_use = min(N, omp.omp_get_max_threads())
-    with nogil, parallel(num_threads=n_use):
-        tid = omp.omp_get_thread_num()
-        n_thr = omp.omp_get_num_threads()
-        beg = <Py_ssize_t>N * tid // n_thr
-        end = <Py_ssize_t>N * (tid + 1) // n_thr
-        for i in range(beg, end):
-            # Store one Hessian triangle, then mirror it before the solve
-            for k in range(K):
-                grad[i, k] = 0.0
-                for l in range(k, K):
-                    hess[i, k, l] = 0.0
-        for mb in range((<Py_ssize_t>M + m_blk - 1) // m_blk):
-            m = mb * m_blk
-            m_end = min(m + m_blk, M)
-            for nb in range((end - beg + n_blk - 1) // n_blk):
-                b = beg + nb * n_blk
-                e = min(b + n_blk, end)
-                for j in range(m, m_end):
-                    for i in range(b, e):
-                        if fold >= 0 and heldOut(j, n0 + i, N_all, fold, folds, seed):
-                            continue
-                        _likelihoodStatistics(
-                            &G[j, n0 + i, 0], &P[j, 0], &Q[i, 0], &P[j, 0],
-                            &grad[i, 0], &hess[i, 0, 0], K
-                        )
-        for i in range(beg, end):
-            for k in range(K):
-                for l in range(k):
-                    hess[i, k, l] = hess[i, l, k]
-            _solveQRow(Q, out, hess, grad, basis, i, K, False)
-            _trustSimplexRow(&Q[i, 0], &out[i, 0], K, radius, 1e-5)
-
-
 ### Update P from exact genotype-likelihood SQP curvature
 cpdef void updateLikelihoodP(
         const f32[:, :, ::1] G, const f64[:, ::1] Q,
@@ -789,123 +505,6 @@ cpdef void updateLikelihoodP(
             out[j, k] = fmin(fmax(out[j, k], 1e-5), 1.0 - 1e-5)
 
 
-### Update Q from one packed sample block
-cpdef void updateQPacked(
-        const u8[:, ::1] B, const f64[:, ::1] Q,
-        f64[:, ::1] out, const f64[:, ::1] P,
-        f64[:, :, ::1] hess, f64[:, ::1] grad,
-        const f64[:, ::1] basis, const Py_ssize_t samples,
-        const Py_ssize_t n0
-    ) noexcept nogil:
-    cdef:
-        int M = B.shape[0]
-        int N = Q.shape[0]
-        int K = Q.shape[1]
-        stats fn = fm_statistics_fn(K)
-        int i, j, k, l
-        Py_ssize_t s
-        f64 d
-    for i in prange(N, schedule="static"):
-        for k in range(K):
-            grad[i, k] = 0.0
-            for l in range(k, K):
-                hess[i, k, l] = 0.0
-        s = n0 + i
-        for j in range(M):
-            d = <f64>decodePacked(&B[j, 0], s)
-            if d == 9.0:
-                continue
-            _statistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d, fn)
-        for k in range(K):
-            for l in range(k):
-                hess[i, k, l] = hess[i, l, k]
-        _solveQRow(Q, out, hess, grad, basis, i, K)
-
-
-### Update Q in one marker-major packed pass
-cpdef void updateQStreamPacked(
-        const u8[:, ::1] B, const f64[:, ::1] Q,
-        f64[:, ::1] out, const f64[:, ::1] P,
-        f64[:, :, ::1] hess, f64[:, ::1] grad,
-        const f64[:, ::1] basis, const Py_ssize_t samples,
-        const Py_ssize_t n0,
-        const Py_ssize_t fold, const Py_ssize_t folds,
-        const uint64_t seed
-    ) noexcept nogil:
-    cdef:
-        int M = B.shape[0]
-        int N = Q.shape[0]
-        int K = Q.shape[1]
-        int i, j, k, l, beg, end, tid, n_thr, n_use
-        Py_ssize_t b, e, m, m_end, m_blk, n_blk, mb, nb
-        bint masked = fold >= 0
-    i = j = k = l = beg = end = tid = 0
-    b = e = m = m_end = mb = nb = 0
-    m_blk = max(1, min(512, _Q_DATA_TILE_BYTES // B.shape[1]))
-    n_blk = max(16, _Q_STATS_TILE_BYTES // (8 * (K * K + K)))
-    n_thr = 1
-    n_use = min(N, omp.omp_get_max_threads())
-    with nogil, parallel(num_threads=n_use):
-        tid = omp.omp_get_thread_num()
-        n_thr = omp.omp_get_num_threads()
-        beg = <Py_ssize_t>N * tid // n_thr
-        end = <Py_ssize_t>N * (tid + 1) // n_thr
-        for i in range(beg, end):
-            for k in range(K):
-                grad[i, k] = 0.0
-                for l in range(k, K):
-                    hess[i, k, l] = 0.0
-        for mb in range((<Py_ssize_t>M + m_blk - 1) // m_blk):
-            m = mb * m_blk
-            m_end = min(m + m_blk, M)
-            for nb in range((end - beg + n_blk - 1) // n_blk):
-                b = beg + nb * n_blk
-                e = min(b + n_blk, end)
-                for j in range(m, m_end):
-                    _accumulatePackedQMarker(
-                        Q, hess, grad, &B[j, 0], &P[j, 0],
-                        b, e, K, n0, j, samples,
-                        masked, fold, folds, seed
-                    )
-        for i in range(beg, end):
-            for k in range(K):
-                for l in range(k):
-                    hess[i, k, l] = hess[i, l, k]
-            _solveQRow(Q, out, hess, grad, basis, i, K)
-
-
-### Accumulate one packed P-statistics row
-cdef inline void _packedPStatistics(
-        const f64[:, ::1] Q, const u8* row, const f64* p,
-        f64* hess, f64* grad,
-        const Py_ssize_t N, const int K
-    ) noexcept nogil:
-    cdef:
-        stats fn = fm_statistics_fn(K)
-        u8 byte, geno
-        Py_ssize_t i = 0
-    while i + 4 <= N:
-        byte = row[i >> 2]
-        geno = decodeCode(byte & 3)
-        if geno != 9:
-            _statistics(p, &Q[i, 0], grad, hess, K, <f64>geno, fn)
-        geno = decodeCode((byte >> 2) & 3)
-        if geno != 9:
-            _statistics(p, &Q[i + 1, 0], grad, hess, K, <f64>geno, fn)
-        geno = decodeCode((byte >> 4) & 3)
-        if geno != 9:
-            _statistics(p, &Q[i + 2, 0], grad, hess, K, <f64>geno, fn)
-        geno = decodeCode(byte >> 6)
-        if geno != 9:
-            _statistics(p, &Q[i + 3, 0], grad, hess, K, <f64>geno, fn)
-        i += 4
-    while i < N:
-        geno = decodePacked(row, i)
-        if geno != 9:
-            _statistics(p, &Q[i, 0], grad, hess, K, <f64>geno, fn)
-        i += 1
-
-
 ### Accumulate one fold-masked packed P row
 cdef inline void _packedPFoldStatistics(
         const f64[:, ::1] Q, const u8* row, const f64* p,
@@ -914,52 +513,28 @@ cdef inline void _packedPFoldStatistics(
         const Py_ssize_t folds, const uint64_t seed
     ) noexcept nogil:
     cdef:
-        stats fn = fm_statistics_fn(K)
         u8 byte, geno
         Py_ssize_t i = 0
     while i + 4 <= N:
         byte = row[i >> 2]
         geno = decodeCode(byte & 3)
         if geno != 9 and not heldOut(marker, i, N, fold, folds, seed):
-            _statistics(p, &Q[i, 0], grad, hess, K, <f64>geno, fn)
+            _statistics(p, &Q[i, 0], grad, hess, K, <f64>geno)
         geno = decodeCode((byte >> 2) & 3)
         if geno != 9 and not heldOut(marker, i + 1, N, fold, folds, seed):
-            _statistics(p, &Q[i + 1, 0], grad, hess, K, <f64>geno, fn)
+            _statistics(p, &Q[i + 1, 0], grad, hess, K, <f64>geno)
         geno = decodeCode((byte >> 4) & 3)
         if geno != 9 and not heldOut(marker, i + 2, N, fold, folds, seed):
-            _statistics(p, &Q[i + 2, 0], grad, hess, K, <f64>geno, fn)
+            _statistics(p, &Q[i + 2, 0], grad, hess, K, <f64>geno)
         geno = decodeCode(byte >> 6)
         if geno != 9 and not heldOut(marker, i + 3, N, fold, folds, seed):
-            _statistics(p, &Q[i + 3, 0], grad, hess, K, <f64>geno, fn)
+            _statistics(p, &Q[i + 3, 0], grad, hess, K, <f64>geno)
         i += 4
     while i < N:
         geno = decodePacked(row, i)
         if geno != 9 and not heldOut(marker, i, N, fold, folds, seed):
-            _statistics(p, &Q[i, 0], grad, hess, K, <f64>geno, fn)
+            _statistics(p, &Q[i, 0], grad, hess, K, <f64>geno)
         i += 1
-
-
-### Update P from packed genotypes
-cpdef void updatePPacked(
-        const u8[:, ::1] B, const f64[:, ::1] Q,
-        const f64[:, ::1] P, f64[:, ::1] out,
-        f64[:, :, ::1] hess, f64[:, ::1] grad,
-        const Py_ssize_t N
-    ) noexcept nogil:
-    cdef:
-        int M = B.shape[0]
-        int K = P.shape[1]
-        int j, k, l
-    for j in prange(M, schedule="guided", chunksize=64):
-        for k in range(K):
-            grad[j, k] = 0.0
-            for l in range(k, K):
-                hess[j, k, l] = 0.0
-        _packedPStatistics(Q, &B[j, 0], &P[j, 0], &hess[j, 0, 0], &grad[j, 0], N, K)
-        for k in range(K):
-            for l in range(k):
-                hess[j, k, l] = hess[j, l, k]
-        _solvePRow(P, out, hess, grad, j, K)
 
 
 ### Update Q from fold-masked packed genotypes
@@ -976,7 +551,6 @@ cpdef void updateQPackedFold(
         int M = B.shape[0]
         int N = Q.shape[0]
         int K = Q.shape[1]
-        stats fn = fm_statistics_fn(K)
         int i, j, k, l
         Py_ssize_t s
         f64 d
@@ -992,7 +566,7 @@ cpdef void updateQPackedFold(
             d = <f64>decodePacked(&B[j, 0], s)
             if d == 9.0:
                 continue
-            _statistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d, fn)
+            _statistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d)
         for k in range(K):
             for l in range(k):
                 hess[i, k, l] = hess[i, l, k]
@@ -1025,6 +599,17 @@ cpdef void updatePPackedFold(
             for l in range(k):
                 hess[j, k, l] = hess[j, l, k]
         _solvePRow(P, out, hess, grad, j, K)
+
+
+### Preserve the native team when a shared OpenMP BLAS setter changes it
+def _blasSetter(fn):
+    def setThreads(n):
+        nt = omp.omp_get_max_threads()
+        try:
+            return fn(n)
+        finally:
+            omp.omp_set_num_threads(nt)
+    return setThreads
 
 
 ### Bind SciPy BLAS lazily and bound the tile scratch across workers
@@ -1060,16 +645,15 @@ def blasWorkspace(int K, int M, int N, bint fixed=False, Py_ssize_t limit=64 << 
         else:
             _blas32 = <gemm32>PyCapsule_GetPointer(cap, PyCapsule_GetName(cap))
         _blas_pool = ThreadpoolController()
-        # Preserve the outer team only when OpenBLAS shares its OpenMP runtime
-        keep = []
+
+        # Limit inner BLAS while retaining a shared OpenMP outer team
         for p in _blas_pool.lib_controllers:
             if p.internal_api == "openblas" and p.threading_layer == "openmp":
                 fn = getattr(p.dynlib, "omp_get_max_threads", None)
                 if (fn is not None and ctypes.cast(fn, ctypes.c_void_p).value
                         == <uintptr_t>omp.omp_get_max_threads):
-                    continue
-            keep.append(p)
-        _blas_pool.lib_controllers = keep
+                    p.set_num_threads = _blasSetter(p.set_num_threads)
+
         # Older Accelerate versions cannot disable inner BLAS teams
         _blas_parallel = fm_blas_init() != 0
     return _blas_pool, np.empty((nt, width))

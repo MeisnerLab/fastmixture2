@@ -506,7 +506,7 @@ class GpuSafetyTest(unittest.TestCase):
             "map": lambda _D, _p, _q, po, qo, _mixed: (po.fill(0.4), qo.fill(0.5)),
             "likelihood": lambda *_args: next(scores),
         }
-        with patch.object(gpu, "_qnPair"):
+        with patch.object(gpu, "_qn"):
             out = gpu._likelihoodProposal(D, p, q, p1, p2, q1, q2, 10.0, False)
         self.assertEqual(out, (11.0, False))
 

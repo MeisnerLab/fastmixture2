@@ -2,19 +2,12 @@
 
 __author__ = "Jonas Meisner"
 
-from contextlib import nullcontext
 from time import perf_counter as time
 
 import numpy as np
 
 from fastmixture2 import defaults, kernels, sqp
-from fastmixture2.kernels import (
-    genotypeShape,
-    isLikelihood,
-    isPacked,
-    preferStreamedQ,
-    scoreImproves,
-)
+from fastmixture2.kernels import genotypeShape, isLikelihood, isPacked, scoreImproves
 
 
 ### Print elapsed time at the shared tab stop
@@ -235,7 +228,11 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
             raise ValueError("Bootstrap initial weighted likelihood must be finite")
         for i in range(1, n_it + 1):
             L1 = step(L, u, w)
-            bootProgress(r, B, i, n_it, L1)
+            print(
+                f"\rBootstrap replicate: {r:,}/{B:,} | Refit: {i:,}/{n_it:,} | Log-like: {L1:,.6f}",
+                end="",
+                flush=True,
+            )
             if L1 == L:
                 break
             L = L1
@@ -263,15 +260,6 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
         f"{layout} | {n_it:,} warm refit iterations | {backend}",
     )
     return var
-
-
-### Report each bootstrap refit attempt
-def bootProgress(r, B, i, n_it, L):
-    print(
-        f"\rBootstrap replicate: {r:,}/{B:,} | Refit: {i:,}/{n_it:,} | Log-like: {L:,.6f}",
-        end="",
-        flush=True,
-    )
 
 
 ### Allocate bounded float32 ZAL history
@@ -373,43 +361,24 @@ def simplexBasis(K):
 
 ### Allocate bounded SQP workspaces
 def sqpState(
-    P,
-    Q,
-    m_chunk=defaults.SQP_MARKER_CHUNK,
-    n_chunk=defaults.SQP_SAMPLE_CHUNK,
-    stream_q=False,
-    fixed=False,
+    P, Q, m_chunk=defaults.SQP_MARKER_CHUNK, n_chunk=defaults.SQP_SAMPLE_CHUNK, fixed=False
 ):
     K = Q.shape[1]
     if K > defaults.SQP_MAX_COMPONENTS:
         raise ValueError(f"SQP currently supports K <= {defaults.SQP_MAX_COMPONENTS}")
     m_chunk = defaults.sqpMarkerChunk(P.shape[0], K, m_chunk)
-    blas = K >= defaults.SQP_BLAS_MIN_COMPONENTS and (
-        K >= defaults.SQP_BLAS_SMALL_COMPONENTS or Q.shape[0] >= defaults.SQP_BLAS_MIN_SAMPLES
-    )
 
-    # Bound Q statistics when their full workspace would be excessive
-    if stream_q:
-        b = (K * K + K) * 8
-        N = max(1, defaults.SQP_STREAM_WORKSPACE_BYTES // b)
-        n_chunk = min(Q.shape[0], N)
-    else:
-        n_chunk = min(Q.shape[0], n_chunk)
-
-    # The trailing K - 1 vectors span the simplex tangent space
-    B = simplexBasis(K)
+    # Bound Q statistics independently of panel size
+    b = (K * K + K) * 8
+    N = max(1, defaults.SQP_SAMPLE_WORKSPACE_BYTES // b)
+    n_chunk = min(Q.shape[0], n_chunk, N)
 
     # Omit P curvature buffers in projection mode
     return {
         "m": m_chunk,
         "n": n_chunk,
-        "stream": stream_q,
-        "blas": (
-            sqp.blasWorkspace(K, m_chunk, n_chunk, fixed, defaults.SQP_BLAS_WORKSPACE_BYTES)
-            if blas
-            else None
-        ),
-        "B": B,
+        "blas": sqp.blasWorkspace(K, m_chunk, n_chunk, fixed, defaults.SQP_BLAS_WORKSPACE_BYTES),
+        "B": simplexBasis(K),
         "hp": None if fixed else np.empty((m_chunk, K, K)),
         "gp": None if fixed else np.empty((m_chunk, K)),
         "hq": np.empty((n_chunk, K, K)),
@@ -419,48 +388,41 @@ def sqpState(
 
 ### Apply bounded SQP updates in Q/P order
 def sqpMap(G, P, Q, P_out, Q_out, S, y=None):
-    T = S.get("blas")
-    ctx = nullcontext() if T is None else T[0].limit(limits=1, user_api="blas")
-    with ctx:
+    T = S["blas"]
+    with T[0].limit(limits=1, user_api="blas"):
         gl, pack = isLikelihood(G), isPacked(G)
         f, n, s = kernels._mask(G)
         N = Q.shape[0]
         B = G["data"] if gl or pack else G
         r = defaults.LIKELIHOOD_TRUST_RADIUS
-        if T is not None:
-            g = np.empty((0, 0), dtype=np.uint8) if gl else B
-            L = B if gl else np.empty((0, 0, 3), dtype=np.float32)
-        elif gl:
-            q_map = sqp.updateLikelihoodQStream if S["stream"] else sqp.updateLikelihoodQ
+        g = np.empty((0, 0), dtype=np.uint8) if gl else B
+        L = B if gl else np.empty((0, 0, 3), dtype=np.float32)
 
         # Update Q in sample shards before updating P in marker shards
         c = S["n"]
         for b in range(0, N, c):
             e = min(b + c, N)
             q = e - b
-            if T is not None:
-                sqp.updateBlas(
-                    g, L, P, Q[b:e], Q_out[b:e],
-                    S["hq"][:q], S["gq"][:q], S["B"], T[1], True, pack, gl, N,
-                    n0=b, fold=f, folds=n, seed=s, radius=r
-                )
-            elif gl:
-                q_map(B, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], r, N, b, f, n, s)
-            elif pack:
-                if S["stream"]:
-                    sqp.updateQStreamPacked(
-                        B, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], N, b, f, n, s
-                    )
-                elif f >= 0:
-                    sqp.updateQPackedFold(
-                        B, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], N, b, f, n, s
-                    )
-                else:
-                    sqp.updateQPacked(
-                        B, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], N, b
-                    )
-            else:
-                sqp.updateQ(G, Q[b:e], Q_out[b:e], P, S["hq"][:q], S["gq"][:q], S["B"], b)
+            sqp.updateBlas(
+                g,
+                L,
+                P,
+                Q[b:e],
+                Q_out[b:e],
+                S["hq"][:q],
+                S["gq"][:q],
+                S["B"],
+                T[1],
+                True,
+                pack,
+                gl,
+                N,
+                n0=b,
+                fold=f,
+                folds=n,
+                seed=s,
+                radius=r,
+            )
         if y is not None:
             kernels.superQ(Q_out, y)
         if P_out is None:
@@ -470,27 +432,26 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None):
         for b in range(0, P.shape[0], c):
             e = min(b + c, P.shape[0])
             m = e - b
-            if T is not None:
-                sqp.updateBlas(
-                    g if gl else g[b:e], L[b:e], P[b:e], Q_out, P_out[b:e],
-                    S["hp"][:m], S["gp"][:m], S["B"], T[1], False, pack, gl, N,
-                    m0=b, fold=f, folds=n, seed=s, radius=r
-                )
-            elif gl:
-                sqp.updateLikelihoodP(
-                    B[b:e], Q_out, P[b:e], P_out[b:e], S["hp"][:m], S["gp"][:m], r, b, f, n, s
-                )
-            elif pack:
-                if f >= 0:
-                    sqp.updatePPackedFold(
-                        B[b:e], Q_out, P[b:e], P_out[b:e], S["hp"][:m], S["gp"][:m], N, b, f, n, s
-                    )
-                else:
-                    sqp.updatePPacked(
-                        B[b:e], Q_out, P[b:e], P_out[b:e], S["hp"][:m], S["gp"][:m], N
-                    )
-            else:
-                sqp.updateP(G[b:e], Q_out, P[b:e], P_out[b:e], S["hp"][:m], S["gp"][:m])
+            sqp.updateBlas(
+                g if gl else g[b:e],
+                L[b:e],
+                P[b:e],
+                Q_out,
+                P_out[b:e],
+                S["hp"][:m],
+                S["gp"][:m],
+                S["B"],
+                T[1],
+                False,
+                pack,
+                gl,
+                N,
+                m0=b,
+                fold=f,
+                folds=n,
+                seed=s,
+                radius=r,
+            )
 
 
 ### Apply two SQP maps and one ZAL proposal
@@ -549,7 +510,6 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         Q,
         run.get("m_chunk", defaults.SQP_MARKER_CHUNK),
         run.get("n_chunk", defaults.SQP_SAMPLE_CHUNK),
-        stream_q=preferStreamedQ(G),
         fixed=fixed,
     )
     Z = zalState(E if fixed else P, Q)
@@ -730,7 +690,6 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
             Q,
             run.get("m_chunk", defaults.SQP_MARKER_CHUNK),
             run.get("n_chunk", defaults.SQP_SAMPLE_CHUNK),
-            stream_q=Q.shape[0] >= defaults.LIKELIHOOD_STREAM_MIN_SAMPLES,
             fixed=fixed,
         )
     )
@@ -781,15 +740,14 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         dL = L1 - L
 
         # Rotate accepted and proposal buffers without allocating
-        q0 = Q
         if first:
             if not fixed:
                 P, P1 = P1, P
-            Q, Q1 = Q1, q0
+            Q, Q1 = Q1, Q
         else:
             if not fixed:
                 P, P2 = P2, P
-            Q, Q2 = Q2, q0
+            Q, Q2 = Q2, Q
         L = L1
 
         # Confirm a quiet window with an independent plain EM map

@@ -235,7 +235,7 @@ def _beagleSamples(header, names=False):
 def _beagleKey(beagle):
     # Validate cache identity without rereading the compressed source
     st = os.stat(beagle)
-    key = {
+    return {
         "version": defaults.LIKELIHOOD_CACHE_VERSION,
         "source": os.path.realpath(beagle),
         "device": st.st_dev,
@@ -244,7 +244,6 @@ def _beagleKey(beagle):
         "mtime_ns": st.st_mtime_ns,
         "ctime_ns": st.st_ctime_ns,
     }
-    return key
 
 
 ### Record the cache file identity
@@ -276,7 +275,7 @@ def _openLikelihoodCache(cache, key):
         M, N = int(saved["markers"]), int(saved["samples"])
         _validateDimensions(M, N)
         L = np.load(cache, mmap_mode="r", allow_pickle=False)
-    except (EOFError, FileNotFoundError, KeyError, OSError, TypeError, ValueError):
+    except (EOFError, FileNotFoundError, KeyError, OSError, OverflowError, TypeError, ValueError):
         return None
     if not isinstance(L, np.ndarray):
         close = getattr(L, "close", None)
@@ -1066,18 +1065,11 @@ def _alsApply(X, C, rows=None, chunk=defaults.ALS_BLOCK_ROWS):
     return out
 
 
-### Update P from the augmented low-rank factors
-def _alsP(Q, X, W):
-    P = _alsApply(X, _alsRegression(Q, W).T)
-    svd.projectP(P)
-    return P
-
-
-### Update Q from the augmented low-rank factors
-def _alsQ(P, X, W):
-    Q = _alsApply(W, _alsRegression(P, X).T)
-    svd.projectQ(Q)
-    return Q
+### Fit and project one ALS parameter matrix
+def _alsStep(A, X, B, project):
+    out = _alsApply(X, _alsRegression(A, B).T)
+    project(out)
+    return out
 
 
 ### Convert ALS estimates to constrained float64 arrays
@@ -1107,12 +1099,12 @@ def _factorALS(X, W, iter, tole, rng):
             pass
     P = rng.random(size=X.shape, dtype=np.float32)
     np.clip(P, 1e-5, 1.0 - 1e-5, out=P)
-    Q = _alsQ(P, X, W)
+    Q = _alsStep(P, W, X, svd.projectQ)
 
     for _ in range(iter):
         Q0 = Q
-        P = _alsP(Q, X, W)
-        Q = _alsQ(P, X, W)
+        P = _alsStep(Q, X, W, svd.projectP)
+        Q = _alsStep(P, W, X, svd.projectQ)
 
         if svd.rmseQ(Q, Q0) < tole:
             break
@@ -1133,8 +1125,8 @@ def factorSub(U_sub, U_all, S, V, f, s, iter, tole, rng, gl=False):
     del X, P0
 
     X = (U_all, 0.5 * S.astype(np.float64), f)
-    P = _alsP(Q, X, W)
-    Q = _alsQ(P, X, W)
+    P = _alsStep(Q, X, W, svd.projectP)
+    Q = _alsStep(P, W, X, svd.projectQ)
     return _finishALS(P, Q, gl)
 
 

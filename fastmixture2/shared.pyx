@@ -26,6 +26,7 @@ def setThreads(int n):
     omp.omp_set_num_threads(n)
     omp.omp_set_dynamic(0)
     omp.omp_set_max_active_levels(1)
+
     # Accelerate has no runtime API for an arbitrary thread cap
     if fm_blas_init():
         fm_blas_serial()

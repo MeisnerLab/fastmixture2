@@ -1,4 +1,4 @@
-"""Packed maximum-likelihood ancestry estimation on NVIDIA GPUs."""
+"""Maximum-likelihood ancestry estimation on NVIDIA GPUs."""
 
 __author__ = "Jonas Meisner"
 
@@ -35,7 +35,6 @@ _CUDA_SOURCE = r"""
 
 #ifndef FM_GL_FLAT_HELPER
 #define FM_GL_FLAT_HELPER
-#define FM_GL_FLAT (1.0f / 3.0f)
 __device__ __forceinline__ bool gl_flat_triplet(float l0, float l1, float l2) {
     return l0 == l1 && l1 == l2;
 }
@@ -366,10 +365,12 @@ __device__ __forceinline__ void solve_q(
     project_q(out);
 }
 
-// Accumulate exact Q gradient and Hessian statistics.
-__device__ __forceinline__ void q_statistics(
+// Accumulate P or Q statistics in float64.
+template <bool q_side>
+__device__ __forceinline__ void statistics(
         const double *q, const double *p, double geno,
         double *grad, double *hess) {
+    const double *x = q_side ? p : q;
     double prob = 0.0;
     #pragma unroll
     for (int k = 0; k < FM_K; ++k) prob += q[k] * p[k];
@@ -392,52 +393,20 @@ __device__ __forceinline__ void q_statistics(
     const double weight = w1 + w0;
     #pragma unroll
     for (int k = 0; k < FM_K; ++k) {
-        grad[k] += score * p[k];
+        grad[k] += score * x[k];
         #pragma unroll
         for (int l = k; l < FM_K; ++l) {
-            hess[hess_idx(k, l)] += weight * p[k] * p[l];
+            hess[hess_idx(k, l)] += weight * x[k] * x[l];
         }
     }
 }
 
-// Accumulate exact P gradient and Hessian statistics.
-__device__ __forceinline__ void p_statistics(
-        const double *q, const double *p, double geno,
-        double *grad, double *hess) {
-    double prob = 0.0;
-    #pragma unroll
-    for (int k = 0; k < FM_K; ++k) prob += q[k] * p[k];
-    prob = fmax(fmin(prob, 1.0 - 1e-10), 1e-10);
-    double s1 = 0.0;
-    double s0 = 0.0;
-    double w1 = 0.0;
-    double w0 = 0.0;
-    if (geno >= 1.0) {
-        const double inv = 1.0 / prob;
-        s1 = geno * inv;
-        w1 = s1 * inv;
-    }
-    if (geno <= 1.0) {
-        const double inv = 1.0 / (1.0 - prob);
-        s0 = (2.0 - geno) * inv;
-        w0 = s0 * inv;
-    }
-    const double score = s1 - s0;
-    const double weight = w1 + w0;
-    #pragma unroll
-    for (int k = 0; k < FM_K; ++k) {
-        grad[k] += score * q[k];
-        #pragma unroll
-        for (int l = k; l < FM_K; ++l) {
-            hess[hess_idx(k, l)] += weight * q[k] * q[l];
-        }
-    }
-}
-
-// Accumulate approximate Q statistics in float32.
-__device__ __forceinline__ void q_statistics_fp32(
+// Accumulate P or Q statistics in float32.
+template <bool q_side>
+__device__ __forceinline__ void statistics32(
         const double *q, const double *p, float geno,
         float *grad, float *hess) {
+    const double *x = q_side ? p : q;
     float prob = 0.0f;
     #pragma unroll
     for (int k = 0; k < FM_K; ++k) {
@@ -462,57 +431,20 @@ __device__ __forceinline__ void q_statistics_fp32(
     const float weight = w1 + w0;
     #pragma unroll
     for (int k = 0; k < FM_K; ++k) {
-        const float pk = (float)p[k];
-        grad[k] += score * pk;
+        const float xk = (float)x[k];
+        grad[k] += score * xk;
         #pragma unroll
         for (int l = k; l < FM_K; ++l) {
-            const float pl = (float)p[l];
-            hess[hess_idx(k, l)] += weight * pk * pl;
+            const float xl = (float)x[l];
+            hess[hess_idx(k, l)] += weight * xk * xl;
         }
     }
 }
 
-// Accumulate approximate P statistics in float32.
-__device__ __forceinline__ void p_statistics_fp32(
-        const double *q, const double *p, float geno,
-        float *grad, float *hess) {
-    float prob = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < FM_K; ++k) {
-        prob += (float)q[k] * (float)p[k];
-    }
-    prob = fmaxf(fminf(prob, 1.0f - 1e-7f), 1e-7f);
-    float s1 = 0.0f;
-    float s0 = 0.0f;
-    float w1 = 0.0f;
-    float w0 = 0.0f;
-    if (geno >= 1.0f) {
-        const float inv = 1.0f / prob;
-        s1 = geno * inv;
-        w1 = s1 * inv;
-    }
-    if (geno <= 1.0f) {
-        const float inv = 1.0f / (1.0f - prob);
-        s0 = (2.0f - geno) * inv;
-        w0 = s0 * inv;
-    }
-    const float score = s1 - s0;
-    const float weight = w1 + w0;
-    #pragma unroll
-    for (int k = 0; k < FM_K; ++k) {
-        const float qk = (float)q[k];
-        grad[k] += score * qk;
-        #pragma unroll
-        for (int l = k; l < FM_K; ++l) {
-            hess[hess_idx(k, l)] +=
-                weight * qk * (float)q[l];
-        }
-    }
-}
-
-// Reduce exact sufficient statistics across one block.
+// Reduce float32 or float64 statistics across one block.
+template <typename T>
 __device__ __forceinline__ void reduce_stats(
-        double *shared, const double *grad, const double *hess) {
+        T *shared, const T *grad, const T *hess) {
     const int thread = threadIdx.x;
 #if FM_K == 8 || FM_K >= 10
     const int lane = thread & 31;
@@ -520,7 +452,7 @@ __device__ __forceinline__ void reduce_stats(
     const int warps = FM_BLOCK / 32;
     #pragma unroll
     for (int k = 0; k < FM_K; ++k) {
-        double val = grad[k];
+        T val = grad[k];
         #pragma unroll
         for (int d = 16; d > 0; d >>= 1) {
             val += __shfl_down_sync(0xffffffffu, val, d);
@@ -529,7 +461,7 @@ __device__ __forceinline__ void reduce_stats(
     }
     #pragma unroll
     for (int k = 0; k < FM_HESSIAN; ++k) {
-        double val = hess[k];
+        T val = hess[k];
         #pragma unroll
         for (int d = 16; d > 0; d >>= 1) {
             val += __shfl_down_sync(0xffffffffu, val, d);
@@ -540,68 +472,7 @@ __device__ __forceinline__ void reduce_stats(
     if (warp == 0) {
         #pragma unroll
         for (int statistic = 0; statistic < FM_STATS; ++statistic) {
-            double val = lane < warps ? shared[statistic * warps + lane] : 0.0;
-            #pragma unroll
-            for (int d = 16; d > 0; d >>= 1) {
-                val += __shfl_down_sync(0xffffffffu, val, d);
-            }
-            if (lane == 0) shared[statistic] = val;
-        }
-    }
-#else
-    #pragma unroll
-    for (int k = 0; k < FM_K; ++k) {
-        shared[k * FM_BLOCK + thread] = grad[k];
-    }
-    #pragma unroll
-    for (int k = 0; k < FM_HESSIAN; ++k) {
-        shared[(FM_K + k) * FM_BLOCK + thread] = hess[k];
-    }
-    __syncthreads();
-    for (int d = FM_BLOCK / 2; d > 0; d >>= 1) {
-        if (thread < d) {
-            #pragma unroll
-            for (int statistic = 0; statistic < FM_STATS; ++statistic) {
-                shared[statistic * FM_BLOCK + thread] +=
-                    shared[statistic * FM_BLOCK + thread + d];
-            }
-        }
-        __syncthreads();
-    }
-#endif
-}
-
-// Reduce float32 sufficient statistics across one block.
-__device__ __forceinline__ void reduce_stats32(
-        float *shared, const float *grad, const float *hess) {
-    const int thread = threadIdx.x;
-#if FM_K == 8 || FM_K >= 10
-    const int lane = thread & 31;
-    const int warp = thread >> 5;
-    const int warps = FM_BLOCK / 32;
-    #pragma unroll
-    for (int k = 0; k < FM_K; ++k) {
-        float val = grad[k];
-        #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) {
-            val += __shfl_down_sync(0xffffffffu, val, d);
-        }
-        if (lane == 0) shared[k * warps + warp] = val;
-    }
-    #pragma unroll
-    for (int k = 0; k < FM_HESSIAN; ++k) {
-        float val = hess[k];
-        #pragma unroll
-        for (int d = 16; d > 0; d >>= 1) {
-            val += __shfl_down_sync(0xffffffffu, val, d);
-        }
-        if (lane == 0) shared[(FM_K + k) * warps + warp] = val;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        #pragma unroll
-        for (int statistic = 0; statistic < FM_STATS; ++statistic) {
-            float val = lane < warps ? shared[statistic * warps + lane] : 0.0f;
+            T val = lane < warps ? shared[statistic * warps + lane] : T(0);
             #pragma unroll
             for (int d = 16; d > 0; d >>= 1) {
                 val += __shfl_down_sync(0xffffffffu, val, d);
@@ -667,7 +538,7 @@ extern "C" __global__ void update_q_packed(
             B + (long long)m * L, n
         );
         if (geno != 9) {
-            q_statistics(
+            statistics<true>(
                 q, P + (long long)m * FM_K, (double)geno, grad, hess
             );
         }
@@ -704,13 +575,13 @@ extern "C" __global__ __launch_bounds__(FM_BLOCK) void update_q_packed_fp32(
             B + (long long)m * L, n
         );
         if (geno != 9) {
-            q_statistics_fp32(
+            statistics32<true>(
                 q, P + (long long)m * FM_K, (float)geno, grad, hess
             );
         }
     }
     extern __shared__ float sh32[];
-    reduce_stats32(sh32, grad, hess);
+    reduce_stats(sh32, grad, hess);
     if (threadIdx.x == 0) {
         double g[FM_K];
         double H[FM_K * FM_K];
@@ -742,7 +613,7 @@ extern "C" __global__ void accumulate_q_packed(
             B + (long long)m * L, n
         );
         if (geno != 9) {
-            q_statistics(
+            statistics<true>(
                 q, P + (long long)m * FM_K, (double)geno, grad, hess
             );
         }
@@ -796,7 +667,7 @@ extern "C" __global__ void update_p_packed(
     for (int n = threadIdx.x; n < N; n += FM_BLOCK) {
         const int geno = decode_geno(row, n);
         if (geno != 9) {
-            p_statistics(
+            statistics<false>(
                 Q + (long long)n * FM_K, p, (double)geno, grad, hess
             );
         }
@@ -831,13 +702,13 @@ extern "C" __global__ __launch_bounds__(FM_BLOCK) void update_p_packed_fp32(
     for (int n = threadIdx.x; n < N; n += FM_BLOCK) {
         const int geno = decode_geno(row, n);
         if (geno != 9) {
-            p_statistics_fp32(
+            statistics32<false>(
                 Q + (long long)n * FM_K, p, (float)geno, grad, hess
             );
         }
     }
     extern __shared__ float sh32[];
-    reduce_stats32(sh32, grad, hess);
+    reduce_stats(sh32, grad, hess);
     if (threadIdx.x == 0) {
         double g[FM_K];
         double H[FM_K * FM_K];
@@ -852,6 +723,65 @@ extern "C" __global__ __launch_bounds__(FM_BLOCK) void update_p_packed_fp32(
         }
         solve_p(H, g, p, P_out + (long long)m * FM_K);
     }
+}
+
+// Convert one probability tile to called-genotype score and curvature.
+extern "C" __global__ void packed_weights32(
+        const unsigned char *B, int M, int N, int L, int m0, int n0,
+        float *score, float *weight) {
+    const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (long long)M * N) return;
+    const int m = (int)(i / N);
+    const int n = (int)(i - (long long)m * N);
+    const int g = decode_geno(B + (long long)(m0 + m) * L, n0 + n);
+    if (g == 9) {
+        score[i] = weight[i] = 0.0f;
+        return;
+    }
+    const float h = fmaxf(fminf(score[i], 1.0f - 1e-7f), 1e-7f);
+    float s1 = 0.0f, s0 = 0.0f, w1 = 0.0f, w0 = 0.0f;
+    if (g >= 1) {
+        const float inv = 1.0f / h;
+        s1 = (float)g * inv;
+        w1 = s1 * inv;
+    }
+    if (g <= 1) {
+        const float inv = 1.0f / (1.0f - h);
+        s0 = (float)(2 - g) * inv;
+        w0 = s0 * inv;
+    }
+    score[i] = s1 - s0;
+    weight[i] = w1 + w0;
+}
+
+// Pack one float32 feature tile's upper outer products.
+extern "C" __global__ void outer32(int N, const float *X, float *out) {
+    const int n = blockIdx.x * blockDim.x + threadIdx.x;
+    if (n >= N) return;
+    const float *x = X + (long long)n * FM_K;
+    for (int k = 0; k < FM_K; ++k) {
+        for (int l = k; l < FM_K; ++l) {
+            out[(long long)n * FM_HESSIAN + hess_idx(k, l)] = x[k] * x[l];
+        }
+    }
+}
+
+// Solve one tile's accumulated P statistics in float64.
+extern "C" __global__ void solve_p_statistics(
+        int M, const double *P, const double *grad, const double *hess,
+        double *out) {
+    const int m = blockIdx.x * blockDim.x + threadIdx.x;
+    if (m >= M) return;
+    double H[FM_K * FM_K];
+    for (int k = 0; k < FM_K; ++k) {
+        for (int l = k; l < FM_K; ++l) {
+            const double v = hess[(long long)m * FM_HESSIAN + hess_idx(k, l)];
+            H[k * FM_K + l] = v;
+            H[l * FM_K + k] = v;
+        }
+    }
+    solve_p(H, grad + (long long)m * FM_K, P + (long long)m * FM_K,
+            out + (long long)m * FM_K);
 }
 
 // Accumulate SQP likelihood statistics.
@@ -1350,7 +1280,6 @@ _LIKELIHOOD_CUDA_SOURCE = r"""
 
 #ifndef FM_GL_FLAT_HELPER
 #define FM_GL_FLAT_HELPER
-#define FM_GL_FLAT (1.0f / 3.0f)
 __device__ __forceinline__ bool gl_flat_triplet(float l0, float l1, float l2) {
     return l0 == l1 && l1 == l2;
 }
@@ -1397,27 +1326,10 @@ __device__ __forceinline__ double gl_dosage(
     return (w1 + 2.0 * w2) / fmax(w0 + w1 + w2, 1e-300);
 }
 
-// Reduce float32 likelihood statistics across one block.
-__device__ __forceinline__ void gl_reduce_float(
-        float *shared, const float *val, int count) {
-    for (int k = 0; k < count; ++k) {
-        shared[k * FM_BLOCK + threadIdx.x] = val[k];
-    }
-    __syncthreads();
-    for (int d = FM_BLOCK / 2; d > 0; d >>= 1) {
-        if (threadIdx.x < d) {
-            for (int k = 0; k < count; ++k) {
-                shared[k * FM_BLOCK + threadIdx.x] +=
-                    shared[k * FM_BLOCK + threadIdx.x + d];
-            }
-        }
-        __syncthreads();
-    }
-}
-
-// Reduce float64 likelihood statistics across one block.
-__device__ __forceinline__ void gl_reduce_double(
-        double *shared, const double *val, int count) {
+// Reduce likelihood statistics in their original precision.
+template <typename T>
+__device__ __forceinline__ void gl_reduce(
+        T *shared, const T *val, int count) {
     for (int k = 0; k < count; ++k) {
         shared[k * FM_BLOCK + threadIdx.x] = val[k];
     }
@@ -1464,7 +1376,7 @@ extern "C" __global__ void update_p_likelihood_fp32(
         }
     }
     extern __shared__ float sh_gl[];
-    gl_reduce_float(sh_gl, stat, 2 * FM_K);
+    gl_reduce(sh_gl, stat, 2 * FM_K);
     if (threadIdx.x == 0) {
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) {
@@ -1507,7 +1419,7 @@ extern "C" __global__ void update_p_likelihood(
         }
     }
     extern __shared__ double sh_gl64[];
-    gl_reduce_double(sh_gl64, stat, 2 * FM_K);
+    gl_reduce(sh_gl64, stat, 2 * FM_K);
     if (threadIdx.x == 0) {
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) {
@@ -1552,7 +1464,7 @@ extern "C" __global__ void update_q_likelihood_fp32(
         }
     }
     extern __shared__ float sh_gl[];
-    gl_reduce_float(sh_gl, stat, FM_K);
+    gl_reduce(sh_gl, stat, FM_K);
     if (threadIdx.x == 0) {
         double sum = 0.0;
         double raw = 0.0;
@@ -1599,7 +1511,7 @@ extern "C" __global__ void update_q_likelihood(
         for (int k = 0; k < FM_K; ++k) stat[k] += p[k] * c + b;
     }
     extern __shared__ double sh_gl64[];
-    gl_reduce_double(sh_gl64, stat, FM_K);
+    gl_reduce(sh_gl64, stat, FM_K);
     if (threadIdx.x == 0) {
         double sum = 0.0;
         double raw = 0.0;
@@ -1641,7 +1553,7 @@ extern "C" __global__ void accumulate_q_likelihood(
         for (int k = 0; k < FM_K; ++k) stat[k] += p[k] * (a - b) + b;
     }
     extern __shared__ double sh_gl64[];
-    gl_reduce_double(sh_gl64, stat, FM_K);
+    gl_reduce(sh_gl64, stat, FM_K);
     if (threadIdx.x == 0) {
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) {
@@ -2337,7 +2249,7 @@ def _initializeUnsupervised(cp, np, kernels, utils, G, K, rng, strict, f):
 
 
 ### Allocate one resident packed-genotype backend
-def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False):
+def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False, reuse=False):
     M, K = P.shape
     N = Q.shape[0]
     block, stats_mem, like_mem = _kernelConfiguration(K)
@@ -2348,6 +2260,11 @@ def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False):
         names.append("update_q_packed_fp32")
         if not fixed:
             names.append("update_p_packed_fp32")
+    blas = mixed and _useBlas(M, N, K)
+    if blas:
+        names.extend(("packed_weights32", "outer32", "solve_q_statistics"))
+        if not fixed:
+            names.append("solve_p_statistics")
     if "fold" in G:
         names.extend(("mask_packed_fold", "count_packed_samples", "deviance_fold_packed"))
     kern, t_comp = _compileKernels(cp, K, block, names, aux=True)
@@ -2381,6 +2298,7 @@ def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False):
     }
     _prepareFold(D, G, kern)
     _maskFoldTile(D, 0, M, D["G"])
+    D["blas"] = _blasWorkspace(D, kern, reuse) if blas else None
     cp.cuda.runtime.deviceSynchronize()
     D["t_transfer"] = perf_counter() - ts
     return D
@@ -2388,18 +2306,147 @@ def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False):
 
 ### Apply one resident packed Q map
 def _residentQMap(D, p, q, q_out, mixed=False):
-    q_map = D["q_map32"] if mixed else D["q_map"]
-    shared = D["stats_mem"] // 2 if mixed else D["stats_mem"]
-    q_map((D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, D["V"], q_out), shared_mem=shared)
+    if mixed and D.get("blas") is not None:
+        _blasMap(D, p, q, q_out, True)
+    else:
+        q_map = D["q_map32"] if mixed else D["q_map"]
+        shared = D["stats_mem"] // 2 if mixed else D["stats_mem"]
+        q_map(
+            (D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, D["V"], q_out), shared_mem=shared
+        )
     _superQ(D, q_out)
 
 
 ### Apply one resident packed Q/P map
 def _residentMap(D, p, q, p_out, q_out, mixed=False):
     _residentQMap(D, p, q, q_out, mixed)
+    if mixed and D.get("blas") is not None:
+        _blasMap(D, p, q_out, p_out, False)
+        return
     p_map = D["p_map32"] if mixed else D["p_map"]
     shared = D["stats_mem"] // 2 if mixed else D["stats_mem"]
     p_map((D["M"],), (D["block"],), (D["G"], *D["dims"], p, q_out, p_out), shared_mem=shared)
+
+
+### Keep small panels and small K on native CUDA statistics
+def _useBlas(M, N, K):
+    return K >= 4 and M * N >= defaults.GPU_SQP_BLAS_MIN_VALUES
+
+
+### Allocate shared Q/P tiles and parameter mirrors
+def _blasWorkspace(D, kern, reuse=False):
+    cp = D["cp"]
+    M, N, K = D["M"], D["N"], D["K"]
+    kp = K * (K + 1) // 2
+    n, r = min(N, 4096), max(min(N, 4096), min(M, 2048))
+
+    # Budget both statistics precisions, outer products and matmul temporaries
+    size = defaults.SQP_BLAS_WORKSPACE_BYTES - r * (4 * kp + 16 * (K + kp))
+    m = min(M, 2048, max(1, size // (8 * n)))
+    m = m // 128 * 128 if m >= 128 else m
+    r = max(m, n)
+    return {
+        "m": m,
+        "n": n,
+        "p": cp.empty_like(D["P"], dtype=cp.float32),
+        "q": cp.empty_like(D["Q"], dtype=cp.float32),
+        "s": cp.empty(m * n, dtype=cp.float32),
+        "w": cp.empty(m * n, dtype=cp.float32),
+        "z": cp.empty((r, kp), dtype=cp.float32),
+        "g": cp.empty((r, K), dtype=cp.float32),
+        "h": cp.empty((r, kp), dtype=cp.float32),
+        "g64": cp.empty((r, K), dtype=cp.float64),
+        "h64": cp.empty((r, kp), dtype=cp.float64),
+        "hq": cp.empty((N, kp), dtype=cp.float32) if reuse and _qCacheBytes(N, K) else None,
+        "reuse": False,
+        "ready": False,
+        "weights": kern["packed_weights32"],
+        "outer": kern["outer32"],
+        "solve_q": kern["solve_q_statistics"],
+        "solve_p": kern.get("solve_p_statistics"),
+    }
+
+
+### Bound the packed float32 Q-Hessian cache
+def _qCacheBytes(N, K):
+    size = 2 * N * K * (K + 1)
+    return (
+        size
+        if K >= defaults.GPU_SQP_Q_REUSE_MIN_K and size <= defaults.GPU_SQP_Q_CACHE_BYTES
+        else 0
+    )
+
+
+### Accumulate bounded cuBLAS statistics before the existing float64 solve
+def _blasMap(D, p, q, out, q_side):
+    cp, np, W = D["cp"], D["np"], D["blas"]
+    cp.copyto(W["p"], p, casting="unsafe")
+    cp.copyto(W["q"], q, casting="unsafe")
+    blas = cp.cuda.cublas
+    handle = cp.cuda.device.get_cublas_handle()
+    mode, math = blas.getPointerMode(handle), blas.getMathMode(handle)
+    owner, source = (D["N"], D["M"]) if q_side else (D["M"], D["N"])
+    step, tile = (W["n"], W["m"]) if q_side else (W["m"], W["n"])
+    reuse = q_side and W["hq"] is not None and W["reuse"] and W["ready"]
+    try:
+        blas.setPointerMode(handle, blas.CUBLAS_POINTER_MODE_HOST)
+        blas.setMathMode(handle, blas.CUBLAS_DEFAULT_MATH)
+        for b in range(0, owner, step):
+            e = min(b + step, owner)
+            g, h = W["g"][: e - b], W["h"][: e - b]
+            if q_side:
+                g.fill(0)
+                if not reuse:
+                    h.fill(0)
+            for i in range(0, source, tile):
+                j = min(i + tile, source)
+                m0, n0 = (i, b) if q_side else (b, i)
+                pm, qn = (j - i, e - b) if q_side else (e - b, j - i)
+                pt, qt = W["p"][m0 : m0 + pm], W["q"][n0 : n0 + qn]
+                s, w = W["s"][: pm * qn].reshape(pm, qn), W["w"][: pm * qn].reshape(pm, qn)
+                cp.matmul(pt, qt.T, out=s)
+                W["weights"](
+                    ((pm * qn + 255) // 256,),
+                    (256,),
+                    (
+                        D["G"],
+                        np.int32(pm),
+                        np.int32(qn),
+                        D["dims"][2],
+                        np.int32(m0),
+                        np.int32(n0),
+                        s,
+                        w,
+                    ),
+                )
+                x = pt if q_side else qt
+                if not q_side and i == 0:
+                    cp.matmul(s, x, out=g)
+                else:
+                    g += cp.matmul(s.T if q_side else s, x)
+                if not reuse:
+                    z = W["z"][: x.shape[0]]
+                    W["outer"](((x.shape[0] + 127) // 128,), (128,), (np.int32(x.shape[0]), x, z))
+                    if not q_side and i == 0:
+                        cp.matmul(w, z, out=h)
+                    else:
+                        h += cp.matmul(w.T if q_side else w, z)
+            g64, h64 = W["g64"][: e - b], W["h64"][: e - b]
+            cp.copyto(g64, g)
+            cp.copyto(h64, W["hq"][b:e] if reuse else h)
+            if q_side and W["hq"] is not None and not reuse:
+                cp.copyto(W["hq"][b:e], h)
+            args = (
+                (np.int32(e - b), q[b:e], D["V"], g64, h64, out[b:e])
+                if q_side
+                else (np.int32(e - b), p[b:e], g64, h64, out[b:e])
+            )
+            W["solve_q" if q_side else "solve_p"](((e - b + 63) // 64,), (64,), args)
+    finally:
+        blas.setPointerMode(handle, mode)
+        blas.setMathMode(handle, math)
+    if q_side and W["hq"] is not None:
+        W["ready"] = True
 
 
 ### Evaluate one resident data likelihood
@@ -3003,9 +3050,9 @@ def _likelihoodResidentBatchMap(D, b, e, p, q, p1, p2, q1, q2):
 
     # QN jump into the accepted window and Q matrix
     if fixed:
-        _qnQ(D["cp"], q, q, q1, q2)
+        _qn(D["cp"], q, q1, q2, q)
     else:
-        _qnPair(D["cp"], p[b:e], p[b:e], p1[b:e], p2[b:e], q, q, q1, q2)
+        _qn(D["cp"], q, q1, q2, q, p[b:e], p1[b:e], p2[b:e], p[b:e])
     _superQ(D, q)
 
 
@@ -3178,39 +3225,23 @@ def _likelihoodStreamedSqp(D, p, q, p_out, q_out):
         )
 
 
-### Form paired QN proposals without host synchronization
-def _qnPair(cp, p_out, p, p1, p2, q_out, q, q1, q2):
+### Extrapolate Q and optional P without host synchronization
+def _qn(cp, q, q1, q2, qo, p=None, p1=None, p2=None, po=None):
     threads = 256
-    n_p = min(256, (p.size + threads - 1) // threads)
+    n_p = 0 if p is None else min(256, (p.size + threads - 1) // threads)
     n_q = min(256, (q.size + threads - 1) // threads)
     red = cp.empty((n_p + n_q + 1, 2), dtype=cp.float64)
     c = red[-1]
     kern = _auxKernels(cp)
-    kern["qn_products"]((n_p,), (threads,), (p, p1, p2, cp.int64(p.size), red))
+    if n_p:
+        kern["qn_products"]((n_p,), (threads,), (p, p1, p2, cp.int64(p.size), red))
     kern["qn_products"]((n_q,), (threads,), (q, q1, q2, cp.int64(q.size), red[n_p:]))
     kern["qn_coefficients"]((1,), (32,), (red, cp.int32(n_p), cp.int32(n_q), c))
-    blocks = min(65_535, (p_out.size + threads - 1) // threads)
-    kern["qn_update_p"]((blocks,), (threads,), (p_out, p1, p2, cp.int64(p_out.size), c))
+    if n_p:
+        blocks = min(65_535, (po.size + threads - 1) // threads)
+        kern["qn_update_p"]((blocks,), (threads,), (po, p1, p2, cp.int64(po.size), c))
     kern["qn_update_q"](
-        (q_out.shape[0],),
-        (32,),
-        (q_out, q1, q2, cp.int32(q_out.shape[0]), cp.int32(q_out.shape[1]), c[1:]),
-    )
-
-
-### Form a fixed-P QN proposal on the device
-def _qnQ(cp, q_out, q, q1, q2):
-    threads = 256
-    n = min(256, (q.size + threads - 1) // threads)
-    red = cp.empty((n + 1, 2), dtype=cp.float64)
-    c = red[-1]
-    kern = _auxKernels(cp)
-    kern["qn_products"]((n,), (threads,), (q, q1, q2, cp.int64(q.size), red))
-    kern["qn_coefficients"]((1,), (32,), (red, cp.int32(n), cp.int32(0), c))
-    kern["qn_update_q"](
-        (q_out.shape[0],),
-        (32,),
-        (q_out, q1, q2, cp.int32(q_out.shape[0]), cp.int32(q_out.shape[1]), c),
+        (qo.shape[0],), (32,), (qo, q1, q2, cp.int32(qo.shape[0]), cp.int32(qo.shape[1]), c[1:])
     )
 
 
@@ -3301,11 +3332,26 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
     reserve = max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
     y_bytes = _supervisionBytes(np, y)
     params = 8 * (P.size + Q.size) + _optimizerBytes(P.shape[0], Q.shape[0], Q.shape[1], fixed)
+    n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
+    mixed = not gl and not run.get("off", 0) and run.get("iter", 0) > n_tail
+    cache = 0
+    if mixed and _useBlas(P.shape[0], Q.shape[0], Q.shape[1]):
+        params += 4 * (P.size + Q.size)
+        if (
+            not fixed
+            and y is None
+            and "fold" not in G
+            and run["iter"] > defaults.GPU_SQP_Q_REUSE_DELAY + n_tail + 2
+        ):
+            cache = _qCacheBytes(Q.shape[0], Q.shape[1])
     fold = 0
     if "fold" in G:
         fold = 8 * Q.shape[0] + 16 * P.shape[0]
     nrm_bytes = 8 * Q.shape[0] if gl else 0
     need = G["data"].nbytes + params + y_bytes + fold + nrm_bytes + 8 * P.shape[0] + (64 << 20)
+    if need + cache + reserve > free:
+        cache = 0
+    need += cache
     res = _likelihoodResidentBackend if gl else _residentBackend
     stream = _likelihoodStreamedBackend if gl else _streamedBackend
     if need + reserve <= free:
@@ -3314,9 +3360,7 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
             if gl:
                 D = res(cp, np, G, P, Q, fixed=fixed)
             else:
-                n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
-                mixed = not run.get("off", 0) and run.get("iter", 0) > n_tail
-                D = res(cp, np, G, P, Q, mixed=mixed, fixed=fixed)
+                D = res(cp, np, G, P, Q, mixed=mixed, fixed=fixed, reuse=bool(cache))
             return _prepareOptimizer(D, y, fixed)
         except cp.cuda.memory.OutOfMemoryError:
             D = None
@@ -3336,6 +3380,9 @@ def _cudaInfo(cp, D, run):
         name = name.decode(errors="replace")
     logInfo(run, f"CUDA backend: {name} | {D['mode']} | block {D['block']:,}")
     logInfo(run, f"CUDA setup: compile {D['t_compile']:,.2f} s | transfer {D['t_transfer']:,.2f} s")
+    if D.get("blas") is not None:
+        W = D["blas"]
+        logInfo(run, f"CUDA float32 statistics: tiled cuBLAS | {W['m']:,} x {W['n']:,}")
     if D["mode"] == "streamed":
         size = D["chunk"] * (D["N"] * 12 if D.get("gl", False) else D["L"])
         logInfo(run, f"CUDA tiles: {D['chunk']:,} SNPs | {size / 2**20:,.1f} MiB")
@@ -3417,13 +3464,13 @@ def _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, mixed, fixed=False, tol=0.0)
         _superQ(D, q1)
         D["map_q"](D, p, q1, q2, mixed)
         _superQ(D, q2)
-        _qnQ(D["cp"], q1, q, q1, q2)
+        _qn(D["cp"], q, q1, q2, q1)
     else:
         D["map"](D, p, q, p1, q1, mixed)
         _superQ(D, q1)
         D["map"](D, p1, q1, p2, q2, mixed)
         _superQ(D, q2)
-        _qnPair(D["cp"], p1, p, p1, p2, q1, q, q1, q2)
+        _qn(D["cp"], q, q1, q2, q1, p, p1, p2, p1)
     _superQ(D, q1)
     L1 = D["likelihood"](D, p if fixed else p1, q1)
     first = kernels.scoreImproves(L1, L)
@@ -3609,15 +3656,14 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
             break
 
         dL = L1 - L
-        q0 = q
         if first:
             if not fixed:
                 p, p1 = p1, p
-            q, q1 = q1, q0
+            q, q1 = q1, q
         else:
             if not fixed:
                 p, p2 = p2, p
-            q, q2 = q2, q0
+            q, q2 = q2, q
         L = L1
         exact = 0 if mixed else exact + 1
         if mixed:
@@ -3699,6 +3745,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
     L = D["likelihood"](D, p, q) if L0 is None else float(L0)
     p1, p2, q1, q2 = D["p1"], D["p2"], D["q1"], D["q2"]
     Z = D["Z"]
+    W = D.get("blas")
     save = run.get("save")
     last = -1
     if save is not None:
@@ -3711,6 +3758,11 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
     logInfo(run, f"Initial log-likelihood: {L:,.1f}")
     if n_mixed:
         logInfo(run, f"Precision: float32 SQP statistics <= {n_mixed:,} iterations")
+    if W is not None and W["hq"] is not None:
+        logInfo(
+            run,
+            f"Q Hessian: alternate reuse after {defaults.GPU_SQP_Q_REUSE_DELAY} iterations | {W['hq'].nbytes / 2**20:,.2f} MiB",
+        )
     if not quiet:
         print(f"Initial log-like: {L:,.1f}")
         print()
@@ -3725,7 +3777,21 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
         done = it
         mixed = it <= n_mixed
         rescued = False
+        reuse = (
+            W is not None
+            and W["hq"] is not None
+            and defaults.GPU_SQP_Q_REUSE_DELAY < it < n_mixed
+            and it % 2 == 0
+        )
+        if W is not None:
+            W["reuse"] = reuse
         L1, first = _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed, tole * nrm)
+
+        # Verify weak cached proposals with fresh curvature
+        if reuse and (not kernels.scoreImproves(L1, L) or L1 - L <= tole * nrm):
+            W["reuse"] = False
+            zalRestart(Z)
+            L1, first = _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed, tole * nrm)
 
         # Retry an unsafe mixed map using full float64 statistics
         if mixed and not kernels.scoreImproves(L1, L):
@@ -3751,15 +3817,14 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, rng, fixed):
         dL = L1 - L
 
         # Rotate device buffers after accepting either candidate map
-        q0 = q
         if first:
             if not fixed:
                 p, p1 = p1, p
-            q, q1 = q1, q0
+            q, q1 = q1, q
         else:
             if not fixed:
                 p, p2 = p2, p
-            q, q2 = q2, q0
+            q, q2 = q2, q
         L = L1
         exact = 0 if mixed else exact + 1
 

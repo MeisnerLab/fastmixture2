@@ -3,6 +3,7 @@
 __author__ = "Jonas Meisner"
 
 import gzip
+import json
 import multiprocessing
 import os
 import tempfile
@@ -183,6 +184,27 @@ class AdversarialIoTest(unittest.TestCase):
             G, _, _, _, cached = utils.readBeagle(beagle, cache)
             self.assertFalse(cached)
             self.assertTrue(shared.validLikelihoods(G["data"]))
+
+    def test_likelihood_cache_rebuilds_after_dimension_overflow(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            beagle, cache = root / "tiny.beagle.gz", root / "tiny.gl.npy"
+            _writeBeagle(beagle)
+            G, _, _, _, _ = utils.readBeagle(beagle, cache)
+            expected = G["data"].copy()
+            del G
+            meta = Path(f"{cache}.json")
+            for field in ("markers", "samples"):
+                for val in (np.inf, -np.inf):
+                    with self.subTest(field=field, value=val):
+                        dat = json.loads(meta.read_text())
+                        dat[field] = val
+                        meta.write_text(json.dumps(dat))
+                        G, _, M, N, cached = utils.readBeagle(beagle, cache)
+                        self.assertFalse(cached)
+                        self.assertEqual((M, N), expected.shape[:2])
+                        np.testing.assert_array_equal(G["data"], expected)
+                        del G
 
     def test_likelihood_cache_metadata_rejects_replaced_data(self):
         with tempfile.TemporaryDirectory() as dr:
@@ -516,6 +538,27 @@ class AdversarialIoTest(unittest.TestCase):
             app._recoverOutputs(transaction, old)
             self.assertEqual([pth.read_text() for pth in old], [f"old {i}\n" for i in range(3)])
             self.assertFalse(Path(transaction).exists())
+
+    def test_output_transaction_rejects_invalid_states_without_changing_outputs(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            target, old = root / "fit.Q", root / ".fit.Q.saved.rollback"
+            target.write_text("accepted\n")
+            old.write_text("previous\n")
+            txn = app._transactionPath(target)
+            for state in (None, True, 1, [], {}, ["committed"], "invalid"):
+                with self.subTest(state=state):
+                    dat = {
+                        "version": app.OUTPUT_TRANSACTION_VERSION,
+                        "state": state,
+                        "files": [{"target": str(target), "backup": str(old), "original": True}],
+                    }
+                    app._writeTransaction(txn, dat)
+                    with self.assertRaisesRegex(OSError, "Invalid output transaction"):
+                        app._recoverOutputs(txn, [target])
+                    self.assertEqual(target.read_text(), "accepted\n")
+                    self.assertEqual(old.read_text(), "previous\n")
+                    self.assertTrue(Path(txn).exists())
 
     def test_output_transaction_recovers_each_durable_state(self):
         with tempfile.TemporaryDirectory() as dr:

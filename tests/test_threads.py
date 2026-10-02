@@ -20,6 +20,8 @@ class ThreadsTest(unittest.TestCase):
         env["OMP_DYNAMIC"] = "TRUE"
         env.pop("OMP_NESTED", None)
         if nested is not None:
+            # Import-order checks initialize OpenMP after setThreads
+            env.pop("LD_PRELOAD", None)
             env["OMP_NESTED"] = nested
         res = subprocess.run([sys.executable, "-c", code], env=env, text=True, capture_output=True)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -112,33 +114,36 @@ if sys.platform == 'darwin':
         apple = lib
 seen = []
 
-@sig
 def scan(*args):
     seen.append((max(lib.omp_get_num_threads() for lib in libs),
                  None if apple is None else apple.BLASGetThreading()))
     gemm(*args)
+
+scan = sig(scan)
 
 new_cap = ct.pythonapi.PyCapsule_New
 new_cap.argtypes, new_cap.restype = [ct.c_void_p, ct.c_char_p, ct.c_void_p], ct.py_object
 cython_blas.__pyx_capi__['dgemm'] = new_cap(ct.cast(scan, ct.c_void_p), name, None)
 rng = np.random.default_rng(19)
 G = rng.integers(0, 3, (259, 269), dtype=np.uint8)
-P = rng.uniform(0.1, 0.9, (259, 8))
-Q = rng.dirichlet(np.ones(8), 269)
-V = functions.simplexBasis(8)
+K = 16
+P = rng.uniform(0.1, 0.9, (259, K))
+Q = rng.dirichlet(np.ones(K), 269)
+V = functions.simplexBasis(K)
 L = np.empty((0, 0, 3), np.float32)
 for n in (1, 2):
     setThreads(n)
-    pool, work = sqp.blasWorkspace(8, 259, 269)
+    pool, work = sqp.blasWorkspace(K, 259, 269)
     for q_side in (True, False):
         X = Q if q_side else P
-        out, H, grad = np.empty_like(X), np.empty((len(X), 8, 8)), np.empty_like(X)
+        out, H, grad = np.empty_like(X), np.empty((len(X), K, K)), np.empty_like(X)
         seen.clear()
         old = None
         if apple is not None:
             apple.BLASSetThreading(0)
             old = apple.BLASGetThreading()
-        with pool.limit(limits='sequential_blas_under_openmp'):
+        with pool.limit(limits=1, user_api='blas'):
+            assert all(p['num_threads'] == 1 for p in pool.info() if p['user_api'] == 'blas')
             sqp.updateBlas(G, L, P, Q, out, H, grad, V, work,
                            q_side, False, False, len(Q))
         assert seen and all(1 <= t <= n for t, _ in seen), seen

@@ -4,6 +4,7 @@ __author__ = "Jonas Meisner"
 
 import argparse
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,7 +17,9 @@ from fastmixture2.main import setThreads
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--threads", type=int, default=1, help="Number of native threads (1)")
-    parser.add_argument("--require-cuda", action="store_true", help="Require a usable CUDA device")
+    parser.add_argument(
+        "--require-cuda", action="store_true", help="Require CUDA without skipped tests"
+    )
     args = parser.parse_args()
     setThreads(args.threads)
 
@@ -48,6 +51,9 @@ def main():
             )
         finally:
             os.chdir(cwd)
+    if args.require_cuda and result.skipped:
+        print("Required CUDA validation has skipped tests", file=sys.stderr)
+        raise SystemExit(1)
     raise SystemExit(not result.wasSuccessful())
 
 

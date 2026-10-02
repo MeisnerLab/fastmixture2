@@ -106,9 +106,7 @@ class CrossValidationTest(unittest.TestCase):
 
         p_stream = np.empty_like(p)
         q_stream = np.empty_like(q)
-        functions.sqpMap(
-            view, p, q, p_stream, q_stream, functions.sqpState(p, q, 19, 7, stream_q=True)
-        )
+        functions.sqpMap(view, p, q, p_stream, q_stream, functions.sqpState(p, q, 19, 7))
         np.testing.assert_allclose(p_stream, p_sqp_ref, atol=2e-12)
         np.testing.assert_allclose(q_stream, q_sqp_ref, atol=2e-12)
 

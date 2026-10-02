@@ -227,6 +227,7 @@ def _readTransaction(txn, allowed):
         not isinstance(dat, dict)
         or type(dat.get("version")) is not int
         or dat["version"] != OUTPUT_TRANSACTION_VERSION
+        or not isinstance(dat.get("state"), str)
         or dat.get("state") not in {"preparing", "publishing", "recovered", "committed"}
         or not isinstance(dat.get("files"), list)
         or not dat["files"]
@@ -815,13 +816,13 @@ def _run(args, stack):
         log.write(f"Time: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}\n")
         log.write(f"Directory: {os.getcwd()}\n")
         rows = []
-        for key, value in vars(args).items():
-            option = key.replace("_", "-")
-            if isinstance(value, bool):
-                if value:
-                    rows.append(f"--{option}")
-            elif value is not None and not (key == "cv_tole" and args.cv is None):
-                rows.append(f"--{option} {value}")
+        for key, val in vars(args).items():
+            opt = key.replace("_", "-")
+            if isinstance(val, bool):
+                if val:
+                    rows.append(f"--{opt}")
+            elif val is not None and not (key == "cv_tole" and args.cv is None):
+                rows.append(f"--{opt} {val}")
         _writeSection(log, "Options", rows)
         _writeSection(log, "Method", methodInfo(args, use_gpu, mode, check))
     import numpy as np
@@ -888,8 +889,7 @@ def _run(args, stack):
         boot_h, b_chr = utils.bootBlock(args.bfile, M, args.bootstrap_block)
 
     print("\nInitialization and warm-up:")
-    resumed = None
-    pops = None
+    resumed = pops = y = None
     if args.resume is not None:
         resumed = loadCheckpoint(args.resume, M, N, args.K, mode, args.seed, src_key)
         print(f"Resumed checkpoint at iteration {resumed[3]:,}.")
@@ -975,7 +975,6 @@ def _run(args, stack):
             runtime.append(f"SVD/ALS initialization: {sec:,.1f} s")
         else:
             P, Q = resumed[:2]
-        y = None
 
     # Pooled packed frequencies are only needed by SVD/ALS initialization
     if kernels.isPacked(G):
@@ -995,7 +994,7 @@ def _run(args, stack):
     }
     if resumed is not None:
         if not use_gpu:
-            like = kernels.loglikeMissing if np.min(q_nrm) < 2.0 * float(M) else kernels.loglike
+            like = functions._loglike(G, q_nrm)
             L_resume = like(G, P, Q)
             if not np.isfinite(L_resume):
                 raise ValueError("Checkpoint estimates have a non-finite data likelihood")
@@ -1016,21 +1015,18 @@ def _run(args, stack):
         run["save"] = saveAccepted
 
     # Run fixed-P projection or joint P/Q estimation
-    if args.projection is not None:
-        res = functions.hybridRun(G, P, Q, q_nrm, None, rng, run, fixed=True)
-    else:
-        res = functions.hybridRun(G, P, Q, q_nrm, y, rng, run)
+    res = functions.hybridRun(G, P, Q, q_nrm, y, rng, run, fixed=args.projection is not None)
 
-        # Refit isolated entry-masked folds from scalable or exact starts
-        if args.cv is not None:
-            cv_run = dict(run)
-            for key in ("save", "L0", "off"):
-                cv_run.pop(key, None)
-            cv_run["tole"] = args.cv_tole
-            cv_run["cv"] = args.cv
-            cv_rng = np.random.default_rng(np.random.SeedSequence([args.seed, 0x4356]))
-            P0, Q0 = (None, None) if args.exact_cv else (P, Q)
-            cv_res = cvRun(G, P0, Q0, q_nrm, args.K, cv_rng, cv_run)
+    # Refit isolated entry-masked folds from scalable or exact starts
+    if args.cv is not None:
+        cv_run = dict(run)
+        for key in ("save", "L0", "off"):
+            cv_run.pop(key, None)
+        cv_run["tole"] = args.cv_tole
+        cv_run["cv"] = args.cv
+        cv_rng = np.random.default_rng(np.random.SeedSequence([args.seed, 0x4356]))
+        P0, Q0 = (None, None) if args.exact_cv else (P, Q)
+        cv_res = cvRun(G, P0, Q0, q_nrm, args.K, cv_rng, cv_run)
 
     # Refit moving-block replicates from the full-data estimate
     Q_se = None
@@ -1044,8 +1040,7 @@ def _run(args, stack):
             "log": runtime.append,
         }
         boot_rng = np.random.default_rng(np.random.SeedSequence([args.seed, 0x4253]))
-        boot_y = None if args.projection is not None else y
-        Q_se = functions.bootRun(G, P, Q, boot_y, boot_rng, boot_run)
+        Q_se = functions.bootRun(G, P, Q, y, boot_rng, boot_run)
 
     # Save estimates in physical input order
     q_tmp = _stagePath(stack, q_path)
@@ -1105,10 +1100,7 @@ def _run(args, stack):
     # Reject changes to mapped input during fitting
     if inputKey(args) != src_key:
         raise ValueError("Analysis inputs changed during optimization")
-    pairs = [(q_tmp, q_path)]
-    pairs.append((se_tmp, se_path))
-    pairs.append((p_tmp, p_path))
-    pairs.append((log_tmp, log_path))
+    pairs = [(q_tmp, q_path), (se_tmp, se_path), (p_tmp, p_path), (log_tmp, log_path)]
     _publishOutputs(pairs, (q_path, p_path, se_path, log_path))
     print(f"\nTotal elapsed time: {t_min:,}m{t_sec}s")
     print(f"Saved Q matrix as {q_path}")

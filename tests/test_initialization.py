@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import assertValid, makeFixture, packGenotypes
 
-from fastmixture2 import defaults, kernels, shared, utils
+from fastmixture2 import defaults, kernels, shared, svd, utils
 
 M, N, K, G, P, Q, BLOCK = makeFixture()
 
@@ -171,13 +171,13 @@ class InitializationTest(unittest.TestCase):
         p_ref = 0.5 * (z64 @ (v64.T @ Qi)) + np.outer(f64, np.sum(Qi, axis=0))
         p_ref = p_ref.astype(np.float32)
         utils.svd.projectP(p_ref)
-        p_obs = utils._alsP(q, x, w)
+        p_obs = utils._alsStep(q, x, w, svd.projectP)
         np.testing.assert_allclose(p_obs, p_ref, atol=2e-7, rtol=2e-7)
 
-        q_obs = utils._alsQ(p_ref, x, w)
+        q_obs = utils._alsStep(p_ref, w, x, svd.projectQ)
         factors = (z, np.full(rank, 0.5, dtype=np.float64), f)
-        fused_p = utils._alsP(q, factors, w)
-        fused_q = utils._alsQ(fused_p, factors, w)
+        fused_p = utils._alsStep(q, factors, w, svd.projectP)
+        fused_q = utils._alsStep(fused_p, w, factors, svd.projectQ)
         np.testing.assert_allclose(fused_p, p_ref, atol=2e-7, rtol=2e-7)
 
         # Promote each accepted P before forming its Q reference
@@ -223,7 +223,7 @@ class InitializationTest(unittest.TestCase):
         )
         np.clip(ref, 1e-5, 1.0 - 1e-5, out=ref)
         ref /= ref.sum(axis=1, keepdims=True)
-        np.testing.assert_allclose(utils._alsQ(P, X, W), ref, atol=2e-7, rtol=2e-7)
+        np.testing.assert_allclose(utils._alsStep(P, W, X, svd.projectQ), ref, atol=2e-7, rtol=2e-7)
 
 
 if __name__ == "__main__":
