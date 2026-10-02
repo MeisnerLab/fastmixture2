@@ -58,23 +58,27 @@ Add `--gpu` to use CUDA with either input format:
 fastmixture2 --bfile cohort --K 5 --threads 8 --gpu --out cohort.gpu
 ```
 
-CUDA supports `2 <= K <= 16` in all modes. Input data stay on the GPU when
-they fit and stream in blocks otherwise. CPU PLINK fits support
-`2 <= K <= 128`. Small CPU/GPU differences can arise from floating-point
-arithmetic.
+CPU and CUDA support `2 <= K <= 128` for both input formats in all modes.
+CUDA keeps input data on the GPU when they fit and streams in blocks otherwise.
+Small CPU/GPU differences can arise from floating-point arithmetic.
 
 CPU SQP uses tiled BLAS statistics for Q and P at every supported K.
 This applies to PLINK and genotype likelihoods in all modes.
 Additional tile scratch is capped at 64 MiB.
 
-For larger PLINK panels at K >= 4, CUDA uses tiled cuBLAS for float32
+At K <= 16, larger PLINK panels with K >= 4 use tiled cuBLAS for float32
 statistics. Small panels retain native kernels. The cuBLAS tiles share at most
 64 MiB of scratch and keep float32 copies of P and Q. Solves, likelihood
 checks and final refinement remain in float64.
-Unsupervised resident PLINK fits at K >= 10 keep the first eight iterations
+Unsupervised resident PLINK fits at K = 10..16 keep the first eight iterations
 fresh, then alternate Q-Hessian reuse during float32 refinement. The cache is
 capped at 64 MiB. Weak cached proposals retry with fresh curvature, and
 float64 refinement always uses fresh curvature.
+
+At K > 16, CUDA uses tiled cuBLAS statistics and a cooperative active-set
+solver for both input formats. Statistics and solver scratch share a 64 MiB
+budget, with fresh curvature throughout. Larger K still increases compute
+cost, especially for the quadratic solves.
 
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-9`.
 `--threads` caps CPU computation, including BLAS and GPU host copies.

@@ -789,6 +789,7 @@ def prepareFrequencies(f, strict):
 def initializeUnsupervised(G, K, rng, strict=True, marker_count=None, power_iterations=None):
     from fastmixture2 import kernels
 
+    K = defaults.validateK(K)
     M, N = genotypeShape(G)
     _validateDimensions(M, N)
     f = np.empty(M, dtype=np.float32)

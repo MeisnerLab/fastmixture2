@@ -25,7 +25,7 @@ class CrossValidationTest(unittest.TestCase):
     def test_exact_cv_requires_cross_validation(self):
         args = buildParser().parse_args(["--bfile", "panel", "--K", "5", "--exact-cv"])
         try:
-            app._validateArgs(args, False)
+            app._validateArgs(args)
         except ValueError as err:
             self.assertEqual(str(err), "--exact-cv requires --cv")
         else:

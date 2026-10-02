@@ -25,6 +25,46 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check command-line settings and outputs
 class CliTest(unittest.TestCase):
+    def test_component_bounds_are_shared_across_modes_and_backends(self):
+        parser = buildParser()
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            panel, gl, ref = root / "panel", root / "panel.gz", root / "reference"
+            for p in (gl, ref, *(Path(f"{panel}.{ext}") for ext in ("bed", "bim", "fam"))):
+                p.touch()
+            for src, path in (("--bfile", panel), ("--beagle", gl)):
+                modes = (
+                    [],
+                    ["--supervised", str(ref)],
+                    ["--projection", str(ref)],
+                    ["--cv", "2"],
+                    ["--bootstrap", "2", "--bootstrap-block", "10"],
+                )
+                for mode in modes:
+                    for cuda in (False, True):
+                        for K in (1, 2, 128, 129):
+                            args = parser.parse_args(
+                                [src, str(path), "--K", str(K)] + mode + (["--gpu"] if cuda else [])
+                            )
+                            with self.subTest(src=src, mode=mode, cuda=cuda, K=K):
+                                if K in (1, 129):
+                                    with (
+                                        patch.object(app.os.path, "isfile") as read,
+                                        self.assertRaisesRegex(ValueError, "K=2..128"),
+                                    ):
+                                        app._validateArgs(args)
+                                    read.assert_not_called()
+                                else:
+                                    app._validateArgs(args)
+
+    def test_component_count_requires_an_integer(self):
+        for K in (2, np.int32(2), np.int64(128), np.uint64(128)):
+            with self.subTest(K=K):
+                self.assertEqual(defaults.validateK(K), int(K))
+        for K in (True, np.bool_(True), 2.0, np.float64(128), float("nan"), "3", 0, 129):
+            with self.subTest(K=K), self.assertRaisesRegex(ValueError, "K=2..128"):
+                defaults.validateK(K)
+
     def test_require_cuda_rejects_skipped_tests(self):
         def skipped():
             raise unittest.SkipTest("CUDA became unavailable")
@@ -129,10 +169,10 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         self.assertEqual(defaults.hybridBatches(1_000_000), 32)
         self.assertEqual(defaults.GPU_SQP_LOW_K_ITERATIONS, 8)
         self.assertEqual(defaults.GPU_SQP_EXACT_POLISH_ITERATIONS, 2)
-        self.assertEqual(defaults.SQP_MAX_COMPONENTS, 128)
+        self.assertEqual(defaults.K_MAX, 128)
         self.assertEqual(defaults.SQP_MARKER_CHUNK, 65_536)
         self.assertEqual(defaults.sqpMarkerChunk(1_000_000, 3), 65_536)
-        for k in (3, 16, defaults.SQP_MAX_COMPONENTS):
+        for k in (3, 16, defaults.K_MAX):
             chunk = defaults.sqpMarkerChunk(1_000_000, k)
             b = (k * k + k) * 8
             self.assertLessEqual(chunk * b, defaults.SQP_MARKER_WORKSPACE_BYTES)
@@ -448,7 +488,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
     def test_allow_ambiguous_requires_projection(self):
         args = buildParser().parse_args(["--bfile", "panel", "--K", "5", "--allow-ambiguous"])
         with self.assertRaisesRegex(ValueError, "requires --projection"):
-            app._validateArgs(args, False)
+            app._validateArgs(args)
 
     def test_initialization_rejects_invalid_explicit_profile_settings(self):
         geno = packGenotypes(G)

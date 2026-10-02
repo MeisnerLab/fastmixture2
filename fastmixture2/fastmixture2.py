@@ -548,9 +548,7 @@ def methodInfo(args, use_gpu, mode, check):
             res += [
                 f"CPU warm epochs: <= {defaults.HYBRID_WARM_ITERATIONS:,}",
                 f"CPU marker windows: <= {defaults.HYBRID_BATCHES:,}",
-                "CPU tail: Q-first SQP/ZAL with scalar-QN fallback"
-                if args.K <= defaults.SQP_MAX_COMPONENTS
-                else "CPU tail: EM/scalar QN",
+                "CPU tail: Q-first SQP/ZAL with scalar-QN fallback",
             ]
     elif use_gpu:
         prefix = "fixed-P " if fixed else ""
@@ -568,9 +566,8 @@ def methodInfo(args, use_gpu, mode, check):
         if fixed:
             ambig = "listed allele order trusted" if args.allow_ambiguous else "rejected"
             res.append(f"Annotated projection A/T and C/G variants: {ambig}")
-    if args.K <= defaults.SQP_MAX_COMPONENTS:
-        depth = "Fixed-P SQP/ZAL" if fixed else "SQP/ZAL"
-        res += [f"{depth} depth: {defaults.ZAL_DEPTH:,}", "ZAL secant history: float32"]
+    depth = "Fixed-P SQP/ZAL" if fixed else "SQP/ZAL"
+    res += [f"{depth} depth: {defaults.ZAL_DEPTH:,}", "ZAL secant history: float32"]
     if args.cv is not None:
         start = (
             "Independent masked SVD/ALS (leakage-free)"
@@ -607,6 +604,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
 
     from fastmixture2 import functions, kernels, utils
 
+    K = defaults.validateK(K)
     n = run["cv"]
     if (P0 is None) != (Q0 is None):
         raise ValueError("CV warm starts require both P and Q")
@@ -695,9 +693,8 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
 
 
 ### Validate command-line arguments before setup
-def _validateArgs(args, use_gpu):
-    if args.K <= 1:
-        raise ValueError("Please select K > 1")
+def _validateArgs(args):
+    defaults.validateK(args.K)
     if args.threads <= 0:
         raise ValueError("Please select at least one thread")
     if args.seed < 0 or args.seed > (1 << 63) - 1:
@@ -708,17 +705,9 @@ def _validateArgs(args, use_gpu):
         raise ValueError("Likelihood tolerances must be finite and non-negative")
     if args.supervised is not None and args.projection is not None:
         raise ValueError("Choose either supervised or projection mode")
-    if args.supervised is not None and args.K > 255:
-        raise ValueError("Supervised estimation currently supports K <= 255")
     if args.allow_ambiguous and args.projection is None:
         raise ValueError("--allow-ambiguous requires --projection")
-    if use_gpu and not 2 <= args.K <= 16:
-        raise ValueError("--gpu currently supports K=2..16")
-    if args.bfile is not None and args.K > defaults.SQP_MAX_COMPONENTS:
-        raise ValueError(
-            f"Called-genotype estimation currently supports K <= {defaults.SQP_MAX_COMPONENTS:,}"
-        )
-    if use_gpu and args.bfile is not None and args.genotype_storage == "decoded":
+    if args.gpu and args.bfile is not None and args.genotype_storage == "decoded":
         raise ValueError("--gpu requires packed genotype storage")
     if args.beagle is not None and args.genotype_storage != "auto":
         raise ValueError("--genotype-storage applies only to PLINK input")
@@ -773,7 +762,7 @@ def _run(args, stack):
     setThreads(args.threads)
     use_gpu = args.gpu
     gl = args.beagle is not None
-    _validateArgs(args, use_gpu)
+    _validateArgs(args)
     if use_gpu:
         # Check CUDA before reading inputs
         from fastmixture2 import gpu

@@ -753,7 +753,7 @@ class GpuCalledTest(unittest.TestCase):
             yth.touch()
             for option in (("--projection", str(pth)), ("--supervised", str(yth))):
                 args = parser.parse_args(["--bfile", str(prefix), "-k", "3", "--gpu", *option])
-                app._validateArgs(args, True)
+                app._validateArgs(args)
 
 
 ### Compare called-genotype CUDA and CPU results

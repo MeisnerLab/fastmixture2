@@ -103,7 +103,7 @@ class BootstrapTest(unittest.TestCase):
                 + "".join(f"2 rs{j} {j - 51} {j + 1} A C\n" for j in range(51, 101))
             )
             args = parser.parse_args(["--bfile", str(prefix), "-k", "3", "--bootstrap", "20"])
-            app._validateArgs(args, False)
+            app._validateArgs(args)
             block, chrom = utils.bootBlock(prefix, 101)
             self.assertEqual(block, 11)
             self.assertEqual(chrom, ((0, 51), (51, 101)))
@@ -141,7 +141,7 @@ class BootstrapTest(unittest.TestCase):
                 ["--bfile", str(prefix), "-k", "3", "--bootstrap", "1", "--bootstrap-block", "5"]
             )
             try:
-                app._validateArgs(args, False)
+                app._validateArgs(args)
             except ValueError as err:
                 self.assertIn("at least two replicates", str(err))
             else:
@@ -149,7 +149,7 @@ class BootstrapTest(unittest.TestCase):
 
             args = parser.parse_args(["--beagle", str(root / "x.gz"), "-k", "3", "--bootstrap"])
             try:
-                app._validateArgs(args, False)
+                app._validateArgs(args)
             except ValueError as err:
                 self.assertEqual(str(err), "Beagle bootstrap requires --bootstrap-block in SNPs")
             else:
@@ -492,7 +492,7 @@ class CudaBootstrapTest(unittest.TestCase):
         gl[1, :3] = [[0, 0, 1], [1, 0, 0], [1e-30, 1, 0]]
         u, w = functions.bootWeights(M, 4, rng)
         for G in (packGenotypes(geno), kernels.likelihoodData(gl)):
-            for K in (2, 3, 8, 16):
+            for K in (2, 3, 8, 16, 128):
                 P = rng.uniform(0.05, 0.95, (M, K))
                 Q = rng.dirichlet(np.ones(K), N)
                 for fixed in (False, True):

@@ -69,7 +69,12 @@ def buildParser():
         "--save-gl-cache", action="store_true", help="Save and reuse OUTPUT.gl.npy for Beagle input"
     )
     parser.add_argument(
-        "-k", "--K", metavar="INT", type=int, required=True, help="Number of ancestral components"
+        "-k",
+        "--K",
+        metavar="INT",
+        type=int,
+        required=True,
+        help=f"Number of ancestral components (2..{defaults.K_MAX})",
     )
     parser.add_argument(
         "-t", "--threads", metavar="INT", type=int, default=1, help="Number of threads (1)"

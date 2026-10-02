@@ -719,12 +719,12 @@ class AdversarialIoTest(unittest.TestCase):
             ):
                 app.main(args)
 
-    def test_supervision_rejects_more_than_255_components(self):
+    def test_supervision_rejects_more_than_128_components(self):
         args = buildParser().parse_args(
-            ["--beagle", "missing.gz", "-k", "256", "--supervised", "missing.pop"]
+            ["--beagle", "missing.gz", "-k", "129", "--supervised", "missing.pop"]
         )
-        with self.assertRaisesRegex(ValueError, "K <= 255"):
-            app._validateArgs(args, False)
+        with self.assertRaisesRegex(ValueError, "K=2..128"):
+            app._validateArgs(args)
 
     def test_cuda_availability_is_checked_before_input_identity(self):
         args = buildParser().parse_args(["--beagle", "missing.gz", "-k", "2", "--gpu"])

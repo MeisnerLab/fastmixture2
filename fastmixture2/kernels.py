@@ -158,16 +158,7 @@ def validateStorage(G, likelihood=None, packed_only=False, label="Optimizer"):
 
 ### Validate optimizer arrays and labels
 def validateOptimizerState(
-    G,
-    P,
-    Q,
-    q_nrm,
-    y,
-    fixed=False,
-    likelihood=False,
-    packed_only=False,
-    max_components=None,
-    label="Optimizer",
+    G, P, Q, q_nrm, y, fixed=False, likelihood=False, packed_only=False, label="Optimizer"
 ):
     M, N, _ = validateStorage(G, likelihood, packed_only, label)
     for X, name in ((P, "P"), (Q, "Q")):
@@ -178,11 +169,9 @@ def validateOptimizerState(
             or not X.flags.c_contiguous
         ):
             raise ValueError(f"{label} {name} must be a contiguous float64 matrix")
-    K = Q.shape[1]
-    if K < 2 or P.shape != (M, K) or Q.shape != (N, K):
+    K = defaults.validateK(Q.shape[1])
+    if P.shape != (M, K) or Q.shape != (N, K):
         raise ValueError(f"{label} P/Q dimensions do not match the genotype matrix")
-    if max_components is not None and K > max_components:
-        raise ValueError(f"{label} currently supports K=2..{max_components}")
     if not Q.flags.writeable or (not fixed and not P.flags.writeable):
         raise ValueError(f"{label} output arrays must be writable")
     if np.shares_memory(P, Q):
@@ -212,7 +201,6 @@ def validateOptimizerState(
             or y.dtype != np.uint8
             or y.shape != (N,)
             or not y.flags.c_contiguous
-            or K > np.iinfo(np.uint8).max
             or np.max(y) > K
         ):
             raise ValueError(

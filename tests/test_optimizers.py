@@ -16,7 +16,7 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 ### Check optimizers
 class OptimizersTest(unittest.TestCase):
     def test_simplex_basis_is_symmetric_and_orthogonal(self):
-        for k in (2, 3, 5, 16, defaults.SQP_MAX_COMPONENTS):
+        for k in (2, 3, 5, 16, defaults.K_MAX):
             B = functions.simplexBasis(k)
             self.assertTrue(B.flags.c_contiguous)
             np.testing.assert_allclose(B, B.T, atol=2e-15)
@@ -125,7 +125,7 @@ class OptimizersTest(unittest.TestCase):
         self.assertGreaterEqual(shared.loglike(G, p_next, q_next), before)
 
     def test_sqp_stack_capacity_matches_public_limit(self):
-        k = defaults.SQP_MAX_COMPONENTS
+        k = defaults.K_MAX
         self.assertEqual(sqp.COMPILED_MAX_COMPONENTS, k)
         geno = np.array([[0], [2]], dtype=np.uint8)
         p = np.full((2, k), 0.5)

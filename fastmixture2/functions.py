@@ -180,6 +180,7 @@ def bootRun(G, P0, Q0, y, rng, run):
         from fastmixture2 import gpu
 
         return gpu.bootRun(G, P0, Q0, y, rng, run)
+    defaults.validateK(Q0.shape[1])
     M = genotypeShape(G)[0]
     if run["boot"] < 2:
         raise ValueError("Bootstrap uncertainty requires at least two replicates")
@@ -214,7 +215,7 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
     n_it = run.get("boot_iter", defaults.BOOT_ITERATIONS)
 
     # Reuse one genome-length weight buffer
-    w_buf = np.empty(M, dtype=np.uint32)
+    w0 = np.empty(M, dtype=np.uint32)
     chrom = run.get("chrom")
 
     print(f"\nBootstrap uncertainty using {B:,} replicates.")
@@ -222,7 +223,7 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
     print(f"Bootstrap replicates: 0/{B:,}", end="", flush=True)
     ts = time()
     for r in range(1, B + 1):
-        u, w = bootWeights(M, h, rng, chrom, w_buf)
+        u, w = bootWeights(M, h, rng, chrom, w0)
         L = reset(u, w)
         if not np.isfinite(L):
             raise ValueError("Bootstrap initial weighted likelihood must be finite")
@@ -363,9 +364,7 @@ def simplexBasis(K):
 def sqpState(
     P, Q, m_chunk=defaults.SQP_MARKER_CHUNK, n_chunk=defaults.SQP_SAMPLE_CHUNK, fixed=False
 ):
-    K = Q.shape[1]
-    if K > defaults.SQP_MAX_COMPONENTS:
-        raise ValueError(f"SQP currently supports K <= {defaults.SQP_MAX_COMPONENTS}")
+    K = defaults.validateK(Q.shape[1])
     m_chunk = defaults.sqpMarkerChunk(P.shape[0], K, m_chunk)
 
     # Bound Q statistics independently of panel size
@@ -501,18 +500,18 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     nrm = kernels.stoppingCount(G, q_nrm)
     like = _loglike(G, q_nrm)
     R_P, R_Q = P, Q
-    E = np.empty((0, Q.shape[1]), dtype=Q.dtype)
+    E = P[:0] if fixed else P
     P1, P2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
     Q1, Q2 = np.empty_like(Q), np.empty_like(Q)
     off = run.get("off", 0)
     S = sqpState(
-        E if fixed else P,
+        E,
         Q,
         run.get("m_chunk", defaults.SQP_MARKER_CHUNK),
         run.get("n_chunk", defaults.SQP_SAMPLE_CHUNK),
         fixed=fixed,
     )
-    Z = zalState(E if fixed else P, Q)
+    Z = zalState(E, Q)
     L = like(G, P, Q) if L0 is None else L0
     if not np.isfinite(L):
         return finishRun(run, L, off, False, "numerical failure", 0.0)
@@ -681,21 +680,15 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     Q1, Q2 = np.empty_like(Q), np.empty_like(Q)
     T = None
 
-    # Larger K retains the stack-safe scalar EM/QN optimizer
-    S = (
-        None
-        if Q.shape[1] > defaults.SQP_MAX_COMPONENTS
-        else sqpState(
-            P,
-            Q,
-            run.get("m_chunk", defaults.SQP_MARKER_CHUNK),
-            run.get("n_chunk", defaults.SQP_SAMPLE_CHUNK),
-            fixed=fixed,
-        )
+    S = sqpState(
+        P,
+        Q,
+        run.get("m_chunk", defaults.SQP_MARKER_CHUNK),
+        run.get("n_chunk", defaults.SQP_SAMPLE_CHUNK),
+        fixed=fixed,
     )
-    if S is not None:
-        S["Z"] = zalState(P[:0] if fixed else P, Q)
-        S["tol"] = tole * nrm
+    S["Z"] = zalState(P[:0] if fixed else P, Q)
+    S["tol"] = tole * nrm
     L = like(G, P, Q) if L0 is None else float(L0)
     if not np.isfinite(L):
         return finishRun(run, L, off, False, "numerical failure", 0.0)
@@ -705,7 +698,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         save(P, Q, L, off)
         last = off
 
-    method = "Q-first SQP/ZAL | scalar-QN fallback" if S is not None else "likelihood EM/scalar QN"
+    method = "Q-first SQP/ZAL | scalar-QN fallback"
     if fixed:
         method = f"fixed-P {method}"
     quiet = run.get("quiet", False)
@@ -725,11 +718,9 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     win_n, win_L = 0, L
     for it in range(1, n_it + 1):
         done = it
-        if S is not None:
-            L1, first = _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed)
-        if S is None or not scoreImproves(L1, L):
-            if S is not None:
-                zalRestart(S["Z"])
+        L1, first = _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed)
+        if not scoreImproves(L1, L):
+            zalRestart(S["Z"])
             if T is None:
                 T = np.zeros_like(Q)
             L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
@@ -771,8 +762,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                         P, P1 = P1, P
                     Q, Q1 = Q1, Q
                     L = L1
-                    if S is not None:
-                        zalRestart(S["Z"])
+                    zalRestart(S["Z"])
                     logInfo(run, f"Iteration {off + it:,}: accepted final EM improvement")
                 elif not np.isfinite(L1):
                     status = "numerical failure"
@@ -817,6 +807,7 @@ def hybridRun(G, P, Q, q_nrm, y, rng, run, fixed=False):
     if not gl:
         return sqpRun(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
 
+    defaults.validateK(Q.shape[1])
     M = genotypeShape(G)[0]
     W = (
         0

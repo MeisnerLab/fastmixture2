@@ -16,7 +16,7 @@ from fastmixture2 import defaults, functions, kernels, shared, sqp
 ### Compare tiled CPU maps across storage layouts
 class CpuScalingTest(unittest.TestCase):
     def test_tiled_em_matches_marker_reduction(self):
-        for K in (2, 5, 10, 16, 17, 128, 255):
+        for K in (2, 5, 10, 16, 17, 64, 128):
             with self.subTest(K=K):
                 for kind in ("packed", "decoded", "likelihood"):
                     with self.subTest(kind=kind):

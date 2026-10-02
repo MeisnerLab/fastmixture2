@@ -30,6 +30,26 @@ from fastmixture2.main import buildParser
 
 ### Check likelihoods
 class LikelihoodsTest(unittest.TestCase):
+    def test_unsupported_k_is_rejected_before_cpu_refinement_or_initialization(self):
+        _, G, _, _ = makeLikelihoodFixture(M=7, N=5, K=3)
+        rng = np.random.default_rng(7)
+        nrm = np.full(5, 14.0)
+        for K in (1, 129):
+            P = np.full((7, K), 0.5)
+            Q = np.full((5, K), 1.0 / K)
+            calls = (
+                lambda: functions.likelihoodRun(G, P, Q, nrm, None, {}),
+                lambda: functions.hybridRun(G, P, Q, nrm, None, rng, {}),
+                lambda: functions.bootRun(G, P, Q, None, rng, {}),
+                lambda: utils.initializeUnsupervised(G, K, rng),
+                lambda: app.cvRun(G, P, Q, nrm, K, rng, {}),
+            )
+            for i, call in enumerate(calls):
+                with self.subTest(K=K, entry=i), self.assertRaisesRegex(ValueError, "K=2..128"):
+                    call()
+                np.testing.assert_array_equal(P, np.full((7, K), 0.5))
+                np.testing.assert_array_equal(Q, np.full((5, K), 1.0 / K))
+
     def test_likelihood_sqp_uses_updated_supervised_q_for_p(self):
         _, G, P, Q = makeLikelihoodFixture(M=31, N=19, K=3)
         y = np.zeros(Q.shape[0], dtype=np.uint8)
@@ -1304,8 +1324,9 @@ class LikelihoodsTest(unittest.TestCase):
             yth.touch()
             for option in (("--projection", str(pth)), ("--supervised", str(yth)), ("--cv", "3")):
                 args = parser.parse_args(["--beagle", str(beagle), "-k", "3", *option])
-                app._validateArgs(args, False)
-                app._validateArgs(args, True)
+                app._validateArgs(args)
+                args.gpu = True
+                app._validateArgs(args)
 
     def test_cli_preflight_rejects_invalid_controls(self):
         parser = buildParser()
@@ -1317,7 +1338,7 @@ class LikelihoodsTest(unittest.TestCase):
                 ["--beagle", str(beagle), "-k", "3", "--projection", str(missing)]
             )
             try:
-                app._validateArgs(args, False)
+                app._validateArgs(args)
             except FileNotFoundError as err:
                 self.assertIn(str(missing), str(err))
             else:
@@ -1326,7 +1347,7 @@ class LikelihoodsTest(unittest.TestCase):
             for option in (("--tole", "nan"), ("--cv-tole", "inf"), ("--seed", str(1 << 63))):
                 args = parser.parse_args(["--beagle", str(beagle), "-k", "3", *option])
                 try:
-                    app._validateArgs(args, False)
+                    app._validateArgs(args)
                 except ValueError:
                     pass
                 else:

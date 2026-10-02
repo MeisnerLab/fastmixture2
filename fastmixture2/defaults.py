@@ -1,7 +1,11 @@
-"""Settings for the single production path."""
+"""Runtime and optimizer defaults."""
 
 __author__ = "Jonas Meisner"
 
+from numbers import Integral
+
+# Estimation
+K_MAX = 128
 
 # Genotype storage and likelihood caching
 PACKED_THRESHOLD_BYTES = 1 << 30  # Decoded bytes
@@ -54,7 +58,6 @@ EM_TILED_MIN_SAMPLES = 16_384
 HYBRID_BATCHES = 32
 HYBRID_WARM_ITERATIONS = 2
 HYBRID_MIN_BLOCK_MARKERS = 1_250
-SQP_MAX_COMPONENTS = 128
 SQP_MARKER_CHUNK = 65_536
 SQP_SAMPLE_CHUNK = 4_096
 SQP_MARKER_WORKSPACE_BYTES = 512 << 20
@@ -75,6 +78,13 @@ BOOT_ITERATIONS = 3
 BOOT_BLOCK_CM = 10.0
 CHECKPOINT_INTERVAL = 25
 OUTPUT_FORMAT = "%.10f"
+
+
+### Validate K
+def validateK(K):
+    if not isinstance(K, Integral) or not 2 <= K <= K_MAX:
+        raise ValueError(f"Please select K=2..{K_MAX}")
+    return int(K)
 
 
 ### Select the genome-wide SVD marker count

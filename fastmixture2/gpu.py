@@ -146,6 +146,7 @@ extern "C" __global__ void count_packed_samples(
     }
 }
 
+#if FM_K <= 16
 // Sweep one quadratic-program tableau pivot.
 __device__ __forceinline__ void sweep(
         double *tab, int n, int piv, double *tmp,
@@ -243,6 +244,8 @@ __device__ __forceinline__ int solve_qp(
     return 0;
 }
 
+#endif
+
 // Constrain one ancestry row for the selected input model.
 #if %(clip_q)d
 __device__ __forceinline__ void project_q(double *x) {
@@ -296,6 +299,7 @@ __device__ __forceinline__ void project_q(double *x) {
 
 #endif
 
+#if FM_K <= 16
 // Solve one bounded P update from sufficient statistics.
 __device__ __forceinline__ void solve_p(
         const double *hess, const double *grad,
@@ -503,6 +507,8 @@ __device__ __forceinline__ void reduce_stats(
 #endif
 }
 
+#endif
+
 // Decode and center one packed genotype tile.
 extern "C" __global__ void decode_centered_packed(
         const unsigned char *B, int M, int N, int L,
@@ -524,6 +530,7 @@ extern "C" __global__ void decode_centered_packed(
 }
 
 // Update Q from resident packed genotypes.
+#if FM_K <= 16
 extern "C" __global__ void update_q_packed(
         const unsigned char *B, int M, int N, int L,
         const double *P, const double *Q, const double *basis,
@@ -937,6 +944,8 @@ extern "C" __global__ void trust_q_likelihood(int N, const double *Q, double *ou
     project_q(q);
 }
 
+#endif
+
 // Evaluate exact packed-genotype log-likelihood rows.
 extern "C" __global__ void packed_loglike(
         const unsigned char *B, int M, int N, int L,
@@ -1047,6 +1056,214 @@ extern "C" __global__ void deviance_fold_packed(
 }
 
 """
+
+_TILED_CUDA_SOURCE = r"""
+// Decode scores and signed curvature in bounded probability tiles.
+template <typename T>
+__device__ void tile_weights_impl(
+        const void *data, int M, int N, int L, int m0, int n0,
+        T *score, T *weight) {
+    const long long z = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (z >= (long long)M * N) return;
+    const int m = m0 + z / N;
+    const int n = n0 + z %% N;
+#if %(clip_q)d
+    const int g = decode_geno((const unsigned char *)data + (long long)m * L, n);
+    const T eps = sizeof(T) == 4 ? T(1e-7) : T(1e-10);
+    const T h = min(max(score[z], eps), T(1) - eps);
+    const T a = g >= 1 ? T(g) / h : T(0);
+    const T b = g <= 1 ? T(2 - g) / (T(1) - h) : T(0);
+    score[z] = g == 9 ? T(0) : a - b;
+    weight[z] = g == 9 ? T(0) : a / h + b / (T(1) - h);
+#else
+    const float *gl = (const float *)data + ((long long)m * L + n) * 3;
+    if (signbit(gl[0]) || gl_flat(gl)) {
+        score[z] = weight[z] = T(0);
+        return;
+    }
+    const double h = fmin(fmax((double)score[z], 1e-5), 1.0 - 1e-5);
+    const double u = 1.0 - h;
+    const double a = (double)gl[0] - 2.0 * (double)gl[1] + (double)gl[2];
+    const double den = fmax(gl[0] * u * u + 2.0 * gl[1] * h * u + gl[2] * h * h, 1e-300);
+    const double s = (2.0 * (gl[1] - (double)gl[0]) + 2.0 * a * h) / den;
+    score[z] = T(s);
+    weight[z] = T(s * s - 2.0 * a / den);
+#endif
+}
+
+extern "C" __global__ void tile_weights(
+        const void *G, int M, int N, int L, int m0, int n0, double *s, double *w) {
+    tile_weights_impl(G, M, N, L, m0, n0, s, w);
+}
+extern "C" __global__ void tile_weights32(
+        const void *G, int M, int N, int L, int m0, int n0, float *s, float *w) {
+    tile_weights_impl(G, M, N, L, m0, n0, s, w);
+}
+
+// Form packed feature products without a K-squared array per thread.
+template <typename T>
+__device__ void tile_outer_impl(int N, const T *X, T *out) {
+    const int k = threadIdx.x;
+    if (blockIdx.x >= N || k >= FM_K) return;
+    const T *x = X + (long long)blockIdx.x * FM_K;
+    T *z = out + (long long)blockIdx.x * FM_HESSIAN;
+    for (int l = k; l < FM_K; ++l) z[hess_idx(k, l)] = x[k] * x[l];
+}
+extern "C" __global__ void tile_outer(int N, const double *X, double *out) {
+    tile_outer_impl(N, X, out);
+}
+extern "C" __global__ void tile_outer32(int N, const float *X, float *out) {
+    tile_outer_impl(N, X, out);
+}
+
+// Sweep a global tableau cooperatively and cache small-K scaled pivots.
+__device__ void tile_sweep(
+        double *tab, int n, int piv, double *tmp, double *v, bool undo) {
+    const double inv = 1.0 / tab[piv * n + piv];
+    for (int i = threadIdx.x; i < n; i += blockDim.x) tmp[i] = tab[i * n + piv];
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        tab[i * n + piv] = 0.0;
+        tab[piv * n + i] = 0.0;
+#if FM_K <= 32
+        v[i] = inv * (i == piv ? (undo ? 1.0 : -1.0) : tmp[i]);
+#endif
+    }
+    if (threadIdx.x == 0) tmp[piv] = undo ? 1.0 : -1.0;
+    __syncthreads();
+    for (int z = threadIdx.x; z < n * n; z += blockDim.x) {
+#if FM_K <= 32
+        tab[z] -= v[z %% n] * tmp[z / n];
+#else
+        tab[z] -= (inv * tmp[z %% n]) * tmp[z / n];
+#endif
+    }
+    __syncthreads();
+}
+
+// Share one active-set solve across a block and reuse bounded global tables.
+extern "C" __global__ void tile_solve(
+        int N, int q_side, const double *X, const double *basis,
+        const double *grad, const double *hess, double *tables, double *out) {
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    const int k = threadIdx.x;
+    const int n = FM_K + q_side + 1;
+    const int last = n - 1;
+    const double *x = X + (long long)row * FM_K;
+    const double *h = hess + (long long)row * FM_HESSIAN;
+    const double *g = grad + (long long)row * FM_K;
+    double *tab = tables + (long long)row * FM_Q_SIZE * FM_Q_SIZE;
+    double *o = out + (long long)row * FM_K;
+    __shared__ double diag[FM_Q_SIZE], tmp[FM_Q_SIZE], dlt[FM_K], a[FM_K <= 32 ? FM_Q_SIZE : FM_K];
+    __shared__ unsigned char swept[FM_K];
+    __shared__ double reg, step;
+    __shared__ int piv, undo, good;
+    if (k < FM_K) {
+        a[k] = 0.0;
+        dlt[k] = 0.0;
+        swept[k] = 0;
+        if (q_side) {
+            for (int j = 0; j < FM_K; ++j) {
+                a[k] += h[hess_idx(min(k, j), max(k, j))] * basis[j * FM_K];
+            }
+        }
+    }
+    __syncthreads();
+    if (k == 0) {
+        reg = 0.0;
+        if (q_side) {
+            double norm = 0.0, b0 = 0.0;
+            for (int i = 0; i < FM_K; ++i) {
+                double b = 0.0;
+                for (int j = 0; j < FM_K; ++j) b += basis[i * FM_K + j] * a[j];
+                norm += fabs(b);
+                if (i == 0) b0 = b;
+            }
+            reg = fmax(2.0 * (norm - 2.0 * fabs(b0)) / FM_K, 0.0);
+        }
+        good = 1;
+    }
+    __syncthreads();
+    for (int z = k; z < n * n; z += blockDim.x) {
+        const int i = z / n, j = z %% n;
+        double v = 0.0;
+        if (i < FM_K && j < FM_K) v = h[hess_idx(min(i, j), max(i, j))] + reg;
+        else if (i < FM_K && j == last) v = g[i];
+        else if (j < FM_K && i == last) v = g[j];
+        else if (q_side && ((i < FM_K && j == FM_K) || (j < FM_K && i == FM_K))) v = 1.0;
+        tab[z] = v;
+    }
+    __syncthreads();
+    if (k == 0 && q_side) {
+        double sum = 0.0;
+        for (int i = 0; i < FM_K; ++i) sum += x[i];
+        tab[FM_K * n + last] = tab[last * n + FM_K] = 1.0 - sum;
+    }
+    for (int i = k; i < n; i += blockDim.x) diag[i] = tab[i * n + i];
+    __syncthreads();
+    for (int i = 0; i < FM_K + q_side; ++i) {
+        if (k == 0) good = i < FM_K
+            ? diag[i] > 0.0 && tab[i * n + i] >= diag[i] * 1e-12
+            : tab[i * n + i] < 0.0;
+        __syncthreads();
+        if (!good) break;
+        tile_sweep(tab, n, i, tmp, a, false);
+        if (k == 0 && i < FM_K) swept[i] = 1;
+        __syncthreads();
+    }
+    for (int it = 0; good && it < 1000; ++it) {
+        if (k == 0) {
+            step = 1.0;
+            piv = -1;
+            for (int i = 0; i < FM_K; ++i) {
+                const double d = tab[i * n + last];
+                const double lim = d > 0.0 ? 1.0 - x[i] - dlt[i] : -x[i] - dlt[i];
+                if (swept[i] && fabs(d) > 1e-10 && lim / d < step) {
+                    step = fmax(lim / d, 0.0);
+                    piv = i;
+                }
+            }
+            for (int i = 0; i < FM_K; ++i) {
+                if (swept[i]) {
+                    const double d = tab[i * n + last];
+                    dlt[i] += step * d;
+                    tab[i * n + last] = tab[last * n + i] = (1.0 - step) * d;
+                }
+            }
+            undo = piv >= 0 && fabs(tab[piv * n + piv]) * diag[piv] > 1e-8;
+            if (!undo) {
+                piv = -1;
+                for (int i = 0; i < FM_K; ++i) {
+                    const double d = tab[i * n + last];
+                    const bool viol = (d > 0.0 && x[i] + dlt[i] <= 1e-12)
+                        || (d < 0.0 && x[i] + dlt[i] >= 1.0 - 1e-12);
+                    if (!swept[i] && viol) { piv = i; break; }
+                }
+            }
+        }
+        __syncthreads();
+        if (piv < 0) break;
+        tile_sweep(tab, n, piv, tmp, a, undo);
+        if (k == 0) swept[piv] = !undo;
+        __syncthreads();
+    }
+    if (k == 0) {
+        for (int i = 0; i < FM_K; ++i) o[i] = q_side ? x[i] + dlt[i]
+            : fmin(fmax(x[i] + dlt[i], 1e-5), 1.0 - 1e-5);
+        if (q_side) project_q(o);
+#if !%(clip_q)d
+        double w = 0.0;
+        for (int i = 0; i < FM_K; ++i) w = fmax(w, fabs(o[i] - x[i]));
+        const double scale = fmin(1.0, %(likelihood_trust_radius).17g / fmax(w, 1e-300));
+        for (int i = 0; i < FM_K; ++i) o[i] = x[i] + scale * (o[i] - x[i]);
+        if (q_side) project_q(o);
+        else for (int i = 0; i < FM_K; ++i) o[i] = fmin(fmax(o[i], 1e-5), 1.0 - 1e-5);
+#endif
+    }
+}
+"""
+
 
 _AUX_CUDA_SOURCE = r"""
 // Insert both P/Q secants in one pass through the accepted maps.
@@ -1251,6 +1468,51 @@ extern "C" __global__ void qn_update_q(
     if (k < K) out[j] = total > 0.0 ? y / total : 1.0 / K;
 }
 
+// Normalize a wide ancestry row using strided warp components.
+__device__ void normalize_q_wide(double *x, int K, double total) {
+    for (int step = 16; step > 0; step >>= 1) {
+        total += __shfl_down_sync(0xffffffff, total, step);
+    }
+    total = __shfl_sync(0xffffffff, total, 0);
+    for (int k = threadIdx.x; k < K; k += 32) {
+        x[k] = total > 0.0 ? x[k] / total : 1.0 / K;
+    }
+}
+
+// Correct all components of a wide ZAL proposal.
+extern "C" __global__ void zal_correct_q_wide(
+        double *x, const float *v, const float *a,
+        int rows, int K, int depth) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const long long size = (long long)rows * K;
+    double total = 0.0;
+    for (int k = threadIdx.x; k < K; k += 32) {
+        const long long j = (long long)row * K + k;
+        float d = 0.0f;
+        for (int i = 0; i < depth; ++i) d += a[i] * v[(long long)i * size + j];
+        x[j] = fmin(fmax(x[j] - (double)d, 1e-5), 1.0 - 1e-5);
+        total += x[j];
+    }
+    normalize_q_wide(x + (long long)row * K, K, total);
+}
+
+// Extrapolate all components of a wide scalar-QN proposal.
+extern "C" __global__ void qn_update_q_wide(
+        double *out, const double *x1, const double *x2,
+        int rows, int K, const double *coef) {
+    const int row = blockIdx.x;
+    if (row >= rows) return;
+    const double c = coef[0];
+    double total = 0.0;
+    for (int k = threadIdx.x; k < K; k += 32) {
+        const long long j = (long long)row * K + k;
+        out[j] = fmin(fmax((1.0 - c) * x1[j] + c * x2[j], 1e-5), 1.0 - 1e-5);
+        total += out[j];
+    }
+    normalize_q_wide(out + (long long)row * K, K, total);
+}
+
 // Restore compact supervised Q rows.
 extern "C" __global__ void super_q(
         double *q, const long long *idx, const unsigned char *label,
@@ -1277,6 +1539,11 @@ _CUDA_MODULES = {}
 _LIKELIHOOD_CUDA_SOURCE = r"""
 #define FM_K %(components)d
 #define FM_BLOCK %(block_size)d
+#if FM_K > 16
+#define FM_GL_INDEX(k) (k)
+#else
+#define FM_GL_INDEX(k) ((k) * FM_BLOCK)
+#endif
 
 #ifndef FM_GL_FLAT_HELPER
 #define FM_GL_FLAT_HELPER
@@ -1330,6 +1597,25 @@ __device__ __forceinline__ double gl_dosage(
 template <typename T>
 __device__ __forceinline__ void gl_reduce(
         T *shared, const T *val, int count) {
+#if FM_K > 16
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps = FM_BLOCK / 32;
+    for (int k = 0; k < count; ++k) {
+        T v = val[k];
+        for (int d = 16; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffff, v, d);
+        if (lane == 0) shared[k * warps + warp] = v;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        for (int k = 0; k < count; ++k) {
+            T v = lane < warps ? shared[k * warps + lane] : T(0);
+            for (int d = 16; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffff, v, d);
+            if (lane == 0) shared[k] = v;
+        }
+    }
+    __syncthreads();
+#else
     for (int k = 0; k < count; ++k) {
         shared[k * FM_BLOCK + threadIdx.x] = val[k];
     }
@@ -1343,6 +1629,7 @@ __device__ __forceinline__ void gl_reduce(
         }
         __syncthreads();
     }
+#endif
 }
 
 // Update P with resident float32 likelihood statistics.
@@ -1381,8 +1668,8 @@ extern "C" __global__ void update_p_likelihood_fp32(
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) {
             const double x = p[k];
-            const double a = (double)sh_gl[k * FM_BLOCK];
-            const double b = (double)sh_gl[(FM_K + k) * FM_BLOCK];
+            const double a = (double)sh_gl[FM_GL_INDEX(k)];
+            const double b = (double)sh_gl[FM_GL_INDEX(FM_K + k)];
             const double den = x * (a - b) + b;
             P_out[(long long)m * FM_K + k] =
                 den > 0.0 ? gl_clamp(x * a / den) : x;
@@ -1424,8 +1711,8 @@ extern "C" __global__ void update_p_likelihood(
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) {
             const double x = p[k];
-            const double a = sh_gl64[k * FM_BLOCK];
-            const double b = sh_gl64[(FM_K + k) * FM_BLOCK];
+            const double a = sh_gl64[FM_GL_INDEX(k)];
+            const double b = sh_gl64[FM_GL_INDEX(FM_K + k)];
             const double den = x * (a - b) + b;
             P_out[(long long)m * FM_K + k] =
                 den > 0.0 ? gl_clamp(x * a / den) : x;
@@ -1471,9 +1758,9 @@ extern "C" __global__ void update_q_likelihood_fp32(
         double x[FM_K];
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) {
-            raw += (double)sh_gl[k * FM_BLOCK];
+            raw += (double)sh_gl[FM_GL_INDEX(k)];
             x[k] = gl_clamp(
-                q[k] * (double)sh_gl[k * FM_BLOCK] / (2.0 * M)
+                q[k] * (double)sh_gl[FM_GL_INDEX(k)] / (2.0 * M)
             );
             sum += x[k];
         }
@@ -1518,8 +1805,8 @@ extern "C" __global__ void update_q_likelihood(
         double x[FM_K];
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) {
-            raw += sh_gl64[k * FM_BLOCK];
-            x[k] = gl_clamp(q[k] * sh_gl64[k * FM_BLOCK] / (2.0 * M));
+            raw += sh_gl64[FM_GL_INDEX(k)];
+            x[k] = gl_clamp(q[k] * sh_gl64[FM_GL_INDEX(k)] / (2.0 * M));
             sum += x[k];
         }
         #pragma unroll
@@ -1557,7 +1844,7 @@ extern "C" __global__ void accumulate_q_likelihood(
     if (threadIdx.x == 0) {
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) {
-            out[(long long)n * FM_K + k] += sh_gl64[k * FM_BLOCK];
+            out[(long long)n * FM_K + k] += sh_gl64[FM_GL_INDEX(k)];
         }
     }
 }
@@ -1829,15 +2116,15 @@ extern "C" __global__ void estimate_likelihood_freq(
 ### Accumulate the device ZAL Gram system
 def _zalProducts(cp, up, vp, uq, vq, j):
     n = up.shape[0]
-    threads = 256
+    nt = 256
     total = up.shape[1] + uq.shape[1]
-    blocks = min(256, (total + threads - 1) // threads)
+    nb = min(256, (total + nt - 1) // nt)
     cols = n * n + n
-    out = cp.empty((blocks + 1, cols), dtype=cp.float64)
+    out = cp.empty((nb + 1, cols), dtype=cp.float64)
     kern = _auxKernels(cp)
     kern["zal_products"](
-        (blocks,),
-        (threads,),
+        (nb,),
+        (nt,),
         (
             up,
             vp,
@@ -1851,7 +2138,7 @@ def _zalProducts(cp, up, vp, uq, vq, j):
         ),
     )
     res = out[-1]
-    kern["sum_rows"]((1,), (32,), (out, cp.int32(blocks), cp.int32(cols), res))
+    kern["sum_rows"]((1,), (32,), (out, cp.int32(nb), cp.int32(cols), res))
     res = res.get()
     return res[: n * n].reshape(n, n), res[n * n :]
 
@@ -1864,23 +2151,23 @@ def _zalCorrect(cp, X, V, a, nrm=False):
     V = V.reshape(V.shape[0], -1)
     kern = _auxKernels(cp)
     if nrm:
-        kern["zal_correct_q"](
+        kern["zal_correct_q_wide" if X.shape[1] > 32 else "zal_correct_q"](
             (X.shape[0],),
             (32,),
             (x, V, a, cp.int32(X.shape[0]), cp.int32(X.shape[1]), cp.int32(V.shape[0])),
         )
         return
-    threads = 256
-    blocks = min(65_535, (x.size + threads - 1) // threads)
-    kern["zal_correct_p"]((blocks,), (threads,), (x, V, a, cp.int64(x.size), cp.int32(V.shape[0])))
+    nt = 256
+    nb = min(65_535, (x.size + nt - 1) // nt)
+    kern["zal_correct_p"]((nb,), (nt,), (x, V, a, cp.int64(x.size), cp.int32(V.shape[0])))
 
 
 ### Form one resident ZAL proposal
 def _zalExtrapolate(cp, p, q, p1, p2, q1, q2, S):
     i = S["i"]
-    blocks = min(65_535, (p.size + q.size + 255) // 256)
+    nb = min(65_535, (p.size + q.size + 255) // 256)
     _auxKernels(cp)["zal_insert"](
-        (blocks,),
+        (nb,),
         (256,),
         (
             p,
@@ -1953,21 +2240,14 @@ def _releaseCuda(cp, sync=True):
 ### Validate optimizer arrays before CUDA kernel launches
 def _validateInputs(G, P, Q, q_nrm, y, gl=False, fixed=False):
     kernels.validateOptimizerState(
-        G,
-        P,
-        Q,
-        q_nrm,
-        y,
-        fixed=fixed,
-        likelihood=gl,
-        packed_only=True,
-        max_components=16,
-        label="CUDA",
+        G, P, Q, q_nrm, y, fixed=fixed, likelihood=gl, packed_only=True, label="CUDA"
     )
 
 
 ### Select the CUDA block and shared-memory layout
 def _kernelConfiguration(K):
+    if K > 16:
+        return (128, 0, 128 * 8)
     stats = K + K * (K + 1) // 2
     n_max = max(1, (48 << 10) // (stats * 8))
     block = min(128, 1 << (n_max.bit_length() - 1))
@@ -1989,6 +2269,15 @@ def _compileKernels(cp, K, block, names, gl=False, opt=False, aux=False):
             src = _CUDA_SOURCE
             if gl:
                 src = _CUDA_SOURCE + _LIKELIHOOD_CUDA_SOURCE if opt else _LIKELIHOOD_CUDA_SOURCE
+            if K > 16 and (not gl or opt):
+                src += _TILED_CUDA_SOURCE
+            if K > 16:
+                # Keep high-K linear kernels compact during JIT compilation
+                src = "\n".join(
+                    "#pragma unroll 1\n" + line if line.lstrip().startswith("for (") else line
+                    for line in src.splitlines()
+                    if "#pragma unroll" not in line
+                )
             src %= {
                 "components": K,
                 "clip_q": int(not gl),
@@ -2020,11 +2309,13 @@ def _auxKernels(cp):
             "zal_products",
             "zal_correct_p",
             "zal_correct_q",
+            "zal_correct_q_wide",
             "qn_products",
             "qn_coefficients",
             "qn_update_p",
             "blend",
             "qn_update_q",
+            "qn_update_q_wide",
             "super_q",
         )
         try:
@@ -2098,14 +2389,14 @@ def _svdRows(T, s=None):
         B.set(np.ascontiguousarray(T["G"][idx]))
         f.set(np.ascontiguousarray(T["f_host"][idx], dtype=np.float32))
         X = T["X"][:m]
-        threads = 256
+        nt = 256
         cap = 65_535 if T["gl"] else 2_147_483_647
-        blocks = min(cap, (m * T["N"] + threads - 1) // threads)
+        nb = min(cap, (m * T["N"] + nt - 1) // nt)
         if T["gl"]:
             args = (B, np.int32(m), np.int32(T["N"]), f, X)
         else:
             args = (B, np.int32(m), np.int32(T["N"]), np.int32(T["L"]), f, X)
-        T["center"]((blocks,), (threads,), args)
+        T["center"]((nb,), (nt,), args)
         yield b, e, X
 
 
@@ -2189,24 +2480,19 @@ def _projectSVD(cp, np, tiles, S, V):
 def initializeUnsupervised(G, K, rng, strict=True, f=None):
     import numpy as np
 
-    from fastmixture2 import kernels, utils
+    from fastmixture2 import utils
 
     M, N, _ = kernels.validateStorage(G, packed_only=True, label="CUDA")
     if kernels.isFoldMasked(G):
         raise ValueError(
             "CUDA SVD initialization is not mask-aware. Initialize CV folds on the CPU"
         )
-    if (
-        not isinstance(K, (int, np.integer))
-        or isinstance(K, (bool, np.bool_))
-        or not 2 <= int(K) <= 16
-    ):
-        raise ValueError("--gpu currently supports K=2..16")
-    if int(K) > N or int(K) - 1 > M:
+    K = defaults.validateK(K)
+    if K > N or K - 1 > M:
         raise ValueError("Initialization matrix is rank deficient for the selected K")
     cp = _loadCupy()
     try:
-        return _initializeUnsupervised(cp, np, kernels, utils, G, int(K), rng, strict, f)
+        return _initializeUnsupervised(cp, np, kernels, utils, G, K, rng, strict, f)
     finally:
         _releaseCuda(cp)
 
@@ -2248,8 +2534,282 @@ def _initializeUnsupervised(cp, np, kernels, utils, G, K, rng, strict, f):
     return P, Q
 
 
+### Size bounded statistics and cooperative solver tiles
+def _tiledRows(M, N, K, gl=False):
+    kp = K * (K + 1) // 2
+    r = min(256, max(M, N))
+    while r > 1:
+        size = 8 * r * ((K + 2) ** 2 + K + 3 * kp) + 16 * r * r
+        if not gl:
+            size += 4 * r * (3 * K + 3 * kp) + 8 * r * r
+        if size <= defaults.SQP_BLAS_WORKSPACE_BYTES:
+            break
+        r //= 2
+    return r
+
+
+### Allocate bounded cuBLAS statistics and global active-set tables
+def _tiledWorkspace(D, kern):
+    cp, K = D["cp"], D["K"]
+    r = _tiledRows(D["M"], D["N"], K, D.get("gl", False))
+    kp = K * (K + 1) // 2
+    W = {
+        "m": min(r, D.get("chunk", D["M"])),
+        "n": r,
+        "g": cp.empty((r, K), dtype=cp.float64),
+        "h": cp.empty((r, kp), dtype=cp.float64),
+        "tab": cp.empty((r, K + 2, K + 2), dtype=cp.float64),
+        "solve": kern["tile_solve"],
+    }
+    for sfx, dtype in (("", cp.float64), ("32", cp.float32)):
+        if sfx and D.get("gl", False):
+            continue
+        for key, shape in (("s", r * r), ("w", r * r), ("z", (r, kp)), ("t", r * kp)):
+            W[key + sfx] = cp.empty(shape, dtype=dtype)
+        W["weights" + sfx], W["outer" + sfx] = (
+            kern["tile_weights" + sfx],
+            kern["tile_outer" + sfx],
+        )
+        if sfx:
+            for key, shape in (("p32", (r, K)), ("q32", (r, K)), ("g32", (r, K)), ("h32", (r, kp))):
+                W[key] = cp.empty(shape, dtype=dtype)
+    return W
+
+
+### Allocate high-K CUDA storage
+def _tiledBackend(
+    cp,
+    np,
+    G,
+    P,
+    Q,
+    gl=False,
+    fixed=False,
+    max_bytes=None,
+    prefetch=None,
+    supervision=0,
+    exact=False,
+):
+    X = G["data"]
+    M, K = P.shape
+    N = Q.shape[0]
+    block, _, like_mem = _kernelConfiguration(K)
+    resident = max_bytes is None
+    names = ["tile_weights", "tile_outer", "tile_solve"]
+    names.append("likelihood_loglike" if gl else "packed_loglike")
+    if gl:
+        names.extend(
+            (
+                "update_q_likelihood",
+                "update_q_likelihood_fp32",
+                "count_informative_likelihood_samples",
+            )
+        )
+        if not fixed:
+            names.extend(("update_p_likelihood", "update_p_likelihood_fp32"))
+        if not resident:
+            names.extend(("accumulate_q_likelihood", "solve_q_likelihood"))
+    else:
+        names.extend(("tile_weights32", "tile_outer32"))
+    if "fold" in G:
+        names.extend(
+            ("mask_likelihood_fold", "count_likelihood_samples", "deviance_fold_likelihood")
+            if gl
+            else ("mask_packed_fold", "count_packed_samples", "deviance_fold_packed")
+        )
+    kern, t_comp = _compileKernels(cp, K, block, names, gl=gl, opt=gl, aux=True)
+    ts = perf_counter()
+    D = {
+        "cp": cp,
+        "np": np,
+        "M": M,
+        "N": N,
+        "K": K,
+        "gl": gl,
+        "fixed": fixed,
+        "L": N if gl else X.shape[1],
+        "block": block,
+        "like_mem": like_mem,
+        "P": cp.asarray(P),
+        "Q": cp.asarray(Q),
+        "V": cp.asarray(simplexBasis(K)),
+        "like": kern["likelihood_loglike" if gl else "packed_loglike"],
+        "t_compile": t_comp,
+        "supervision_bytes": supervision,
+        "map": None if fixed else _tiledMap,
+        "map_q": _tiledQMap,
+    }
+    if resident:
+        D.update(
+            mode="resident",
+            G=cp.asarray(X),
+            L_row=cp.empty(M, dtype=cp.float64),
+            likelihood=_residentLikelihood,
+        )
+        D["dims"] = (
+            (np.int32(M), np.int32(N)) if gl else (np.int32(M), np.int32(N), np.int32(D["L"]))
+        )
+    else:
+        size = max(1, int(max_bytes)) if exact else defaults.gpuTileBytes(X.nbytes, max_bytes)
+        chunk = max(1, min(M, size // X[0].nbytes))
+        D.update(
+            mode="streamed",
+            chunk=chunk,
+            G_host=X,
+            B=cp.empty((chunk, *X.shape[1:]), dtype=X.dtype),
+            L_row=cp.empty(chunk, dtype=cp.float64),
+            likelihood=_streamedLikelihood,
+        )
+        D["dims"] = (np.int32(N),) if gl else (np.int32(N), np.int32(D["L"]))
+    if gl:
+        D.update(
+            q_mem=K * (block // 32) * 8,
+            q_map=kern["update_q_likelihood"],
+            q_map32=kern["update_q_likelihood_fp32"],
+            sqp_q=_tiledQMap,
+        )
+        D["map_q"] = _likelihoodResidentQMap if resident else _likelihoodStreamedQMap
+        if not fixed:
+            D.update(
+                p_mem=2 * D["q_mem"],
+                p_map=kern["update_p_likelihood"],
+                p_map32=kern["update_p_likelihood_fp32"],
+                sqp=_tiledMap,
+                map=_likelihoodResidentMap if resident else _likelihoodStreamedMap,
+            )
+        if resident:
+            D.update(
+                batch_map=_likelihoodResidentBatchMap,
+                q_stream=cp.cuda.Stream(non_blocking=True),
+                map_ready=cp.cuda.Event(disable_timing=True),
+                q_done=cp.cuda.Event(disable_timing=True),
+            )
+        else:
+            D.update(
+                q_stat=cp.empty((N, K), dtype=cp.float64),
+                q_acc=kern["accumulate_q_likelihood"],
+                q_solve=kern["solve_q_likelihood"],
+            )
+    D["tiled"] = _tiledWorkspace(D, kern)
+    _prepareFold(D, G, kern)
+    if resident:
+        _maskFoldTile(D, 0, M, D["G"])
+    else:
+        if prefetch is None:
+            prefetch = (M + D["chunk"] - 1) // D["chunk"] >= defaults.GPU_PREFETCH_MIN_TILES
+        if prefetch and G.get("mapped", False):
+            _prepareAsyncTiles(D)
+    cp.cuda.runtime.deviceSynchronize()
+    D["t_transfer"] = perf_counter() - ts
+    return D
+
+
+### Accumulate tiled gradients and packed Hessians
+def _tiledStats(D, B, p, q, m0, n0, g, h, q_side, mixed):
+    cp, np, W = D["cp"], D["np"], D["tiled"]
+    sfx = "32" if mixed else ""
+    m, n = p.shape[0], q.shape[0]
+    if mixed:
+        pt, qt = W["p32"][:m], W["q32"][:n]
+        cp.copyto(pt, p, casting="unsafe")
+        cp.copyto(qt, q, casting="unsafe")
+        p, q = pt, qt
+    s, w = W["s" + sfx][: m * n].reshape(m, n), W["w" + sfx][: m * n].reshape(m, n)
+    cp.matmul(p, q.T, out=s)
+    W["weights" + sfx](
+        ((m * n + 255) // 256,),
+        (256,),
+        (B, np.int32(m), np.int32(n), np.int32(D["L"]), np.int32(m0), np.int32(n0), s, w),
+    )
+    x = p if q_side else q
+    r = n if q_side else m
+    t = W["t" + sfx][: r * D["K"]].reshape(r, D["K"])
+    cp.matmul(s.T if q_side else s, x, out=t)
+    g += t
+    z = W["z" + sfx][: x.shape[0]]
+    W["outer" + sfx]((x.shape[0],), (128,), (np.int32(x.shape[0]), x, z))
+    t = W["t" + sfx][: h.size].reshape(h.shape)
+    cp.matmul(w.T if q_side else w, z, out=t)
+    h += t
+
+
+### Solve one tile using float64 active sets
+def _tiledSolve(D, x, out, q_side, g, h):
+    W, np = D["tiled"], D["np"]
+    if g.dtype != D["cp"].float64:
+        gd, hd = W["g"][: x.shape[0]], W["h"][: x.shape[0]]
+        D["cp"].copyto(gd, g)
+        D["cp"].copyto(hd, h)
+        g, h = gd, hd
+    W["solve"](
+        (x.shape[0],),
+        (128,),
+        (np.int32(x.shape[0]), np.int32(q_side), x, D["V"], g, h, W["tab"], out),
+    )
+
+
+### Accumulate Q statistics and solve each sample tile
+def _tiledQMap(D, p, q, out, mixed=False):
+    cp, W = D["cp"], D["tiled"]
+    sfx = "32" if mixed else ""
+    blas = cp.cuda.cublas
+    handle = cp.cuda.device.get_cublas_handle()
+    math = blas.getMathMode(handle)
+    try:
+        blas.setMathMode(handle, blas.CUBLAS_DEFAULT_MATH)
+        for b in range(0, D["N"], W["n"]):
+            e = min(b + W["n"], D["N"])
+            g, h = W["g" + sfx][: e - b], W["h" + sfx][: e - b]
+            g.fill(0)
+            h.fill(0)
+            tiles = (
+                ((0, D["M"], D["M"], D["G"]),)
+                if D["mode"] == "resident"
+                else _backendTiles(D, cache=True)
+            )
+            for m0, m1, _, B in tiles:
+                for i in range(m0, m1, W["m"]):
+                    j = min(i + W["m"], m1)
+                    _tiledStats(D, B, p[i:j], q[b:e], i - m0, b, g, h, True, mixed)
+            _tiledSolve(D, q[b:e], out[b:e], True, g, h)
+    finally:
+        blas.setMathMode(handle, math)
+    _superQ(D, out)
+
+
+### Apply one tiled Q/P SQP map
+def _tiledMap(D, p, q, p_out, q_out, mixed=False):
+    _tiledQMap(D, p, q, q_out, mixed)
+    cp, W = D["cp"], D["tiled"]
+    sfx = "32" if mixed else ""
+    blas = cp.cuda.cublas
+    handle = cp.cuda.device.get_cublas_handle()
+    math = blas.getMathMode(handle)
+    try:
+        blas.setMathMode(handle, blas.CUBLAS_DEFAULT_MATH)
+        tiles = (
+            ((0, D["M"], D["M"], D["G"]),)
+            if D["mode"] == "resident"
+            else _backendTiles(D, cache=True)
+        )
+        for m0, m1, _, B in tiles:
+            for b in range(m0, m1, W["m"]):
+                e = min(b + W["m"], m1)
+                g, h = W["g" + sfx][: e - b], W["h" + sfx][: e - b]
+                g.fill(0)
+                h.fill(0)
+                for i in range(0, D["N"], W["n"]):
+                    j = min(i + W["n"], D["N"])
+                    _tiledStats(D, B, p[b:e], q_out[i:j], b - m0, i, g, h, False, mixed)
+                _tiledSolve(D, p[b:e], p_out[b:e], False, g, h)
+    finally:
+        blas.setMathMode(handle, math)
+
+
 ### Allocate one resident packed-genotype backend
 def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False, reuse=False):
+    if Q.shape[1] > 16:
+        return _tiledBackend(cp, np, G, P, Q, fixed=fixed)
     M, K = P.shape
     N = Q.shape[0]
     block, stats_mem, like_mem = _kernelConfiguration(K)
@@ -2608,6 +3168,20 @@ def _streamedBackend(
     supervision=0,
     exact=False,
 ):
+    if Q.shape[1] > 16:
+        return _tiledBackend(
+            cp,
+            np,
+            G,
+            P,
+            Q,
+            gl=False,
+            fixed=fixed,
+            max_bytes=max_bytes,
+            prefetch=prefetch,
+            supervision=supervision,
+            exact=exact,
+        )
     X = G["data"]
     M, K = P.shape
     N, L = Q.shape[0], X.shape[1]
@@ -2683,17 +3257,12 @@ def _prepareFold(D, G, kern):
             (D["M"] if D["mode"] == "resident" else D["chunk"], 2), dtype=D["cp"].float64
         ),
     )
-    if gl:
-        D.update(
-            fold_count=kern["count_likelihood_samples"],
-            fold_deviance=kern["deviance_fold_likelihood"],
-        )
-        return
     D.update(
-        fold_count=kern["count_packed_samples"],
-        fold_deviance=kern["deviance_fold_packed"],
-        G_raw=G["data"],
+        fold_count=kern["count_likelihood_samples" if gl else "count_packed_samples"],
+        fold_deviance=kern["deviance_fold_likelihood" if gl else "deviance_fold_packed"],
     )
+    if not gl:
+        D["G_raw"] = G["data"]
 
 
 ### Mask one resident or streamed genotype tile in place
@@ -2702,13 +3271,13 @@ def _maskFoldTile(D, b, m, B):
     if mask is None:
         return
     gl = D.get("gl", False)
-    threads = 256
+    nt = 256
     size = m * (D["N"] if gl else D["L"])
-    blocks = min(65_535, (size + threads - 1) // threads)
+    nb = min(65_535, (size + nt - 1) // nt)
     if gl:
         mask(
-            (blocks,),
-            (threads,),
+            (nb,),
+            (nt,),
             (
                 B,
                 D["np"].int32(m),
@@ -2721,8 +3290,8 @@ def _maskFoldTile(D, b, m, B):
         )
         return
     mask(
-        (blocks,),
-        (threads,),
+        (nb,),
+        (nt,),
         (
             B,
             D["np"].int32(m),
@@ -2922,6 +3491,8 @@ def _streamedLikelihood(D, p, q):
 
 ### Allocate one resident likelihood backend
 def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False):
+    if Q.shape[1] > 16:
+        return _tiledBackend(cp, np, G, P, Q, gl=True, fixed=fixed)
     M, K = P.shape
     N = Q.shape[0]
     block, sqp_mem, like_mem = _kernelConfiguration(K)
@@ -3085,6 +3656,20 @@ def _likelihoodStreamedBackend(
     supervision=0,
     exact=False,
 ):
+    if Q.shape[1] > 16:
+        return _tiledBackend(
+            cp,
+            np,
+            G,
+            P,
+            Q,
+            gl=True,
+            fixed=fixed,
+            max_bytes=max_bytes,
+            prefetch=prefetch,
+            supervision=supervision,
+            exact=exact,
+        )
     X = G["data"]
     M, K = P.shape
     N = Q.shape[0]
@@ -3227,20 +3812,20 @@ def _likelihoodStreamedSqp(D, p, q, p_out, q_out):
 
 ### Extrapolate Q and optional P without host synchronization
 def _qn(cp, q, q1, q2, qo, p=None, p1=None, p2=None, po=None):
-    threads = 256
-    n_p = 0 if p is None else min(256, (p.size + threads - 1) // threads)
-    n_q = min(256, (q.size + threads - 1) // threads)
+    nt = 256
+    n_p = 0 if p is None else min(256, (p.size + nt - 1) // nt)
+    n_q = min(256, (q.size + nt - 1) // nt)
     red = cp.empty((n_p + n_q + 1, 2), dtype=cp.float64)
     c = red[-1]
     kern = _auxKernels(cp)
     if n_p:
-        kern["qn_products"]((n_p,), (threads,), (p, p1, p2, cp.int64(p.size), red))
-    kern["qn_products"]((n_q,), (threads,), (q, q1, q2, cp.int64(q.size), red[n_p:]))
+        kern["qn_products"]((n_p,), (nt,), (p, p1, p2, cp.int64(p.size), red))
+    kern["qn_products"]((n_q,), (nt,), (q, q1, q2, cp.int64(q.size), red[n_p:]))
     kern["qn_coefficients"]((1,), (32,), (red, cp.int32(n_p), cp.int32(n_q), c))
     if n_p:
-        blocks = min(65_535, (po.size + threads - 1) // threads)
-        kern["qn_update_p"]((blocks,), (threads,), (po, p1, p2, cp.int64(po.size), c))
-    kern["qn_update_q"](
+        nb = min(65_535, (po.size + nt - 1) // nt)
+        kern["qn_update_p"]((nb,), (nt,), (po, p1, p2, cp.int64(po.size), c))
+    kern["qn_update_q_wide" if qo.shape[1] > 32 else "qn_update_q"](
         (qo.shape[0],), (32,), (qo, q1, q2, cp.int32(qo.shape[0]), cp.int32(qo.shape[1]), c[1:])
     )
 
@@ -3262,18 +3847,16 @@ def _superQ(D, q):
         return
     cp = D["cp"]
     idx, val = D["y_idx"], D["y_val"]
-    threads = 256
-    blocks = min(65_535, (idx.size + threads - 1) // threads)
-    _auxKernels(cp)["super_q"](
-        (blocks,), (threads,), (q, idx, val, cp.int64(idx.size), cp.int32(D["K"]))
-    )
+    nt = 256
+    nb = min(65_535, (idx.size + nt - 1) // nt)
+    _auxKernels(cp)["super_q"]((nb,), (nt,), (q, idx, val, cp.int64(idx.size), cp.int32(D["K"])))
 
 
 ### Blend two device parameter proposals
 def _blend(cp, out, a, b, c):
-    threads = 256
-    blocks = min(65_535, (out.size + threads - 1) // threads)
-    _auxKernels(cp)["blend"]((blocks,), (threads,), (out, a, b, cp.int64(out.size), cp.float64(c)))
+    nt = 256
+    nb = min(65_535, (out.size + nt - 1) // nt)
+    _auxKernels(cp)["blend"]((nb,), (nt,), (out, a, b, cp.int64(out.size), cp.float64(c)))
 
 
 ### Estimate CUDA proposal and acceleration storage
@@ -3335,7 +3918,7 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
     n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
     mixed = not gl and not run.get("off", 0) and run.get("iter", 0) > n_tail
     cache = 0
-    if mixed and _useBlas(P.shape[0], Q.shape[0], Q.shape[1]):
+    if mixed and Q.shape[1] <= 16 and _useBlas(P.shape[0], Q.shape[0], Q.shape[1]):
         params += 4 * (P.size + Q.size)
         if (
             not fixed
@@ -3380,6 +3963,9 @@ def _cudaInfo(cp, D, run):
         name = name.decode(errors="replace")
     logInfo(run, f"CUDA backend: {name} | {D['mode']} | block {D['block']:,}")
     logInfo(run, f"CUDA setup: compile {D['t_compile']:,.2f} s | transfer {D['t_transfer']:,.2f} s")
+    if D.get("tiled") is not None:
+        W = D["tiled"]
+        logInfo(run, f"CUDA SQP: tiled cuBLAS | cooperative solve | {W['m']:,} x {W['n']:,}")
     if D.get("blas") is not None:
         W = D["blas"]
         logInfo(run, f"CUDA float32 statistics: tiled cuBLAS | {W['m']:,} x {W['n']:,}")
@@ -4150,7 +4736,9 @@ def _bootQN(D, p, p1, p2, q, q1, q2):
         kern["qn_update_p"](
             (min(65535, (p.size + 255) // 256),), (256,), (p1, p1, p2, np.int64(p.size), c)
         )
-    kern["qn_update_q"]((D["N"],), (32,), (q1, q1, q2, np.int32(D["N"]), np.int32(D["K"]), c[1:]))
+    kern["qn_update_q_wide" if D["K"] > 32 else "qn_update_q"](
+        (D["N"],), (32,), (q1, q1, q2, np.int32(D["N"]), np.int32(D["K"]), c[1:])
+    )
     _superQ(D, q1)
 
 
