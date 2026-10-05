@@ -37,15 +37,13 @@ def weakQn(_cp, q, _q1, q2, qo, p=None, _p1=None, p2=None, po=None):
 
 
 ### Keep real CUDA maps productive beyond the former precision caps
-def checkAdaptive(test, gl=False):
+def checkAdaptive(test):
     loadCupy()
-    for K, limit in ((3, 66), (4, 1_012)) if gl else ((2, 14), (5, 38)):
-        called, G, P, Q = makeLikelihoodFixture(M=120, N=30, K=K)
-        if not gl:
-            G = packGenotypes(called)
-        modes = ("joint",) if limit > 1_000 else ("joint", "fixed", "supervised")
-        for mode in modes:
-            with test.subTest(gl=gl, K=K, mode=mode):
+    for K, limit in ((2, 14), (5, 38)):
+        called, _, P, Q = makeLikelihoodFixture(M=120, N=30, K=K)
+        G = packGenotypes(called)
+        for mode in ("joint", "fixed", "supervised"):
+            with test.subTest(K=K, mode=mode):
                 fixed = mode == "fixed"
                 y = np.arange(30, dtype=np.uint8) % (K + 1) if mode == "supervised" else None
                 p, q = P.copy(), Q.copy()
@@ -53,11 +51,11 @@ def checkAdaptive(test, gl=False):
                     kernels.superQ(q, y)
                 pinned = q[y > 0].copy() if y is not None else None
                 seen = []
-                sqp, em = gpu._sqpProposal, gpu._likelihoodProposal
+                sqp = gpu._sqpProposal
 
                 def slow(d, p, q, p1, p2, q1, q2, L, mixed, fixed, first):
                     po, qo = (p1, q1) if first else (p2, q2)
-                    a = 0.001 if limit > 1_000 else 0.01
+                    a = 0.01
                     if not fixed:
                         po[:] = p + a * (po - p)
                     qo[:] = q + a * (qo - q)
@@ -71,16 +69,8 @@ def checkAdaptive(test, gl=False):
                     _, first = sqp(cp, d, p, q, p1, p2, q1, q2, z, L, mixed, fixed, tol)
                     return slow(d, p, q, p1, p2, q1, q2, L, mixed, fixed, first)
 
-                def emStep(d, p, q, p1, p2, q1, q2, L, mixed, fixed, tol):
-                    _, first = em(d, p, q, p1, p2, q1, q2, L, mixed, fixed, tol)
-                    return slow(d, p, q, p1, p2, q1, q2, L, mixed, fixed, first)
-
-                fn = gpu.likelihoodRun if gl else gpu.sqpRun
-                with (
-                    patch.object(gpu, "_sqpProposal", side_effect=sqpStep),
-                    patch.object(gpu, "_likelihoodProposal", side_effect=emStep),
-                ):
-                    res = fn(
+                with patch.object(gpu, "_sqpProposal", side_effect=sqpStep):
+                    res = gpu.sqpRun(
                         G,
                         p,
                         q,
@@ -89,11 +79,7 @@ def checkAdaptive(test, gl=False):
                         {"iter": limit, "tole": 0.0, "check": 100, "quiet": True},
                         fixed=fixed,
                     )
-                tail = (
-                    defaults.GPU_LIKELIHOOD_EXACT_POLISH_ITERATIONS
-                    if gl
-                    else defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
-                )
+                tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
                 test.assertEqual(seen, [True] * (limit - tail) + [False] * tail)
                 test.assertEqual(res["iter"], limit)
                 test.assertEqual(res["status"], "iteration limit")
@@ -450,8 +436,69 @@ class CudaConvergenceTest(unittest.TestCase):
     def test_productive_sqp_keeps_float32_until_final_refinement(self):
         checkAdaptive(self)
 
-    def test_productive_em_keeps_float32_until_final_refinement(self):
-        checkAdaptive(self, gl=True)
+    def test_likelihood_sqp_starts_after_only_the_requested_warmup(self):
+        loadCupy()
+        sqp, em, select = gpu._sqpProposal, gpu._likelihoodProposal, gpu._selectBackend
+        for K in (3, 17):
+            _, G, P, Q = makeLikelihoodFixture(M=120, N=30, K=K)
+            for epochs in (0, 1):
+                for mode in ("joint", "fixed", "supervised"):
+                    with self.subTest(K=K, epochs=epochs, mode=mode):
+                        fixed = mode == "fixed"
+                        y = (
+                            np.arange(Q.shape[0], dtype=np.uint8) % (K + 1)
+                            if mode == "supervised" else None
+                        )
+                        p, q = P.copy(), Q.copy()
+                        seen, warm, labels = [], [], []
+
+                        def backend(*args, **kwargs):
+                            d = select(*args, **kwargs)
+                            batch = d["batch_map"]
+                            gpu._superQ(d, d["Q"])
+                            labels.append(d["Q"].get())
+
+                            def step(*args, **kwargs):
+                                warm.append(True)
+                                return batch(*args, **kwargs)
+
+                            d["batch_map"] = step
+                            return d
+
+                        def proposal(*args, **kwargs):
+                            seen.append(("sqp", args[10]))
+                            return sqp(*args, **kwargs)
+
+                        def fallback(*args, **kwargs):
+                            seen.append(("em", args[8]))
+                            return em(*args, **kwargs)
+
+                        run = {
+                            "iter": 14, "tole": 0.0, "check": 100, "quiet": True,
+                            "batches": 3, "hybrid_min_block_markers": 1,
+                            "hybrid_warm_iterations": epochs,
+                        }
+                        with (
+                            patch.object(gpu, "_selectBackend", side_effect=backend),
+                            patch.object(gpu, "_sqpProposal", side_effect=proposal),
+                            patch.object(gpu, "_likelihoodProposal", side_effect=fallback),
+                        ):
+                            res = gpu.likelihoodRun(
+                                G, p, q, np.full(Q.shape[0], 2.0 * P.shape[0]), y, run,
+                                rng=np.random.default_rng(43), fixed=fixed,
+                            )
+                        self.assertEqual(len(warm), 3 * epochs)
+                        self.assertEqual(seen[0], ("sqp", False))
+                        self.assertTrue(all(not mixed for _, mixed in seen))
+                        self.assertEqual(sum(kind == "sqp" for kind, _ in seen), res["iter"])
+                        self.assertLessEqual(res["iter"], run["iter"])
+                        self.assertNotEqual(res["status"], "numerical failure")
+                        self.assertAlmostEqual(res["like"], kernels.loglike(G, p, q), places=8)
+                        assertValid(p, q)
+                        if fixed:
+                            np.testing.assert_array_equal(p, P)
+                        if y is not None:
+                            np.testing.assert_array_equal(q[y > 0], labels[0][y > 0])
 
     def test_independent_em_resets_the_window_and_preserves_the_limit(self):
         checkWindow(self, cuda=True)

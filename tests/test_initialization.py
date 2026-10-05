@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from helpers import assertValid, makeFixture, packGenotypes
+from helpers import assertValid, makeEmFixture, makeFixture, packGenotypes
 
 from fastmixture2 import defaults, kernels, shared, svd, utils
 
@@ -15,6 +15,19 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check initialization
 class InitializationTest(unittest.TestCase):
+    def test_initialization_rejects_k_exceeding_data_dimensions(self):
+        for kind in ("decoded", "packed", "likelihood"):
+            for m, n in ((2, 7), (7, 2)):
+                G, _, _, rng = makeEmFixture(kind, m, n, 3)
+                with (
+                    self.subTest(kind=kind, M=m, N=n),
+                    patch.object(
+                        kernels, "estimateFreq", side_effect=AssertionError("Scanned data")
+                    ),
+                    self.assertRaisesRegex(ValueError, "K exceeds the data matrix dimensions"),
+                ):
+                    utils.initializeUnsupervised(G, 3, rng, strict=False)
+
     def test_small_panel_svd_width_and_initialization(self):
         rng = np.random.default_rng(1)
         geno = rng.integers(0, 3, (8, 5), dtype=np.uint8)

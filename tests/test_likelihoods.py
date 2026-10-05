@@ -119,6 +119,7 @@ class LikelihoodsTest(unittest.TestCase):
                             D = {
                                 "cp": np,
                                 "gl": True,
+                                "base": None,
                                 "Z": Z,
                                 "sqp": lambda _D, p, q, po, qo: functions.sqpMap(
                                     G, p, q, po, qo, S

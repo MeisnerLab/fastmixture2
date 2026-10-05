@@ -54,7 +54,7 @@ def checkZalConvergence(test, cuda=False):
     m, n, _, g, p0, q0, _ = makeFixture()
     g = packGenotypes(g) if cuda else g
     module = gpu if cuda else functions
-    proposal = (lambda _cp, *args: weakZal(*args)) if cuda else weakZal
+    proposal = (lambda _cp, *args, **_kwargs: weakZal(*args)) if cuda else weakZal
     tol = 1e-4
     for fixed in (False, True):
         p, q = p0.copy(), q0.copy()

@@ -113,10 +113,14 @@ if sys.platform == 'darwin':
     if hasattr(lib, 'BLASGetThreading'):
         apple = lib
 seen = []
+ob = []
 
 def scan(*args):
     seen.append((max(lib.omp_get_num_threads() for lib in libs),
-                 None if apple is None else apple.BLASGetThreading()))
+                 None if apple is None else apple.BLASGetThreading(),
+                 [(p.num_threads, p.dynlib.omp_get_num_threads(),
+                   p.dynlib.omp_get_active_level(), p.dynlib.omp_get_max_active_levels())
+                  for p in ob]))
     gemm(*args)
 
 scan = sig(scan)
@@ -134,6 +138,8 @@ L = np.empty((0, 0, 3), np.float32)
 for n in (1, 2):
     setThreads(n)
     pool, work = sqp.blasWorkspace(K, 259, 269)
+    blas = [p for p in pool.lib_controllers if p.user_api == 'blas']
+    ob = [p for p in blas if p.internal_api == 'openblas' and p.threading_layer == 'openmp']
     for q_side in (True, False):
         X = Q if q_side else P
         out, H, grad = np.empty_like(X), np.empty((len(X), K, K)), np.empty_like(X)
@@ -143,13 +149,18 @@ for n in (1, 2):
             apple.BLASSetThreading(0)
             old = apple.BLASGetThreading()
         with pool.limit(limits=1, user_api='blas'):
-            assert all(p['num_threads'] == 1 for p in pool.info() if p['user_api'] == 'blas')
+            # A shared OpenMP runtime reports the outer team capacity
+            assert all(p.num_threads == 1 or
+                       (p in ob and p.num_threads == n) for p in blas)
             sqp.updateBlas(G, L, P, Q, out, H, grad, V, work,
                            q_side, False, False, len(Q))
-        assert seen and all(1 <= t <= n for t, _ in seen), seen
+        assert seen and all(1 <= t <= n for t, _, _ in seen), seen
         expected = 1 if sys.platform == 'darwin' and apple is None else n
-        assert max(t for t, _ in seen) == expected, seen
-        assert apple is None or all(mode == 1 for _, mode in seen), seen
+        assert max(t for t, _, _ in seen) == expected, seen
+        for _, _, info in seen:
+            for cap, team, level, limit in info:
+                assert limit == 1 and (cap == 1 or (team == n and level == 1)), info
+        assert apple is None or all(mode == 1 for _, mode, _ in seen), seen
         assert apple is None or apple.BLASGetThreading() == old
         assert np.isfinite(out).all()
 """)

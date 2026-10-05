@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 import numpy as np
 import run_tests
-from helpers import makeFixture, packGenotypes, writePlink
+from helpers import makeFixture, makeLikelihoodFixture, packGenotypes, writeBeagle, writePlink
 
 from fastmixture2 import defaults, functions, kernels, utils
 from fastmixture2 import fastmixture2 as app
@@ -176,7 +176,6 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             b = (k * k + k) * 8
             self.assertLessEqual(chunk * b, defaults.SQP_MARKER_WORKSPACE_BYTES)
         self.assertEqual(defaults.ZAL_DEPTH, 3)
-        self.assertEqual(defaults.GPU_LIKELIHOOD_EXACT_POLISH_ITERATIONS, 10)
         self.assertEqual(defaults.GPU_TILE_BYTES, 512 << 20)
         self.assertEqual(defaults.GPU_MIN_TILE_BYTES, 128 << 20)
         self.assertEqual(defaults.GPU_PREFETCH_MIN_TILES, 3)
@@ -198,7 +197,13 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         )
         self.assertIn("Progress: Every 5 accepted iterations", gl_cfg)
         gl_cfg = app.methodInfo(gl_args, True, "unsupervised", 5)
-        self.assertIn("CUDA float32 EM statistics: adaptive", gl_cfg)
+        self.assertIn(
+            "CUDA warm-up: marker-window EM/QN | float64 probabilities | float32 statistics",
+            gl_cfg,
+        )
+        self.assertIn("CUDA refinement: Q-first SQP/ZAL | exact EM/QN rescue", gl_cfg)
+        self.assertIn("CUDA SQP statistics: float64", gl_cfg)
+        self.assertFalse(any("adaptive" in row for row in gl_cfg))
         gpu_args = buildParser().parse_args(["--bfile", "panel", "--K", "3", "--gpu"])
         gpu_cfg = app.methodInfo(gpu_args, True, "unsupervised", 1)
         self.assertIn("SVD markers: <= 100,000", gpu_cfg)
@@ -238,10 +243,10 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         self.assertIn("Bootstrap uncertainty: 200 moving-block replicates", boot)
         self.assertIn("Bootstrap blocks: Average 10 cM from BIM", boot)
         self.assertIn("Bootstrap layout: Chromosome-stratified from BIM", boot)
-        self.assertIn("Bootstrap warm refit iterations: 3", boot)
-        self.assertIn("Bootstrap refits: CPU weighted QN from the full-data estimate", boot)
+        self.assertIn("Bootstrap refit iterations: 3", boot)
+        self.assertIn("Bootstrap refits: CPU weighted SQP/ZAL | EM rescue", boot)
         self.assertIn(
-            "Bootstrap refits: CUDA weighted QN from the full-data estimate",
+            "Bootstrap refits: CUDA weighted SQP/ZAL | EM rescue",
             app.methodInfo(boot_args, True, "unsupervised", 1),
         )
         gl_boot_args = buildParser().parse_args(
@@ -374,6 +379,142 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertIn("Resumed checkpoint at iteration 1.", console.getvalue())
             with np.load(ckpt, allow_pickle=False) as saved:
                 self.assertEqual(int(saved["iteration"]), 2)
+
+    def test_cli_logs_literal_paths_containing_colons(self):
+        parser = buildParser()
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            prefix, ref, output = root / "panel:called", root / "reference:freqs.P", root / "fit"
+            writePlink(prefix, G[:20, :8])
+            np.savetxt(ref, P[:20], fmt="%.17g")
+            args = parser.parse_args(
+                [
+                    "--bfile",
+                    str(prefix),
+                    "--K",
+                    str(K),
+                    "--projection",
+                    str(ref),
+                    "--iter",
+                    "1",
+                    "--out",
+                    str(output),
+                ]
+            )
+            with redirect_stdout(StringIO()):
+                app.main(args)
+            text = Path(f"{output}.K{K}.s42.log").read_text()
+            opts = text.split("\nOptions:\n", 1)[1].split("\nMethod:\n", 1)[0]
+            self.assertIn(f"\t--bfile {prefix}\n", opts)
+            self.assertIn(f"\t--projection {ref}\n", opts)
+
+    def test_cpu_mode_checkpoints_resume_without_reinitialization(self):
+        parser, fit = buildParser(), functions.hybridRun
+        for gl in (False, True):
+            with tempfile.TemporaryDirectory() as dr:
+                root = Path(dr)
+                geno, x, p0, _ = makeLikelihoodFixture(M=24, N=9, K=3)
+                geno[2, -1] = 9
+                x["data"][2, -1] = np.float32(1 / 3)
+                src = root / ("panel.gz" if gl else "panel")
+                if gl:
+                    writeBeagle(src, x["data"])
+                else:
+                    writePlink(src, geno)
+                pth, yth = root / "reference.P", root / "labels.pop"
+                np.savetxt(pth, p0, fmt="%.17g")
+                y = np.array([1, 2, 3, 1, 2, 3, 0, 0, 0], np.uint8)
+                np.savetxt(yth, y, fmt="%d")
+                labels = np.zeros((y.size, 3))
+                kernels.superQ(labels, y)
+                args = [
+                    "--beagle" if gl else "--bfile",
+                    str(src),
+                    "--K",
+                    "3",
+                    "--threads",
+                    os.environ.get("OMP_NUM_THREADS", "1"),
+                    "--iter",
+                    "1",
+                    "--tole",
+                    "0",
+                ]
+                if not gl:
+                    args += ["--genotype-storage", "packed"]
+                for mode in ("supervised", "projection"):
+                    with self.subTest(likelihood=gl, mode=mode):
+                        fixed = mode == "projection"
+                        ckpt = root / f"{mode}.npz"
+                        option = [f"--{mode}", str(pth if fixed else yth)]
+                        saved, results = None, []
+
+                        ### Run the real optimizer and inspect the resumed accepted state
+                        def inspect(data, p, q, nr, lab, rng, run, fixed=False):
+                            if saved is not None:
+                                np.testing.assert_array_equal(p, p0 if fixed else saved[0])
+                                np.testing.assert_array_equal(q, saved[1])
+                                self.assertEqual(run["off"], 1)
+                                self.assertAlmostEqual(run["L0"], saved[2], places=8)
+                            before = kernels.loglikeMissing(data, p, q)
+                            res = fit(data, p, q, nr, lab, rng, run, fixed=fixed)
+                            self.assertGreaterEqual(res["like"], before - 1e-9)
+                            np.testing.assert_allclose(
+                                res["like"],
+                                kernels.loglikeMissing(data, p, q),
+                                atol=1e-9,
+                                rtol=1e-12,
+                            )
+                            if fixed:
+                                np.testing.assert_array_equal(p, p0)
+                            else:
+                                np.testing.assert_array_equal(lab, y)
+                                np.testing.assert_array_equal(q[y > 0], labels[y > 0])
+                            results.append(res)
+                            return res
+
+                        first = parser.parse_args(
+                            args + option + ["--checkpoint", str(ckpt), "--out", str(root / mode)]
+                        )
+                        second = parser.parse_args(
+                            args
+                            + option
+                            + ["--resume", str(ckpt), "--out", str(root / f"{mode}-resume")]
+                        )
+                        with (
+                            patch.object(functions, "hybridRun", side_effect=inspect),
+                            redirect_stdout(StringIO()),
+                        ):
+                            app.main(first)
+                            with np.load(ckpt, allow_pickle=False) as dat:
+                                self.assertEqual(int(dat["iteration"]), 1)
+                                self.assertEqual(float(dat["likelihood"]), results[-1]["like"])
+                                saved = (
+                                    None if fixed else dat["P"].copy(),
+                                    dat["Q"].copy(),
+                                    float(dat["likelihood"]),
+                                )
+                            with (
+                                patch.object(
+                                    kernels, "initP", side_effect=AssertionError("P reinitialized")
+                                ),
+                                patch.object(
+                                    kernels, "initQ", side_effect=AssertionError("Q reinitialized")
+                                ),
+                                patch.object(
+                                    utils,
+                                    "initializeUnsupervised",
+                                    side_effect=AssertionError("SVD reinitialized"),
+                                ),
+                            ):
+                                app.main(second)
+                        self.assertEqual(len(results), 2)
+                        with np.load(ckpt, allow_pickle=False) as dat:
+                            self.assertEqual(int(dat["iteration"]), 2)
+                            self.assertEqual("P" in dat.files, not fixed)
+                            self.assertEqual(float(dat["likelihood"]), results[-1]["like"])
+                            self.assertGreaterEqual(float(dat["likelihood"]), saved[2] - 1e-9)
+                            if not fixed:
+                                np.testing.assert_array_equal(dat["Q"][y > 0], labels[y > 0])
 
     def test_console_timings_share_one_tab_stop(self):
         console = StringIO()

@@ -37,7 +37,10 @@ jobs:
           python -m pip install --upgrade pip build
           python -m build
           python tests/validate_distribution.py dist/*
-          python -m pip install 'cupy-cuda13x[ctk]>=14.0' dist/*.whl
+          for whl in dist/*.whl
+          do
+            python -m pip install "${whl}[gpu-cuda13]"
+          done
       - name: Require CUDA and run regression suite
         working-directory: ${{ runner.temp }}
         run: python "${GITHUB_WORKSPACE}/tests/run_tests.py" --threads 2 --require-cuda

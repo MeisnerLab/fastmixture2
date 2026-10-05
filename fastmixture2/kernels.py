@@ -216,6 +216,17 @@ def stoppingCount(G, q_nrm):
     return float(np.sum(q_nrm) / 2.0)
 
 
+### Count informative bootstrap pairs with their marker multiplicities
+def stoppingCountWeighted(G, markers, weights):
+    gl, pack = isLikelihood(G), isPacked(G)
+    B = None if gl else G["data"] if pack else G
+    return float(
+        _shared.informativeWeightedCount(
+            B, G["data"] if gl else None, markers, weights, genotypeShape(G)[1], pack, *_mask(G)
+        )
+    )
+
+
 ### Require an exact gain above scoring noise
 def scoreImproves(L1, L):
     if not np.isfinite(L1):
@@ -234,7 +245,7 @@ def maskFold(G, f, n, s, lazy=False):
     if f < 0 or f >= n:
         raise ValueError("CV fold index is outside [0, folds)")
 
-    M, N = genotypeShape(G)
+    N = genotypeShape(G)[1]
     q_nrm = np.empty(N)
     if isLikelihood(G) or (isPacked(G) and (isMemoryMapped(G) or lazy)):
         # Likelihood and mapped BED folds remain zero-copy inside native kernels

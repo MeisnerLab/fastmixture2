@@ -115,7 +115,7 @@ def bootBlock(bfile, M, block=None):
     seen = set()
     key = None
     start = 0
-    first = last = prev = 0.0
+    first = prev = 0.0
     count = 0
     span = 0.0
     n_int = 0
@@ -130,8 +130,8 @@ def bootBlock(bfile, M, block=None):
                     raise ValueError("PLINK .bim chromosomes are not contiguous")
                 if key is not None:
                     chrom.append((start, count))
-                    if block is None and last > first:
-                        span += last - first
+                    if block is None and prev > first:
+                        span += prev - first
                         n_int += count - start - 1
                 seen.add(curr)
                 key, start = curr, count
@@ -149,19 +149,19 @@ def bootBlock(bfile, M, block=None):
                         "PLINK .bim has invalid genetic-map positions. Use --bootstrap-block"
                     )
                 if count == start:
-                    first = last = prev = cm
+                    first = prev = cm
                 else:
                     if cm < prev:
                         raise ValueError(
                             "PLINK .bim genetic positions are not sorted. Use --bootstrap-block"
                         )
-                    last = prev = cm
+                    prev = cm
             count += 1
 
     if key is not None:
         chrom.append((start, count))
-        if block is None and last > first:
-            span += last - first
+        if block is None and prev > first:
+            span += prev - first
             n_int += count - start - 1
     if count != M:
         raise ValueError("PLINK .bim marker count does not match the genotype matrix")
@@ -792,6 +792,8 @@ def initializeUnsupervised(G, K, rng, strict=True, marker_count=None, power_iter
     K = defaults.validateK(K)
     M, N = genotypeShape(G)
     _validateDimensions(M, N)
+    if K > min(M, N):
+        raise ValueError("K exceeds the data matrix dimensions")
     f = np.empty(M, dtype=np.float32)
     kernels.estimateFreq(G, f, empty=-1.0)
     _saveFrequencyCache(G, f)

@@ -39,7 +39,8 @@ def blasLikelihoodQ(L, Q, out, P, hess, grad, B, radius, samples=0, n0=0, fold=-
 
 
 ### Apply independent native statistics for BLAS regression checks
-def nativeSqpMap(G, P, Q, P_out, Q_out, S, y=None):
+def nativeSqpMap(G, P, Q, P_out, Q_out, S, y=None, score=False):
+    ll = kernels.loglikeMissing(G, P, Q) if score else None
     gl, pack = kernels.isLikelihood(G), kernels.isPacked(G)
     data = G["data"] if gl or pack else G
     f, n, seed = kernels._mask(G)
@@ -57,7 +58,7 @@ def nativeSqpMap(G, P, Q, P_out, Q_out, S, y=None):
     if y is not None:
         kernels.superQ(Q_out, y)
     if P_out is None:
-        return
+        return ll
     for b in range(0, P.shape[0], S["m"]):
         e = min(b + S["m"], P.shape[0])
         h, g = S["hp"][: e - b], S["gp"][: e - b]
@@ -67,6 +68,7 @@ def nativeSqpMap(G, P, Q, P_out, Q_out, S, y=None):
             sqp.updatePPackedFold(data[b:e], Q_out, P[b:e], P_out[b:e], h, g, N, b, f, n, seed)
         else:
             sqp.updateP(data[b:e], Q_out, P[b:e], P_out[b:e], h, g)
+    return ll
 
 
 ### Build a deterministic optimizer fixture
@@ -142,12 +144,16 @@ def referenceEmMap(geno, p, q):
 
 
 ### Run the production bootstrap proposal on weighted or repeated markers
-def bootstrapStep(G, P, Q, u, w, fixed=False):
+def bootstrapStep(G, P, Q, u, w, fixed=False, y=None):
     p1, p2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
     q1, q2 = np.empty_like(Q), np.empty_like(Q)
+    S = functions.sqpState(P, Q, fixed=fixed)
+    Z = functions.zalState(P[:0] if fixed else P, Q)
+    Z["w"] = np.zeros(P.shape[0], dtype=np.uint32)
+    Z["w"][u] = w
     L = kernels.loglikeWeighted(G, P, Q, u, w)
     return functions._bootstrapStep(
-        G, P, Q, np.zeros_like(Q), p1, p2, q1, q2, u, w, None, int(w.sum()), L, fixed
+        G, P, Q, np.zeros_like(Q), p1, p2, q1, q2, u, w, y, int(w.sum()), S, Z, L, fixed
     )
 
 

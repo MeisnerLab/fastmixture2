@@ -12,8 +12,8 @@ from unittest.mock import patch
 import numpy as np
 from helpers import _unpack, makeFixture, makeLikelihoodFixture, packGenotypes, writePlink
 
+from fastmixture2 import defaults, functions, kernels, utils
 from fastmixture2 import fastmixture2 as app
-from fastmixture2 import functions, kernels, utils
 from fastmixture2.kernels import isFoldMasked, isMemoryMapped, maskFold, packedGenotypes
 from fastmixture2.main import buildParser
 
@@ -207,6 +207,48 @@ class CrossValidationTest(unittest.TestCase):
         p_b, q_b = utils.initializeUnsupervised(b, K, np.random.default_rng(312), strict=False)
         np.testing.assert_allclose(p_a, p_b, atol=1e-12, rtol=0.0)
         np.testing.assert_allclose(q_a, q_b, atol=1e-12, rtol=0.0)
+
+    def test_exact_likelihood_cv_initialization_ignores_held_out_triplets(self):
+        fold, folds, seed = 1, 3, 918273
+        _, g, _, _ = makeLikelihoodFixture(M=73, N=31, K=3)
+        L = g["data"].copy()
+        L[::11] = np.float32(1 / 3)
+        L[1::13, ::5] = (0.0, 1e-30, 1.0)
+        g = kernels.likelihoodData(L)
+        masked, _ = maskFold(np.zeros(L.shape[:2], dtype=np.uint8), fold, folds, seed)
+        held = masked == 9
+        changed = L.copy()
+        changed[held] = (0.2, 0.6, 0.2)
+        self.assertTrue(np.any(L[held] != changed[held]))
+        np.testing.assert_array_equal(L[~held], changed[~held])
+
+        a = kernels.foldView(g, fold, folds, seed)
+        b = kernels.foldView(kernels.likelihoodData(changed, check=False), fold, folds, seed)
+        with patch.object(defaults, "ALS_MAX_ITERATIONS", 5):
+            for m in (None, 23):
+                with self.subTest(markers=m):
+                    p_a, q_a = utils.initializeUnsupervised(
+                        a,
+                        3,
+                        np.random.default_rng(312),
+                        strict=False,
+                        marker_count=m,
+                        power_iterations=1,
+                    )
+                    p_b, q_b = utils.initializeUnsupervised(
+                        b,
+                        3,
+                        np.random.default_rng(312),
+                        strict=False,
+                        marker_count=m,
+                        power_iterations=1,
+                    )
+                    self.assertEqual(p_a.shape, (73, 3))
+                    self.assertEqual(q_a.shape, (31, 3))
+                    self.assertTrue(np.all(np.isfinite(p_a)))
+                    self.assertTrue(np.all(np.isfinite(q_a)))
+                    np.testing.assert_allclose(p_a, p_b, atol=1e-12, rtol=0.0)
+                    np.testing.assert_allclose(q_a, q_b, atol=1e-12, rtol=0.0)
 
     def test_entry_cv_warm_starts_are_isolated(self):
         geno = G.copy()

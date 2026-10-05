@@ -61,16 +61,22 @@ fastmixture2 --bfile cohort --K 5 --threads 8 --gpu --out cohort.gpu
 CPU and CUDA support `2 <= K <= 128` for both input formats in all modes.
 CUDA keeps input data on the GPU when they fit and streams in blocks otherwise.
 Small CPU/GPU differences can arise from floating-point arithmetic.
-Resident CUDA fits use float32 statistics while gains remain material, then
-switch to float64 refinement. There is no fixed float32 iteration cap.
-Likelihood checks stay in float64, and `--iter` still limits the total run.
+Resident PLINK CUDA fits use float32 SQP statistics while gains remain material,
+then switch to float64 refinement. There is no fixed float32 iteration cap.
+Parameters, constrained solves and likelihood checks stay in float64.
+PLINK cuBLAS uses float32 tile products with float64 accumulation.
+
+Genotype-likelihood fits use Q-first SQP/ZAL on both CPU and CUDA, with
+float64 statistics and exact EM/QN rescue. An independent EM step confirms
+convergence. Resident CUDA fits can first run marker-window EM/QN warm-up,
+using float64 probabilities and float32 statistics. `--iter` limits refinement.
 
 CPU SQP uses tiled BLAS statistics for Q and P at every supported K.
 This applies to PLINK and genotype likelihoods in all modes.
-Additional tile scratch is capped at 64 MiB.
+Tile scratch and optional update caches are each capped at 64 MiB.
 
 At K <= 16, larger PLINK panels with K >= 4 use tiled cuBLAS for float32
-statistics. Small panels retain native kernels. The cuBLAS tiles share at most
+products. Small panels retain native kernels. The cuBLAS tiles share at most
 64 MiB of scratch and keep float32 copies of P and Q. Solves, likelihood
 checks and final refinement remain in float64.
 Unsupervised resident PLINK fits at K = 10..16 keep the first eight iterations
@@ -178,8 +184,10 @@ fastmixture2 --bfile cohort --K 5 --threads 8 \
 ```
 
 `--bootstrap` defaults to 200 replicates. Each replicate starts from the
-full-data fit and takes up to three safeguarded refit iterations, giving a local
-estimate of uncertainty.
+full-data fit and takes up to three weighted SQP/ZAL iterations with EM rescue.
+Use `--bootstrap-iter` for longer refits. Add `--bootstrap-tole` to stop at a mean
+likelihood gain per informative entry, within that iteration limit. The log
+reports refit termination. Short refits give a local estimate of uncertainty.
 
 For PLINK input, blocks stay within chromosomes. Without `--bootstrap-block`,
 block lengths average 10 cM using BIM genetic-map spans. Set a block length in

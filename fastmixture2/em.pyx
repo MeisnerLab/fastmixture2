@@ -901,8 +901,8 @@ cdef inline void _outerAccelQ(
         q_n[k] = q_n[k] / sumQ
 
 
-### Estimate the P quasi-Newton factor
-cdef inline f64 _qnP(
+### Estimate the full-data quasi-Newton factor
+cdef inline f64 _qn(
         const f64* p0, const f64* p1, const f64* p2, const Py_ssize_t J
     ) noexcept nogil:
     cdef:
@@ -913,26 +913,6 @@ cdef inline f64 _qnP(
     for j in prange(J, schedule="guided"):
         u = p1[j] - p0[j]
         v = p2[j] - p1[j] - u
-        sum1 += u * u
-        sum2 += u * v
-    if sum1 == 0.0 or sum2 == 0.0:
-        return ACC_MIN
-    c = -(sum1 / sum2)
-    return _clampA(c)
-
-
-### Estimate the Q quasi-Newton factor
-cdef inline f64 _qnQ(
-        const f64* q0, const f64* q1, const f64* q2, const Py_ssize_t I
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t i
-        f64 sum1 = 0.0
-        f64 sum2 = 0.0
-        f64 c, u, v
-    for i in prange(I, schedule="guided"):
-        u = q1[i] - q0[i]
-        v = q2[i] - q1[i] - u
         sum1 += u * u
         sum2 += u * v
     if sum1 == 0.0 or sum2 == 0.0:
@@ -1108,7 +1088,7 @@ cpdef void jumpP(f64[:, ::1] P, const f64[:, ::1] P1, const f64[:, ::1] P2) noex
     cdef:
         Py_ssize_t J = P.shape[0] * P.shape[1]
         f64 c
-    c = _qnP(&P[0, 0], &P1[0, 0], &P2[0, 0], J)
+    c = _qn(&P[0, 0], &P1[0, 0], &P2[0, 0], J)
     _computeP(&P[0, 0], &P1[0, 0], &P2[0, 0], J, c, 1.0 - c)
 
 
@@ -1136,7 +1116,7 @@ cpdef void jumpQ(
         Py_ssize_t K = Q.shape[1]
         Py_ssize_t i
         f64 c1, c2
-    c1 = _qnQ(&Q[0, 0], &Q1[0, 0], &Q2[0, 0], N * K)
+    c1 = _qn(&Q[0, 0], &Q1[0, 0], &Q2[0, 0], N * K)
     c2 = 1.0 - c1
     for i in prange(N, schedule="static"):
         _computeQ(&Q[i, 0], &Q1[i, 0], &Q2[i, 0], K, c1, c2)
@@ -1149,7 +1129,7 @@ cpdef void extrapolateP(
     ) noexcept nogil:
     cdef:
         Py_ssize_t J = P.shape[0] * P.shape[1]
-        f64 c = _qnP(&P[0, 0], &P1[0, 0], &P2[0, 0], J)
+        f64 c = _qn(&P[0, 0], &P1[0, 0], &P2[0, 0], J)
     _computeP(&P1[0, 0], &P1[0, 0], &P2[0, 0], J, c, 1.0 - c)
 
 
@@ -1162,7 +1142,7 @@ cpdef void extrapolateQ(
         Py_ssize_t N = Q.shape[0]
         Py_ssize_t K = Q.shape[1]
         Py_ssize_t i
-        f64 c = _qnQ(&Q[0, 0], &Q1[0, 0], &Q2[0, 0], N * K)
+        f64 c = _qn(&Q[0, 0], &Q1[0, 0], &Q2[0, 0], N * K)
     for i in prange(N, schedule="static"):
         _computeQ(&Q1[i, 0], &Q1[i, 0], &Q2[i, 0], K, c, 1.0 - c)
 

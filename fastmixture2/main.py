@@ -161,6 +161,18 @@ def buildParser():
         ),
     )
     parser.add_argument(
+        "--bootstrap-iter",
+        type=int,
+        metavar="INT",
+        help=f"Maximum SQP/ZAL iterations per bootstrap refit ({defaults.BOOT_ITERATIONS})",
+    )
+    parser.add_argument(
+        "--bootstrap-tole",
+        type=float,
+        metavar="FLOAT",
+        help="Stop bootstrap refits at this mean informative-entry likelihood gain",
+    )
+    parser.add_argument(
         "--checkpoint", metavar="FILE", help="Atomically save resumable accepted estimates"
     )
     parser.add_argument("--resume", metavar="FILE", help="Resume from a fastmixture2 checkpoint")

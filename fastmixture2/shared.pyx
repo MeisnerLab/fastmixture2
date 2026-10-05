@@ -187,37 +187,49 @@ cdef extern from *:
         }
     }
 
-    static inline void fm_zal_products(
-            const float *up, const float *vp, size_t jp,
-            const float *uq, const float *vq, size_t jq,
-            int depth, int sel, double *gram, double *rhs) {
-        double a[9] = {0.0};
-        double b[3] = {0.0};
-        const size_t total = jp + jq;
-        #pragma omp parallel for schedule(static) reduction(+:a[:9],b[:3])
-        for (size_t col = 0; col < total; ++col) {
-            const int p_side = col < jp;
-            const float *u = p_side ? up : uq;
-            const float *v = p_side ? vp : vq;
-            const size_t width = p_side ? jp : jq;
-            const size_t j = p_side ? col : col - jp;
-            const double ref = u[(size_t)sel * width + j];
-            for (int row = 0; row < depth; ++row) {
-                const double x = u[(size_t)row * width + j];
-                b[row] -= x * ref;
-                for (int k = 0; k < depth; ++k) {
-                    const size_t idx = (size_t)k * width + j;
-                    a[row * depth + k] += x * (u[idx] - v[idx]);
-                }
-            }
-        }
-        for (int row = 0; row < depth; ++row) {
-            rhs[row] = b[row];
-            for (int k = 0; k < depth; ++k) {
-                gram[row * depth + k] = a[row * depth + k];
-            }
-        }
+    // Specialize weighting before the parallel reduction.
+    #define FM_DEFINE_ZAL_PRODUCTS(NAME, WEIGHTED)                          \
+    static inline void NAME(                                               \
+            const float *up, const float *vp, size_t jp,                    \
+            const float *uq, const float *vq, size_t jq,                    \
+            int depth, int sel, double *gram, double *rhs,                  \
+            const uint32_t *weights, size_t components) {                  \
+        double a[9] = {0.0};                                               \
+        double b[3] = {0.0};                                               \
+        const size_t total = jp + jq;                                      \
+        _Pragma("omp parallel for schedule(static) reduction(+:a[:9],b[:3])") \
+        for (size_t col = 0; col < total; ++col) {                          \
+            const int p_side = col < jp;                                  \
+            const double wt = WEIGHTED && p_side                          \
+                ? (double)weights[col / components] : 1.0;                \
+            if (WEIGHTED && wt == 0.0) continue;                           \
+            const float *u = p_side ? up : uq;                             \
+            const float *v = p_side ? vp : vq;                             \
+            const size_t width = p_side ? jp : jq;                         \
+            const size_t j = p_side ? col : col - jp;                      \
+            const double ref = u[(size_t)sel * width + j];                 \
+            for (int row = 0; row < depth; ++row) {                         \
+                const double x = WEIGHTED                                 \
+                    ? wt * (double)u[(size_t)row * width + j]              \
+                    : (double)u[(size_t)row * width + j];                  \
+                b[row] -= x * ref;                                        \
+                for (int k = 0; k < depth; ++k) {                          \
+                    const size_t idx = (size_t)k * width + j;              \
+                    a[row * depth + k] += x * (u[idx] - v[idx]);           \
+                }                                                        \
+            }                                                            \
+        }                                                                \
+        for (int row = 0; row < depth; ++row) {                            \
+            rhs[row] = b[row];                                            \
+            for (int k = 0; k < depth; ++k) {                              \
+                gram[row * depth + k] = a[row * depth + k];                \
+            }                                                            \
+        }                                                                \
     }
+
+    FM_DEFINE_ZAL_PRODUCTS(fm_zal_products, 0)
+    FM_DEFINE_ZAL_PRODUCTS(fm_zal_products_w, 1)
+    #undef FM_DEFINE_ZAL_PRODUCTS
     """
     int fm_likelihood_triplet_valid(f32, f32, f32, int) noexcept nogil
     f32 fm_canonical_zero(f32) noexcept nogil
@@ -243,7 +255,11 @@ cdef extern from *:
     void fm_call_values(const u8*, f64*, size_t, int) noexcept nogil
     void fm_zal_products(
         const f32*, const f32*, size_t, const f32*, const f32*, size_t,
-        int, int, f64*, f64*
+        int, int, f64*, f64*, const u32*, size_t
+    ) noexcept nogil
+    void fm_zal_products_w(
+        const f32*, const f32*, size_t, const f32*, const f32*, size_t,
+        int, int, f64*, f64*, const u32*, size_t
     ) noexcept nogil
 
 # Cache decimal scales once for scientific-notation likelihoods
@@ -1188,6 +1204,36 @@ cpdef uint64_t informativeLikelihoodCount(
     return count
 
 
+### Count weighted informative pairs without repeating marker rows
+cpdef uint64_t informativeWeightedCount(
+        const u8[:, ::1] B, const f32[:, :, ::1] L,
+        const u32[::1] markers, const u32[::1] weights,
+        Py_ssize_t N, bint packed=False, Py_ssize_t fold=-1,
+        Py_ssize_t folds=1, uint64_t seed=0
+    ) noexcept nogil:
+    cdef:
+        Py_ssize_t z, j, i
+        uint64_t count = 0
+        uint64_t wt
+        u8 d
+    for z in prange(markers.shape[0], schedule="static"):
+        wt = weights[z]
+        if wt == 0:
+            continue
+        j = markers[z]
+        for i in range(N):
+            if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
+                continue
+            if L is not None:
+                if not flatLikelihood(L[j, i, 0], L[j, i, 1], L[j, i, 2]):
+                    count += wt
+            else:
+                d = decodePacked(&B[j, 0], i) if packed else B[j, i]
+                if d != 9:
+                    count += wt
+    return count
+
+
 ### Initialize supervised P
 cpdef int initP(const u8[:, ::1] G, f64[:, ::1] P, const u8[::1] y) except -1 nogil:
     cdef:
@@ -1566,13 +1612,17 @@ cpdef void devianceFoldPacked(
 ### Store both ZAL secants in one pass
 cpdef void zalInsert(
         const f64[:, ::1] X, const f64[:, ::1] X1, const f64[:, ::1] X2,
-        f32[:, ::1] U, f32[:, ::1] V
+        f32[:, ::1] U, f32[:, ::1] V, const u32[::1] weights=None
     ) noexcept nogil:
     cdef:
         Py_ssize_t N = X.shape[0]
         Py_ssize_t K = X.shape[1]
         Py_ssize_t i, k
     for i in prange(N, schedule="static", use_threads_if=N * K >= 65536):
+        if weights is not None and weights[i] == 0:
+            for k in range(K):
+                U[i, k] = V[i, k] = 0.0
+            continue
         for k in range(K):
             U[i, k] = <f32>(X1[i, k] - X[i, k])
             V[i, k] = <f32>(X2[i, k] - X1[i, k])
@@ -1582,18 +1632,32 @@ cpdef void zalInsert(
 cpdef bint zalProducts(
         const f32[:, ::1] UP, const f32[:, ::1] VP,
         const f32[:, ::1] UQ, const f32[:, ::1] VQ,
-        f64[:, ::1] A, f64[::1] b, const Py_ssize_t j
+        f64[:, ::1] A, f64[::1] b, const Py_ssize_t j,
+        const u32[::1] weights=None
     ) noexcept nogil:
     cdef:
         const f32* up = &UQ[0, 0] if UP.shape[1] == 0 else &UP[0, 0]
         const f32* vp = &UQ[0, 0] if VP.shape[1] == 0 else &VP[0, 0]
+        const u32* w = NULL
         Py_ssize_t n = UP.shape[0]
+        Py_ssize_t K = 1
     if n > 3:
         return False
-    fm_zal_products(
-        up, vp, UP.shape[1], &UQ[0, 0], &VQ[0, 0], UQ.shape[1],
-        n, j, &A[0, 0], &b[0]
-    )
+    if weights is not None and UP.shape[1] > 0:
+        if weights.shape[0] == 0 or UP.shape[1] % weights.shape[0] != 0:
+            return False
+        K = UP.shape[1] // weights.shape[0]
+        w = &weights[0]
+    if w == NULL:
+        fm_zal_products(
+            up, vp, UP.shape[1], &UQ[0, 0], &VQ[0, 0], UQ.shape[1],
+            n, j, &A[0, 0], &b[0], NULL, 1
+        )
+    else:
+        fm_zal_products_w(
+            up, vp, UP.shape[1], &UQ[0, 0], &VQ[0, 0], UQ.shape[1],
+            n, j, &A[0, 0], &b[0], w, K
+        )
     return True
 
 
@@ -1612,12 +1676,24 @@ cdef inline f32 _zalDot(
 
 ### Apply and clamp one low-rank P correction
 cpdef void zalCorrectP(
-        const f32[:, ::1] V, const f32[::1] a, f64[::1] x
+        const f32[:, ::1] V, const f32[::1] a, f64[::1] x,
+        const u32[::1] weights=None
     ) noexcept nogil:
     cdef:
         Py_ssize_t I = V.shape[0]
         Py_ssize_t J = V.shape[1]
-        Py_ssize_t j
+        Py_ssize_t K, i, j, k
+    if weights is not None:
+        if weights.shape[0] == 0 or J % weights.shape[0] != 0:
+            return
+        K = J // weights.shape[0]
+        for i in prange(weights.shape[0], schedule="static"):
+            if weights[i] == 0:
+                continue
+            for k in range(K):
+                j = i * K + k
+                x[j] = _clampP(x[j] - _zalDot(&V[0, 0], &a[0], I, J, j))
+        return
     for j in prange(J, schedule="static"):
         x[j] = _clampP(x[j] - _zalDot(&V[0, 0], &a[0], I, J, j))
 

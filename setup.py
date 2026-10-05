@@ -37,7 +37,7 @@ else:
 ### Configure one optimized Cython extension
 def extension(name):
     link = BASE_LINK_ARGS.copy()
-    if name == "shared" and sys.platform == "darwin":
+    if name in ("shared", "sqp") and sys.platform == "darwin":
         link += ["-framework", "Accelerate"]
     return Extension(
         name=f"fastmixture2.{name}",
@@ -47,17 +47,4 @@ def extension(name):
     )
 
 
-ext = [extension(name) for name in ("em", "svd", "shared", "sqp")]
-
-setup(
-    ext_modules=cythonize(
-        ext,
-        language_level=3,
-        compiler_directives={
-            "boundscheck": False,
-            "wraparound": False,
-            "initializedcheck": False,
-            "cdivision": True,
-        },
-    )
-)
+setup(ext_modules=cythonize([extension(name) for name in ("em", "svd", "shared", "sqp")]))

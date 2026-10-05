@@ -388,22 +388,23 @@ def _publishOutputs(pairs, recovery=None):
         _finishTransaction(txn, dat, strict=False)
 
 
-### Capitalize prose while preserving paths
-def _capitalizeValue(row):
-    key, sep, val = row.partition(":")
-    if not sep or key in {"Source", "P matrix", "Q matrix", "Q standard errors", "Log file"}:
-        return row
-    beg = len(val) - len(val.lstrip())
-    if beg < len(val) and val[beg].isalpha():
-        val = val[:beg] + val[beg].upper() + val[beg + 1 :]
-    return key + sep + val
-
-
 ### Write one tab-indented log section
 def _writeSection(out, name, rows):
     out.write(f"\n{name}:\n")
     for row in rows:
-        out.write(f"\t{_capitalizeValue(row)}\n")
+        key, sep, val = row.partition(":")
+
+        # Capitalize prose while preserving paths
+        if (
+            sep
+            and not row.startswith("--")
+            and key not in {"Source", "P matrix", "Q matrix", "Q standard errors", "Log file"}
+        ):
+            beg = len(val) - len(val.lstrip())
+            if beg < len(val) and val[beg].isalpha():
+                val = val[:beg] + val[beg].upper() + val[beg + 1 :]
+            row = key + sep + val
+        out.write(f"\t{row}\n")
 
 
 ### Atomically save the accepted optimizer state
@@ -532,6 +533,7 @@ def methodInfo(args, use_gpu, mode, check):
         res += [
             "Optimizer: genotype marginal likelihood",
             f"Convergence window: {defaults.LIKELIHOOD_CONVERGENCE_WINDOW:,}",
+            "Convergence check: independent float64 EM",
             f"Trust radius: {defaults.LIKELIHOOD_TRUST_RADIUS}",
             f"Backtracking steps: <= {defaults.LIKELIHOOD_BACKTRACK_STEPS:,}",
             "Likelihood representation: normalized float32",
@@ -539,10 +541,9 @@ def methodInfo(args, use_gpu, mode, check):
         ]
         if use_gpu:
             res += warm + [
-                "CUDA float32 EM statistics: adaptive",
-                "CUDA float64 polish iterations: "
-                f">= {defaults.GPU_LIKELIHOOD_EXACT_POLISH_ITERATIONS:,}",
-                "Streamed and resumed CUDA statistics: float64",
+                "CUDA warm-up: marker-window EM/QN | float64 probabilities | float32 statistics",
+                "CUDA refinement: Q-first SQP/ZAL | exact EM/QN rescue",
+                "CUDA SQP statistics: float64",
             ]
         else:
             res += [
@@ -590,11 +591,14 @@ def methodInfo(args, use_gpu, mode, check):
                 if gl
                 else "Bootstrap layout: Chromosome-stratified from BIM"
             ),
-            f"Bootstrap warm refit iterations: {defaults.BOOT_ITERATIONS:,}",
-            f"Bootstrap refits: {'CUDA' if use_gpu else 'CPU'} weighted QN "
-            "from the full-data estimate",
+            f"Bootstrap refit iterations: {args.bootstrap_iter or defaults.BOOT_ITERATIONS:,}",
+            f"Bootstrap refits: {'CUDA' if use_gpu else 'CPU'} weighted SQP/ZAL | EM rescue",
             "Bootstrap storage: fused multiplicities | online Q variance",
         ]
+        if args.bootstrap_tole is not None:
+            res.append(
+                f"Bootstrap likelihood tolerance: {args.bootstrap_tole:g} per informative entry"
+            )
     return res
 
 
@@ -730,10 +734,16 @@ def _validateArgs(args):
             raise ValueError("Choose either cross-validation or bootstrap uncertainty")
         if args.beagle is not None and args.bootstrap_block is None:
             raise ValueError("Beagle bootstrap requires --bootstrap-block in SNPs")
-    elif args.bootstrap_block is not None:
-        raise ValueError("--bootstrap-block requires --bootstrap")
+    elif any(
+        x is not None for x in (args.bootstrap_block, args.bootstrap_iter, args.bootstrap_tole)
+    ):
+        raise ValueError("Bootstrap controls require --bootstrap")
     if args.bootstrap_block is not None and args.bootstrap_block <= 0:
         raise ValueError("Bootstrap block length must be positive")
+    if args.bootstrap_iter is not None and args.bootstrap_iter <= 0:
+        raise ValueError("Bootstrap refit iterations must be positive")
+    if args.bootstrap_tole is not None and not 0.0 <= args.bootstrap_tole < float("inf"):
+        raise ValueError("Bootstrap likelihood tolerance must be finite and non-negative")
     if args.resume is not None and not os.path.isfile(args.resume):
         raise FileNotFoundError(args.resume)
     for pth in (args.supervised, args.projection):
@@ -1026,6 +1036,8 @@ def _run(args, stack):
             "block": boot_h,
             "chrom": b_chr,
             "fixed": args.projection is not None,
+            "boot_iter": args.bootstrap_iter or defaults.BOOT_ITERATIONS,
+            "boot_tole": args.bootstrap_tole,
             "log": runtime.append,
         }
         boot_rng = np.random.default_rng(np.random.SeedSequence([args.seed, 0x4253]))

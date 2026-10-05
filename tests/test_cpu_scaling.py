@@ -2,6 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
+import ctypes as ct
 import tempfile
 import unittest
 from pathlib import Path
@@ -255,8 +256,57 @@ class BlasTest(unittest.TestCase):
                             np.testing.assert_allclose(grad, ref[2], atol=2e-11, rtol=2e-12)
                             np.testing.assert_allclose(out, ref[0], atol=2e-10, rtol=2e-9)
 
+    def test_called_statistics_match_float64_algebra_at_clipped_bounds(self):
+        for k in (2, 8):
+            G, P, Q, _ = makeEmFixture("decoded", 131, 137, k)
+            P[:4] = np.array([0.0, 1e-12, 1.0 - 1e-12, 1.0])[:, None]
+            Q[:k] = np.eye(k)
+            G[:4] = np.arange(Q.shape[0]) % 3
+            G[4] = 9
+            G[:, 9] = 9
+            h = np.clip(P @ Q.T, 1e-10, 1.0 - 1e-10)
+            d = G.astype(np.float64)
+            s = np.where(G == 9, 0.0, d / h - (2.0 - d) / (1.0 - h))
+            w = np.where(G == 9, 0.0, d / h**2 + (2.0 - d) / (1.0 - h) ** 2)
+            pool, work = sqp.blasWorkspace(k, P.shape[0], Q.shape[0])
+            B = functions.simplexBasis(k)
+            L = np.empty((0, 0, 3), np.float32)
+            for X in (G, packGenotypes(G)):
+                pack = kernels.isPacked(X)
+                g = X["data"] if pack else X
+                for q_side in (False, True):
+                    with self.subTest(K=k, packed=pack, q_side=q_side):
+                        x = P if q_side else Q
+                        a = Q if q_side else P
+                        z = w.T if q_side else w
+                        ref_h = np.einsum("ij,jk,jl->ikl", z, x, x)
+                        ref_g = (s.T if q_side else s) @ x
+                        H = np.empty((a.shape[0], k, k))
+                        grad = np.empty_like(a)
+                        with pool.limit(limits=1, user_api="blas"):
+                            sqp.updateBlas(
+                                g,
+                                L,
+                                P,
+                                Q,
+                                np.empty_like(a),
+                                H,
+                                grad,
+                                B,
+                                work,
+                                q_side,
+                                pack,
+                                False,
+                                Q.shape[0],
+                            )
+                        np.testing.assert_allclose(H, ref_h, atol=2e-10, rtol=2e-12)
+                        np.testing.assert_allclose(grad, ref_g, atol=2e-10, rtol=2e-12)
+                        i = 9 if q_side else 4
+                        np.testing.assert_array_equal(H[i], 0.0)
+                        np.testing.assert_array_equal(grad[i], 0.0)
+
     def test_maps_preserve_modes_with_readonly_storage_and_small_shards(self):
-        for k in (2, 3, 4, 16):
+        for k in (2, 3, 4, 7, 8, 16, 64, 128):
             for kind in ("decoded", "packed", "likelihood"):
                 for masked in (False, True):
                     with tempfile.TemporaryDirectory() as dr:
@@ -290,6 +340,41 @@ class BlasTest(unittest.TestCase):
                                 if y is not None:
                                     np.testing.assert_array_equal(q[y > 0], Q[y > 0])
 
+    def test_supervised_map_skips_fixed_shards_and_updates_p_with_current_q(self):
+        for k in (3, 17):
+            for kind in ("decoded", "packed", "likelihood"):
+                for full in (False, True):
+                    with self.subTest(K=k, kind=kind, full=full):
+                        G, P, Q, _ = makeEmFixture(kind, 73, 69, k)
+                        y = np.zeros(Q.shape[0], np.uint8)
+                        y[:32] = np.arange(32) % k + 1
+                        y[32 : 64 : 1 if full else 2] = 2
+                        y[64:] = 1
+                        kernels.superQ(Q, y)
+                        S = functions.sqpState(P, Q, 29, 32)
+                        p, pr = np.empty_like(P), np.empty_like(P)
+                        q, qr = np.full_like(Q, np.nan), np.empty_like(Q)
+                        nativeSqpMap(G, P, Q, pr, qr, S, y)
+                        qs, ps = [], []
+                        fn = sqp.updateBlas
+
+                        def update(*args, **kwargs):
+                            if args[9]:
+                                qs.append((kwargs["n0"], args[3].shape[0]))
+                            else:
+                                ps.append(args[3].copy())
+                            return fn(*args, **kwargs)
+
+                        with patch.object(sqp, "updateBlas", side_effect=update):
+                            functions.sqpMap(G, P, Q, p, q, S, y)
+                        self.assertEqual(qs, [] if full else [(32, 32)])
+                        self.assertEqual(len(ps), 3)
+                        np.testing.assert_array_equal(q[y > 0], Q[y > 0])
+                        np.testing.assert_allclose(q, qr, atol=2e-11, rtol=2e-10)
+                        np.testing.assert_allclose(p, pr, atol=2e-11, rtol=2e-10)
+                        for q1 in ps:
+                            np.testing.assert_array_equal(q1, q)
+
     def test_packed_low_k_optimizer_matches_native_with_fold_masks(self):
         opts = {"iter": 3, "tole": 1e-9, "check": 1, "quiet": True, "m_chunk": 73, "n_chunk": 65}
         for k in range(2, 8):
@@ -318,10 +403,22 @@ class BlasTest(unittest.TestCase):
         S = functions.sqpState(P, Q, fixed=True)
         pool = S["blas"][0]
         fn = sqp.updateBlas
+        lib = ct.CDLL(shared.__file__)
+        addr = ct.cast(lib.omp_get_max_threads, ct.c_void_p).value
+        n = lib.omp_get_max_threads()
 
         def scan(*args, **kwargs):
-            info = pool.info()
-            self.assertTrue(all(p["num_threads"] == 1 for p in info if p["user_api"] == "blas"))
+            for p in pool.lib_controllers:
+                if p.user_api != "blas":
+                    continue
+                if p.internal_api == "openblas" and p.threading_layer == "openmp":
+                    ptr = getattr(p.dynlib, "omp_get_max_threads", None)
+                    if ptr is not None and ct.cast(ptr, ct.c_void_p).value == addr:
+                        # Shared OpenMP retains the outer team and disables nesting
+                        self.assertEqual(p.num_threads, n)
+                        self.assertEqual(lib.omp_get_max_active_levels(), 1)
+                        continue
+                self.assertEqual(p.num_threads, 1)
             _, work = sqp.blasWorkspace(8, 513, 513)
             self.assertEqual(work.shape[0], nt)
             return fn(*args, **kwargs)

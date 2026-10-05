@@ -420,6 +420,7 @@ class GpuCalledTest(unittest.TestCase):
             "K": K,
             "N": q.shape[0],
             "L": 1,
+            "dims": (np.int32(q.shape[0]), np.int32(1)),
             "block": 32,
             "stats_mem": 256,
             "q_acc": accumulate,
@@ -843,7 +844,7 @@ class CudaCalledTest(unittest.TestCase):
                 gpu._blasMap(F, F["P"], F["Q"], qf, True)
                 np.testing.assert_array_equal(qo.get(), qf.get())
                 np.testing.assert_array_equal(
-                    h.get(), cp.concatenate([x[1] for x in states[:3]]).get()
+                    h.get(), cp.concatenate([x[1] for x in states[:3]]).astype(cp.float32).get()
                 )
                 a, b = cp.asarray(0.99 * p + 0.005), cp.asarray(0.99 * q + 0.01 / K)
                 states.clear()

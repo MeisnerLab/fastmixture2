@@ -2,6 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
+from functools import partial
 from time import perf_counter as time
 
 import numpy as np
@@ -135,7 +136,9 @@ def bootWeights(M, h, rng, chrom=None, out=None):
 
 
 ### Safeguard bootstrap refits with the weighted likelihood
-def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False):
+def _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False, state=None):
+    if state is not None:
+        state["status"] = "stalled optimization"
     if fixed:
         kernels.stepBatchW(G, P, Q, T, u, w)
     else:
@@ -145,6 +148,8 @@ def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False):
         kernels.superQ(Q1, y)
     L1 = kernels.loglikeWeighted(G, P if fixed else P1, Q1, u, w)
     if not np.isfinite(L1):
+        if state is not None:
+            state["status"] = "numerical failure"
         return L
     if fixed:
         kernels.stepBatchW(G, P, Q1, T, u, w)
@@ -170,18 +175,62 @@ def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False):
         if not fixed:
             kernels.acceptRows(P, P1 if first else P2, u)
         np.copyto(Q, Q1 if first else Q2)
+        if state is not None:
+            state["status"] = "accepted"
         return L1
     return L
 
 
+### Safeguard weighted SQP/ZAL with base maps and an EM rescue
+def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, S, Z, L, fixed=False):
+    sqpMap(G, P, Q, P1, Q1, S, y, u, w)
+    L1 = kernels.loglikeWeighted(G, P if fixed else P1, Q1, u, w)
+    first = True
+    if np.isfinite(L1) and L1 >= L:
+        sqpMap(G, P if fixed else P1, Q1, P2, Q2, S, y, u, w)
+        L2 = kernels.loglikeWeighted(G, P if fixed else P2, Q2, u, w)
+        if np.isfinite(L2) and L2 >= L1:
+            E = P[:0] if fixed else P
+            ok = _zalExtrapolate(E, Q, E if fixed else P1, E if fixed else P2, Q1, Q2, Z, y, Z["w"])
+            L3 = kernels.loglikeWeighted(G, P if fixed else P1, Q1, u, w) if ok else -np.inf
+            first = scoreImproves(L3, max(L, L2))
+            L1 = L3 if first else L2
+            if not first:
+                zalRestart(Z)
+        else:
+            zalRestart(Z)
+        if scoreImproves(L1, L):
+            if not fixed:
+                kernels.acceptRows(P, P1 if first else P2, u)
+            np.copyto(Q, Q1 if first else Q2)
+            S["status"] = "accepted"
+            return L1
+    zalRestart(Z)
+    return _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed, state=S)
+
+
+### Validate the refit budget and optional mean likelihood tolerance
+def _bootSettings(run):
+    n = run.get("boot_iter", defaults.BOOT_ITERATIONS)
+    tol = run.get("boot_tole")
+    if not isinstance(n, (int, np.integer)) or n <= 0:
+        raise ValueError("Bootstrap refit iterations must be positive")
+    if tol is not None and (not np.isfinite(tol) or tol < 0.0):
+        raise ValueError("Bootstrap likelihood tolerance must be finite and non-negative")
+    return n, tol
+
+
 ### Estimate Q standard errors from moving-block refits
 def bootRun(G, P0, Q0, y, rng, run):
+    _bootSettings(run)
     if run.get("gpu", False):
         from fastmixture2 import gpu
 
         return gpu.bootRun(G, P0, Q0, y, rng, run)
     defaults.validateK(Q0.shape[1])
     M = genotypeShape(G)[0]
+    if kernels.isFoldMasked(G):
+        raise ValueError("Bootstrap and CV cannot be combined")
     if run["boot"] < 2:
         raise ValueError("Bootstrap uncertainty requires at least two replicates")
     fixed = run.get("fixed", False)
@@ -193,18 +242,28 @@ def bootRun(G, P0, Q0, y, rng, run):
     Q, Q1, Q2 = np.empty_like(Q0), np.empty_like(Q0), np.empty_like(Q0)
     T = np.zeros_like(Q0)
     avg, var = np.zeros_like(Q0), np.zeros_like(Q0)
+    S = sqpState(P0, Q0, fixed=fixed)
+    Z = zalState(P0[:0] if fixed else P0, Q0)
+    Z["w"] = np.zeros(M, dtype=np.uint32)
 
     ### Restore the full-data estimate before each weighted refit
     def reset(u, w):
         np.copyto(Q, Q0)
         if not fixed:
             np.copyto(P, P0)
+        Z["w"].fill(0)
+        Z["w"][u] = w
+        zalRestart(Z)
+        S["status"] = "accepted"
         return kernels.loglikeWeighted(G, P, Q, u, w)
 
     ### Apply one safeguarded CPU refit
     def step(L, u, w):
-        return _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed)
+        return _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, S, Z, L, fixed)
 
+    run = dict(run)
+    run["boot_count"] = lambda u, w: kernels.stoppingCountWeighted(G, u, w)
+    run["boot_status"] = lambda: S.get("status", "accepted")
     return bootLoop(M, (Q, Q1, Q2, avg, var), rng, run, reset, step)
 
 
@@ -212,14 +271,17 @@ def bootRun(G, P0, Q0, y, rng, run):
 def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
     Q, Q1, Q2, avg, var = S
     B, h = run["boot"], run["block"]
-    n_it = run.get("boot_iter", defaults.BOOT_ITERATIONS)
+    n_it, tol = _bootSettings(run)
 
     # Reuse one genome-length weight buffer
     w0 = np.empty(M, dtype=np.uint32)
     chrom = run.get("chrom")
+    counts = {}
 
     print(f"\nBootstrap uncertainty using {B:,} replicates.")
-    print(f"Block length: {h:,} SNPs | Warm refit iterations: {n_it:,} | Backend: {backend}.")
+    print(f"Block length: {h:,} SNPs | Refit iterations: {n_it:,} | Backend: {backend}.")
+    if tol is not None:
+        print(f"Refit likelihood tolerance: {tol:g} per informative entry.")
     print(f"Bootstrap replicates: 0/{B:,}", end="", flush=True)
     ts = time()
     for r in range(1, B + 1):
@@ -227,6 +289,8 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
         L = reset(u, w)
         if not np.isfinite(L):
             raise ValueError("Bootstrap initial weighted likelihood must be finite")
+        nrm = run["boot_count"](u, w) if tol is not None else 0.0
+        status = "short refit" if tol is None else "iteration limit"
         for i in range(1, n_it + 1):
             L1 = step(L, u, w)
             print(
@@ -234,9 +298,18 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
                 end="",
                 flush=True,
             )
+            term = run["boot_status"]() if "boot_status" in run else "accepted"
+            if term in ("numerical failure", "stalled optimization"):
+                status = term
+                break
+            if tol is not None and L1 - L <= tol * nrm:
+                status = "converged"
+                break
             if L1 == L:
+                status = "stalled optimization"
                 break
             L = L1
+        counts[status] = counts.get(status, 0) + 1
 
         # Update Q variance without retaining replicates
         lib.subtract(Q, avg, out=Q1)
@@ -258,8 +331,11 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
     logInfo(
         run,
         f"Bootstrap uncertainty: {sec:,.1f} s | {B:,} replicates | {h:,} SNP blocks | "
-        f"{layout} | {n_it:,} warm refit iterations | {backend}",
+        f"{layout} | {n_it:,} SQP/ZAL refit iterations | {backend}",
     )
+    term = ", ".join(f"{v:,} {k}" for k, v in counts.items())
+    print(f"Bootstrap refit status: {term}.")
+    logInfo(run, f"Bootstrap refit status: {term}")
     return var
 
 
@@ -285,17 +361,17 @@ def zalRestart(S):
 
 
 ### Accumulate the bounded ZAL Gram system
-def _zalProducts(UP, VP, UQ, VQ, j):
+def _zalProducts(UP, VP, UQ, VQ, j, w=None):
     n = UP.shape[0]
     A = np.empty((n, n))
     b = np.empty(n)
-    if not kernels.zalProducts(UP, VP, UQ, VQ, A, b, j):
+    if not kernels.zalProducts(UP, VP, UQ, VQ, A, b, j, w):
         raise ValueError("ZAL products require history depth <= 3")
     return A, b
 
 
 ### Apply one bounded multisecant correction
-def _zalCorrect(X, V, a, nrm=False):
+def _zalCorrect(X, V, a, nrm=False, w=None):
     x = X.reshape(-1)
     if x.size == 0:
         return
@@ -304,7 +380,7 @@ def _zalCorrect(X, V, a, nrm=False):
     if nrm:
         kernels.zalCorrectQ(V, X, a)
     else:
-        kernels.zalCorrectP(V, a, x)
+        kernels.zalCorrectP(V, a, x, w)
 
 
 ### Solve the small regularized ZAL system
@@ -322,11 +398,11 @@ def _zalSolve(A, b):
 
 
 ### Form one out-of-place ZAL proposal
-def _zalExtrapolate(P, Q, P1, P2, Q1, Q2, S, y=None):
+def _zalExtrapolate(P, Q, P1, P2, Q1, Q2, S, y=None, w=None):
     # Store the newest secants in the history ring
     i = S["i"]
     if P.size:
-        kernels.zalInsert(P, P1, P2, S["up"][i], S["vp"][i])
+        kernels.zalInsert(P, P1, P2, S["up"][i], S["vp"][i], w)
     kernels.zalInsert(Q, Q1, Q2, S["uq"][i], S["vq"][i])
     S["i"] = (i + 1) % S["d"]
     S["n"] = min(S["n"] + 1, S["d"])
@@ -336,14 +412,14 @@ def _zalExtrapolate(P, Q, P1, P2, Q1, Q2, S, y=None):
     VP = S["vp"][:n].reshape(n, -1)
     UQ = S["uq"][:n].reshape(n, -1)
     VQ = S["vq"][:n].reshape(n, -1)
-    A, b = _zalProducts(UP, VP, UQ, VQ, min(i, n - 1))
+    A, b = _zalProducts(UP, VP, UQ, VQ, min(i, n - 1), w)
 
     a = _zalSolve(A, b)
     if a is None:
         zalRestart(S)
         return False
 
-    _zalCorrect(P1, S["vp"][:n], a)
+    _zalCorrect(P1, S["vp"][:n], a, w=w)
     _zalCorrect(Q1, S["vq"][:n], a, nrm=True)
     if y is not None:
         kernels.superQ(Q1, y)
@@ -362,7 +438,12 @@ def simplexBasis(K):
 
 ### Allocate bounded SQP workspaces
 def sqpState(
-    P, Q, m_chunk=defaults.SQP_MARKER_CHUNK, n_chunk=defaults.SQP_SAMPLE_CHUNK, fixed=False
+    P,
+    Q,
+    m_chunk=defaults.SQP_MARKER_CHUNK,
+    n_chunk=defaults.SQP_SAMPLE_CHUNK,
+    fixed=False,
+    score=False,
 ):
     K = defaults.validateK(Q.shape[1])
     m_chunk = defaults.sqpMarkerChunk(P.shape[0], K, m_chunk)
@@ -373,36 +454,60 @@ def sqpState(
     n_chunk = min(Q.shape[0], n_chunk, N)
 
     # Omit P curvature buffers in projection mode
-    return {
+    S = {
         "m": m_chunk,
         "n": n_chunk,
-        "blas": sqp.blasWorkspace(K, m_chunk, n_chunk, fixed, defaults.SQP_BLAS_WORKSPACE_BYTES),
+        "blas": sqp.blasWorkspace(
+            K, m_chunk, n_chunk, fixed, defaults.SQP_BLAS_WORKSPACE_BYTES, score=score
+        ),
         "B": simplexBasis(K),
         "hp": None if fixed else np.empty((m_chunk, K, K)),
         "gp": None if fixed else np.empty((m_chunk, K)),
         "hq": np.empty((n_chunk, K, K)),
         "gq": np.empty((n_chunk, K)),
     }
+    if score:
+        S["q"] = np.empty_like(Q)
+    return S
 
 
 ### Apply bounded SQP updates in Q/P order
-def sqpMap(G, P, Q, P_out, Q_out, S, y=None):
+def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=False):
+    gl, pack = isLikelihood(G), isPacked(G)
+    if score and (gl or y is not None or markers is not None or weights is not None):
+        raise ValueError("Scored Q updates require unweighted genotypes and unlabeled samples")
     T = S["blas"]
     with T[0].limit(limits=1, user_api="blas"):
-        gl, pack = isLikelihood(G), isPacked(G)
         f, n, s = kernels._mask(G)
         N = Q.shape[0]
         B = G["data"] if gl or pack else G
         r = defaults.LIKELIHOOD_TRUST_RADIUS
-        g = np.empty((0, 0), dtype=np.uint8) if gl else B
-        L = B if gl else np.empty((0, 0, 3), dtype=np.float32)
+        g = None if gl else B
+        L = B if gl else None
 
         # Update Q in sample shards before updating P in marker shards
+        src = S.pop("src", None)
+        reuse = (
+            not score
+            and y is None
+            and markers is None
+            and weights is None
+            and src is not None
+            and src[0] is G
+            and src[1] is P
+            and src[2] is Q
+            and src[3] == (f, n, s)
+        )
+        ll = 0.0
+        if reuse:
+            np.copyto(Q_out, S["q"])
         c = S["n"]
-        for b in range(0, N, c):
+        for b in range(0, 0 if reuse else N, c):
             e = min(b + c, N)
+            if y is not None and np.all(y[b:e]):
+                continue
             q = e - b
-            sqp.updateBlas(
+            z = sqp.updateBlas(
                 g,
                 L,
                 P,
@@ -421,19 +526,30 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None):
                 folds=n,
                 seed=s,
                 radius=r,
+                markers=markers,
+                weights=weights,
+                score=score,
             )
+            if score:
+                ll += z
         if y is not None:
             kernels.superQ(Q_out, y)
         if P_out is None:
-            return
+            return ll if score else None
 
         c = S["m"]
         for b in range(0, P.shape[0], c):
             e = min(b + c, P.shape[0])
             m = e - b
+            u, w = markers, weights
+            if markers is not None:
+                a, z = np.searchsorted(markers, (b, e))
+                if a == z:
+                    continue
+                u, w = markers[a:z], weights[a:z]
             sqp.updateBlas(
-                g if gl else g[b:e],
-                L[b:e],
+                g if gl or markers is not None else g[b:e],
+                L[b:e] if gl and markers is None else L,
                 P[b:e],
                 Q_out,
                 P_out[b:e],
@@ -450,12 +566,28 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None):
                 folds=n,
                 seed=s,
                 radius=r,
+                markers=u,
+                weights=w,
             )
+        return ll if score else None
+
+
+### Score a candidate while preparing its next Q update
+def _sqpScore(G, P, Q, S):
+    L = sqpMap(G, P, Q, None, S["q"], S, score=True)
+    S["src"] = G, P, Q, kernels._mask(G)
+    return L
 
 
 ### Apply two SQP maps and one ZAL proposal
 def sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y=None):
     sqpMap(G, P, Q, P1, Q1, S, y)
+    if "base" in S:
+        a, b = S["base"]
+        if a is not None:
+            np.copyto(a, P1)
+        np.copyto(b, Q1)
+        S["base_src"] = G, P, Q, y, kernels._mask(G)
     sqpMap(G, P if P1 is None else P1, Q1, P2, Q2, S, y)
 
     # Fixed-P fits keep only Q secants
@@ -510,7 +642,13 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         run.get("m_chunk", defaults.SQP_MARKER_CHUNK),
         run.get("n_chunk", defaults.SQP_SAMPLE_CHUNK),
         fixed=fixed,
+        score=(
+            y is None
+            and Q.shape[1] < sqp.CHOLESKY_MIN_COMPONENTS
+            and Q.nbytes <= defaults.SQP_BLAS_WORKSPACE_BYTES
+        ),
     )
+    score = partial(_sqpScore, S=S) if "q" in S else like
     Z = zalState(E, Q)
     L = like(G, P, Q) if L0 is None else L0
     if not np.isfinite(L):
@@ -536,11 +674,12 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     status = "iteration limit"
     for it in range(1, n_it + 1):
         rescued = False
-        A1, B1, L1 = _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y, tole * nrm)
+        A1, B1, L1 = _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, score, L, fixed, y, tole * nrm)
 
         if not scoreImproves(L1, L):
             # Try the scalar EM/QN map before declaring a quadratic stall
             rescued = True
+            S.pop("src", None)
             zalRestart(Z)
             if T is None:
                 T = np.zeros_like(Q)
@@ -554,20 +693,19 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         dL = L1 - L
 
         # Rotate accepted and scratch buffers
-        A0, B0 = P, Q
-        P, Q = A1, B1
         if B1 is Q1:
-            Q1 = B0
             if not fixed:
-                P1 = A0
+                P, P1 = A1, P
+            Q, Q1 = B1, Q
         else:
-            Q2 = B0
             if not fixed:
-                P2 = A0
+                P, P2 = A1, P
+            Q, Q2 = B1, Q
         L = L1
 
         # Check a small SQP gain against the EM/QN map
         if not rescued and dL <= tole * nrm:
+            S.pop("src", None)
             if T is None:
                 T = np.zeros_like(Q)
             L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
@@ -637,7 +775,21 @@ def _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tol=0.0):
 
 ### Backtrack likelihood SQP before falling back to EM
 def _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed):
-    sqpMap(G, P, Q, P1, Q1, S, y)
+    src = S.pop("base_src", None)
+    if (
+        src is not None
+        and src[0] is G
+        and src[1] is P
+        and src[2] is Q
+        and src[3] is y
+        and src[4] == kernels._mask(G)
+    ):
+        a, b = S["base"]
+        if not fixed:
+            np.copyto(P1, a)
+        np.copyto(Q1, b)
+    else:
+        sqpMap(G, P, Q, P1, Q1, S, y)
 
     # Require an exact gain above scoring noise
     L1 = like(G, P if fixed else P1, Q1)
@@ -661,6 +813,7 @@ def _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed):
 ### Safeguard two sequential likelihood maps and one ZAL proposal
 def _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fixed=False):
     Z = S["Z"]
+    S.pop("base_src", None)
     ok = sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y)
     L1, first = _zalScore(G, P, P1, P2, Q1, Q2, Z, like, L, ok, S["tol"])
     if scoreImproves(L1, L):
@@ -689,6 +842,10 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     )
     S["Z"] = zalState(P[:0] if fixed else P, Q)
     S["tol"] = tole * nrm
+
+    # Retain the first map for backtracking within the workspace budget
+    if Q.nbytes + (0 if fixed else P.nbytes) <= defaults.SQP_BLAS_WORKSPACE_BYTES:
+        S["base"] = None if fixed else np.empty_like(P), np.empty_like(Q)
     L = like(G, P, Q) if L0 is None else float(L0)
     if not np.isfinite(L):
         return finishRun(run, L, off, False, "numerical failure", 0.0)
@@ -712,14 +869,14 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     ts = time()
     lap = ts
     conv = False
-    done = 0
+    it = 0
     status = "iteration limit"
     win = defaults.LIKELIHOOD_CONVERGENCE_WINDOW
     win_n, win_L = 0, L
     for it in range(1, n_it + 1):
-        done = it
         L1, first = _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed)
         if not scoreImproves(L1, L):
+            S.pop("base_src", None)
             zalRestart(S["Z"])
             if T is None:
                 T = np.zeros_like(Q)
@@ -747,6 +904,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         win_n += 1
         if win_n == win:
             if L - win_L <= win * tole * nrm:
+                S.pop("base_src", None)
                 if T is None:
                     T = np.zeros_like(Q)
                 if fixed:
@@ -788,7 +946,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         R_P[:] = P
     if Q is not R_Q:
         R_Q[:] = Q
-    n = off + done
+    n = off + it
     if save is not None and n != last:
         save(R_P, R_Q, L, n)
     sec = time() - ts

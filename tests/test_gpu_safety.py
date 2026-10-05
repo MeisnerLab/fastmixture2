@@ -112,6 +112,138 @@ class GpuSafetyTest(unittest.TestCase):
         self.assertEqual(D["y_idx"].nbytes + D["y_val"].nbytes, gpu._supervisionBytes(np, y))
         self.assertNotIn("y_q", D)
 
+    def test_gpu_blas_maps_reuse_p_and_convert_updated_supervised_q(self):
+        p = np.array([[0.2, 0.8], [0.4, 0.6], [0.7, 0.3]])
+        q = np.array([[0.25, 0.75], [0.6, 0.4]])
+        G = np.array([[0, 1], [2, 1], [1, 0]])
+        po, qo = np.empty_like(p), np.empty_like(q)
+        copies = []
+
+        ### Record mirror conversions while keeping real array arithmetic
+        def copyto(out, x, **kwargs):
+            if out is W["p"] or out is W["q"]:
+                copies.append(("p" if out is W["p"] else "q", x.copy()))
+            np.copyto(out, x, **kwargs)
+
+        def weights(_grid, _block, args):
+            _G, m, n, _stride, m0, n0, s, w = args
+            d = G[m0 : m0 + m, n0 : n0 + n].astype(np.float32)
+            h = s.copy()
+            s[:] = d / h - (2 - d) / (1 - h)
+            w[:] = d / (h * h) + (2 - d) / ((1 - h) * (1 - h))
+
+        def outer(_grid, _block, args):
+            _n, x, z = args
+            i, j = np.triu_indices(x.shape[1])
+            z[:] = x[:, i] * x[:, j]
+
+        def solveQ(_grid, _block, args):
+            args[-1][:] = (0.3, 0.7)
+
+        def solveP(_grid, _block, args):
+            _n, x, g, _h, out = args
+            out[:] = x + 1e-3 * g
+
+        def superQ(_D, out):
+            out[0] = (1.0, 0.0)
+
+        blas = SimpleNamespace(
+            getPointerMode=lambda _h: 0,
+            getMathMode=lambda _h: 0,
+            setPointerMode=lambda *_args: None,
+            setMathMode=lambda *_args: None,
+            CUBLAS_POINTER_MODE_HOST=0,
+            CUBLAS_DEFAULT_MATH=0,
+        )
+        cp = SimpleNamespace(
+            empty=np.empty,
+            empty_like=np.empty_like,
+            float32=np.float32,
+            float64=np.float64,
+            matmul=np.matmul,
+            copyto=copyto,
+            cuda=SimpleNamespace(cublas=blas, device=SimpleNamespace(get_cublas_handle=lambda: 0)),
+        )
+        D = {
+            "cp": cp,
+            "np": np,
+            "M": p.shape[0],
+            "N": q.shape[0],
+            "K": q.shape[1],
+            "P": p,
+            "Q": q,
+            "G": G,
+            "V": object(),
+            "dims": (*G.shape, G.shape[1]),
+        }
+        kern = {
+            "packed_weights32": weights,
+            "outer32": outer,
+            "solve_q_statistics": solveQ,
+            "solve_p_statistics": solveP,
+        }
+        W = D["blas"] = gpu._blasWorkspace(D, kern)
+        with patch.object(gpu, "_superQ", side_effect=superQ):
+            gpu._residentMap(D, p, q, po, qo, mixed=True)
+        self.assertEqual([name for name, _ in copies], ["p", "q", "q"])
+        np.testing.assert_array_equal(copies[-1][1], qo)
+        np.testing.assert_array_equal(qo, ((1.0, 0.0), (0.3, 0.7)))
+
+        ### P statistics must consume the updated Q mirror
+        p32, q32 = p.astype(np.float32), qo.astype(np.float32)
+        h = p32 @ q32.T
+        d = G.astype(np.float32)
+        g = (d / h - (2 - d) / (1 - h)) @ q32
+        np.testing.assert_allclose(po, p + 1e-3 * g.astype(np.float64), atol=2e-9, rtol=0)
+
+        # Standalone P maps must refresh both mirrors
+        p = 0.5 * p + 0.2
+        copies.clear()
+        gpu._blasMap(D, p, qo, po, False)
+        self.assertEqual([name for name, _ in copies], ["p", "q"])
+        np.testing.assert_array_equal(W["p"], p.astype(np.float32))
+        h = p.astype(np.float32) @ q32.T
+        g = (d / h - (2 - d) / (1 - h)) @ q32
+        np.testing.assert_allclose(po, p + 1e-3 * g.astype(np.float64), atol=2e-9, rtol=0)
+
+    def test_gpu_high_k_projection_omits_unused_streams(self):
+        M, N, K = 8, 5, 17
+        G = kernels.likelihoodData(np.full((M, N, 3), 1 / 3, dtype=np.float32))
+        P, Q = np.full((M, K), 0.4), np.full((N, K), 1 / K)
+
+        def compileKernels(_cp, _K, _block, names, **_kwargs):
+            return {name: MagicMock() for name in names}, 0.0
+
+        for fixed in (True, False):
+            cuda = SimpleNamespace(
+                Stream=MagicMock(),
+                Event=MagicMock(),
+                runtime=SimpleNamespace(deviceSynchronize=lambda: None),
+            )
+            cp = SimpleNamespace(
+                asarray=np.asarray,
+                empty=np.empty,
+                float64=np.float64,
+                float32=np.float32,
+                cuda=cuda,
+            )
+            with (
+                self.subTest(fixed=fixed),
+                patch.object(gpu, "_compileKernels", side_effect=compileKernels),
+            ):
+                D = gpu._tiledBackend(cp, np, G, P, Q, gl=True, fixed=fixed)
+            self.assertIs(D["batch_map"], gpu._likelihoodResidentBatchMap)
+            self.assertIs(D["map_q"], gpu._likelihoodResidentQMap)
+            if fixed:
+                cuda.Stream.assert_not_called()
+                cuda.Event.assert_not_called()
+                self.assertTrue(all(name not in D for name in ("q_stream", "map_ready", "q_done")))
+                self.assertIsNone(D["map"])
+            else:
+                cuda.Stream.assert_called_once_with(non_blocking=True)
+                self.assertEqual(cuda.Event.call_count, 2)
+                self.assertTrue(all(name in D for name in ("q_stream", "map_ready", "q_done")))
+
     def test_gpu_backend_planning_reserves_supervision(self):
         G, P, Q, _ = _state(M=200, N=100, K=3)
         y = np.ones(Q.shape[0], dtype=np.uint8)
@@ -200,20 +332,6 @@ class GpuSafetyTest(unittest.TestCase):
         self.assertEqual(out["size"], 2)
         self.assertEqual(seen, [8, 4, 2])
 
-    def test_gpu_sqp_likelihood_skips_cv_sentinel(self):
-        self.assertIn("if (signbit(g0)) return;", gpu._CUDA_SOURCE)
-        self.assertIn("if (gl_flat_triplet(g0, g1, gl[2])) return;", gpu._CUDA_SOURCE)
-        self.assertIn("__float_as_uint(gl[3 * z]) | 0x80000000U", gpu._CUDA_SOURCE)
-
-    def test_gpu_flat_likelihood_primitive_covers_all_phases(self):
-        src = gpu._CUDA_SOURCE + gpu._LIKELIHOOD_CUDA_SOURCE
-        self.assertIn("return l0 == l1 && l1 == l2;", src)
-        self.assertIn("const double v = flat ? (double)x[0]", src)
-        self.assertIn("dev -= flat ? log((double)l0f)", src)
-        self.assertIn("X[z] = gl_flat(x) ? 0.0f", src)
-        self.assertTrue("2.0 * observed" in src and ": -1.0;" in src)
-        self.assertEqual(src.count("const bool flat = gl_flat(x_gl);"), 5)
-
     def test_cuda_flat_likelihoods_are_neutral_when_available(self):
         cp = loadCupy()
         M, N, K = 16, 11, 3
@@ -266,12 +384,6 @@ class GpuSafetyTest(unittest.TestCase):
         np.testing.assert_allclose(cp.asnumpy(p1), P, atol=2e-15, rtol=0.0)
         np.testing.assert_allclose(cp.asnumpy(q1), Q, atol=2e-15, rtol=0.0)
         cp.get_default_memory_pool().free_all_blocks()
-
-    def test_gpu_likelihood_frequency_uses_promoted_partial_sums(self):
-        src = gpu._LIKELIHOOD_CUDA_SOURCE
-        self.assertIn("__shared__ double partial[FM_BLOCK];", src)
-        self.assertIn("if (++count == 16)", src)
-        self.assertIn("total += (double)chunk;", src)
 
     def test_gpu_prefetch_low_memory_uses_direct_single_buffer(self):
         cp, _, _ = _cupy(free=0)
@@ -435,7 +547,7 @@ class GpuSafetyTest(unittest.TestCase):
                 "block": 32,
                 "sqp_mem": 64,
                 "G": object(),
-                "dims": (5, 3),
+                "dims": (np.int32(3),) if stream else (np.int32(5), np.int32(3)),
                 "V": object(),
                 "p_sqp": updateP,
                 "q_sqp": updateQ,
