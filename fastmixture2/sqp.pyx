@@ -563,71 +563,6 @@ cdef inline void _trustSimplexRow(
     _projectSimplexShifted(out, idx, K, floor)
 
 
-### Update Q from one decoded genotype sample shard
-cpdef void updateQ(
-        const u8[:, ::1] G, const f64[:, ::1] Q, f64[:, ::1] out,
-        const f64[:, ::1] P, f64[:, :, ::1] hess,
-        f64[:, ::1] grad, const f64[:, ::1] basis,
-        const Py_ssize_t n0
-    ) noexcept nogil:
-    cdef:
-        const u8* g
-        int M = G.shape[0]
-        int N = Q.shape[0]
-        int K = Q.shape[1]
-        int i, j, k, l, blk, beg, end
-        f64 d
-    for blk in prange((<Py_ssize_t>N + 15) // 16, schedule="static"):
-        beg = blk * 16
-        end = min(beg + 16, N)
-
-        # Accumulate only the upper Hessian triangle for each sample
-        for i in range(beg, end):
-            for k in range(K):
-                grad[i, k] = 0.0
-                for l in range(k, K):
-                    hess[i, k, l] = 0.0
-        for j in range(M):
-            g = &G[j, n0]
-            for i in range(beg, end):
-                d = <f64>g[i]
-                if d == 9.0:
-                    continue
-                _statistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d)
-        for i in range(beg, end):
-            for k in range(K):
-                for l in range(k):
-                    hess[i, k, l] = hess[i, l, k]
-            _solveQRow(Q, out, hess, grad, basis, i, K)
-
-
-### Update P from one decoded genotype block
-cpdef void updateP(
-        const u8[:, ::1] G, const f64[:, ::1] Q, const f64[:, ::1] P,
-        f64[:, ::1] out, f64[:, :, ::1] hess, f64[:, ::1] grad
-    ) noexcept nogil:
-    cdef:
-        int M = G.shape[0]
-        int N = G.shape[1]
-        int K = P.shape[1]
-        int i, j, k, l
-        f64 d
-    for j in prange(M, schedule="static"):
-        for k in range(K):
-            grad[j, k] = 0.0
-            for l in range(k, K):
-                hess[j, k, l] = 0.0
-        for i in range(N):
-            d = <f64>G[j, i]
-            if d == 9.0:
-                continue
-            _statistics(&P[j, 0], &Q[i, 0], &grad[j, 0], &hess[j, 0, 0], K, d)
-        for k in range(K):
-            for l in range(k):
-                hess[j, k, l] = hess[j, l, k]
-        _solvePRow(P, out, hess, grad, j, K)
-
-
 ### Update Q from exact genotype-likelihood SQP curvature
 cpdef void updateLikelihoodQ(
         const f32[:, :, ::1] G, const f64[:, ::1] Q,
@@ -885,7 +820,7 @@ cdef inline void _gemm(
 cdef inline void _tileValues(
         const u8[:, ::1] G, const f32[:, :, ::1] L,
         f64* t, f64* w, int j0, int i0, int jm, int ni,
-        bint packed, bint gl, Py_ssize_t m0, Py_ssize_t n0,
+        bint gl, Py_ssize_t m0, Py_ssize_t n0,
         Py_ssize_t samples, Py_ssize_t fold, Py_ssize_t folds, uint64_t seed
     ) noexcept nogil:
     cdef:
@@ -913,10 +848,7 @@ cdef inline void _tileValues(
                 t[idx] = z
                 w[idx] = z * z - 2.0 * a / den
             else:
-                if packed:
-                    d = decodePacked(&G[j0 + j, 0], n0 + i0 + i)
-                else:
-                    d = G[j0 + j, n0 + i0 + i]
+                d = decodePacked(&G[j0 + j, 0], n0 + i0 + i)
                 if d == 9:
                     t[idx] = w[idx] = 0.0
                     continue
@@ -935,7 +867,7 @@ cdef inline void _tileValues(
 cdef inline void _tileValuesWeighted(
         const u8[:, ::1] G, const f32[:, :, ::1] L,
         f64* t, f64* w, int j0, int i0, int jm, int ni,
-        bint packed, bint gl, Py_ssize_t n0, Py_ssize_t samples,
+        bint gl, Py_ssize_t n0, Py_ssize_t samples,
         Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
         const u32* markers, const u32* weights, bint q_side
     ) noexcept nogil:
@@ -950,7 +882,7 @@ cdef inline void _tileValuesWeighted(
             continue
         _tileValues(
             G, L, t + off, w + off, markers[j0 + j], i0, 1, ni,
-            packed, gl, 0, n0, samples, fold, folds, seed
+            gl, 0, n0, samples, fold, folds, seed
         )
         if q_side:
             for i in range(ni):
@@ -962,7 +894,7 @@ cdef inline void _tileValuesWeighted(
 cdef inline f64 _tileValuesScored(
         const u8[:, ::1] G, const f32[:, :, ::1] L,
         f64* t, f64* w, f64* v, f64* logs,
-        int j0, int i0, int jm, int ni, bint packed, bint gl,
+        int j0, int i0, int jm, int ni, bint gl,
         Py_ssize_t m0, Py_ssize_t n0, Py_ssize_t samples,
         Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
         const u32* markers, const u32* weights, bint q_side
@@ -1004,7 +936,7 @@ cdef inline f64 _tileValuesScored(
                 t[idx] = z
                 w[idx] = z * z - 2.0 * a / den
             else:
-                d = decodePacked(&G[row, 0], n0 + i0 + i) if packed else G[row, n0 + i0 + i]
+                d = decodePacked(&G[row, 0], n0 + i0 + i)
                 if d == 9:
                     t[idx] = w[idx] = 0.0
                     v[idx] = 1.0
@@ -1059,7 +991,7 @@ def updateBlas(
         const u8[:, ::1] G, const f32[:, :, ::1] L,
         const f64[:, ::1] P, const f64[:, ::1] Q, f64[:, ::1] out,
         f64[:, :, ::1] hess, f64[:, ::1] grad, const f64[:, ::1] basis,
-        f64[:, ::1] work, bint q_side, bint packed, bint gl,
+        f64[:, ::1] work, bint q_side, bint gl,
         Py_ssize_t samples, Py_ssize_t n0=0, Py_ssize_t m0=0,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0, f64 radius=0.02,
         const u32[::1] markers=None, const u32[::1] weights=None, bint score=False
@@ -1155,17 +1087,17 @@ def updateBlas(
                     _gemm('N', 'T', jm, ni, K, p, K, &Q[i0, 0], K, 0.0, t, ni)
                     if score:
                         ll = ll + _tileValuesScored(
-                            G, L, t, w, v, logs, j0, i0, jm, ni, packed, gl,
+                            G, L, t, w, v, logs, j0, i0, jm, ni, gl,
                             m0, n0, samples, fold, folds, seed, ms, ws, True
                         )
                     elif ms == NULL:
                         _tileValues(
-                            G, L, t, w, j0, i0, jm, ni, packed, gl,
+                            G, L, t, w, j0, i0, jm, ni, gl,
                             m0, n0, samples, fold, folds, seed
                         )
                     else:
                         _tileValuesWeighted(
-                            G, L, t, w, j0, i0, jm, ni, packed, gl,
+                            G, L, t, w, j0, i0, jm, ni, gl,
                             n0, samples, fold, folds, seed, ms, ws, True
                         )
                     _outer(p, z, jm, K)
@@ -1185,17 +1117,17 @@ def updateBlas(
                     _gemm('N', 'T', jm, ni, K, p, K, &Q[i0, 0], K, 0.0, t, ni)
                     if score:
                         ll = ll + _tileValuesScored(
-                            G, L, t, w, v, logs, j0, i0, jm, ni, packed, gl,
+                            G, L, t, w, v, logs, j0, i0, jm, ni, gl,
                             m0, n0, samples, fold, folds, seed, ms, ws, False
                         )
                     elif ms == NULL:
                         _tileValues(
-                            G, L, t, w, j0, i0, jm, ni, packed, gl,
+                            G, L, t, w, j0, i0, jm, ni, gl,
                             m0, n0, samples, fold, folds, seed
                         )
                     else:
                         _tileValuesWeighted(
-                            G, L, t, w, j0, i0, jm, ni, packed, gl,
+                            G, L, t, w, j0, i0, jm, ni, gl,
                             n0, samples, fold, folds, seed, ms, ws, False
                         )
                     _outer(&Q[i0, 0], z, ni, K)

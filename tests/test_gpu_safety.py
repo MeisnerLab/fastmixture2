@@ -232,7 +232,7 @@ class GpuSafetyTest(unittest.TestCase):
                 patch.object(gpu, "_compileKernels", side_effect=compileKernels),
             ):
                 D = gpu._tiledBackend(cp, np, G, P, Q, gl=True, fixed=fixed)
-            self.assertIs(D["batch_map"], gpu._likelihoodResidentBatchMap)
+            self.assertNotIn("batch_map", D)
             self.assertIs(D["map_q"], gpu._likelihoodResidentQMap)
             if fixed:
                 cuda.Stream.assert_not_called()
@@ -344,10 +344,9 @@ class GpuSafetyTest(unittest.TestCase):
         D = gpu._likelihoodResidentBackend(cp, np, G, P, Q)
         p1, q1 = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
 
-        for mixed in (False, True):
-            gpu._likelihoodResidentMap(D, D["P"], D["Q"], p1, q1, mixed)
-            np.testing.assert_allclose(cp.asnumpy(p1), P, atol=2e-15, rtol=0.0)
-            np.testing.assert_allclose(cp.asnumpy(q1), Q, atol=2e-15, rtol=0.0)
+        gpu._likelihoodResidentMap(D, D["P"], D["Q"], p1, q1)
+        np.testing.assert_allclose(cp.asnumpy(p1), P, atol=2e-15, rtol=0.0)
+        np.testing.assert_allclose(cp.asnumpy(q1), Q, atol=2e-15, rtol=0.0)
         gpu._likelihoodResidentSqp(D, D["P"], D["Q"], p1, q1)
         np.testing.assert_allclose(cp.asnumpy(p1), P, atol=2e-15, rtol=0.0)
         np.testing.assert_allclose(cp.asnumpy(q1), Q, atol=2e-15, rtol=0.0)
@@ -615,7 +614,7 @@ class GpuSafetyTest(unittest.TestCase):
         scores = iter((10.0, 11.0))
         D = {
             "cp": np,
-            "map": lambda _D, _p, _q, po, qo, _mixed: (po.fill(0.4), qo.fill(0.5)),
+            "map": lambda _D, _p, _q, po, qo: (po.fill(0.4), qo.fill(0.5)),
             "likelihood": lambda *_args: next(scores),
         }
         with patch.object(gpu, "_qn"):

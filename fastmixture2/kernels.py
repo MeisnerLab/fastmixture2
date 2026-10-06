@@ -1,4 +1,4 @@
-"""Genotype storage and decoded/packed kernel dispatch."""
+"""Packed-genotype and likelihood kernel dispatch."""
 
 __author__ = "Jonas Meisner"
 
@@ -58,25 +58,21 @@ def isPacked(G):
 
 ### Return marker and sample counts for either layout
 def genotypeShape(G):
-    if isPacked(G) or isLikelihood(G):
-        return G["data"].shape[0], G["samples"]
-    return G.shape
+    return G["data"].shape[0], G["samples"]
 
 
 ### Identify memory-mapped storage
 def isMemoryMapped(G):
-    return (isPacked(G) or isLikelihood(G)) and G.get("mapped", False)
+    return isinstance(G, dict) and G.get("mapped", False)
 
 
 ### Identify a lazy entry-masked CV view
 def isFoldMasked(G):
-    return (isPacked(G) or isLikelihood(G)) and "fold" in G
+    return isinstance(G, dict) and "fold" in G
 
 
 ### Validate optional CV fold metadata
 def _validateFold(G, label):
-    if not isinstance(G, dict):
-        return
     keys = ("fold", "folds", "fold_seed")
     present = tuple(key in G for key in keys)
     if not any(present):
@@ -98,14 +94,13 @@ def _validateFold(G, label):
         raise ValueError(f"{label} fold metadata is invalid")
 
 
-### Validate decoded, packed, or likelihood storage
-def validateStorage(G, likelihood=None, packed_only=False, label="Optimizer"):
+### Validate packed-genotype or likelihood storage
+def validateStorage(G, likelihood=None, label="Optimizer"):
     gl = bool(isLikelihood(G))
-    pack = isPacked(G)
-    if packed_only and not (gl or pack):
+    if not (gl or isPacked(G)):
         raise ValueError(f"{label} requires packed genotype or likelihood storage")
     if likelihood is not None and gl != likelihood:
-        kind = "likelihood" if likelihood else ("packed genotype" if packed_only else "genotype")
+        kind = "likelihood" if likelihood else "packed genotype"
         raise ValueError(f"{label} requires {kind} storage")
 
     if gl:
@@ -124,7 +119,7 @@ def validateStorage(G, likelihood=None, packed_only=False, label="Optimizer"):
                 f"{label} likelihood storage must be contiguous float32 with shape (M, N, 3)"
             )
         M = X.shape[0]
-    elif pack:
+    else:
         X, N = G.get("data"), G.get("samples")
         if (
             not isinstance(X, np.ndarray)
@@ -138,15 +133,6 @@ def validateStorage(G, likelihood=None, packed_only=False, label="Optimizer"):
         ):
             raise ValueError(f"{label} packed genotype storage does not match its sample count")
         M = X.shape[0]
-    else:
-        if (
-            not isinstance(G, np.ndarray)
-            or G.dtype != np.uint8
-            or G.ndim != 2
-            or not G.flags.c_contiguous
-        ):
-            raise ValueError(f"{label} called genotypes must be a contiguous uint8 matrix")
-        M, N = G.shape
     M, N = int(M), int(N)
     if M < 1 or N < 1:
         raise ValueError(f"{label} input dimensions must be positive")
@@ -157,10 +143,8 @@ def validateStorage(G, likelihood=None, packed_only=False, label="Optimizer"):
 
 
 ### Validate optimizer arrays and labels
-def validateOptimizerState(
-    G, P, Q, q_nrm, y, fixed=False, likelihood=False, packed_only=False, label="Optimizer"
-):
-    M, N, _ = validateStorage(G, likelihood, packed_only, label)
+def validateOptimizerState(G, P, Q, q_nrm, y, fixed=False, likelihood=False, label="Optimizer"):
+    M, N, _ = validateStorage(G, likelihood, label)
     for X, name in ((P, "P"), (Q, "Q")):
         if (
             not isinstance(X, np.ndarray)
@@ -218,11 +202,11 @@ def stoppingCount(G, q_nrm):
 
 ### Count informative bootstrap pairs with their marker multiplicities
 def stoppingCountWeighted(G, markers, weights):
-    gl, pack = isLikelihood(G), isPacked(G)
-    B = None if gl else G["data"] if pack else G
+    gl = isLikelihood(G)
+    B = None if gl else G["data"]
     return float(
         _shared.informativeWeightedCount(
-            B, G["data"] if gl else None, markers, weights, genotypeShape(G)[1], pack, *_mask(G)
+            B, G["data"] if gl else None, markers, weights, G["samples"], *_mask(G)
         )
     )
 
@@ -247,7 +231,7 @@ def maskFold(G, f, n, s, lazy=False):
 
     N = genotypeShape(G)[1]
     q_nrm = np.empty(N)
-    if isLikelihood(G) or (isPacked(G) and (isMemoryMapped(G) or lazy)):
+    if isLikelihood(G) or isMemoryMapped(G) or lazy:
         # Likelihood and mapped BED folds remain zero-copy inside native kernels
         X = foldView(G, f, n, s)
         if isLikelihood(G):
@@ -255,15 +239,10 @@ def maskFold(G, f, n, s, lazy=False):
         else:
             _shared.countPackedRowsFold(X["data"], q_nrm, N, f, n, s)
         return X, q_nrm
-    if isPacked(G):
-        B = G["data"].copy()
-        _shared.maskFoldPacked(B, N, f, n, s)
-        _shared.countPackedRows(B, q_nrm, N)
-        return packedGenotypes(B, N), q_nrm
-    X = G.copy()
-    _shared.maskFold(X, f, n, s)
-    _shared.countObserved(X, q_nrm)
-    return X, q_nrm
+    B = G["data"].copy()
+    _shared.maskFoldPacked(B, N, f, n, s)
+    _shared.countPackedRows(B, q_nrm, N)
+    return packedGenotypes(B, N), q_nrm
 
 
 ### Create a fold view without copying data or counting entries
@@ -291,9 +270,7 @@ def _mask(G):
 def _tiledEM(G, P, P1, Q, T, s=None, w=None):
     if isLikelihood(G):
         return _em.tiledLikelihood(G["data"], P, P1, Q, T, s, w, *_mask(G))
-    if isPacked(G):
-        return _em.tiledPacked(G["data"], P, P1, Q, T, G["samples"], s, w, *_mask(G))
-    return _em.tiledDecoded(G, P, P1, Q, T, s, w)
+    return _em.tiledPacked(G["data"], P, P1, Q, T, G["samples"], s, w, *_mask(G))
 
 
 ### Dispatch one full-data EM P update
@@ -302,20 +279,7 @@ def accelP(G, *a):
         return _tiledEM(G, *a)
     if isLikelihood(G):
         return _em.accelLikelihood(G["data"], *a, *_mask(G))
-    if not isPacked(G):
-        return _em.accelP(G, *a)
     return _em.accelPacked(G["data"], *a, G["samples"], *_mask(G))
-
-
-### Dispatch one marker-mini-batch EM P update
-def batchP(G, *a):
-    if genotypeShape(G)[1] >= defaults.EM_TILED_MIN_SAMPLES:
-        return _tiledEM(G, *a)
-    if isLikelihood(G):
-        return _em.batchLikelihood(G["data"], *a, *_mask(G))
-    if not isPacked(G):
-        return _em.batchP(G, *a)
-    return _em.batchPacked(G["data"], *a, G["samples"], *_mask(G))
 
 
 ### Dispatch a weighted marker-bootstrap EM update
@@ -324,8 +288,6 @@ def batchW(G, *a):
         return _tiledEM(G, *a)
     if isLikelihood(G):
         return _em.batchLikelihoodW(G["data"], *a, *_mask(G))
-    if not isPacked(G):
-        return _em.batchW(G, *a)
     return _em.batchPackedW(G["data"], *a, G["samples"], *_mask(G))
 
 
@@ -335,20 +297,7 @@ def stepQ(G, *a):
         return _tiledEM(G, a[0], None, *a[1:])
     if isLikelihood(G):
         return _em.stepQLikelihood(G["data"], *a, *_mask(G))
-    if not isPacked(G):
-        return _em.stepQ(G, *a)
     return _em.stepQPacked(G["data"], *a, G["samples"], *_mask(G))
-
-
-### Dispatch one marker-mini-batch fixed-P Q scan
-def stepBatchQ(G, *a):
-    if genotypeShape(G)[1] >= defaults.EM_TILED_MIN_SAMPLES:
-        return _tiledEM(G, a[0], None, *a[1:])
-    if isLikelihood(G):
-        return _em.stepBatchQLikelihood(G["data"], *a, *_mask(G))
-    if not isPacked(G):
-        return _em.stepBatchQ(G, *a)
-    return _em.stepBatchQPacked(G["data"], *a, G["samples"], *_mask(G))
 
 
 ### Dispatch a weighted fixed-P bootstrap Q scan
@@ -357,22 +306,18 @@ def stepBatchW(G, *a):
         return _tiledEM(G, a[0], None, *a[1:])
     if isLikelihood(G):
         return _em.stepBatchQLikelihoodW(G["data"], *a, *_mask(G))
-    if not isPacked(G):
-        return _em.stepBatchQW(G, *a)
     return _em.stepBatchQPackedW(G["data"], *a, G["samples"], *_mask(G))
 
 
 ### Estimate marker frequencies with a fallback for empty markers
 def estimateFreq(G, f, empty=0.5):
-    if (isPacked(G) or isLikelihood(G)) and not isFoldMasked(G) and "freq" in G:
+    if not isFoldMasked(G) and "freq" in G:
         np.copyto(f, G["freq"])
         if empty != -1.0:
             np.copyto(f, empty, where=f == -1.0)
         return
     if isLikelihood(G):
         return _shared.estimateLikelihoodFreq(G["data"], f, *_mask(G), empty)
-    if not isPacked(G):
-        return _shared.estimateFreq(G, f, empty)
     return _shared.estimateFreqPacked(G["data"], f, G["samples"], *_mask(G), empty)
 
 
@@ -380,26 +325,20 @@ def estimateFreq(G, f, empty=0.5):
 def initP(G, P, y):
     if isLikelihood(G):
         return _shared.initLikelihoodP(G["data"], P, y)
-    if isPacked(G):
-        return _shared.initPPacked(G["data"], P, y, G["samples"])
-    return _shared.initP(G, P, y)
+    return _shared.initPPacked(G["data"], P, y, G["samples"])
 
 
 ### Score distinct bootstrap markers with their multiplicities
 def loglikeWeighted(G, P, Q, markers, weights):
     gl = isLikelihood(G)
-    B = None if gl else G["data"] if isPacked(G) else G
-    return _shared.loglikeWeighted(
-        B, G["data"] if gl else None, P, Q, markers, weights, isPacked(G), *_mask(G)
-    )
+    B = None if gl else G["data"]
+    return _shared.loglikeWeighted(B, G["data"] if gl else None, P, Q, markers, weights, *_mask(G))
 
 
 ### Evaluate the full-data binomial likelihood
 def loglike(G, P, Q):
     if isLikelihood(G):
         return _shared.loglikeLikelihood(G["data"], P, Q, *_mask(G))
-    if not isPacked(G):
-        return _shared.loglike(G, P, Q)
     return _shared.loglikePacked(G["data"], P, Q, G["samples"], False, *_mask(G))
 
 
@@ -407,8 +346,6 @@ def loglike(G, P, Q):
 def loglikeMissing(G, P, Q):
     if isLikelihood(G):
         return _shared.loglikeLikelihood(G["data"], P, Q, *_mask(G))
-    if not isPacked(G):
-        return _shared.loglike(G, P, Q, True)
     return _shared.loglikePacked(G["data"], P, Q, G["samples"], True, *_mask(G))
 
 
@@ -417,10 +354,8 @@ def devianceFold(G, P, Q, f, n, s):
     r = np.empty(2)
     if isLikelihood(G):
         _shared.likelihoodFold(G["data"], P, Q, r, f, n, s)
-    elif isPacked(G):
-        _shared.devianceFoldPacked(G["data"], P, Q, r, G["samples"], f, n, s)
     else:
-        _shared.devianceFold(G, P, Q, r, f, n, s)
+        _shared.devianceFoldPacked(G["data"], P, Q, r, G["samples"], f, n, s)
     return r[0], int(r[1])
 
 
@@ -429,7 +364,6 @@ accelQ = _em.accelQ
 blend = _shared.blend
 extrapolateP = _em.extrapolateP
 extrapolateQ = _em.extrapolateQ
-jumpB = _em.jumpB
 extrapolateW = _em.extrapolateW
 acceptRows = _em.acceptRows
 jumpP = _em.jumpP

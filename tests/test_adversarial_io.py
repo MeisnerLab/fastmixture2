@@ -14,9 +14,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from helpers import writePlink
+from helpers import _unpack, packGenotypes, writePlink
 
-from fastmixture2 import em, gpu, kernels, shared, utils
+from fastmixture2 import defaults, em, functions, gpu, kernels, shared, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import buildParser
 
@@ -322,6 +322,27 @@ class AdversarialIoTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid BIM row 1"):
                 utils.readPlink(pfx)
 
+    def test_plink_always_returns_packed_storage_with_exact_missing_counts(self):
+        G = np.array([[0, 1, 2, 9, 1], [9, 9, 9, 9, 9], [2, 9, 0, 1, 2]], dtype=np.uint8)
+        expected = 2.0 * np.sum(G != 9, axis=0)
+        with tempfile.TemporaryDirectory() as dr:
+            pfx = Path(dr) / "small"
+            writePlink(pfx, G)
+            for cutoff, mapped in ((10**9, False), (0, True)):
+                with (
+                    self.subTest(mapped=mapped),
+                    patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", cutoff),
+                ):
+                    X, nrm, M, N = utils.readPlink(pfx)
+                    self.assertTrue(kernels.isPacked(X))
+                    self.assertEqual(kernels.isMemoryMapped(X), mapped)
+                    self.assertEqual((M, N), G.shape)
+                    self.assertEqual(X["data"].shape, (3, 2))
+                    self.assertEqual(X["data"].nbytes, 6)
+                    np.testing.assert_array_equal(_unpack(X), G)
+                    np.testing.assert_array_equal(nrm, expected)
+                    np.testing.assert_allclose(X["freq"], [0.5, -1.0, 0.625], atol=0.0)
+
     def test_initialization_rejects_oversized_kernel_dimensions(self):
         with self.assertRaisesRegex(ValueError, "signed 32-bit kernel limit"):
             utils.initializationMarkers(1 << 33, 10)
@@ -369,11 +390,11 @@ class AdversarialIoTest(unittest.TestCase):
             P = rng.uniform(0.2, 0.8, (4, 2))
             Q = rng.dirichlet(np.ones(2), 4)
             app.saveCheckpoint(ckpt, P, Q, 1e300, 0, "unsupervised", 42, key)
-            true = kernels.loglike(G, P, Q)
+            true = kernels.loglike(packGenotypes(G), P, Q)
             seen = {}
 
             ### Capture the recomputed resumed likelihood
-            def fit(_G, _P, _Q, _nrm, _y, _rng, run, fixed=False):
+            def fit(_G, _P, _Q, _nrm, _y, run, fixed=False):
                 seen["L"] = run["L0"]
                 return {"like": run["L0"], "iter": 0, "status": "converged"}
 
@@ -415,7 +436,7 @@ class AdversarialIoTest(unittest.TestCase):
             seen = {}
 
             ### Capture the deferred CUDA resume metadata
-            def fit(_G, _P, _Q, _nrm, _y, _rng, run, fixed=False):
+            def fit(_G, _P, _Q, _nrm, _y, run, fixed=False):
                 seen.update(run)
                 return {"like": -1.0, "iter": run["off"], "status": "converged"}
 
@@ -744,6 +765,43 @@ class AdversarialIoTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "dimensions must be positive"):
                 kernels.likelihoodData(np.empty(shape, dtype=np.float32))
 
+    def test_cpu_estimators_reject_decoded_arrays(self):
+        G = np.zeros((8, 6), dtype=np.uint8)
+        P, Q, nrm = np.full((8, 2), 0.5), np.full((6, 2), 0.5), np.full(6, 16.0)
+        rng = np.random.default_rng(37)
+        for call in (
+            lambda: kernels.validateStorage(G),
+            lambda: functions.sqpRun(G, P, Q, nrm, None, {"iter": 1}),
+            lambda: functions.hybridRun(G, P, Q, nrm, None, {"iter": 1}),
+            lambda: utils.initializeUnsupervised(G, 2, rng),
+        ):
+            with self.assertRaisesRegex(
+                ValueError, "requires packed genotype or likelihood storage"
+            ):
+                call()
+
+    def test_packed_validation_keeps_dimensions_and_cv_metadata_checked(self):
+        G = packGenotypes(np.zeros((8, 6), dtype=np.uint8))
+        for samples in (0, 9, True, 6.0):
+            with self.subTest(samples=samples):
+                X = dict(G, samples=samples)
+                with self.assertRaisesRegex(ValueError, "sample count"):
+                    kernels.validateStorage(X)
+        for meta in (
+            {"fold": 0},
+            {"fold": -1, "folds": 3, "fold_seed": 0},
+            {"fold": 3, "folds": 3, "fold_seed": 0},
+            {"fold": 0, "folds": 1, "fold_seed": 0},
+            {"fold": 0, "folds": 3, "fold_seed": -1},
+        ):
+            with self.subTest(meta=meta):
+                with self.assertRaisesRegex(ValueError, "fold metadata"):
+                    kernels.validateStorage(dict(G, **meta))
+        with self.assertRaisesRegex(ValueError, "dimensions do not match"):
+            kernels.validateOptimizerState(
+                G, np.full((7, 2), 0.5), np.full((6, 2), 0.5), np.full(6, 16.0), None
+            )
+
     def test_large_sample_frequency_accumulators_do_not_saturate(self):
         N = 20_000_000
         L = (N + 3) // 4
@@ -752,12 +810,6 @@ class AdversarialIoTest(unittest.TestCase):
         B[:, L // 2 :] = 0xFF
         f = np.empty(1, dtype=np.float32)
         shared.estimateFreqPacked(B, f, N)
-        np.testing.assert_array_equal(f, [0.5])
-
-        G = np.empty((1, N), dtype=np.uint8)
-        G[:, : N // 2] = 2
-        G[:, N // 2 :] = 0
-        shared.estimateFreq(G, f)
         np.testing.assert_array_equal(f, [0.5])
 
     def test_shared_native_source_has_no_process_abort(self):

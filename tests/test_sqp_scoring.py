@@ -6,14 +6,14 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from helpers import makeEmFixture, packGenotypes
+from helpers import _unpack, foldMask, makeEmFixture, packGenotypes
 
-from fastmixture2 import functions, kernels, shared, sqp
+from fastmixture2 import functions, kernels, sqp
 
 
 ### Include bounds, missing calls and difficult likelihood triplets
 def fixture(kind, k=3):
-    x, p, q, _ = makeEmFixture("likelihood" if kind == "likelihood" else "decoded", 73, 141, k)
+    x, p, q, _ = makeEmFixture(kind, 73, 141, k)
     p[:4] = np.array([1e-5, 1.0 - 1e-5, 0.5, 0.5])[:, None]
     q[:k] = np.eye(k)
     if kind == "likelihood":
@@ -24,24 +24,30 @@ def fixture(kind, k=3):
         x[3] = [0.5, 0.0, 0.5]
         g = kernels.likelihoodData(x)
     else:
+        x = _unpack(x)
         x[2] = 9
         x[:, 11] = 9
-        g = packGenotypes(x) if kind == "packed" else x
-    (g if kind == "decoded" else g["data"]).flags.writeable = False
+        g = packGenotypes(x)
+    g["data"].flags.writeable = False
     return x, g, p, q
 
 
-### Compute the called-genotype objective independently
+### Compute each input objective independently
 def values(x, p, q):
     h = p @ q.T
+    if x.ndim == 3:
+        h = np.clip(h, 1e-5, 1.0 - 1e-5)
+        u = 1.0 - h
+        v = x[..., 0] * u**2 + 2.0 * x[..., 1] * h * u + x[..., 2] * h**2
+        return np.log(np.maximum(v, 1e-300))
     v = np.where(x > 0, h, 1.0 - h) * np.where(x > 1, h, 1.0 - h)
     return np.log(np.where(x == 9, 1.0, v))
 
 
 ### Apply one native Q shard with its global sample offset
 def update(g, p, q, score, cols, fold=(-1, 1, 0)):
-    pack = kernels.isPacked(g)
-    data = g["data"] if pack else g
+    data = g["data"]
+    gl = kernels.isLikelihood(g)
     b = q[cols]
     out = np.empty_like(b)
     h = np.full((out.shape[0], q.shape[1], q.shape[1]), np.nan)
@@ -49,8 +55,8 @@ def update(g, p, q, score, cols, fold=(-1, 1, 0)):
     pool, work = sqp.blasWorkspace(q.shape[1], p.shape[0], b.shape[0], score=score)
     with pool.limit(limits=1, user_api="blas"):
         ll = sqp.updateBlas(
-            data,
-            np.empty((0, 0, 3), np.float32),
+            np.empty((0, 0), np.uint8) if gl else data,
+            data if gl else np.empty((0, 0, 3), np.float32),
             p,
             b,
             out,
@@ -59,8 +65,7 @@ def update(g, p, q, score, cols, fold=(-1, 1, 0)):
             functions.simplexBasis(q.shape[1]),
             work,
             True,
-            pack,
-            False,
+            gl,
             q.shape[0],
             n0=cols.start,
             fold=fold[0],
@@ -75,12 +80,10 @@ class SqpScoringTest(unittest.TestCase):
     def test_scoring_preserves_statistics_and_matches_exact_objective(self):
         cols = slice(3, 135)
         for k in (3, 8):
-            for kind in ("decoded", "packed"):
+            for kind in ("packed", "likelihood"):
                 x, g, p, q = fixture(kind, k)
                 for fold in ((-1, 1, 0), (1, 3, 1881)):
-                    mask = np.zeros(x.shape[:2], np.uint8)
-                    if fold[0] >= 0:
-                        shared.maskFold(mask, *fold)
+                    mask = foldMask(x.shape[:2], *fold)
                     with self.subTest(K=k, kind=kind, fold=fold[0]):
                         ref = update(g, p, q, False, cols, fold)
                         got = update(g, p, q, True, cols, fold)
@@ -88,7 +91,7 @@ class SqpScoringTest(unittest.TestCase):
                         for a, b in zip(got[1:], ref[1:]):
                             np.testing.assert_allclose(a, b, atol=2e-10, rtol=2e-12)
                         v = values(x[:, cols], p, q[cols])
-                        expected = np.where(mask[:, cols] == 9, 0.0, v).sum()
+                        expected = np.where(mask[:, cols], 0.0, v).sum()
                         np.testing.assert_allclose(got[0], expected, atol=2e-8, rtol=2e-13)
 
     def test_scored_workspaces_remain_bounded(self):
@@ -103,38 +106,35 @@ class SqpScoringTest(unittest.TestCase):
             sqp.blasWorkspace(8, 73, 141, limit=1, score=True)
 
     def test_cached_q_update_survives_buffer_rotations_and_is_consumed_once(self):
-        for kind in ("decoded", "packed"):
-            for fixed in (False, True):
-                with self.subTest(kind=kind, fixed=fixed):
-                    _, g, p, q = fixture(kind)
-                    s = functions.sqpState(
-                        p[:0] if fixed else p, q, 11, 17, fixed=fixed, score=True
+        for fixed in (False, True):
+            with self.subTest(fixed=fixed):
+                _, g, p, q = fixture("packed")
+                s = functions.sqpState(p[:0] if fixed else p, q, 11, 17, fixed=fixed, score=True)
+                ref = functions.sqpState(p[:0] if fixed else p, q, 11, 17, fixed=fixed)
+                p1, pr = (None, None) if fixed else (np.empty_like(p), np.empty_like(p))
+                q1, qr = np.empty_like(q), np.empty_like(q)
+                for _ in range(2):
+                    ll = functions._sqpScore(g, p, q, s)
+                    np.testing.assert_allclose(
+                        ll, kernels.loglikeMissing(g, p, q), atol=2e-8, rtol=2e-13
                     )
-                    ref = functions.sqpState(p[:0] if fixed else p, q, 11, 17, fixed=fixed)
-                    p1, pr = (None, None) if fixed else (np.empty_like(p), np.empty_like(p))
-                    q1, qr = np.empty_like(q), np.empty_like(q)
-                    for _ in range(2):
-                        ll = functions._sqpScore(g, p, q, s)
-                        np.testing.assert_allclose(
-                            ll, kernels.loglikeMissing(g, p, q), atol=2e-8, rtol=2e-13
-                        )
-                        self.assertIs(s["src"][0], g)
-                        self.assertIs(s["src"][1], p)
-                        self.assertIs(s["src"][2], q)
-                        self.assertEqual(s["src"][3], kernels._mask(g))
-                        functions.sqpMap(g, p, q, pr, qr, ref)
-                        with patch.object(sqp, "updateBlas", wraps=sqp.updateBlas) as call:
-                            functions.sqpMap(g, p, q, p1, q1, s)
-                        self.assertFalse(any(c.args[9] for c in call.call_args_list))
-                        self.assertNotIn("src", s)
-                        np.testing.assert_allclose(q1, qr, atol=2e-10, rtol=2e-12)
-                        if not fixed:
-                            np.testing.assert_allclose(p1, pr, atol=2e-10, rtol=2e-12)
-                            p, p1 = p1, p
-                        q, q1 = q1, q
+                    self.assertIs(s["src"][0], g)
+                    self.assertIs(s["src"][1], p)
+                    self.assertIs(s["src"][2], q)
+                    self.assertEqual(s["src"][3], kernels._mask(g))
+                    functions.sqpMap(g, p, q, pr, qr, ref)
                     with patch.object(sqp, "updateBlas", wraps=sqp.updateBlas) as call:
                         functions.sqpMap(g, p, q, p1, q1, s)
-                    self.assertTrue(any(c.args[9] for c in call.call_args_list))
+                    self.assertFalse(any(c.args[9] for c in call.call_args_list))
+                    self.assertNotIn("src", s)
+                    np.testing.assert_allclose(q1, qr, atol=2e-10, rtol=2e-12)
+                    if not fixed:
+                        np.testing.assert_allclose(p1, pr, atol=2e-10, rtol=2e-12)
+                        p, p1 = p1, p
+                    q, q1 = q1, q
+                with patch.object(sqp, "updateBlas", wraps=sqp.updateBlas) as call:
+                    functions.sqpMap(g, p, q, p1, q1, s)
+                self.assertTrue(any(c.args[9] for c in call.call_args_list))
 
     def test_equal_values_in_different_buffers_do_not_reuse_cached_q(self):
         _, g, p, q = fixture("packed")
@@ -221,18 +221,18 @@ class SqpScoringTest(unittest.TestCase):
 
     def test_supervised_runs_use_the_unscored_path(self):
         state = functions.sqpState
-        for kind in ("decoded", "likelihood"):
-            _, g, p, q = fixture(kind)
-            if kind == "decoded":
-                g = g.copy()
-                g[0, 11] = 1
+        for kind in ("packed", "likelihood"):
+            x, g, p, q = fixture(kind)
+            if kind == "packed":
+                x[0, 11] = 1
+                g = packGenotypes(x)
             y = np.zeros(q.shape[0], np.uint8)
             y[:17] = 1
             kernels.superQ(q, y)
             expected = q[y > 0].copy()
             nr = np.full(q.shape[0], 2.0 * p.shape[0])
-            if kind == "decoded":
-                nr = 2.0 * (g != 9).sum(axis=0)
+            if kind == "packed":
+                nr = 2.0 * (x != 9).sum(axis=0)
             fn = functions.likelihoodRun if kind == "likelihood" else functions.sqpRun
             run = {"iter": 1, "tole": 0.0, "check": 10, "quiet": True, "n_chunk": 17}
             with (

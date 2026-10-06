@@ -127,18 +127,6 @@ cdef inline void _fillLikelihoodRow(
         out[i] = (w1 + 2.0 * w2) / den - 2.0 * p
 
 
-### Decode and center one called-genotype marker row
-cdef inline void _fillDecodedRow(
-        const u8* geno, f32* out, const Py_ssize_t N, const f32 center
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t i
-        f32 val
-    for i in range(N):
-        val = <f32>geno[i] - center
-        out[i] = val if geno[i] != 9 else 0.0
-
-
 ### Clip and normalize one ancestry row
 cdef inline void _nrmQ(f32* q, const Py_ssize_t K) noexcept nogil:
     cdef:
@@ -152,20 +140,6 @@ cdef inline void _nrmQ(f32* q, const Py_ssize_t K) noexcept nogil:
         q[k] = b
     for k in range(K):
         q[k] = q[k] / sumQ
-
-
-### Load one centered genotype tile
-cpdef void plinkChunk(
-        const u8[:, ::1] G, f32[:, ::1] X,
-        const f32[::1] f, const Py_ssize_t m
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t M = X.shape[0]
-        Py_ssize_t N = X.shape[1]
-        Py_ssize_t j, marker
-    for j in prange(M, schedule="static"):
-        marker = m + j
-        _fillDecodedRow(&G[marker, 0], &X[j, 0], N, 2.0 * f[marker])
 
 
 ### Load one centered packed genotype tile
@@ -188,21 +162,6 @@ cpdef void plinkChunkPacked(
             )
         else:
             _fillPackedRow(&B[marker, 0], &X[j, 0], N, center)
-
-
-### Load one indexed centered genotype tile
-cpdef void plinkChunkIndexed(
-        const u8[:, ::1] G, f32[:, ::1] X,
-        const u32[::1] markers, const f32[::1] f,
-        const Py_ssize_t m
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t M = X.shape[0]
-        Py_ssize_t N = X.shape[1]
-        Py_ssize_t j, marker
-    for j in prange(M, schedule="static"):
-        marker = markers[m + j]
-        _fillDecodedRow(&G[marker, 0], &X[j, 0], N, 2.0 * f[marker])
 
 
 ### Load one indexed centered packed tile

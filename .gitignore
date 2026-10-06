@@ -13,6 +13,7 @@ dist/
 
 # Local benchmark reports, notes and release artifacts
 /benchmarks/
+/docs/
 /releases/
 /SCALING_REVIEW.md
 /output/

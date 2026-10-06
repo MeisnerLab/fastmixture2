@@ -15,7 +15,7 @@ from fastmixture2 import gpu
 def statistics(G, P, Q, q_side):
     prob = np.clip(P @ Q.T, 1e-5, 1.0 - 1e-5)
     s = G / prob - (2.0 - G) / (1.0 - prob)
-    w = G / prob**2 + (2.0 - G) / (1.0 - prob)**2
+    w = G / prob**2 + (2.0 - G) / (1.0 - prob) ** 2
     s[G == 9], w[G == 9] = 0.0, 0.0
     x = P if q_side else Q
     i, j = np.triu_indices(x.shape[1])

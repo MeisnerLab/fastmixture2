@@ -44,7 +44,7 @@ fastmixture2 --beagle cohort.beagle.gz --K 5 --threads 8 --out cohort.gl
 ```
 
 - `--bfile` takes the shared prefix of SNP-major PLINK `.bed`, `.bim` and `.fam`
-  files. Missing genotypes are supported.
+  files. Genotypes stay packed on CPU and GPU. Missing genotypes are supported.
 - `--beagle` takes a gzipped ANGSD Beagle file. Likelihood triplets are normalized
   internally. Exactly uniform triplets contribute no ancestry information.
 
@@ -61,15 +61,18 @@ fastmixture2 --bfile cohort --K 5 --threads 8 --gpu --out cohort.gpu
 CPU and CUDA support `2 <= K <= 128` for both input formats in all modes.
 CUDA keeps input data on the GPU when they fit and streams in blocks otherwise.
 Small CPU/GPU differences can arise from floating-point arithmetic.
+CUDA SVD starts at 256 samples. Large initialization factors at K <= 8 use
+CUDA ALS with float64 contractions. Smaller or high-K factors retain CPU ALS.
 Resident PLINK CUDA fits use float32 SQP statistics while gains remain material,
 then switch to float64 refinement. There is no fixed float32 iteration cap.
 Parameters, constrained solves and likelihood checks stay in float64.
 PLINK cuBLAS uses float32 tile products with float64 accumulation.
 
-Genotype-likelihood fits use Q-first SQP/ZAL on both CPU and CUDA, with
-float64 statistics and exact EM/QN rescue. An independent EM step confirms
-convergence. Resident CUDA fits can first run marker-window EM/QN warm-up,
-using float64 probabilities and float32 statistics. `--iter` limits refinement.
+Genotype-likelihood fits use Q-first SQP/ZAL on both CPU and CUDA, with exact
+EM/QN rescue and an independent EM check before convergence. Resident CUDA
+fits at K <= 16 start with float32 statistic products and reductions, then
+switch to float64 refinement. Probabilities, derivatives, solves and scores
+stay in float64. CPU and CUDA start directly with SQP. `--iter` limits refinement.
 
 CPU SQP uses tiled BLAS statistics for Q and P at every supported K.
 This applies to PLINK and genotype likelihoods in all modes.

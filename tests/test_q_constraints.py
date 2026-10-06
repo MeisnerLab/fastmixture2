@@ -52,7 +52,7 @@ def weakZal(p, q, p1, p2, q1, q2, *_args):
 ### A tiny acceleration gain must not stop a productive SQP iteration
 def checkZalConvergence(test, cuda=False):
     m, n, _, g, p0, q0, _ = makeFixture()
-    g = packGenotypes(g) if cuda else g
+    g = packGenotypes(g)
     module = gpu if cuda else functions
     proposal = (lambda _cp, *args, **_kwargs: weakZal(*args)) if cuda else weakZal
     tol = 1e-4
@@ -209,6 +209,7 @@ class QConstraintsTest(unittest.TestCase):
 
     def test_sqp_recovers_from_ill_conditioned_boundary(self):
         g, p, q = rankFixture()
+        g = packGenotypes(g)
         out = np.empty_like(q)
         functions.sqpMap(g, p, q, None, out, functions.sqpState(np.empty((0, 5)), q, fixed=True))
         assertValid(p, out)
@@ -221,13 +222,11 @@ class QConstraintsTest(unittest.TestCase):
         self.assertGreater(expected[0, 1], 1e-5)
         p = np.tile(p, (1000, 1))
         g = np.tile(g, (1000, 1))
-        for geno in (g, packGenotypes(g)):
-            out = np.empty_like(q)
-            functions.sqpMap(geno, p, q, None, out, state)
-            np.testing.assert_allclose(out, expected, atol=1e-10, rtol=0.0)
-            self.assertGreater(
-                kernels.loglikeMissing(geno, p, out), kernels.loglikeMissing(geno, p, q)
-            )
+        geno = packGenotypes(g)
+        out = np.empty_like(q)
+        functions.sqpMap(geno, p, q, None, out, state)
+        np.testing.assert_allclose(out, expected, atol=1e-10, rtol=0.0)
+        self.assertGreater(kernels.loglikeMissing(geno, p, out), kernels.loglikeMissing(geno, p, q))
 
     def test_als_clips_boundary_rows_and_preserves_likelihood_map(self):
         for k in (2, 3, 5, 7, 16, 128):
@@ -255,19 +254,19 @@ class QConstraintsTest(unittest.TestCase):
         q[:k] = np.eye(k)
         g[::13, ::7] = 9
         p_ref, q_ref = referenceEmMap(g, p, q)
-        for geno in (g, packGenotypes(g)):
-            p1, p2 = np.empty_like(p), np.empty_like(p)
-            q1, q2 = np.empty_like(q), np.empty_like(q)
-            t = np.zeros_like(q)
-            kernels.accelP(geno, p, p1, q, t)
-            kernels.accelQ(q, q1, t, m)
-            np.testing.assert_allclose(p1, p_ref, atol=3e-12, rtol=3e-12)
-            np.testing.assert_allclose(q1, q_ref, atol=3e-12, rtol=3e-12)
-            self.assertFalse(np.any(t))
-            p0, q0 = p.copy(), q.copy()
-            functions.quasi(geno, p0, q0, t, p1, p2, q1, q2, None)
-            assertValid(p0, q0)
-            self.assertTrue(np.all((q0 > 0.0) & (q0 < 1.0)))
+        geno = packGenotypes(g)
+        p1, p2 = np.empty_like(p), np.empty_like(p)
+        q1, q2 = np.empty_like(q), np.empty_like(q)
+        t = np.zeros_like(q)
+        kernels.accelP(geno, p, p1, q, t)
+        kernels.accelQ(q, q1, t, m)
+        np.testing.assert_allclose(p1, p_ref, atol=3e-12, rtol=3e-12)
+        np.testing.assert_allclose(q1, q_ref, atol=3e-12, rtol=3e-12)
+        self.assertFalse(np.any(t))
+        p0, q0 = p.copy(), q.copy()
+        functions.quasi(geno, p0, q0, t, p1, p2, q1, q2, None)
+        assertValid(p0, q0)
+        self.assertTrue(np.all((q0 > 0.0) & (q0 < 1.0)))
 
     def test_empty_em_and_qn_rows_become_uniform(self):
         q = np.full((4, 3), 1 / 3)
@@ -290,26 +289,6 @@ class QConstraintsTest(unittest.TestCase):
             out = rows.copy()
             shared.zalCorrectQ(v, out, a)
             np.testing.assert_allclose(out, normalize(rows - 0.25), atol=1e-15, rtol=0.0)
-
-    def test_called_cpu_default_skips_eligible_warmup(self):
-        m, n, k, g, p, q, _ = makeFixture()
-        run = {"iter": 1, "tole": 0.0, "hybrid_min_block_markers": 1, "quiet": True}
-        for fixed in (False, True):
-            with (
-                patch.object(functions, "quasi") as warm,
-                patch.object(functions, "sqpRun", return_value={"like": 0.0}) as fit,
-            ):
-                functions.hybridRun(g, p, q, np.full(n, 2.0 * m), None, None, run, fixed=fixed)
-            warm.assert_not_called()
-            fit.assert_called_once()
-            self.assertIsNone(fit.call_args.kwargs["L0"])
-
-    def test_called_cuda_default_skips_eligible_warmup(self):
-        # Early return must precede any device operations or marker-window maps.
-        d = {"M": 100_000, "mode": "resident"}
-        for fixed in (False, True):
-            result = gpu._miniBatchWarm(np, d, *([None] * 9), 123.0, {}, fixed=fixed)
-            self.assertEqual(result, 123.0)
 
     def test_cli_resolves_tolerance_and_keeps_explicit_overrides(self):
         for inp in ("--bfile", "--beagle"):
@@ -340,7 +319,8 @@ class CudaQConstraintsTest(unittest.TestCase):
     def test_sqp_recovers_from_ill_conditioned_boundary(self):
         cp = self.cp
         g, p, q = rankFixture()
-        d = gpu._residentBackend(cp, np, packGenotypes(g), p, q)
+        g = packGenotypes(g)
+        d = gpu._residentBackend(cp, np, g, p, q)
         out = cp.empty_like(d["Q"])
         gpu._residentQMap(d, d["P"], d["Q"], out)
         out = out.get()

@@ -21,7 +21,6 @@ from fastmixture2.kernels import (
     genotypeShape,
     isFoldMasked,
     isLikelihood,
-    isPacked,
     likelihoodData,
     packedGenotypes,
 )
@@ -53,10 +52,7 @@ def _plinkRowCount(pth, fields, name):
 
 
 ### Read and validate one SNP-major PLINK dataset
-def readPlink(bfile, packed="auto"):
-    if packed not in ("auto", "packed", "decoded", True, False):
-        raise ValueError("Genotype storage must be auto, packed, or decoded")
-
+def readPlink(bfile):
     N = _plinkRowCount(f"{bfile}.fam", 6, "FAM")
     if N == 0:
         raise ValueError("PLINK .fam file contains no samples")
@@ -77,11 +73,7 @@ def readPlink(bfile, packed="auto"):
     if m_bim != M:
         raise ValueError("PLINK .bim marker count does not match the .bed file")
 
-    # Decode only below the measured memory/runtime crossover
-    pack = packed is True or packed == "packed"
-    if packed == "auto":
-        pack = M * N >= defaults.PACKED_THRESHOLD_BYTES
-    mapped = pack and n_byte >= defaults.MEMMAP_THRESHOLD_BYTES
+    mapped = n_byte >= defaults.MEMMAP_THRESHOLD_BYTES
     if mapped:
         B = np.memmap(bed, mode="r", dtype=np.uint8, offset=3, shape=(M, L), order="C")
     else:
@@ -89,16 +81,11 @@ def readPlink(bfile, packed="auto"):
             src.seek(3)
             B = np.fromfile(src, dtype=np.uint8).reshape(M, L)
 
-    if pack:
-        q_nrm = np.empty(N)
-        f = np.empty(M, dtype=np.float32)
-        shared.inspectPackedRows(B, f, q_nrm, N, -1.0)
-        G = packedGenotypes(B, N, mapped=mapped)
-        G["freq"] = f
-    else:
-        q_nrm = np.zeros(N)
-        G = np.empty((M, N), dtype=np.uint8)
-        shared.expandPacked(B, G, q_nrm)
+    q_nrm = np.empty(N)
+    f = np.empty(M, dtype=np.float32)
+    shared.inspectPackedRows(B, f, q_nrm, N, -1.0)
+    G = packedGenotypes(B, N, mapped=mapped)
+    G["freq"] = f
     return G, q_nrm, M, N
 
 
@@ -786,12 +773,13 @@ def prepareFrequencies(f, strict):
 
 
 ### Initialize P/Q with randomized SVD and ALS
-def initializeUnsupervised(G, K, rng, strict=True, marker_count=None, power_iterations=None):
+def initializeUnsupervised(
+    G, K, rng, strict=True, marker_count=None, power_iterations=None, als=None
+):
     from fastmixture2 import kernels
 
     K = defaults.validateK(K)
-    M, N = genotypeShape(G)
-    _validateDimensions(M, N)
+    M, N, _ = kernels.validateStorage(G)
     if K > min(M, N):
         raise ValueError("K exceeds the data matrix dimensions")
     f = np.empty(M, dtype=np.float32)
@@ -810,11 +798,19 @@ def initializeUnsupervised(G, K, rng, strict=True, marker_count=None, power_iter
     U, S, V = randomSVD(G, f, K - 1, B, c, power, rng, s)
     if B < M:
         P, Q = factorSubStream(
-            G, U, S, V, f, s, c, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng
+            G, U, S, V, f, s, c, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng, als=als
         )
     else:
         P, Q = factorALS(
-            U, S, V, f, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng, gl=isLikelihood(G)
+            U,
+            S,
+            V,
+            f,
+            defaults.ALS_MAX_ITERATIONS,
+            defaults.ALS_TOLERANCE,
+            rng,
+            gl=isLikelihood(G),
+            als=als,
         )
     return P, Q
 
@@ -838,15 +834,9 @@ def _centeredChunk(G, X, f, m, s=None):
             svd.likelihoodChunkIndexed(G["data"], X, s, f, m, fold, folds, seed)
         return
     if s is not None:
-        if isPacked(G):
-            svd.plinkChunkPackedIndexed(G["data"], X, s, f, G["samples"], m, fold, folds, seed)
-        else:
-            svd.plinkChunkIndexed(G, X, s, f, m)
+        svd.plinkChunkPackedIndexed(G["data"], X, s, f, G["samples"], m, fold, folds, seed)
         return
-    if isPacked(G):
-        svd.plinkChunkPacked(G["data"], X, f, G["samples"], m, fold, folds, seed)
-    else:
-        svd.plinkChunk(G, X, f, m)
+    svd.plinkChunkPacked(G["data"], X, f, G["samples"], m, fold, folds, seed)
 
 
 ### Atomically replace one text output after a successful write
@@ -1115,16 +1105,16 @@ def _factorALS(X, W, iter, tole, rng):
 
 
 ### Factor one randomized SVD into ancestry parameters
-def factorALS(U, S, V, f, iter, tole, rng, gl=False):
+def factorALS(U, S, V, f, iter, tole, rng, gl=False, als=None):
     X, W = _alsFactors(U, S, V, f)
-    P, Q = _factorALS(X, W, iter, tole, rng)
+    P, Q = (_factorALS if als is None else als)(X, W, iter, tole, rng)
     return _finishALS(P, Q, gl)
 
 
 ### Fit the SVD subset before one order-preserving full ALS sweep
-def factorSub(U_sub, U_all, S, V, f, s, iter, tole, rng, gl=False):
+def factorSub(U_sub, U_all, S, V, f, s, iter, tole, rng, gl=False, als=None):
     X, W = _alsFactors(U_sub, S, V, f[s])
-    P0, Q = _factorALS(X, W, iter, tole, rng)
+    P0, Q = (_factorALS if als is None else als)(X, W, iter, tole, rng)
     del X, P0
 
     X = (U_all, 0.5 * S.astype(np.float64), f)
@@ -1134,12 +1124,12 @@ def factorSub(U_sub, U_all, S, V, f, s, iter, tole, rng, gl=False):
 
 
 ### Stream the full-marker SVD projection into one final ALS sweep
-def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng):
+def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng, als=None):
     gl = isLikelihood(G)
     M, N = genotypeShape(G)
     r = U.shape[1]
     X0, W = _alsFactors(U, S, V, f[s])
-    P0, Q = _factorALS(X0, W, iter, tole, rng)
+    P0, Q = (_factorALS if als is None else als)(X0, W, iter, tole, rng)
     del X0, P0
 
     A = _alsRegression(Q, W).T

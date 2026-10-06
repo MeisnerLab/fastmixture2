@@ -8,7 +8,6 @@ from numbers import Integral
 K_MAX = 128
 
 # Genotype storage and likelihood caching
-PACKED_THRESHOLD_BYTES = 1 << 30  # Decoded bytes
 MEMMAP_THRESHOLD_BYTES = 1 << 30  # Packed bytes
 LIKELIHOOD_PARSE_BLOCK_BYTES = 64 << 20
 LIKELIHOOD_CACHE_HEADER_BYTES = 256
@@ -21,7 +20,7 @@ SVD_POWER_ITERATIONS = 5
 SVD_CHUNK_MARKERS = 4_096
 SVD_WORKSPACE_BYTES = 512 << 20
 GPU_SVD_WORKSPACE_BYTES = 256 << 20
-GPU_SVD_MIN_SAMPLES = 8_192
+GPU_SVD_MIN_SAMPLES = 256
 ALS_BLOCK_ROWS = 8_192
 ALS_CACHE_BYTES = 64 << 20
 ALS_GRAM_CONDITION_LIMIT = 1e8
@@ -49,10 +48,7 @@ GPU_MEMORY_RESERVE_BYTES = 512 << 20
 # Sample-owned CPU EM reductions for large panels
 EM_TILED_MIN_SAMPLES = 16_384
 
-# Shared marker windows and CPU SQP storage
-HYBRID_BATCHES = 32
-HYBRID_WARM_ITERATIONS = 2
-HYBRID_MIN_BLOCK_MARKERS = 1_250
+# CPU SQP storage
 SQP_MARKER_CHUNK = 65_536
 SQP_SAMPLE_CHUNK = 4_096
 SQP_MARKER_WORKSPACE_BYTES = 512 << 20
@@ -103,11 +99,6 @@ def svdWidth(M, N, K):
 def sqpMarkerChunk(M, K, chunk=SQP_MARKER_CHUNK):
     b = (K * K + K) * 8
     return max(1, min(M, chunk, SQP_MARKER_WORKSPACE_BYTES // b))
-
-
-### Select the marker-window count
-def hybridBatches(M, batches=HYBRID_BATCHES, minimum=HYBRID_MIN_BLOCK_MARKERS):
-    return min(batches, max(1, M // minimum), M)
 
 
 ### Bound the CUDA tile size

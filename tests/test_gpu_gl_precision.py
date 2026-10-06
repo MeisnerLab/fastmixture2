@@ -1,0 +1,254 @@
+"""Check adaptive CUDA likelihood statistics and exact convergence."""
+
+__author__ = "Jonas Meisner"
+
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+from helpers import assertValid, loadCupy
+
+from fastmixture2 import defaults, gpu, kernels
+
+_STATS_SOURCE = r"""
+// Probe production statistics without a constrained solve.
+template <typename T>
+__device__ void probe_stats(const float *L, const double *P, const double *Q, int i, double *out) {
+    T g[FM_K] = {0};
+    T h[FM_HESSIAN] = {0};
+    like_stats(L + 3 * i, P + FM_K * i, Q + FM_K * i, P + FM_K * i, g, h);
+    for (int k = 0; k < FM_K; ++k) out[k] = double(g[k]);
+    for (int k = 0; k < FM_HESSIAN; ++k) out[FM_K + k] = double(h[k]);
+}
+extern "C" __global__ void probe(
+        const float *L, const double *P, const double *Q, int M, int mixed, double *out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= M) return;
+    double *o = out + (long long)i * (FM_K + FM_HESSIAN);
+    if (mixed) probe_stats<float>(L, P, Q, i, o);
+    else probe_stats<double>(L, P, Q, i, o);
+}
+"""
+
+
+### Make an informative likelihood panel with neutral entries
+def fixture(K=3, M=137, N=53):
+    rng = np.random.default_rng(952)
+    p = rng.uniform(0.1, 0.9, (M, K))
+    q = rng.dirichlet(np.ones(K), N)
+    x = rng.binomial(2, p @ q.T)
+    L = np.full((M, N, 3), 0.01, np.float32)
+    np.put_along_axis(L, x[..., None], 0.98, axis=2)
+    L[::13, ::11] = np.float32(1 / 3)
+    return kernels.likelihoodData(L), rng.uniform(0.2, 0.8, p.shape), rng.dirichlet(np.ones(K), N)
+
+
+### Form independent signed statistics with the selected product precision
+def stats(L, p, q, mixed):
+    x = L.astype(np.float64)
+    skip = np.signbit(x[:, 0]) | ((x[:, 0] == x[:, 1]) & (x[:, 1] == x[:, 2]))
+    x[skip] = 1 / 3
+    h = np.clip(np.sum(p * q, axis=1), 1e-5, 1 - 1e-5)
+    u = 1 - h
+    a = x[:, 0] - 2 * x[:, 1] + x[:, 2]
+    den = np.maximum(x[:, 0] * u * u + 2 * x[:, 1] * h * u + x[:, 2] * h * h, 1e-300)
+    s = (2 * (x[:, 1] - x[:, 0]) + 2 * a * h) / den
+    w = s * s - 2 * a / den
+    s[skip], w[skip] = 0, 0
+    dtype = np.float32 if mixed else np.float64
+    s, w, f = s.astype(dtype), w.astype(dtype), p.astype(dtype)
+    g = s[:, None] * f
+    H = w[:, None, None] * f[:, :, None] * f[:, None, :]
+    a, b = np.triu_indices(p.shape[1])
+    return np.concatenate((g, H[:, a, b]), axis=1)
+
+
+class GlPrecisionCudaTest(unittest.TestCase):
+    def test_native_statistics_preserve_boundaries_and_signed_curvature(self):
+        cp = loadCupy()
+        for K in (2, 3, 4, 8, 16):
+            rng = np.random.default_rng(953)
+            M = 73
+            p, q = rng.uniform(0.01, 0.99, (M, K)), rng.dirichlet(np.ones(K), M)
+            p[0], p[1], p[2] = 1e-5, 1 - 1e-5, 0.5
+            q[:K] = np.eye(K)
+            L = rng.dirichlet([0.3, 0.4, 0.3], M).astype(np.float32)
+            L[0], L[1], L[2] = [0, 0, 1], [1, 0, 0], [0.49, 0.02, 0.49]
+            L[3:6] = np.float32(1 / 3)
+            L[6:8, 0] *= -1
+            src = gpu._kernelSource(
+                gpu._CUDA_SOURCE + gpu._LIKELIHOOD_CUDA_SOURCE + _STATS_SOURCE,
+                K,
+                gpu._kernelConfiguration(K)[0],
+                True,
+            )
+            fn = cp.RawModule(code=src, options=("--std=c++17",)).get_function("probe")
+            out = cp.empty((M, K + K * (K + 1) // 2), cp.float64)
+            for mixed in (False, True):
+                with self.subTest(K=K, mixed=mixed):
+                    fn(
+                        ((M + 127) // 128,),
+                        (128,),
+                        (
+                            cp.asarray(L),
+                            cp.asarray(p),
+                            cp.asarray(q),
+                            np.int32(M),
+                            np.int32(mixed),
+                            out,
+                        ),
+                    )
+                    got = out.get()
+                    np.testing.assert_allclose(
+                        got, stats(L, p, q, mixed), rtol=8e-7 if mixed else 2e-12, atol=2e-7
+                    )
+                    self.assertTrue(np.all(got[2, K:] < 0))
+                    np.testing.assert_array_equal(got[3:8], 0)
+        gpu._releaseCuda(cp)
+
+    def test_actual_fits_preserve_modes_masks_and_resume_precision(self):
+        cp = loadCupy()
+        select, proposal = gpu._selectBackend, gpu._sqpProposal
+        for K, stream, off, mode, fold in (
+            (3, False, 0, "joint", False),
+            (3, False, 0, "fixed", True),
+            (3, False, 0, "supervised", True),
+            (3, False, 5, "supervised", False),
+            (3, True, 0, "joint", True),
+            (3, True, 0, "fixed", False),
+            (17, False, 0, "joint", False),
+            (17, True, 0, "fixed", True),
+        ):
+            with self.subTest(K=K, stream=stream, off=off, mode=mode, fold=fold):
+                G, p, q = fixture(K)
+                G = kernels.foldView(G, 1, 3, 953) if fold else G
+                fixed, y = mode == "fixed", None
+                if mode == "supervised":
+                    y = np.zeros(q.shape[0], np.uint8)
+                    y[:K] = np.arange(1, K + 1)
+                    d = {"cp": cp, "np": np, "K": K}
+                    gpu._prepareSupervision(d, y)
+                    z = cp.asarray(q)
+                    gpu._superQ(d, z)
+                    q = z.get()
+                p0, q0, raw = p.copy(), q.copy(), G["data"].copy()
+                phases, scores = [], []
+
+                def backend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
+                    if not stream:
+                        return select(cp, np, G, P, Q, run, gl=gl, fixed=fixed, y=y)
+                    d = gpu._likelihoodStreamedBackend(
+                        cp,
+                        np,
+                        G,
+                        P,
+                        Q,
+                        max_bytes=11 * G["data"][0].nbytes,
+                        prefetch=False,
+                        exact=True,
+                        fixed=fixed,
+                    )
+                    return gpu._prepareOptimizer(d, y, fixed)
+
+                def step(*args, **kwargs):
+                    phases.append(args[10])
+                    return proposal(*args, **kwargs)
+
+                def save(p, q, L, it):
+                    exact = kernels.loglikeMissing(G, p, q)
+                    np.testing.assert_allclose(L, exact, atol=1e-7, rtol=2e-13)
+                    assertValid(p, q)
+                    if fixed:
+                        np.testing.assert_array_equal(p, p0)
+                    if y is not None:
+                        np.testing.assert_array_equal(q[y > 0], q0[y > 0])
+                    scores.append(exact)
+
+                run = {
+                    "iter": 14,
+                    "off": off,
+                    "tole": 0.0,
+                    "check": 100,
+                    "quiet": True,
+                    "save": save,
+                }
+                with (
+                    patch.object(gpu, "_selectBackend", side_effect=backend),
+                    patch.object(gpu, "_sqpProposal", side_effect=step),
+                    patch.object(defaults, "CHECKPOINT_INTERVAL", 1),
+                ):
+                    res = gpu.likelihoodRun(
+                        G, p, q, np.full(q.shape[0], 2.0 * p.shape[0]), y, run, fixed=fixed
+                    )
+                self.assertEqual(any(phases), not stream and not off and K <= 16)
+                self.assertTrue(any(not v for v in phases))
+                self.assertTrue(all(b >= a - 1e-7 for a, b in zip(scores, scores[1:])))
+                self.assertNotEqual(res["status"], "numerical failure")
+                np.testing.assert_array_equal(G["data"], raw)
+        gpu._releaseCuda(cp)
+
+    def test_rejected_mixed_candidate_retries_exact_before_em(self):
+        cp = loadCupy()
+        G, p, q = fixture()
+        proposal, em = gpu._sqpProposal, gpu._likelihoodProposal
+        seen = []
+
+        def step(*args, **kwargs):
+            mixed = args[10]
+            seen.append(("sqp", mixed))
+            out = proposal(*args, **kwargs)
+            return (float("-inf"), False) if mixed else out
+
+        def rescue(*args, **kwargs):
+            seen.append(("em", False))
+            return em(*args, **kwargs)
+
+        run = {"iter": 5, "tole": 0.0, "check": 100, "quiet": True}
+        with (
+            patch.object(gpu, "_sqpProposal", side_effect=step),
+            patch.object(gpu, "_likelihoodProposal", side_effect=rescue),
+        ):
+            res = gpu.likelihoodRun(G, p, q, np.full(q.shape[0], 2.0 * p.shape[0]), None, run)
+        self.assertEqual(seen[:2], [("sqp", True), ("sqp", False)])
+        self.assertTrue(all(not mixed for _, mixed in seen[1:]))
+        self.assertTrue(np.isfinite(res["like"]))
+        np.testing.assert_allclose(res["like"], kernels.loglikeMissing(G, p, q), atol=1e-7)
+        gpu._releaseCuda(cp)
+
+    def test_small_gain_requires_an_exact_window_and_independent_em(self):
+        cp = loadCupy()
+        select, proposal = gpu._selectBackend, gpu._sqpProposal
+        for fixed in (False, True):
+            G, p, q = fixture()
+            phases, checks = [], []
+
+            def backend(*args, **kwargs):
+                d = select(*args, **kwargs)
+                key = "map_q" if fixed else "map"
+                em = d[key]
+
+                def check(*args, **kwargs):
+                    if len(phases) == 11:
+                        checks.append(len(args))
+                    return em(*args, **kwargs)
+
+                d[key] = check
+                return d
+
+            def step(*args, **kwargs):
+                phases.append(args[10])
+                return proposal(*args, **kwargs)
+
+            run = {"iter": 20, "tole": 1e6, "check": 100, "quiet": True}
+            with (
+                patch.object(gpu, "_selectBackend", side_effect=backend),
+                patch.object(gpu, "_sqpProposal", side_effect=step),
+            ):
+                res = gpu.likelihoodRun(
+                    G, p, q, np.full(q.shape[0], 2.0 * p.shape[0]), None, run, fixed=fixed
+                )
+            self.assertEqual(phases, [True] + [False] * defaults.LIKELIHOOD_CONVERGENCE_WINDOW)
+            self.assertTrue(res["conv"])
+            self.assertTrue(checks)
+            self.assertTrue(all(v == (4 if fixed else 5) for v in checks))
+        gpu._releaseCuda(cp)

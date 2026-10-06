@@ -5,6 +5,7 @@ __author__ = "Jonas Meisner"
 import unittest
 
 import numpy as np
+from helpers import packGenotypes
 from scipy.optimize import minimize
 
 from fastmixture2 import functions, sqp
@@ -23,10 +24,14 @@ def update(g, p, q, q_side, gl=False):
             sqp.updateLikelihoodQ(x, q, out, p, h, grad, functions.simplexBasis(k), 0.02)
         else:
             sqp.updateLikelihoodP(x, q, p, out, h, grad, 0.02)
-    elif q_side:
-        sqp.updateQ(g, q, out, p, h, grad, functions.simplexBasis(k), 0)
     else:
-        sqp.updateP(g, q, p, out, h, grad)
+        b = packGenotypes(g)["data"]
+        if q_side:
+            sqp.updateQPackedFold(
+                b, q, out, p, h, grad, functions.simplexBasis(k), q.shape[0], 0, -1, 1, 0
+            )
+        else:
+            sqp.updatePPackedFold(b, q, p, out, h, grad, q.shape[0], 0, -1, 1, 0)
     return out, h, grad
 
 

@@ -510,12 +510,6 @@ def methodInfo(args, use_gpu, mode, check):
     inp = "Genotype likelihoods" if gl else "Called genotypes"
     prog = "Every accepted iteration" if check == 1 else f"Every {check:,} accepted iterations"
     res = [f"Input: {inp}", f"Mode: {mode.capitalize()}", f"Device: {dev}", f"Progress: {prog}"]
-    epochs = defaults.HYBRID_WARM_ITERATIONS if gl else 0
-    warm = (
-        [f"CUDA warm epochs: <= {epochs:,}", f"CUDA marker windows: <= {defaults.HYBRID_BATCHES:,}"]
-        if epochs
-        else ["CUDA warm-up: disabled"]
-    )
     if args.supervised is None and not fixed:
         res += [
             f"SVD markers: <= {defaults.INITIALIZATION_MARKERS:,}",
@@ -526,6 +520,7 @@ def methodInfo(args, use_gpu, mode, check):
             res += [
                 f"SVD workspace: <= {defaults.GPU_SVD_WORKSPACE_BYTES >> 20:,} MiB",
                 f"CUDA SVD samples: >= {defaults.GPU_SVD_MIN_SAMPLES:,}",
+                "CUDA ALS: >= 100,000 sampled markers | K <= 8 | float64 contractions",
             ]
         else:
             res.append(f"SVD workspace: <= {defaults.SVD_WORKSPACE_BYTES >> 20:,} MiB")
@@ -540,27 +535,22 @@ def methodInfo(args, use_gpu, mode, check):
             "Uniform likelihood triplets: algebraically neutral",
         ]
         if use_gpu:
-            res += warm + [
-                "CUDA warm-up: marker-window EM/QN | float64 probabilities | float32 statistics",
+            res += [
                 "CUDA refinement: Q-first SQP/ZAL | exact EM/QN rescue",
-                "CUDA SQP statistics: float64",
+                "CUDA float32 SQP statistics: adaptive at K <= 16",
+                "CUDA probabilities, derivatives, solves and likelihood checks: float64",
+                "Streamed, resumed and K > 16 CUDA statistics: float64",
             ]
         else:
-            res += [
-                f"CPU warm epochs: <= {defaults.HYBRID_WARM_ITERATIONS:,}",
-                f"CPU marker windows: <= {defaults.HYBRID_BATCHES:,}",
-                "CPU tail: Q-first SQP/ZAL with scalar-QN fallback",
-            ]
+            res += ["CPU refinement: Q-first SQP/ZAL | exact EM/QN rescue"]
     elif use_gpu:
         prefix = "fixed-P " if fixed else ""
-        res += warm + [
+        res += [
             f"CUDA float32 {prefix}SQP statistics: adaptive",
-            f"CUDA float64 polish iterations: >= {defaults.GPU_SQP_EXACT_POLISH_ITERATIONS:,}",
+            f"CUDA mixed phase: final {defaults.GPU_SQP_EXACT_POLISH_ITERATIONS:,} budgeted iterations use float64",
             "Streamed and resumed CUDA statistics: float64",
         ]
     else:
-        name = "Projection" if fixed else "CPU"
-        res.append(f"{name} warm-up: disabled")
         res.append("CPU SQP statistics: float64")
     if not gl:
         res.append("Q constraints: clip to [1e-5, 1 - 1e-5], then normalize each row")
@@ -632,7 +622,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     print(f"\nCross-validation using {n:,} folds.")
     print(f"CV initialization: {start}.")
     functions.logInfo(run, f"CV initialization: {start}")
-    gpu_cv = run.get("gpu", False) and q_nrm0 is not None and (kernels.isPacked(G) or gl)
+    gpu_cv = run.get("gpu", False) and q_nrm0 is not None
     P = np.empty_like(P0) if hot else None
     Q = np.empty_like(Q0) if hot else None
     for f in range(n):
@@ -654,7 +644,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
         f_run = dict(run)
         f_run["quiet"] = True
         f_run["host_fold_nrm"] = not gpu_cv
-        fit = functions.hybridRun(X, P, Q, q_nrm, None, rng, f_run)
+        fit = functions.hybridRun(X, P, Q, q_nrm, None, f_run)
         res.append(
             {
                 "fold": f + 1,
@@ -711,10 +701,6 @@ def _validateArgs(args):
         raise ValueError("Choose either supervised or projection mode")
     if args.allow_ambiguous and args.projection is None:
         raise ValueError("--allow-ambiguous requires --projection")
-    if args.gpu and args.bfile is not None and args.genotype_storage == "decoded":
-        raise ValueError("--gpu requires packed genotype storage")
-    if args.beagle is not None and args.genotype_storage != "auto":
-        raise ValueError("--genotype-storage applies only to PLINK input")
     save_gl = args.save_gl_cache
     if args.gl_cache is not None and save_gl:
         raise ValueError("Choose either --gl-cache or --save-gl-cache")
@@ -828,7 +814,7 @@ def _run(args, stack):
 
     from fastmixture2 import functions, kernels, utils
 
-    # Load genotypes or likelihoods in the selected storage layout
+    # Load packed genotypes or likelihoods
     src = args.beagle if gl else f"{args.bfile}.bed"
     print("Reading data...", end="", flush=True)
     ts = time()
@@ -845,8 +831,7 @@ def _run(args, stack):
     if gl:
         G, q_nrm, M, N, cached = utils.readBeagle(args.beagle, cache, v_meta)
     else:
-        layout = "packed" if use_gpu and args.genotype_storage == "auto" else args.genotype_storage
-        G, q_nrm, M, N = utils.readPlink(args.bfile, packed=layout)
+        G, q_nrm, M, N = utils.readPlink(args.bfile)
         cached = False
     if not gl:
         v_src = {"bfile": args.bfile}
@@ -863,7 +848,7 @@ def _run(args, stack):
         if cached:
             storage += " (reused)"
     else:
-        storage = "packed 2-bit" if kernels.isPacked(G) else "decoded uint8"
+        storage = "packed 2-bit"
     if kernels.isMemoryMapped(G) and not kernels.isLikelihood(G):
         storage = f"memory-mapped {storage}"
     sec = time() - ts
@@ -887,7 +872,7 @@ def _run(args, stack):
     else:
         boot_h, b_chr = utils.bootBlock(args.bfile, M, args.bootstrap_block)
 
-    print("\nInitialization and warm-up:")
+    print("\nInitialization:")
     resumed = pops = y = None
     if args.resume is not None:
         resumed = loadCheckpoint(args.resume, M, N, args.K, mode, args.seed, src_key)
@@ -963,7 +948,7 @@ def _run(args, stack):
         if resumed is None:
             print("SVD/ALS initialization.", end="", flush=True)
             ts = time()
-            if use_gpu and N >= defaults.GPU_SVD_MIN_SAMPLES:
+            if use_gpu:
                 from fastmixture2 import gpu
 
                 P, Q = gpu.initializeUnsupervised(G, args.K, rng)
@@ -976,7 +961,7 @@ def _run(args, stack):
             P, Q = resumed[:2]
 
     # Pooled packed frequencies are only needed by SVD/ALS initialization
-    if kernels.isPacked(G):
+    if not gl:
         G.pop("freq", None)
 
     # Reject input changes during parsing or initialization
@@ -1014,7 +999,7 @@ def _run(args, stack):
         run["save"] = saveAccepted
 
     # Run fixed-P projection or joint P/Q estimation
-    res = functions.hybridRun(G, P, Q, q_nrm, y, rng, run, fixed=args.projection is not None)
+    res = functions.hybridRun(G, P, Q, q_nrm, y, run, fixed=args.projection is not None)
 
     # Refit isolated entry-masked folds from scalable or exact starts
     if args.cv is not None:

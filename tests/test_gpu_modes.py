@@ -54,7 +54,8 @@ class GpuModesTest(unittest.TestCase):
                 raw = G["data"].copy()
                 nrm = (
                     np.full(q0.shape[0], 2.0 * p0.shape[0])
-                    if is_gl else 2.0 * np.sum(x != 9, axis=0)
+                    if is_gl
+                    else 2.0 * np.sum(x != 9, axis=0)
                 )
                 for stream in (False, True):
                     for mode in ("unsupervised", "supervised", "projection"):
@@ -74,11 +75,19 @@ class GpuModesTest(unittest.TestCase):
                                 if stream:
                                     fn = (
                                         gpu._likelihoodStreamedBackend
-                                        if gl else gpu._streamedBackend
+                                        if gl
+                                        else gpu._streamedBackend
                                     )
                                     d = fn(
-                                        cp, np, G, P, Q, max_bytes=11 * G["data"][0].nbytes,
-                                        prefetch=False, exact=True, fixed=fixed,
+                                        cp,
+                                        np,
+                                        G,
+                                        P,
+                                        Q,
+                                        max_bytes=11 * G["data"][0].nbytes,
+                                        prefetch=False,
+                                        exact=True,
+                                        fixed=fixed,
                                         supervision=gpu._supervisionBytes(np, y),
                                     )
                                     d = gpu._prepareOptimizer(d, y, fixed)
@@ -86,7 +95,8 @@ class GpuModesTest(unittest.TestCase):
                                     d = select(cp, np, G, P, Q, run, gl=gl, fixed=fixed, y=y)
                                 backends.append(
                                     (
-                                        d["mode"], d.get("blas") is not None,
+                                        d["mode"],
+                                        d.get("blas") is not None,
                                         d.get("tiled") is not None,
                                     )
                                 )
@@ -97,7 +107,7 @@ class GpuModesTest(unittest.TestCase):
                                 return sqp(*args, **kwargs)
 
                             def candidate(*args, **kwargs):
-                                phases.append(args[8])
+                                phases.append(False)
                                 return em(*args, **kwargs)
 
                             def save(p, q, L, it):
@@ -111,8 +121,12 @@ class GpuModesTest(unittest.TestCase):
                                 states.append((it, exact))
 
                             run = {
-                                "iter": 14, "tole": 0.0, "check": 100, "quiet": True,
-                                "gpu": True, "hybrid_warm_iterations": 0, "save": save,
+                                "iter": 14,
+                                "tole": 0.0,
+                                "check": 100,
+                                "quiet": True,
+                                "gpu": True,
+                                "save": save,
                                 "L0": kernels.loglikeMissing(G, p, q),
                             }
                             with (
@@ -122,9 +136,7 @@ class GpuModesTest(unittest.TestCase):
                                 patch.object(gpu, "_likelihoodProposal", side_effect=candidate),
                                 patch.object(defaults, "CHECKPOINT_INTERVAL", 1),
                             ):
-                                res = functions.hybridRun(
-                                    G, p, q, nrm, y, np.random.default_rng(929), run, fixed=fixed
-                                )
+                                res = functions.hybridRun(G, p, q, nrm, y, run, fixed=fixed)
                             self.assertEqual(backends[0][0], "streamed" if stream else "resident")
                             if not is_gl and not stream and K == 4:
                                 self.assertTrue(backends[0][1])
@@ -142,7 +154,7 @@ class GpuModesTest(unittest.TestCase):
                             self.assertLessEqual(res["iter"], run["iter"])
                             self.assertNotEqual(res["status"], "numerical failure")
                             self.assertTrue(any(not x for x in phases))
-                            self.assertEqual(any(phases), not stream and not is_gl)
+                            self.assertEqual(any(phases), not stream and (not is_gl or K <= 16))
                             np.testing.assert_array_equal(G["data"], raw)
         gpu._releaseCuda(cp)
 
@@ -155,12 +167,13 @@ class GpuModesTest(unittest.TestCase):
                 p0, q0, seen = p.copy(), q.copy(), []
                 nrm = (
                     np.full(q.shape[0], 2.0 * p.shape[0])
-                    if kernels.isLikelihood(G) else 2.0 * np.sum(x != 9, axis=0)
+                    if kernels.isLikelihood(G)
+                    else 2.0 * np.sum(x != 9, axis=0)
                 )
 
-                def refit(X, p, q, nrm, y, rng, run, fixed=False):
+                def refit(X, p, q, nrm, y, run, fixed=False):
                     self.assertFalse(run["host_fold_nrm"])
-                    res = fit(X, p, q, nrm, y, rng, run, fixed=fixed)
+                    res = fit(X, p, q, nrm, y, run, fixed=fixed)
                     np.testing.assert_allclose(
                         res["like"], kernels.loglikeMissing(X, p, q), atol=1e-7, rtol=2e-13
                     )
@@ -173,10 +186,7 @@ class GpuModesTest(unittest.TestCase):
                     seen.append(X["fold"])
                     return res
 
-                run = {
-                    "cv": 2, "iter": 14, "tole": 0.0, "check": 100,
-                    "quiet": True, "gpu": True, "hybrid_warm_iterations": 0,
-                }
+                run = {"cv": 2, "iter": 14, "tole": 0.0, "check": 100, "quiet": True, "gpu": True}
                 with (
                     patch.object(gpu, "_useBlas", return_value=True),
                     patch.object(functions, "hybridRun", side_effect=refit),
@@ -211,15 +221,33 @@ class GpuModesTest(unittest.TestCase):
                         out = root / f"{src.name}.{mode}"
                         ckpt = Path(f"{out}.checkpoint.npz")
                         args = [
-                            option, str(src), "--K", "4", "--gpu", "--threads", "2",
-                            "--iter", "14", "--tole", "0", "--write-info", "--out", str(out),
-                            "--checkpoint", str(ckpt), f"--{mode}",
+                            option,
+                            str(src),
+                            "--K",
+                            "4",
+                            "--gpu",
+                            "--threads",
+                            "2",
+                            "--iter",
+                            "14",
+                            "--tole",
+                            "0",
+                            "--write-info",
+                            "--out",
+                            str(out),
+                            "--checkpoint",
+                            str(ckpt),
+                            f"--{mode}",
                             str(ref if mode == "projection" else labels),
                         ]
                         code = "from fastmixture2.main import main\nmain()\n"
                         res = subprocess.run(
-                            [sys.executable, "-c", code, *args], cwd=root, env=os.environ.copy(),
-                            text=True, capture_output=True, timeout=120,
+                            [sys.executable, "-c", code, *args],
+                            cwd=root,
+                            env=os.environ.copy(),
+                            text=True,
+                            capture_output=True,
+                            timeout=120,
                         )
                         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
                         self.assertIn(f"{mode.capitalize()} mode", res.stdout)

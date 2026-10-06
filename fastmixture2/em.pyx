@@ -921,36 +921,6 @@ cdef inline f64 _qn(
     return _clampA(c)
 
 
-### Estimate the mini-batch P quasi-Newton factor
-cdef inline f64 _qnB(
-        const u32* s, const f64* P0,
-        const f64* P1, const f64* P2,
-        const Py_ssize_t M, const Py_ssize_t K
-    ) noexcept nogil:
-    cdef:
-        const f64* p0
-        const f64* p1
-        const f64* p2
-        Py_ssize_t j, k, l
-        f64 sum1 = 0.0
-        f64 sum2 = 0.0
-        f64 c, u, v
-    for j in prange(M, schedule="guided"):
-        l = s[j] * K
-        p0 = &P0[l]
-        p1 = &P1[l]
-        p2 = &P2[l]
-        for k in range(K):
-            u = p1[k] - p0[k]
-            v = p2[k] - p1[k] - u
-            sum1 += u * u
-            sum2 += u * v
-    if sum1 == 0.0 or sum2 == 0.0:
-        return ACC_MIN
-    c = -(sum1 / sum2)
-    return _clampA(c)
-
-
 ### Estimate the multiplicity-weighted P quasi-Newton factor
 cdef inline f64 _qnW(
         const u32* s, const u32* w, const f64* P0,
@@ -1013,7 +983,7 @@ cdef inline void _computeQ(
         q0[k] = q0[k] / sumQ
 
 
-### Apply the mini-batch P quasi-Newton jump
+### Apply the sampled-row P quasi-Newton jump
 cdef inline void _computeB(
         f64* p0, const f64* p1, const f64* p2,
         const Py_ssize_t K, const f64 c1, const f64 c2
@@ -1024,63 +994,6 @@ cdef inline void _computeB(
     for k in range(K):
         a = c2 * p1[k] + c1 * p2[k]
         p0[k] = _clampP(a)
-
-
-### Form one full-data EM map
-cpdef int accelP(
-        const u8[:, ::1] G, const f64[:, ::1] P,
-        f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T
-    ) except -1 nogil:
-    cdef:
-        const u8* g
-        f64* t = &T[0, 0]
-        const f64* p
-        const f64* q
-        f64* p_thr
-        f64* q_thr
-        f64* p_all
-        f64* q_all
-        Py_ssize_t M = G.shape[0]
-        Py_ssize_t N = G.shape[1]
-        Py_ssize_t K = Q.shape[1]
-        Py_ssize_t L
-        Py_ssize_t i, j, x
-        int n_thr
-        int tid
-        f64 h
-    n_thr = _emWorkers(N, K, M)
-    L = N * K
-    p_all = <f64*>calloc(n_thr * 2 * K, sizeof(f64))
-    q_all = <f64*>calloc(n_thr * L, sizeof(f64))
-    p_thr = NULL
-    q_thr = NULL
-    if (p_all is NULL) or (q_all is NULL):
-        free(p_all)
-        free(q_all)
-        _memoryError()
-    with nogil, parallel(num_threads=n_thr):
-        tid = omp.omp_get_thread_num()
-        p_thr = &p_all[tid * 2 * K]
-        q_thr = &q_all[tid * L]
-        for j in prange(M, schedule="guided"):
-            g = &G[j, 0]
-            p = &P[j, 0]
-            if not _specializedEmRow(g, p, &Q[0, 0], &P1[j, 0], q_thr, N, K):
-                for i in range(N):
-                    q = &Q[i, 0]
-                    h = _computeH(p, q, K)
-                    _innerJ(
-                        p, q, &p_thr[0], &p_thr[K],
-                        &q_thr[i * K], g[i], K, h
-                    )
-                _outerAccelP(p, &P1[j, 0], &p_thr[0], &p_thr[K], K)
-
-    for x in prange(L, schedule="static"):
-        for tid in range(n_thr):
-            t[x] += q_all[tid * L + x]
-    free(p_all)
-    free(q_all)
-    return 0
 
 
 ### Apply the full-data P jump
@@ -1147,110 +1060,6 @@ cpdef void extrapolateQ(
         _computeQ(&Q1[i, 0], &Q1[i, 0], &Q2[i, 0], K, c, 1.0 - c)
 
 
-### Form one optionally weighted marker-batch EM map
-cdef int _batchP(
-        const u8[:, ::1] G, const f64[:, ::1] P,
-        f64[:, ::1] P1, const f64[:, ::1] Q,
-        f64[:, ::1] T, const u32[::1] s, const u32* w
-    ) except -1 nogil:
-    cdef:
-        const u8* g
-        f64* t = &T[0, 0]
-        const f64* p
-        const f64* q
-        f64* p_thr
-        f64* q_thr
-        f64* p_all
-        f64* q_all
-        Py_ssize_t M = s.shape[0]
-        Py_ssize_t N = G.shape[1]
-        Py_ssize_t K = Q.shape[1]
-        Py_ssize_t L
-        Py_ssize_t i, j, l, x
-        int n_thr
-        int tid
-        bint weighted = w != NULL
-        f64 h
-    n_thr = _emWorkers(N, K, M)
-    L = N * K
-    p_all = <f64*>calloc(n_thr * 2 * K, sizeof(f64))
-    q_all = <f64*>calloc(n_thr * L, sizeof(f64))
-    p_thr = NULL
-    q_thr = NULL
-    if (p_all is NULL) or (q_all is NULL):
-        free(p_all)
-        free(q_all)
-        _memoryError()
-    with nogil, parallel(num_threads=n_thr):
-        tid = omp.omp_get_thread_num()
-        p_thr = &p_all[tid * 2 * K]
-        q_thr = &q_all[tid * L]
-        for j in prange(M, schedule="guided"):
-            l = s[j]
-            g = &G[l, 0]
-            p = &P[l, 0]
-            if weighted:
-                if not _specializedEmRowW(
-                        g, p, &Q[0, 0], &P1[l, 0], q_thr, w[j], N, K
-                    ):
-                    for i in range(N):
-                        q = &Q[i, 0]
-                        h = _computeH(p, q, K)
-                        _innerJW(
-                            p, q, &p_thr[0], &p_thr[K], &q_thr[i * K],
-                            g[i], w[j], K, h
-                        )
-                    _outerAccelP(p, &P1[l, 0], &p_thr[0], &p_thr[K], K)
-            elif not _specializedEmRow(g, p, &Q[0, 0], &P1[l, 0], q_thr, N, K):
-                for i in range(N):
-                    q = &Q[i, 0]
-                    h = _computeH(p, q, K)
-                    _innerJ(p, q, &p_thr[0], &p_thr[K], &q_thr[i * K], g[i], K, h)
-                _outerAccelP(p, &P1[l, 0], &p_thr[0], &p_thr[K], K)
-
-    for x in prange(L, schedule="static"):
-        for tid in range(n_thr):
-            t[x] += q_all[tid * L + x]
-    free(p_all)
-    free(q_all)
-    return 0
-
-
-### Form one marker-mini-batch EM map
-cpdef int batchP(
-        const u8[:, ::1] G, const f64[:, ::1] P,
-        f64[:, ::1] P1, const f64[:, ::1] Q,
-        f64[:, ::1] T, const u32[::1] s
-    ) except -1 nogil:
-    return _batchP(G, P, P1, Q, T, s, NULL)
-
-
-### Form one multiplicity-weighted marker-bootstrap EM map
-cpdef int batchW(
-        const u8[:, ::1] G, const f64[:, ::1] P,
-        f64[:, ::1] P1, const f64[:, ::1] Q,
-        f64[:, ::1] T, const u32[::1] s, const u32[::1] w
-    ) except -1 nogil:
-    return _batchP(G, P, P1, Q, T, s, &w[0])
-
-
-### Apply the marker-mini-batch P jump
-cpdef void jumpB(
-        f64[:, ::1] P, const f64[:, ::1] P1,
-        const f64[:, ::1] P2, const u32[::1] s
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t M = s.shape[0]
-        Py_ssize_t K = P.shape[1]
-        Py_ssize_t j, l
-        f64 c1, c2
-    c1 = _qnB(&s[0], &P[0, 0], &P1[0, 0], &P2[0, 0], M, K)
-    c2 = 1.0 - c1
-    for j in prange(M, schedule="guided"):
-        l = s[j]
-        _computeB(&P[l, 0], &P1[l, 0], &P2[l, 0], K, c1, c2)
-
-
 ### Extrapolate weighted P into the proposal buffer
 cpdef void extrapolateW(
         const f64[:, ::1] P, f64[:, ::1] P1, const f64[:, ::1] P2,
@@ -1277,118 +1086,6 @@ cpdef void acceptRows(
         row = rows[j]
         for k in range(P.shape[1]):
             P[row, k] = candidate[row, k]
-
-
-### Form one fixed-P full-data Q map
-cpdef int stepQ(
-        const u8[:, ::1] G, const f64[:, ::1] P,
-        const f64[:, ::1] Q, f64[:, ::1] T
-    ) except -1 nogil:
-    cdef:
-        const u8* g
-        f64* t = &T[0, 0]
-        const f64* p
-        f64* q_thr
-        f64* q_all
-        Py_ssize_t M = G.shape[0]
-        Py_ssize_t N = G.shape[1]
-        Py_ssize_t K = Q.shape[1]
-        Py_ssize_t L
-        Py_ssize_t i, j, x
-        int n_thr
-        int tid
-        f64 h
-    n_thr = _emWorkers(N, K, M)
-    L = N * K
-    q_all = <f64*>calloc(n_thr * L, sizeof(f64))
-    q_thr = NULL
-    if q_all is NULL:
-        _memoryError()
-    with nogil, parallel(num_threads=n_thr):
-        tid = omp.omp_get_thread_num()
-        q_thr = &q_all[tid * L]
-        for j in prange(M, schedule="guided"):
-            g = &G[j, 0]
-            p = &P[j, 0]
-            if not _specializedQRow(g, p, &Q[0, 0], q_thr, N, K):
-                for i in range(N):
-                    h = _computeH(p, &Q[i, 0], K)
-                    _innerQ(p, &q_thr[i * K], K, g[i], h)
-
-    for x in prange(L, schedule="static"):
-        for tid in range(n_thr):
-            t[x] += q_all[tid * L + x]
-    free(q_all)
-    return 0
-
-
-### Form one optionally weighted fixed-P marker-batch Q map
-cdef int _stepBatchQ(
-        const u8[:, ::1] G, const f64[:, ::1] P,
-        const f64[:, ::1] Q, f64[:, ::1] T,
-        const u32[::1] s, const u32* w
-    ) except -1 nogil:
-    cdef:
-        const u8* g
-        f64* t = &T[0, 0]
-        const f64* p
-        f64* q_thr
-        f64* q_all
-        Py_ssize_t M = s.shape[0]
-        Py_ssize_t N = G.shape[1]
-        Py_ssize_t K = Q.shape[1]
-        Py_ssize_t L
-        Py_ssize_t i, j, l, x
-        int n_thr
-        int tid
-        bint weighted = w != NULL
-        f64 h
-    n_thr = _emWorkers(N, K, M)
-    L = N * K
-    q_all = <f64*>calloc(n_thr * L, sizeof(f64))
-    q_thr = NULL
-    if q_all is NULL:
-        _memoryError()
-    with nogil, parallel(num_threads=n_thr):
-        tid = omp.omp_get_thread_num()
-        q_thr = &q_all[tid * L]
-        for j in prange(M, schedule="guided"):
-            l = s[j]
-            g = &G[l, 0]
-            p = &P[l, 0]
-            if weighted:
-                if not _specializedQRowW(g, p, &Q[0, 0], q_thr, w[j], N, K):
-                    for i in range(N):
-                        h = _computeH(p, &Q[i, 0], K)
-                        _innerQW(p, &q_thr[i * K], g[i], w[j], K, h)
-            elif not _specializedQRow(g, p, &Q[0, 0], q_thr, N, K):
-                for i in range(N):
-                    h = _computeH(p, &Q[i, 0], K)
-                    _innerQ(p, &q_thr[i * K], K, g[i], h)
-
-    for x in prange(L, schedule="static"):
-        for tid in range(n_thr):
-            t[x] += q_all[tid * L + x]
-    free(q_all)
-    return 0
-
-
-### Form one fixed-P marker-mini-batch Q map
-cpdef int stepBatchQ(
-        const u8[:, ::1] G, const f64[:, ::1] P,
-        const f64[:, ::1] Q, f64[:, ::1] T,
-        const u32[::1] s
-    ) except -1 nogil:
-    return _stepBatchQ(G, P, Q, T, s, NULL)
-
-
-### Form one multiplicity-weighted fixed-P bootstrap Q map
-cpdef int stepBatchQW(
-        const u8[:, ::1] G, const f64[:, ::1] P,
-        const f64[:, ::1] Q, f64[:, ::1] T,
-        const u32[::1] s, const u32[::1] w
-    ) except -1 nogil:
-    return _stepBatchQ(G, P, Q, T, s, &w[0])
 
 
 ### Form one packed full-data EM map
@@ -1468,7 +1165,7 @@ cpdef int accelPacked(
     return _accelPacked(B, P, P1, Q, T, N, fold >= 0, fold, folds, seed)
 
 
-### Form one packed marker-batch EM map
+### Form one weighted packed marker-bootstrap EM map
 cdef int _batchPacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
@@ -1491,7 +1188,6 @@ cdef int _batchPacked(
         Py_ssize_t L
         Py_ssize_t i, j, marker, x
         int tid, n_thr
-        bint weighted = w != NULL
         f64 h
     n_thr = _emWorkers(N, K, M)
     L = N * K
@@ -1522,26 +1218,15 @@ cdef int _batchPacked(
                 )
             else:
                 _unpackPackedRow(&B[marker, 0], g_thr, N)
-            if weighted:
-                if not _specializedEmRowW(
-                        g_thr, p, &Q[0, 0], &P1[marker, 0], q_thr, w[j], N, K
-                    ):
-                    for i in range(N):
-                        q = &Q[i, 0]
-                        h = _computeH(p, q, K)
-                        _innerJW(
-                            p, q, &p_thr[0], &p_thr[K], &q_thr[i * K],
-                            g_thr[i], w[j], K, h
-                        )
-                    _outerAccelP(p, &P1[marker, 0], &p_thr[0], &p_thr[K], K)
-            elif not _specializedEmRow(
-                    g_thr, p, &Q[0, 0], &P1[marker, 0], q_thr, N, K
+            if not _specializedEmRowW(
+                    g_thr, p, &Q[0, 0], &P1[marker, 0], q_thr, w[j], N, K
                 ):
                 for i in range(N):
                     q = &Q[i, 0]
                     h = _computeH(p, q, K)
-                    _innerJ(
-                        p, q, &p_thr[0], &p_thr[K], &q_thr[i * K], g_thr[i], K, h
+                    _innerJW(
+                        p, q, &p_thr[0], &p_thr[K], &q_thr[i * K],
+                        g_thr[i], w[j], K, h
                     )
                 _outerAccelP(p, &P1[marker, 0], &p_thr[0], &p_thr[K], K)
     for x in prange(L, schedule="static"):
@@ -1551,16 +1236,6 @@ cdef int _batchPacked(
     free(q_all)
     free(g_all)
     return 0
-
-
-### Dispatch one packed marker-batch EM map
-cpdef int batchPacked(
-        const u8[:, ::1] B, const f64[:, ::1] P, f64[:, ::1] P1,
-        const f64[:, ::1] Q, f64[:, ::1] T, const u32[::1] s,
-        const Py_ssize_t N, Py_ssize_t fold=-1,
-        Py_ssize_t folds=1, uint64_t seed=0
-    ) except -1 nogil:
-    return _batchPacked(B, P, P1, Q, T, s, NULL, N, fold >= 0, fold, folds, seed)
 
 
 ### Form one multiplicity-weighted packed marker-bootstrap EM map
@@ -1635,7 +1310,7 @@ cpdef int stepQPacked(
     return _stepQPacked(B, P, Q, T, N, fold >= 0, fold, folds, seed)
 
 
-### Form one packed fixed-P marker-batch Q map
+### Form one weighted packed fixed-P bootstrap Q map
 cdef int _stepBatchQPacked(
         const u8[:, ::1] B, const f64[:, ::1] P, const f64[:, ::1] Q,
         f64[:, ::1] T, const u32[::1] s, const u32* w,
@@ -1653,7 +1328,6 @@ cdef int _stepBatchQPacked(
         Py_ssize_t L
         Py_ssize_t i, j, marker, x
         int tid, n_thr
-        bint weighted = w != NULL
         f64 h
     n_thr = _emWorkers(N, K, M)
     L = N * K
@@ -1679,33 +1353,18 @@ cdef int _stepBatchQPacked(
                 )
             else:
                 _unpackPackedRow(&B[marker, 0], g_thr, N)
-            if weighted:
-                if not _specializedQRowW(
-                        g_thr, &P[marker, 0], &Q[0, 0], q_thr, w[j], N, K
-                    ):
-                    for i in range(N):
-                        h = _computeH(&P[marker, 0], &Q[i, 0], K)
-                        _innerQW(&P[marker, 0], &q_thr[i * K], g_thr[i], w[j], K, h)
-            elif not _specializedQRow(g_thr, &P[marker, 0], &Q[0, 0], q_thr, N, K):
+            if not _specializedQRowW(
+                    g_thr, &P[marker, 0], &Q[0, 0], q_thr, w[j], N, K
+                ):
                 for i in range(N):
                     h = _computeH(&P[marker, 0], &Q[i, 0], K)
-                    _innerQ(&P[marker, 0], &q_thr[i * K], K, g_thr[i], h)
+                    _innerQW(&P[marker, 0], &q_thr[i * K], g_thr[i], w[j], K, h)
     for x in prange(L, schedule="static"):
         for tid in range(n_thr):
             t[x] += q_all[tid * L + x]
     free(q_all)
     free(g_all)
     return 0
-
-
-### Dispatch one packed fixed-P marker-batch Q map
-cpdef int stepBatchQPacked(
-        const u8[:, ::1] B, const f64[:, ::1] P, const f64[:, ::1] Q,
-        f64[:, ::1] T, const u32[::1] s,
-        const Py_ssize_t N, Py_ssize_t fold=-1,
-        Py_ssize_t folds=1, uint64_t seed=0
-    ) except -1 nogil:
-    return _stepBatchQPacked(B, P, Q, T, s, NULL, N, fold >= 0, fold, folds, seed)
 
 
 ### Form one multiplicity-weighted packed fixed-P bootstrap Q map
@@ -1868,7 +1527,7 @@ cpdef int accelLikelihood(
     return 0
 
 
-### Form one optionally weighted marker-batch likelihood EM map
+### Form one weighted likelihood-bootstrap EM map
 cdef int _batchLikelihood(
         const f32[:, :, ::1] G, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
@@ -1890,7 +1549,6 @@ cdef int _batchLikelihood(
         Py_ssize_t i, j, k, marker, x
         int tid, n_thr
         bint train
-        bint weighted = w != NULL
         f64 h
     n_thr = _emWorkers(N, K, M)
     L = N * K
@@ -1921,20 +1579,14 @@ cdef int _batchLikelihood(
                 if flatLikelihood(G[marker, i, 0], G[marker, i, 1], G[marker, i, 2]):
                     _innerFlatLikelihood(
                         q, &p_thr[0], &p_thr[K], &q_thr[i * K], K,
-                        w[j] if weighted else 1
+                        w[j]
                     )
                     continue
                 h = _clampP(_computeH(p, q, K))
-                if weighted:
-                    _innerLikelihoodW(
-                        &G[marker, i, 0], p, q, &p_thr[0], &p_thr[K],
-                        &q_thr[i * K], w[j], K, h
-                    )
-                else:
-                    _innerLikelihood(
-                        &G[marker, i, 0], p, q, &p_thr[0], &p_thr[K],
-                        &q_thr[i * K], K, h
-                    )
+                _innerLikelihoodW(
+                    &G[marker, i, 0], p, q, &p_thr[0], &p_thr[K],
+                    &q_thr[i * K], w[j], K, h
+                )
             if train:
                 _outerAccelP(p, &P1[marker, 0], &p_thr[0], &p_thr[K], K)
             else:
@@ -1946,17 +1598,6 @@ cdef int _batchLikelihood(
     free(p_all)
     free(q_all)
     return 0
-
-
-### Form one marker-batch genotype-likelihood EM map
-cpdef int batchLikelihood(
-        const f32[:, :, ::1] G, const f64[:, ::1] P,
-        f64[:, ::1] P1, const f64[:, ::1] Q,
-        f64[:, ::1] T, const u32[::1] s,
-        Py_ssize_t fold=-1, Py_ssize_t folds=1,
-        uint64_t seed=0
-    ) except -1 nogil:
-    return _batchLikelihood(G, P, P1, Q, T, s, NULL, fold, folds, seed)
 
 
 ### Form one multiplicity-weighted likelihood-bootstrap EM map
@@ -2022,7 +1663,7 @@ cpdef int stepQLikelihood(
     return 0
 
 
-### Form one optionally weighted marker-batch fixed-P likelihood Q map
+### Form one weighted fixed-P likelihood-bootstrap Q map
 cdef int _stepBatchQLikelihood(
         const f32[:, :, ::1] G, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
@@ -2039,7 +1680,6 @@ cdef int _stepBatchQLikelihood(
         Py_ssize_t L
         Py_ssize_t i, j, k, marker, x
         int tid, n_thr
-        bint weighted = w != NULL
         bint flat
         f64 h, d, a, b, c
     n_thr = _emWorkers(N, K, M)
@@ -2060,34 +1700,20 @@ cdef int _stepBatchQLikelihood(
                 flat = flatLikelihood(G[marker, i, 0], G[marker, i, 1], G[marker, i, 2])
                 if flat:
                     for k in range(K):
-                        q_thr[i * K + k] += 2.0 * (<f64>w[j] if weighted else 1.0)
+                        q_thr[i * K + k] += 2.0 * <f64>w[j]
                     continue
                 h = _clampP(_computeH(&P[marker, 0], &Q[i, 0], K))
                 d = _likelihoodDosage(&G[marker, i, 0], h)
                 a = d / h
                 b = (2.0 - d) / (1.0 - h)
                 c = a - b
-                if weighted:
-                    for k in range(K):
-                        q_thr[i * K + k] += <f64>w[j] * (P[marker, k] * c + b)
-                else:
-                    for k in range(K):
-                        q_thr[i * K + k] += P[marker, k] * c + b
+                for k in range(K):
+                    q_thr[i * K + k] += <f64>w[j] * (P[marker, k] * c + b)
     for x in prange(L, schedule="static"):
         for tid in range(n_thr):
             t[x] += q_all[tid * L + x]
     free(q_all)
     return 0
-
-
-### Form one marker-batch fixed-P likelihood Q map
-cpdef int stepBatchQLikelihood(
-        const f32[:, :, ::1] G, const f64[:, ::1] P,
-        const f64[:, ::1] Q, f64[:, ::1] T,
-        const u32[::1] s, Py_ssize_t fold=-1,
-        Py_ssize_t folds=1, uint64_t seed=0
-    ) except -1 nogil:
-    return _stepBatchQLikelihood(G, P, Q, T, s, NULL, fold, folds, seed)
 
 
 ### Form one multiplicity-weighted fixed-P likelihood-bootstrap Q map
@@ -2102,7 +1728,7 @@ cpdef int stepBatchQLikelihoodW(
 
 ### Accumulate a genotype tile with sample-owned Q reductions
 cdef int _tiledEm(
-        const u8[:, ::1] B, const f32[:, :, ::1] L, bint packed,
+        const u8[:, ::1] B, const f32[:, :, ::1] L,
         const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T,
         const Py_ssize_t N, const u32[::1] s=None, const u32[::1] weights=None,
@@ -2141,9 +1767,9 @@ cdef int _tiledEm(
     n_use = min(N, omp.omp_get_max_threads())
     n_thr = n_use
     used[0] = n_use
-    g_all = <u8*>calloc(n_use * n_blk, sizeof(u8)) if packed else NULL
+    g_all = <u8*>calloc(n_use * n_blk, sizeof(u8)) if not gl else NULL
     p_all = NULL if fixed else <f64*>calloc(n_use * c * 2 * K, sizeof(f64))
-    if (packed and g_all is NULL) or (not fixed and p_all is NULL):
+    if (not gl and g_all is NULL) or (not fixed and p_all is NULL):
         free(g_all)
         free(p_all)
         _memoryError()
@@ -2162,7 +1788,7 @@ cdef int _tiledEm(
                 used[0] = n_thr
             beg = N * tid // n_thr
             end = N * (tid + 1) // n_thr
-            if packed:
+            if not gl:
                 g_buf = &g_all[tid * n_blk]
                 g = g_buf
             if not fixed:
@@ -2210,9 +1836,7 @@ cdef int _tiledEm(
                                     pa, pb, &T[z + i, 0], w, K, h
                                 )
                         continue
-                    if not packed:
-                        g = &B[marker, z]
-                    elif not masked and (z & 3) == 0:
+                    if not masked and (z & 3) == 0:
                         _unpackPackedRow(&B[marker, z >> 2], g_buf, r)
                     else:
                         for i in range(r):
@@ -2256,16 +1880,7 @@ cpdef int tiledPacked(
         const Py_ssize_t N, const u32[::1] s=None, const u32[::1] weights=None,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
     ) except -1 nogil:
-    return _tiledEm(B, None, True, P, P1, Q, T, N, s, weights, fold, folds, seed)
-
-
-### Apply one decoded full, indexed, or weighted tiled EM map
-cpdef int tiledDecoded(
-        const u8[:, ::1] G, const f64[:, ::1] P,
-        f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T,
-        const u32[::1] s=None, const u32[::1] weights=None
-    ) except -1 nogil:
-    return _tiledEm(G, None, False, P, P1, Q, T, Q.shape[0], s, weights, -1, 1, 0)
+    return _tiledEm(B, None, P, P1, Q, T, N, s, weights, fold, folds, seed)
 
 
 ### Apply one likelihood full, indexed, or weighted tiled EM map
@@ -2275,4 +1890,4 @@ cpdef int tiledLikelihood(
         const u32[::1] s=None, const u32[::1] weights=None,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
     ) except -1 nogil:
-    return _tiledEm(None, L, False, P, P1, Q, T, Q.shape[0], s, weights, fold, folds, seed)
+    return _tiledEm(None, L, P, P1, Q, T, Q.shape[0], s, weights, fold, folds, seed)

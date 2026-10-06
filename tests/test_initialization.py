@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import assertValid, makeEmFixture, makeFixture, packGenotypes
 
-from fastmixture2 import defaults, kernels, shared, svd, utils
+from fastmixture2 import defaults, kernels, svd, utils
 
 M, N, K, G, P, Q, BLOCK = makeFixture()
 
@@ -16,7 +16,7 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 ### Check initialization
 class InitializationTest(unittest.TestCase):
     def test_initialization_rejects_k_exceeding_data_dimensions(self):
-        for kind in ("decoded", "packed", "likelihood"):
+        for kind in ("packed", "likelihood"):
             for m, n in ((2, 7), (7, 2)):
                 G, _, _, rng = makeEmFixture(kind, m, n, 3)
                 with (
@@ -32,7 +32,7 @@ class InitializationTest(unittest.TestCase):
         rng = np.random.default_rng(1)
         geno = rng.integers(0, 3, (8, 5), dtype=np.uint8)
         self.assertEqual(defaults.svdWidth(8, 5, 2), 4)
-        p, q = utils.initializeUnsupervised(geno, 3, rng)
+        p, q = utils.initializeUnsupervised(packGenotypes(geno), 3, rng)
         self.assertTrue(np.all(np.isfinite(p)))
         self.assertTrue(np.all(np.isfinite(q)))
         assertValid(p, q)
@@ -40,7 +40,7 @@ class InitializationTest(unittest.TestCase):
         # A zero oversampling direction requires the direct-SVD fallback
         rng = np.random.default_rng(4604)
         geno = rng.integers(0, 3, (4, 6), dtype=np.uint8)
-        p, q = utils.initializeUnsupervised(geno, 4, rng, strict=False)
+        p, q = utils.initializeUnsupervised(packGenotypes(geno), 4, rng, strict=False)
         self.assertTrue(np.all(np.isfinite(p)))
         self.assertTrue(np.all(np.isfinite(q)))
         assertValid(p, q)
@@ -49,9 +49,8 @@ class InitializationTest(unittest.TestCase):
         geno = G.copy()
         geno[0] = 9
         packed = packGenotypes(geno)
-        for data in (geno, packed):
-            with self.assertRaises(ValueError):
-                utils.initializeUnsupervised(data, K, np.random.default_rng(31))
+        with self.assertRaises(ValueError):
+            utils.initializeUnsupervised(packed, K, np.random.default_rng(31))
         with patch.object(defaults, "ALS_MAX_ITERATIONS", 5):
             p, q = utils.initializeUnsupervised(
                 packed,
@@ -89,26 +88,30 @@ class InitializationTest(unittest.TestCase):
         assertValid(p, q)
 
     def test_streamed_subsample_projection_matches_materialized_als(self):
+        packed = packGenotypes(G)
         f = np.empty(M, dtype=np.float32)
-        shared.estimateFreq(G, f)
+        kernels.estimateFreq(packed, f)
         s = utils.initializationMarkers(M, 80)
-        U, S, V = utils.randomSVD(G, f, K - 1, s.size, 31, 1, np.random.default_rng(37), s)
+        U, S, V = utils.randomSVD(packed, f, K - 1, s.size, 31, 1, np.random.default_rng(37), s)
         X = G.astype(np.float32) - 2.0 * f[:, None]
         X[G == 9] = 0.0
         U1 = X @ (V * (1.0 / S))
         U1[s] = U
         p0, q0 = utils.factorSub(U, U1, S, V, f, s, 5, 1e-5, np.random.default_rng(41))
-        p1, q1 = utils.factorSubStream(G, U, S, V, f, s, 31, 5, 1e-5, np.random.default_rng(41))
+        p1, q1 = utils.factorSubStream(
+            packed, U, S, V, f, s, 31, 5, 1e-5, np.random.default_rng(41)
+        )
 
         # Tiled float32 BLAS products can round differently
         np.testing.assert_allclose(p1, p0, atol=2 * np.finfo(np.float32).eps, rtol=0.0)
         np.testing.assert_allclose(q1, q0, atol=3e-6, rtol=0.0)
 
     def test_hoisted_als_scaling_matches_per_tile_float64_conversion(self):
+        packed = packGenotypes(G)
         f = np.empty(M, dtype=np.float32)
-        shared.estimateFreq(G, f)
+        kernels.estimateFreq(packed, f)
         s = utils.initializationMarkers(M, 80)
-        U, S, V = utils.randomSVD(G, f, K - 1, s.size, 31, 1, np.random.default_rng(37), s)
+        U, S, V = utils.randomSVD(packed, f, K - 1, s.size, 31, 1, np.random.default_rng(37), s)
         X = G.astype(np.float32) - 2.0 * f[:, None]
         X[G == 9] = 0.0
         U1 = X @ (V * (1.0 / S))
@@ -130,7 +133,7 @@ class InitializationTest(unittest.TestCase):
                 def fit():
                     rng = np.random.default_rng(41)
                     if stream:
-                        return utils.factorSubStream(G, U, S, V, f, s, 31, 5, 1e-5, rng)
+                        return utils.factorSubStream(packed, U, S, V, f, s, 31, 5, 1e-5, rng)
                     return utils.factorSub(U, U1, S, V, f, s, 5, 1e-5, rng)
 
                 with (
@@ -146,8 +149,8 @@ class InitializationTest(unittest.TestCase):
                     np.testing.assert_array_equal(q1, q0)
 
     def test_supervised_initialization_accepts_read_only_genotypes(self):
-        geno = G[:17, :13].copy()
-        geno.flags.writeable = False
+        geno = packGenotypes(G[:17, :13])
+        geno["data"].flags.writeable = False
         p = np.random.default_rng(43).uniform(0.1, 0.9, (17, K))
         y = np.tile(np.arange(1, K + 1, dtype=np.uint8), 5)[:13]
         kernels.initP(geno, p, y)

@@ -163,18 +163,10 @@ class LargeCudaTest(unittest.TestCase):
                     np.testing.assert_allclose(q.get(), qr, atol=2e-12, rtol=2e-12)
                     if not fixed:
                         np.testing.assert_allclose(p.get(), pr, atol=2e-12, rtol=2e-12)
-                if not stream:
-                    if fixed:
-                        D["map_q"](D, D["P"], D["Q"], q, True)
-                    else:
-                        D["map"](D, D["P"], D["Q"], p, q, True)
-                    np.testing.assert_allclose(q.get(), qr, atol=2e-7, rtol=2e-6)
-                    if not fixed:
-                        np.testing.assert_allclose(p.get(), pr, atol=2e-7, rtol=2e-6)
                 del D, p, q
         gpu._releaseCuda(cp)
 
-    def test_high_k_likelihood_warmup_keeps_valid_monotone_parameters(self):
+    def test_high_k_likelihood_em_rescue_keeps_valid_monotone_parameters(self):
         cp = loadCupy()
         for fixed in (False, True):
             G, P, Q = fixture(128, True)
@@ -182,30 +174,18 @@ class LargeCudaTest(unittest.TestCase):
             gpu._prepareOptimizer(D, None, fixed)
             p, q = D["P"], D["Q"]
             L = D["likelihood"](D, p, q)
-            run = {"batches": 3, "hybrid_min_block_markers": 5, "quiet": True}
-            L1 = gpu._miniBatchWarm(
-                np,
-                D,
-                p,
-                q,
-                D["p1"],
-                D["p2"],
-                D["q1"],
-                D["q2"],
-                P,
-                Q,
-                np.random.default_rng(41),
-                L,
-                run,
-                fixed,
+            L1, first = gpu._likelihoodProposal(
+                D, p, q, D["p1"], D["p2"], D["q1"], D["q2"], L, fixed
             )
+            po = p if fixed else D["p1" if first else "p2"]
+            qo = D["q1" if first else "q2"]
             with self.subTest(fixed=fixed):
-                self.assertGreaterEqual(L1, L)
-                self.assertAlmostEqual(L1, kernels.loglike(G, p.get(), q.get()), places=8)
-                assertValid(p.get(), q.get())
-                if fixed:
-                    np.testing.assert_array_equal(p.get(), P)
-            del D, p, q
+                self.assertGreater(L1, L)
+                self.assertAlmostEqual(L1, kernels.loglike(G, po.get(), qo.get()), places=8)
+                assertValid(po.get(), qo.get())
+                np.testing.assert_array_equal(p.get(), P)
+                np.testing.assert_array_equal(q.get(), Q)
+            del D, p, q, po, qo
         gpu._releaseCuda(cp)
 
     def test_wide_qn_and_zal_update_every_component(self):
@@ -266,13 +246,7 @@ class LargeCudaTest(unittest.TestCase):
                 G, P, Q = fixture(128, gl)
                 initial = kernels.loglikeMissing(G, P, Q)
                 seen = []
-                run = {
-                    "iter": 3,
-                    "tole": 1e-9,
-                    "check": 1,
-                    "quiet": True,
-                    "hybrid_warm_iterations": 0,
-                }
+                run = {"iter": 3, "tole": 1e-9, "check": 1, "quiet": True}
                 run["save"] = lambda p, q, L, n: seen.append((L, n))
                 fn = gpu.likelihoodRun if gl else gpu.sqpRun
                 res = fn(G, P, Q, np.full(Q.shape[0], 2.0 * P.shape[0]), None, run, fixed=fixed)

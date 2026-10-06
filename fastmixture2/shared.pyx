@@ -176,17 +176,6 @@ cdef extern from *:
         return extra;
     }
 
-    static inline void fm_call_values(
-            const unsigned char *__restrict g, double *__restrict h,
-            size_t n, int missing) {
-        #pragma omp simd
-        for (size_t i = 0; i < n; ++i) {
-            const double a = h[i], u = 1.0 - a;
-            h[i] = missing && g[i] == 9 ? 1.0 :
-                (g[i] > 0 ? a : u) * (g[i] > 1 ? a : u);
-        }
-    }
-
     // Specialize weighting before the parallel reduction.
     #define FM_DEFINE_ZAL_PRODUCTS(NAME, WEIGHTED)                          \
     static inline void NAME(                                               \
@@ -252,7 +241,6 @@ cdef extern from *:
     void fm_vector_logs(f64*, f64*, f64*, size_t) noexcept nogil
     void fm_log_values(const f64*, f64*, size_t) noexcept nogil
     f64 fm_log_products(f64*, f64*, size_t, size_t) noexcept nogil
-    void fm_call_values(const u8*, f64*, size_t, int) noexcept nogil
     void fm_zal_products(
         const f32*, const f32*, size_t, const f32*, const f32*, size_t,
         int, int, f64*, f64*, const u32*, size_t
@@ -271,6 +259,7 @@ del _exp
 cdef const f64 PRO_MIN = 1e-5
 cdef const f64 PRO_MAX = 1.0 - 1e-5
 cdef const f64 DEV_MIN = 1e-10
+
 # Keep blocks divisible by four for packed byte offsets
 cdef const Py_ssize_t LIKELIHOOD_SAMPLE_BLOCK = 65_536
 cdef const size_t SHARED_SCRATCH_BYTES = 536_870_912
@@ -371,20 +360,6 @@ cdef inline bint _specializedH(
     else:
         return False
     return True
-
-
-### Count observed alleles for one decoded sample
-cdef inline f64 _countDecodedSample(
-        const u8* G, const Py_ssize_t M, const Py_ssize_t N,
-        const Py_ssize_t n
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t j
-        f64 count = 0.0
-    for j in range(M):
-        if G[j * N + n] != 9:
-            count += 2.0
-    return count
 
 
 ### Estimate one packed frequency and optionally count sample missingness
@@ -574,48 +549,6 @@ cdef inline f64 _computeI(const f64* p, const f64* q, const Py_ssize_t K) noexce
     for k in range(K):
         h += p[k] * q[k]
     return h
-
-
-### Compute one complete decoded likelihood row
-cdef inline f64 _computeL(const u8* g, f64* h, const Py_ssize_t N) noexcept nogil:
-    cdef:
-        Py_ssize_t i
-        f64 r = 0.0
-        f64 d
-    for i in range(N):
-        d = <f64>g[i]
-        r += d * log(h[i]) + (2.0 - d) * log(1.0 - h[i])
-    return r
-
-
-### Compute one missing-aware decoded likelihood row
-cdef inline f64 _computeM(const u8* g, f64* h, const Py_ssize_t N) noexcept nogil:
-    cdef:
-        Py_ssize_t i
-        f64 r = 0.0
-        f64 d
-    for i in range(N):
-        d = <f64>g[i]
-        r += d * log(h[i]) + (2.0 - d) * log(1.0 - h[i]) if g[i] != 9 else 0.0
-    return r
-
-
-### Compute one vectorized decoded likelihood row
-cdef inline f64 _computeVectorL(
-        const u8* g, f64* h, f64* log_h, f64* log_c,
-        const Py_ssize_t N
-    ) noexcept nogil:
-    fm_call_values(g, h, N, False)
-    return fm_log_products(h, log_h, N, 16)
-
-
-### Compute one missing-aware vector likelihood row
-cdef inline f64 _computeVectorM(
-        const u8* g, f64* h, f64* log_h, f64* log_c,
-        const Py_ssize_t N
-    ) noexcept nogil:
-    fm_call_values(g, h, N, True)
-    return fm_log_products(h, log_h, N, 16)
 
 
 ### Compute one vectorized packed likelihood row
@@ -855,80 +788,6 @@ cdef inline f64 _packedLoglikeFoldBlocked(
     return res
 
 
-### Evaluate decoded likelihood in sample blocks
-cdef inline f64 _decodedLoglikeBlocked(
-        const u8* g, const f64* Q, const f64* p,
-        f64* h, f64* log_h, f64* log_c,
-        const Py_ssize_t N, const Py_ssize_t K,
-        const Py_ssize_t blk, const bint vec,
-        const bint missing
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t beg = 0
-        Py_ssize_t n
-        f64 res = 0.0
-    while beg < N:
-        n = min(blk, N - beg)
-        if not _specializedH(&Q[beg * K], p, h, n, K):
-            _computeH(&Q[beg * K], p, h, n, K)
-        if vec:
-            res += (
-                _computeVectorM(&g[beg], h, log_h, log_c, n)
-                if missing else _computeVectorL(&g[beg], h, log_h, log_c, n)
-            )
-        else:
-            res += _computeM(&g[beg], h, n) if missing else _computeL(&g[beg], h, n)
-        beg += blk
-    return res
-
-
-### Expand packed genotypes and count observed alleles
-cpdef int expandPacked(
-        const u8[:, ::1] B, u8[:, ::1] G, f64[::1] q_nrm
-    ) except -1 nogil:
-    cdef:
-        u8[4] recode = [2, 9, 1, 0]
-        u8* g
-        f64* Q_cnt
-        f64* Q_all
-        u8 mask = 3
-        u8 byte
-        Py_ssize_t M = G.shape[0]
-        Py_ssize_t N = G.shape[1]
-        Py_ssize_t N_b = B.shape[1]
-        Py_ssize_t i, j, b, x, bit
-        int n_thr = _sharedWorkers(M, N, sizeof(f64), 1)
-        int tid
-        size_t mem = 0
-    x = 0
-    Q_cnt = NULL
-    _workspaceSize(&mem, <size_t>n_thr, <size_t>N, sizeof(f64))
-    Q_all = <f64*>calloc(1, mem)
-    if Q_all is NULL:
-        _memoryError()
-    with nogil, parallel(num_threads=n_thr):
-        Q_cnt = &Q_all[omp.omp_get_thread_num() * N]
-        for j in prange(M, schedule="guided"):
-            i = 0
-            g = &G[j, 0]
-            for b in range(N_b):
-                byte = B[j, b]
-                for bit in range(4):
-                    g[i] = recode[(byte >> 2 * bit) & mask]
-                    if g[i] != 9:
-                        Q_cnt[i] += 2.0
-                    i = i + 1
-                    if i == N:
-                        break
-
-    # Merge thread rows in one deterministic sample-parallel pass
-    for x in prange(N, schedule="static"):
-        for tid in range(n_thr):
-            q_nrm[x] += Q_all[tid * N + x]
-    free(Q_all)
-    return 0
-
-
 ### Count missing entries from one packed row
 cdef inline void _countPackedRowMissing(
         const u8* row, u32* missing,
@@ -1068,21 +927,6 @@ cpdef int countPackedRowsFold(
     return 0
 
 
-### Mask one reproducible decoded entry fold
-cpdef void maskFold(
-        u8[:, ::1] G, const Py_ssize_t fold, const Py_ssize_t folds,
-        const uint64_t seed
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t M = G.shape[0]
-        Py_ssize_t N = G.shape[1]
-        Py_ssize_t i, j
-    for j in prange(M, schedule="static"):
-        for i in range(N):
-            if G[j, i] != 9 and entryFold(j * N + i, seed, folds) == fold:
-                G[j, i] = 9
-
-
 ### Mask one reproducible packed marker row
 cdef inline void _maskPackedRow(
         u8* row, const Py_ssize_t marker, const Py_ssize_t N,
@@ -1132,16 +976,6 @@ cpdef void maskFoldPacked(
         Py_ssize_t j
     for j in prange(M, schedule="static"):
         _maskPackedRow(&B[j, 0], j, N, fold, folds, seed)
-
-
-### Count observed alleles without a dense mask
-cpdef void countObserved(const u8[:, ::1] G, f64[::1] q_nrm) noexcept nogil:
-    cdef:
-        Py_ssize_t M = G.shape[0]
-        Py_ssize_t N = G.shape[1]
-        Py_ssize_t i
-    for i in prange(N, schedule="static"):
-        q_nrm[i] = _countDecodedSample(&G[0, 0], M, N, i)
 
 
 ### Count training likelihood entries without materializing a fold
@@ -1208,7 +1042,7 @@ cpdef uint64_t informativeLikelihoodCount(
 cpdef uint64_t informativeWeightedCount(
         const u8[:, ::1] B, const f32[:, :, ::1] L,
         const u32[::1] markers, const u32[::1] weights,
-        Py_ssize_t N, bint packed=False, Py_ssize_t fold=-1,
+        Py_ssize_t N, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
     ) noexcept nogil:
     cdef:
@@ -1228,49 +1062,10 @@ cpdef uint64_t informativeWeightedCount(
                 if not flatLikelihood(L[j, i, 0], L[j, i, 1], L[j, i, 2]):
                     count += wt
             else:
-                d = decodePacked(&B[j, 0], i) if packed else B[j, i]
+                d = decodePacked(&B[j, 0], i)
                 if d != 9:
                     count += wt
     return count
-
-
-### Initialize supervised P
-cpdef int initP(const u8[:, ::1] G, f64[:, ::1] P, const u8[::1] y) except -1 nogil:
-    cdef:
-        const u8* g
-        f64* p
-        f64* x
-        f64* x_all
-        Py_ssize_t M = G.shape[0]
-        Py_ssize_t N = G.shape[1]
-        Py_ssize_t K = P.shape[1]
-        Py_ssize_t i, j, k
-        f64 a
-        int n_thr = _sharedWorkers(M, K, sizeof(f64), 1)
-        size_t mem = 0
-    x = NULL
-    _workspaceSize(&mem, <size_t>n_thr, <size_t>K, sizeof(f64))
-    x_all = <f64*>calloc(1, mem)
-    if x_all is NULL:
-        _memoryError()
-    with nogil, parallel(num_threads=n_thr):
-        # Allocate thread-local ancestry counts
-        x = &x_all[omp.omp_get_thread_num() * K]
-        for j in prange(M, schedule="guided"):
-            g = &G[j, 0]
-            p = &P[j, 0]
-            for i in range(N):
-                if (g[i] != 9) and (y[i] > 0):
-                    x[y[i] - 1] += 2.0
-                    p[y[i] - 1] += <f64>g[i]
-            for k in range(K):
-                a = p[k]
-                if x[k] > 0.0:
-                    a = a / x[k]
-                p[k] = _clampP(a)
-                x[k] = 0.0
-    free(x_all)
-    return 0
 
 
 ### Initialize one supervised likelihood-frequency row
@@ -1382,27 +1177,6 @@ cpdef void superQ(f64[:, ::1] Q, const u8[::1] y) noexcept nogil:
             _setQ(&Q[i, 0], y[i] - 1, K)
 
 
-### Estimate marker allele frequencies
-cpdef void estimateFreq(
-        const u8[:, ::1] G, f32[::1] f, f32 empty=0.5
-    ) noexcept nogil:
-    cdef:
-        const u8* g
-        Py_ssize_t M = G.shape[0]
-        Py_ssize_t N = G.shape[1]
-        Py_ssize_t i, j
-        uint64_t c, n
-    for j in prange(M, schedule="guided"):
-        c = 0
-        n = 0
-        g = &G[j, 0]
-        for i in range(N):
-            if g[i] != 9:
-                c = c + <uint64_t>g[i]
-                n = n + 2
-        f[j] = <f32>(<f64>c / <f64>n) if n > 0 else empty
-
-
 ### Estimate packed marker allele frequencies
 cpdef void estimateFreqPacked(
         const u8[:, ::1] B, f32[::1] f, const Py_ssize_t N,
@@ -1457,10 +1231,10 @@ cpdef int initPPacked(
     return 0
 
 
-### Evaluate packed or decoded calls with bounded worker buffers
+### Evaluate packed calls with bounded worker buffers
 cdef f64 _calledLoglike(
         const u8[:, ::1] G, const f64[:, ::1] P, const f64[:, ::1] Q,
-        const Py_ssize_t N, const bint packed, const bint missing,
+        const Py_ssize_t N, const bint missing,
         const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
     ) except? -1 nogil:
     cdef:
@@ -1493,12 +1267,7 @@ cdef f64 _calledLoglike(
             log_h = &log_h_all[omp.omp_get_thread_num() * blk]
             log_c = &log_c_all[omp.omp_get_thread_num() * blk]
         for j in prange(M, schedule="guided"):
-            if not packed:
-                r += _decodedLoglikeBlocked(
-                    &G[j, 0], &Q[0, 0], &P[j, 0], h, log_h,
-                    log_c, N, K, blk, vec, missing
-                )
-            elif fold >= 0:
+            if fold >= 0:
                 r += _packedLoglikeFoldBlocked(
                     &G[j, 0], &Q[0, 0], &P[j, 0], h, log_h,
                     log_c, j, N, K, blk, vec, fold, folds, seed
@@ -1529,14 +1298,6 @@ cdef f64 _calledLoglike(
     return r
 
 
-### Evaluate the exact decoded log-likelihood
-cpdef f64 loglike(
-        const u8[:, ::1] G, const f64[:, ::1] P, const f64[:, ::1] Q,
-        bint missing=False
-    ) except? -1 nogil:
-    return _calledLoglike(G, P, Q, G.shape[1], False, missing, -1, 1, 0)
-
-
 ### Evaluate the exact packed log-likelihood
 cpdef f64 loglikePacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
@@ -1544,37 +1305,7 @@ cpdef f64 loglikePacked(
         bint missing=False, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
     ) except? -1 nogil:
-    return _calledLoglike(B, P, Q, N, True, missing, fold, folds, seed)
-
-
-### Evaluate one decoded held-out fold
-cpdef void devianceFold(
-        const u8[:, ::1] G, const f64[:, ::1] P, const f64[:, ::1] Q,
-        f64[::1] res,
-        const Py_ssize_t fold, const Py_ssize_t folds,
-        const uint64_t seed
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t M = G.shape[0]
-        Py_ssize_t N = G.shape[1]
-        Py_ssize_t K = Q.shape[1]
-        Py_ssize_t i, j
-        f64 r = 0.0
-        f64 count = 0.0
-        f64 d, h
-    for j in prange(M, schedule="guided"):
-        for i in range(N):
-            if (
-                G[j, i] != 9
-                and entryFold(j * N + i, seed, folds) == fold
-            ):
-                h = 2.0 * _computeI(&P[j, 0], &Q[i, 0], K)
-                d = <f64>G[j, i]
-                r += d * log(_clampD(d / h))
-                r += (2.0 - d) * log(_clampD((2.0 - d) / (2.0 - h)))
-                count += 1.0
-    res[0] = r
-    res[1] = count
+    return _calledLoglike(B, P, Q, N, missing, fold, folds, seed)
 
 
 ### Evaluate one packed held-out fold
@@ -2064,7 +1795,7 @@ cpdef void likelihoodFold(
 cdef inline f64 _weightedCallRow(
         const u8* row, const f64* p, const f64* Q,
         const Py_ssize_t N, const Py_ssize_t K, const Py_ssize_t j,
-        const bint packed, const Py_ssize_t fold,
+        const Py_ssize_t fold,
         const Py_ssize_t folds, const uint64_t seed
     ) noexcept nogil:
     cdef:
@@ -2072,8 +1803,6 @@ cdef inline f64 _weightedCallRow(
         f64[512] a
         f64[512] c
         Py_ssize_t b, n, i
-        u8 g
-        f64 d
         f64 r = 0.0
         bint vec = fm_vector_log_available() != 0 and N >= 64
     for b in range(0, N, 512):
@@ -2082,31 +1811,16 @@ cdef inline f64 _weightedCallRow(
             _computeH(&Q[b * K], p, h, n, K)
         for i in range(n):
             h[i] = _clampP(h[i])
-        if packed:
-            if fold >= 0:
-                r += (
-                    _packedVectorFoldRange(row, h, a, c, j, b, n, N, fold, folds, seed)
-                    if vec else _packedLikelihoodFoldRange(row, h, j, b, n, N, fold, folds, seed)
-                )
-            else:
-                r += (
-                    _packedVectorM(&row[b >> 2], h, a, c, n)
-                    if vec else _packedLikelihood(&row[b >> 2], h, n, True)
-                )
-        elif fold < 0:
-            r += _computeVectorM(&row[b], h, a, c, n) if vec else _computeM(&row[b], h, n)
+        if fold >= 0:
+            r += (
+                _packedVectorFoldRange(row, h, a, c, j, b, n, N, fold, folds, seed)
+                if vec else _packedLikelihoodFoldRange(row, h, j, b, n, N, fold, folds, seed)
+            )
         else:
-            if vec:
-                fm_vector_logs(h, a, c, n)
-            for i in range(n):
-                g = row[b + i]
-                if g == 9 or heldOut(j, b + i, N, fold, folds, seed):
-                    continue
-                d = <f64>g
-                r += (
-                    d * a[i] + (2.0 - d) * c[i]
-                    if vec else d * log(h[i]) + (2.0 - d) * log(1.0 - h[i])
-                )
+            r += (
+                _packedVectorM(&row[b >> 2], h, a, c, n)
+                if vec else _packedLikelihood(&row[b >> 2], h, n, True)
+            )
     return r
 
 
@@ -2115,7 +1829,7 @@ cpdef f64 loglikeWeighted(
         const u8[:, ::1] B, const f32[:, :, ::1] L,
         const f64[:, ::1] P, const f64[:, ::1] Q,
         const u32[::1] markers, const u32[::1] weights,
-        bint packed=False, Py_ssize_t fold=-1,
+        Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
     ) noexcept nogil:
     cdef:
@@ -2131,6 +1845,6 @@ cpdef f64 loglikeWeighted(
             )
             continue
         total += <f64>weights[z] * _weightedCallRow(
-            &B[j, 0], &P[j, 0], &Q[0, 0], N, K, j, packed, fold, folds, seed
+            &B[j, 0], &P[j, 0], &Q[0, 0], N, K, j, fold, folds, seed
         )
     return total

@@ -8,7 +8,7 @@ from time import perf_counter as time
 import numpy as np
 
 from fastmixture2 import defaults, kernels, sqp
-from fastmixture2.kernels import genotypeShape, isLikelihood, isPacked, scoreImproves
+from fastmixture2.kernels import genotypeShape, isLikelihood, scoreImproves
 
 
 ### Print elapsed time at the shared tab stop
@@ -60,35 +60,28 @@ def finishRun(run, L, n, conv, status, sec):
     }
 
 
-### Form two joint or fixed-P EM maps over all markers or one batch
-def _emMaps(G, P0, Q0, T, P1, P2, Q1, Q2, y=None, s=None):
-    M = genotypeShape(G)[0] if s is None else s.shape[0]
+### Form two joint or fixed-P full-data EM maps
+def _emMaps(G, P0, Q0, T, P1, P2, Q1, Q2, y=None):
+    M = genotypeShape(G)[0]
     fixed = P1 is None
-    args = () if s is None else (s,)
-    if fixed:
-        scan = kernels.stepQ if s is None else kernels.stepBatchQ
-    else:
-        scan = kernels.accelP if s is None else kernels.batchP
+    scan = kernels.stepQ if fixed else kernels.accelP
 
     # Preserve supervision between the two EM maps
     for p, q, po, qo in ((P0, Q0, P1, Q1), (P1, Q1, P2, Q2)):
         if fixed:
-            scan(G, P0, q, T, *args)
+            scan(G, P0, q, T)
         else:
-            scan(G, p, po, q, T, *args)
+            scan(G, p, po, q, T)
         kernels.accelQ(q, qo, T, M)
         if y is not None:
             kernels.superQ(qo, y)
 
 
 ### Apply two EM maps and one joint or fixed-P QN jump
-def quasi(G, P0, Q0, T, P1, P2, Q1, Q2, y=None, s=None):
-    _emMaps(G, P0, Q0, T, P1, P2, Q1, Q2, y, s)
+def quasi(G, P0, Q0, T, P1, P2, Q1, Q2, y=None):
+    _emMaps(G, P0, Q0, T, P1, P2, Q1, Q2, y)
     if P1 is not None:
-        if s is None:
-            kernels.jumpP(P0, P1, P2)
-        else:
-            kernels.jumpB(P0, P1, P2, s)
+        kernels.jumpP(P0, P1, P2)
     kernels.jumpQ(Q0, Q1, Q2)
     if y is not None:
         kernels.superQ(Q0, y)
@@ -473,14 +466,14 @@ def sqpState(
 
 ### Apply bounded SQP updates in Q/P order
 def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=False):
-    gl, pack = isLikelihood(G), isPacked(G)
+    gl = isLikelihood(G)
     if score and (gl or y is not None or markers is not None or weights is not None):
         raise ValueError("Scored Q updates require unweighted genotypes and unlabeled samples")
     T = S["blas"]
     with T[0].limit(limits=1, user_api="blas"):
         f, n, s = kernels._mask(G)
         N = Q.shape[0]
-        B = G["data"] if gl or pack else G
+        B = G["data"]
         r = defaults.LIKELIHOOD_TRUST_RADIUS
         g = None if gl else B
         L = B if gl else None
@@ -518,7 +511,6 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
                 S["B"],
                 T[1],
                 True,
-                pack,
                 gl,
                 N,
                 n0=b,
@@ -558,7 +550,6 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
                 S["B"],
                 T[1],
                 False,
-                pack,
                 gl,
                 N,
                 m0=b,
@@ -855,7 +846,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         save(P, Q, L, off)
         last = off
 
-    method = "Q-first SQP/ZAL | scalar-QN fallback"
+    method = "Q-first SQP/ZAL | exact EM/QN rescue"
     if fixed:
         method = f"fixed-P {method}"
     quiet = run.get("quiet", False)
@@ -954,77 +945,13 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
 
 
 ### Run joint or fixed-frequency ancestry optimization
-def hybridRun(G, P, Q, q_nrm, y, rng, run, fixed=False):
+def hybridRun(G, P, Q, q_nrm, y, run, fixed=False):
     gl = isLikelihood(G)
     L0 = run.get("L0")
     if run.get("gpu"):
         from fastmixture2 import gpu
 
         fit = gpu.likelihoodRun if gl else gpu.sqpRun
-        return fit(G, P, Q, q_nrm, y, run, L0=L0, rng=rng, fixed=fixed)
-    if not gl:
-        return sqpRun(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
-
-    defaults.validateK(Q.shape[1])
-    M = genotypeShape(G)[0]
-    W = (
-        0
-        if run.get("off", 0)
-        else run.get("hybrid_warm_iterations", defaults.HYBRID_WARM_ITERATIONS)
-    )
-    m0 = run.get("hybrid_min_block_markers", defaults.HYBRID_MIN_BLOCK_MARKERS)
-    B = defaults.hybridBatches(M, run.get("batches", defaults.HYBRID_BATCHES), m0)
-    like = _loglike(G, q_nrm)
-    quiet = run.get("quiet", False)
-    if W > 0 and B > 1:
-        P1, P2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
-        Q1, Q2 = np.empty_like(Q), np.empty_like(Q)
-        T = np.zeros_like(Q)
-
-        # Keep P/Q for rollback if warm-up fails
-        P0 = None if fixed else P.copy()
-        Q0 = Q.copy()
-
-        # Reuse indices for one marker window
-        c = (M + B - 1) // B
-        s = np.arange(c, dtype=np.uint32)
-        order = np.arange(B, dtype=np.uint32)
-        L = like(G, P, Q)
-        unit = "epoch" if W == 1 else "epochs"
-        desc = f"Mini-batch QN warm-up ({W:,} {unit})"
-        logInfo(run, f"Warm-up: {B:,} marker windows | {W:,} {unit}")
-        if not quiet:
-            print(f"{desc}.", end="", flush=True)
-        ts = time()
-        off = 0
-        for w in range(1, W + 1):
-            lap = time()
-            rng.shuffle(order)
-            for z in order:
-                b = int(z)
-                i, j = b * M // B, (b + 1) * M // B
-                s += np.uint32((i - off) % (1 << 32))
-                off = i
-                x = s[: j - i]
-                quasi(G, P, Q, T, P1, P2, Q1, Q2, None if fixed else y, s=x)
-            logInfo(run, f"Warm epoch {w:,}: {time() - lap:,.1f} s")
-
-        # Accept the complete warm phase only after one exact full-data score
-        L1 = like(G, P, Q)
-        sec = time() - ts
-        if not quiet:
-            printTiming(f"{desc}.", sec, replace=True)
-        if not np.isfinite(L1) or L1 < L:
-            if not fixed:
-                P[:] = P0
-            Q[:] = Q0
-            logInfo(run, "Warm-up result: rejected | checkpoint restored")
-            if not quiet:
-                print("Warm-up rejected. Restored the initial estimate.")
-        else:
-            L = L1
-            logInfo(run, f"Warm-up result: accepted | log-likelihood {L:,.1f}")
-        del P1, P2, Q1, Q2, T, P0, Q0, s, order
-        L0 = L
-
-    return likelihoodRun(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
+        return fit(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
+    fit = likelihoodRun if gl else sqpRun
+    return fit(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)

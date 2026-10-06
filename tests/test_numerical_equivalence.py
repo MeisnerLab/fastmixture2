@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from helpers import blasLikelihoodQ, loadCupy, makeFixture, packGenotypes
+from helpers import blasLikelihoodQ, foldMask, loadCupy, makeFixture, packGenotypes
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp, utils
 
@@ -29,16 +29,37 @@ class CpuEquivalenceTest(unittest.TestCase):
                         g[::3, ::7] = 9
                     obs = g != 9
                     d = g[obs]
-                    ref = np.sum(d * np.log(h[obs]) + (2 - d) * np.log1p(-h[obs]))
+                    terms = np.zeros_like(h)
+                    terms[obs] = d * np.log(h[obs]) + (2 - d) * np.log1p(-h[obs])
+                    ref = terms.sum()
+
+                    # Bound positive dot products and scalar packed-row reductions
+                    unit = np.finfo(float).eps / 2
+                    dot = 2 * k * unit / (1 - 2 * k * unit)
+                    dh = dot * h[obs]
+                    err = np.sum(
+                        -d * np.log1p(-dh / h[obs]) - (2 - d) * np.log1p(-dh / (1 - h[obs]))
+                    )
+                    steps = (2 * n + m) * unit
+                    acc = steps / (1 - steps)
+                    tol = 1e-8 + (3e-14 + acc) * abs(ref) + (1 + acc) * err
                     like = kernels.loglikeMissing if missing else kernels.loglike
                     with self.subTest(K=k, N=n, missing=missing):
-                        np.testing.assert_allclose(like(g, p, q), ref, atol=1e-8, rtol=3e-14)
+                        self.assertLessEqual(abs(like(packGenotypes(g), p, q) - ref), tol)
+                        np.testing.assert_allclose(
+                            like(packGenotypes(g[2:]), p[2:], q),
+                            terms[2:].sum(),
+                            atol=1e-8,
+                            rtol=3e-14,
+                        )
 
     def test_grouped_called_scores_preserve_tiny_products(self):
         g = np.full((3, 513), 2, dtype=np.uint8)
         p, q = np.full((3, 3), 1e-12), np.full((513, 3), 1 / 3)
         ref = 2 * g.size * np.log(np.longdouble(p[0, 0]))
-        np.testing.assert_allclose(shared.loglike(g, p, q), ref, atol=1e-8, rtol=3e-14)
+        np.testing.assert_allclose(
+            kernels.loglike(packGenotypes(g), p, q), ref, atol=1e-8, rtol=3e-14
+        )
 
     def test_weighted_scores_match_extended_precision_across_tiles(self):
         rng = np.random.default_rng(709)
@@ -54,23 +75,17 @@ class CpuEquivalenceTest(unittest.TestCase):
                 w = rng.integers(1, 5, u.size, dtype=np.uint32)
                 h = np.clip(p.astype(np.longdouble) @ q.astype(np.longdouble).T, 1e-5, 1 - 1e-5)
                 for fold in (False, True):
-                    mask = np.zeros_like(g)
-                    if fold:
-                        shared.maskFold(mask, 1, 5, 42)
-                    obs = (g != 9) & (mask != 9)
+                    mask = foldMask(g.shape, 1, 5, 42) if fold else np.zeros(g.shape, dtype=bool)
+                    obs = (g != 9) & ~mask
                     d = np.where(obs, g, 0)
                     ll = np.where(obs, d * np.log(h) + (2 - d) * np.log(1 - h), 0)
                     ref = np.sum(ll[u] * w[:, None], dtype=np.longdouble)
-                    for data in (g, packGenotypes(g)):
-                        if fold:
-                            if kernels.isPacked(data):
-                                data = kernels.foldView(data, 1, 5, 42)
-                            else:
-                                data = data.copy()
-                                shared.maskFold(data, 1, 5, 42)
-                        with self.subTest(K=k, N=n, fold=fold, packed=kernels.isPacked(data)):
-                            got = kernels.loglikeWeighted(data, p, q, u, w)
-                            np.testing.assert_allclose(got, ref, atol=1e-8, rtol=3e-14)
+                    data = packGenotypes(g)
+                    if fold:
+                        data = kernels.foldView(data, 1, 5, 42)
+                    with self.subTest(K=k, N=n, fold=fold):
+                        got = kernels.loglikeWeighted(data, p, q, u, w)
+                        np.testing.assert_allclose(got, ref, atol=1e-8, rtol=3e-14)
 
     def test_grouped_likelihood_scores_preserve_tiny_terms(self):
         x = np.full((3, 513, 3), np.float32(1e-36))
@@ -96,16 +111,76 @@ class CpuEquivalenceTest(unittest.TestCase):
                 ref[j] = p[j] + np.linalg.solve(q.T @ (w[j, :, None] * q), s[j] @ q)
             np.clip(ref, 1e-5, 1 - 1e-5, out=ref)
             with self.subTest(K=k):
-                for data in (g, packGenotypes(g)):
-                    out = np.empty_like(p)
-                    hp, gp = np.empty((5, k, k)), np.empty_like(p)
-                    if data is g:
-                        sqp.updateP(g, q, p, out, hp, gp)
-                    else:
-                        sqp.updatePPackedFold(
-                            data["data"], q, p, out, hp, gp, q.shape[0], 0, -1, 1, 0
-                        )
-                    np.testing.assert_allclose(out, ref, atol=5e-13, rtol=5e-13)
+                data = packGenotypes(g)
+                out = np.empty_like(p)
+                hp, gp = np.empty((5, k, k)), np.empty_like(p)
+                sqp.updatePPackedFold(data["data"], q, p, out, hp, gp, q.shape[0], 0, -1, 1, 0)
+                np.testing.assert_allclose(out, ref, atol=5e-13, rtol=5e-13)
+
+    def test_packed_statistics_match_dense_derivatives(self):
+        rng = np.random.default_rng(700)
+        m, n = 19, 23
+        g = rng.integers(0, 3, (m, n), dtype=np.uint8)
+        g[::5, ::3] = 9
+        data = packGenotypes(g)["data"]
+        for k in range(2, 18):
+            p = rng.uniform(0.1, 0.9, (m, k))
+            q = rng.dirichlet(np.ones(k), n)
+            h = p @ q.T
+            obs = (g != 9) & ~foldMask(g.shape, 1, 4, 73)
+            d = np.where(obs, g, 0)
+            s = np.where(obs, d / h - (2 - d) / (1 - h), 0)
+            w = np.where(obs, d / h**2 + (2 - d) / (1 - h) ** 2, 0)
+            state = functions.sqpState(p, q, m, n)
+            pool, work = state["blas"]
+            hp, gp = state["hp"][:14], state["gp"][:14]
+            hq, gq = state["hq"][:13], state["gq"][:13]
+            po, qo = np.empty_like(p[3:17]), np.empty_like(q[2:15])
+            with self.subTest(K=k), pool.limit(limits=1, user_api="blas"):
+                sqp.updateBlas(
+                    data,
+                    None,
+                    p,
+                    q[2:15],
+                    qo,
+                    hq,
+                    gq,
+                    state["B"],
+                    work,
+                    True,
+                    False,
+                    n,
+                    n0=2,
+                    fold=1,
+                    folds=4,
+                    seed=73,
+                )
+                np.testing.assert_allclose(gq, (s.T @ p)[2:15], atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(
+                    hq, np.einsum("mn,mk,ml->nkl", w, p, p)[2:15], atol=2e-13, rtol=2e-13
+                )
+                sqp.updateBlas(
+                    data[3:17],
+                    None,
+                    p[3:17],
+                    q,
+                    po,
+                    hp,
+                    gp,
+                    state["B"],
+                    work,
+                    False,
+                    False,
+                    n,
+                    m0=3,
+                    fold=1,
+                    folds=4,
+                    seed=73,
+                )
+                np.testing.assert_allclose(gp, (s @ q)[3:17], atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(
+                    hp, np.einsum("mn,nk,nl->mkl", w, q, q)[3:17], atol=2e-13, rtol=2e-13
+                )
 
     def test_likelihood_statistics_match_dense_derivatives(self):
         rng = np.random.default_rng(701)
@@ -161,17 +236,15 @@ class CpuEquivalenceTest(unittest.TestCase):
                 flat = (l0 == l1) & (l0 == l2)
                 den[flat] = l0[flat]
                 for fold in (False, True):
-                    mask = np.zeros((m, n), dtype=np.uint8)
-                    if fold:
-                        shared.maskFold(mask, 1, 4, 71)
-                    ref = float(np.log(den[mask != 9]).sum())
+                    mask = foldMask((m, n), 1, 4, 71) if fold else np.zeros((m, n), dtype=bool)
+                    ref = float(np.log(den[~mask]).sum())
                     data = kernels.foldView(g, 1, 4, 71) if fold else g
                     with self.subTest(K=k, N=n, fold=fold):
                         obs = kernels.loglike(data, p, q)
                         self.assertLessEqual(abs(obs - ref), 64 * np.finfo(float).eps * abs(ref))
                         u = np.array([16, 0, 5, 5, 8], dtype=np.uint32)
                         w = np.array([0, 2, 7, 1, 3], dtype=np.uint32)
-                        row = np.where(mask != 9, np.log(den), 0).sum(axis=1)
+                        row = np.where(~mask, np.log(den), 0).sum(axis=1)
                         ref = float(row[u] @ w.astype(np.longdouble))
                         obs = kernels.loglikeWeighted(data, p, q, u, w)
                         self.assertLessEqual(abs(obs - ref), 64 * np.finfo(float).eps * abs(ref))
@@ -191,15 +264,15 @@ class CpuEquivalenceTest(unittest.TestCase):
         rng = np.random.default_rng(721)
         g = rng.integers(0, 3, (137, 53), dtype=np.uint8)
         g[::13, ::7] = 9
-        for data in (g, packGenotypes(g)):
-            f = np.empty(g.shape[0], dtype=np.float32)
-            kernels.estimateFreq(data, f)
-            out = [
-                utils.randomSVD(data, f, 3, 137, 31, 2, np.random.default_rng(51), s)
-                for s in (None, np.arange(137, dtype=np.uint32))
-            ]
-            for a, b in zip(*out, strict=True):
-                np.testing.assert_array_equal(a, b)
+        data = packGenotypes(g)
+        f = np.empty(g.shape[0], dtype=np.float32)
+        kernels.estimateFreq(data, f)
+        out = [
+            utils.randomSVD(data, f, 3, 137, 31, 2, np.random.default_rng(51), s)
+            for s in (None, np.arange(137, dtype=np.uint32))
+        ]
+        for a, b in zip(*out, strict=True):
+            np.testing.assert_array_equal(a, b)
 
 
 ### Compare CUDA proposals and scores with independent CPU calculations

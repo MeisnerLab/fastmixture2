@@ -10,7 +10,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import _unpack, makeFixture, packGenotypes, referenceEmMap, writePlink
 
-from fastmixture2 import defaults, em, kernels, shared, utils
+from fastmixture2 import defaults, em, kernels, svd, utils
 from fastmixture2.kernels import isMemoryMapped
 
 M, N, K, G, P, Q, BLOCK = makeFixture()
@@ -28,20 +28,24 @@ class GenotypesTest(unittest.TestCase):
             P = rng.uniform(0.1, 0.9, (M, K))
             Q = rng.dirichlet(np.ones(K), N)
             P_ref, Q_ref = referenceEmMap(G, P, Q)
-            for fn, X in ((em.accelP, G), (kernels.accelP, B)):
-                P1 = np.empty_like(P)
-                Q1 = np.empty_like(Q)
-                T = np.zeros_like(Q)
-                fn(X, P.copy(), P1, Q, T)
-                em.accelQ(Q, Q1, T, M)
-                np.testing.assert_allclose(P1, P_ref, atol=2e-13, rtol=2e-13)
-                np.testing.assert_allclose(Q1, Q_ref, atol=2e-13, rtol=2e-13)
-            for fn, X in ((em.stepQ, G), (kernels.stepQ, B)):
-                Q1 = np.empty_like(Q)
-                T = np.zeros_like(Q)
-                fn(X, P, Q, T)
-                em.accelQ(Q, Q1, T, M)
-                np.testing.assert_allclose(Q1, Q_ref, atol=2e-13, rtol=2e-13)
+            for tiled in (False, True):
+                with self.subTest(K=K, tiled=tiled):
+                    P1 = np.empty_like(P)
+                    Q1 = np.empty_like(Q)
+                    T = np.zeros_like(Q)
+                    if tiled:
+                        em.tiledPacked(B["data"], P, P1, Q, T, N)
+                    else:
+                        kernels.accelP(B, P, P1, Q, T)
+                    em.accelQ(Q, Q1, T, M)
+                    np.testing.assert_allclose(P1, P_ref, atol=2e-13, rtol=2e-13)
+                    np.testing.assert_allclose(Q1, Q_ref, atol=2e-13, rtol=2e-13)
+                    if tiled:
+                        em.tiledPacked(B["data"], P, None, Q, T, N)
+                    else:
+                        kernels.stepQ(B, P, Q, T)
+                    em.accelQ(Q, Q1, T, M)
+                    np.testing.assert_allclose(Q1, Q_ref, atol=2e-13, rtol=2e-13)
 
     def test_specialized_and_generic_likelihood_match_reference(self):
         rng = np.random.default_rng(103)
@@ -56,14 +60,12 @@ class GenotypesTest(unittest.TestCase):
             ref = np.sum(G * np.log(H) + (2.0 - G) * np.log1p(-H))
             obs = G_m != 9
             ref_m = np.sum(G_m[obs] * np.log(H[obs]) + (2.0 - G_m[obs]) * np.log1p(-H[obs]))
-            np.testing.assert_almost_equal(shared.loglike(G, P, Q), ref, decimal=10)
             np.testing.assert_almost_equal(kernels.loglike(packGenotypes(G), P, Q), ref, decimal=10)
-            np.testing.assert_almost_equal(shared.loglike(G_m, P, Q, True), ref_m, decimal=10)
             np.testing.assert_almost_equal(
                 kernels.loglikeMissing(packGenotypes(G_m), P, Q), ref_m, decimal=10
             )
 
-    def test_packed_likelihood_sample_blocking_matches_decoded_reference(self):
+    def test_packed_likelihood_sample_blocking_matches_dense_reference(self):
         rng = np.random.default_rng(314)
         M, K = 7, 5
         P = rng.uniform(0.1, 0.9, (M, K))
@@ -79,9 +81,6 @@ class GenotypesTest(unittest.TestCase):
                     obs = G != 9
                     ref = np.sum(G[obs] * np.log(H[obs]) + (2.0 - G[obs]) * np.log1p(-H[obs]))
                     like = kernels.loglikeMissing if missing else kernels.loglike
-                    np.testing.assert_allclose(
-                        shared.loglike(G, P, Q, missing), ref, atol=1e-8, rtol=0.0
-                    )
                     np.testing.assert_allclose(like(B, P, Q), ref, atol=1e-8, rtol=0.0)
 
     def test_packed_em_reduction_is_reproducible(self):
@@ -107,23 +106,22 @@ class GenotypesTest(unittest.TestCase):
         np.testing.assert_array_equal(_unpack(packed), geno)
         self.assertEqual(packed["data"].nbytes, M * ((37 + 3) // 4))
 
-        f_dec = np.zeros(M, dtype=np.float32)
-        f_pack = np.zeros_like(f_dec)
-        shared.estimateFreq(geno, f_dec)
+        obs = geno != 9
+        f_ref = (np.where(obs, geno, 0).sum(axis=1) / (2 * obs.sum(axis=1))).astype(np.float32)
+        f_pack = np.empty(M, dtype=np.float32)
         kernels.estimateFreq(packed, f_pack)
-        np.testing.assert_allclose(f_pack, f_dec, atol=0.0)
+        np.testing.assert_array_equal(f_pack, f_ref)
 
-        p = P.copy()
-        q = Q[:37].copy()
-        L_dec = shared.loglike(geno, p, q, True)
-        L_pack = kernels.loglikeMissing(packed, p, q)
-        np.testing.assert_almost_equal(L_pack, L_dec, decimal=8)
+        h = P @ Q[:37].T
+        d = geno[obs]
+        ref = np.sum(d * np.log(h[obs]) + (2 - d) * np.log1p(-h[obs]))
+        np.testing.assert_almost_equal(kernels.loglikeMissing(packed, P, Q[:37]), ref, decimal=8)
 
     def test_frequency_estimation_handles_empty_markers(self):
         geno = np.full((3, 7), 9, dtype=np.uint8)
         packed = packGenotypes(geno)
         fold = kernels.foldView(packed, 0, 2, 73)
-        for data in (geno, packed, fold):
+        for data in (packed, fold):
             freq = np.empty(3, dtype=np.float32)
             kernels.estimateFreq(data, freq)
             np.testing.assert_array_equal(freq, np.full(3, 0.5, dtype=np.float32))
@@ -135,13 +133,17 @@ class GenotypesTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as dr:
             prefix = Path(dr) / "tiny"
             writePlink(prefix, geno)
-            packed, nrm_pack, _, _ = utils.readPlink(str(prefix), packed=True)
-            decoded, nrm_dec, _, _ = utils.readPlink(str(prefix), packed=False)
-        np.testing.assert_array_equal(nrm_pack, nrm_dec)
-        np.testing.assert_array_equal(_unpack(packed), decoded)
-        np.testing.assert_array_equal(decoded, geno)
-        f_ref = np.empty(geno.shape[0], dtype=np.float32)
-        shared.estimateFreq(decoded, f_ref)
+            packed, q_nrm, _, _ = utils.readPlink(str(prefix))
+        np.testing.assert_array_equal(q_nrm, 2.0 * np.sum(geno != 9, axis=0))
+        np.testing.assert_array_equal(_unpack(packed), geno)
+        obs = geno != 9
+        count = 2 * obs.sum(axis=1)
+        f_ref = np.divide(
+            np.where(obs, geno, 0).sum(axis=1),
+            count,
+            out=np.full(geno.shape[0], 0.5),
+            where=count > 0,
+        ).astype(np.float32)
         f_obs = np.empty_like(f_ref)
         kernels.estimateFreq(packed, f_obs)
         np.testing.assert_array_equal(f_obs, f_ref)
@@ -155,7 +157,7 @@ class GenotypesTest(unittest.TestCase):
             prefix = Path(dr) / "mapped"
             writePlink(prefix, geno)
             with patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0):
-                mapped, q_nrm, _, _ = utils.readPlink(str(prefix), packed=True)
+                mapped, q_nrm, _, _ = utils.readPlink(str(prefix))
                 self.assertTrue(isMemoryMapped(mapped))
                 np.testing.assert_array_equal(_unpack(mapped), geno)
                 np.testing.assert_array_equal(q_nrm, 2.0 * np.sum(geno != 9, axis=0))
@@ -170,28 +172,26 @@ class GenotypesTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 utils.readPlink(str(prefix))
 
-    def test_packed_em_and_svd_match_decoded_kernels(self):
-        packed = packGenotypes(G)
-        p_decoded, q_decoded = P.copy(), Q.copy()
-        p_packed, q_packed = P.copy(), Q.copy()
-        work_dec = np.zeros_like(q_decoded)
-        work_pack = np.zeros_like(q_packed)
-        p1_decoded, p1_packed = np.empty_like(P), np.empty_like(P)
-
-        em.accelP(G, p_decoded, p1_decoded, q_decoded, work_dec)
-        kernels.accelP(packed, p_packed, p1_packed, q_packed, work_pack)
-        np.testing.assert_allclose(p1_packed, p1_decoded, atol=1e-12)
-        np.testing.assert_allclose(work_pack, work_dec, atol=1e-10)
-
-        frequencies = np.zeros(M, dtype=np.float32)
-        shared.estimateFreq(G, frequencies)
-        x_decoded = np.empty((31, N), dtype=np.float32)
-        x_packed = np.empty_like(x_decoded)
-        from fastmixture2 import svd
-
-        svd.plinkChunk(G, x_decoded, frequencies, 7)
-        svd.plinkChunkPacked(packed["data"], x_packed, frequencies, packed["samples"], 7)
-        np.testing.assert_array_equal(x_packed, x_decoded)
+    def test_packed_svd_tiles_match_centered_reference(self):
+        geno = G[:, :37].copy()
+        geno[::11, ::7] = 9
+        packed = packGenotypes(geno)
+        for data in (packed, kernels.foldView(packed, 1, 4, 73)):
+            ref = _unpack(data)
+            obs = ref != 9
+            count = 2 * obs.sum(axis=1)
+            f = np.divide(
+                np.where(obs, ref, 0).sum(axis=1), count, out=np.full(M, 0.5), where=count > 0
+            ).astype(np.float32)
+            x = ref.astype(np.float32) - 2.0 * f[:, None]
+            x[~obs] = 0.0
+            out = np.empty((31, 37), dtype=np.float32)
+            mask = kernels._mask(data)
+            svd.plinkChunkPacked(data["data"], out, f, 37, 7, *mask)
+            np.testing.assert_array_equal(out, x[7:38])
+            markers = np.arange(M - 1, -1, -2, dtype=np.uint32)
+            svd.plinkChunkPackedIndexed(data["data"], out, markers, f, 37, 3, *mask)
+            np.testing.assert_array_equal(out, x[markers[3:34]])
 
     def test_p_writer_preserves_physical_marker_order(self):
         with tempfile.TemporaryDirectory() as dr:

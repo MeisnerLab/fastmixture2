@@ -10,7 +10,15 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from helpers import _unpack, makeFixture, makeLikelihoodFixture, packGenotypes, writePlink
+from helpers import (
+    _unpack,
+    foldMask,
+    makeFixture,
+    makeLikelihoodFixture,
+    packGenotypes,
+    referenceEmMap,
+    writePlink,
+)
 
 from fastmixture2 import defaults, functions, kernels, utils
 from fastmixture2 import fastmixture2 as app
@@ -31,7 +39,7 @@ class CrossValidationTest(unittest.TestCase):
         else:
             raise AssertionError("Expected --exact-cv validation failure")
 
-    def test_entry_cv_masks_each_observation_once_and_matches_packed(self):
+    def test_entry_cv_masks_each_observation_once_and_matches_dense_truth(self):
         geno = G[:37, :19].copy()
         geno[::7, ::5] = 9
         packed = packGenotypes(geno)
@@ -40,17 +48,25 @@ class CrossValidationTest(unittest.TestCase):
         membership = np.zeros(geno.shape, dtype=np.uint8)
         held_out = 0
         for fold in range(folds):
-            fold_dec, nrm_dec = maskFold(geno, fold, folds, seed)
+            held = foldMask(geno.shape, fold, folds, seed) & (geno != 9)
+            fold_dec = geno.copy()
+            fold_dec[held] = 9
+            nrm_dec = 2.0 * np.sum(fold_dec != 9, axis=0)
             fold_pack, nrm_pack = maskFold(packed, fold, folds, seed)
             np.testing.assert_array_equal(_unpack(fold_pack), fold_dec)
             np.testing.assert_array_equal(nrm_pack, nrm_dec)
             membership += ((geno != 9) & (fold_dec == 9)).astype(np.uint8)
 
-            dev_dec = kernels.devianceFold(geno, P[:37], Q[:19], fold, folds, seed)
+            h = 2.0 * (P[:37] @ Q[:19].T)[held]
+            d = geno[held].astype(np.float64)
+            dev_dec = np.sum(
+                d * np.log(np.maximum(d / h, 1e-300))
+                + (2.0 - d) * np.log(np.maximum((2.0 - d) / (2.0 - h), 1e-300))
+            )
             dev_pack = kernels.devianceFold(packed, P[:37], Q[:19], fold, folds, seed)
-            np.testing.assert_almost_equal(dev_dec[0], dev_pack[0], decimal=11)
-            self.assertEqual(dev_dec[1], dev_pack[1])
-            held_out += dev_dec[1]
+            np.testing.assert_almost_equal(dev_dec, dev_pack[0], decimal=11)
+            self.assertEqual(np.count_nonzero(held), dev_pack[1])
+            held_out += dev_pack[1]
         np.testing.assert_array_equal(membership[geno != 9], 1)
         np.testing.assert_array_equal(membership[geno == 9], 0)
         self.assertEqual(held_out, int(np.sum(geno != 9)))
@@ -62,7 +78,9 @@ class CrossValidationTest(unittest.TestCase):
         mapped = packedGenotypes(packed["data"], packed["samples"], mapped=True)
         original = packed["data"].copy()
         fold, folds, seed = 2, 5, 7219873
-        dense, nrm_ref = maskFold(geno, fold, folds, seed)
+        dense = geno.copy()
+        dense[foldMask(geno.shape, fold, folds, seed)] = 9
+        nrm_ref = 2.0 * np.sum(dense != 9, axis=0)
         view, nrm_obs = maskFold(mapped, fold, folds, seed)
 
         self.assertTrue(isFoldMasked(view))
@@ -70,36 +88,43 @@ class CrossValidationTest(unittest.TestCase):
         np.testing.assert_array_equal(packed["data"], original)
         np.testing.assert_array_equal(nrm_obs, nrm_ref)
 
-        f_ref = np.empty(53, dtype=np.float32)
+        called = dense != 9
+        f_ref = (np.where(called, dense, 0).sum(axis=1) / (2.0 * called.sum(axis=1))).astype(
+            np.float32
+        )
         f_obs = np.empty(53, dtype=np.float32)
-        kernels.estimateFreq(dense, f_ref)
         kernels.estimateFreq(view, f_obs)
         np.testing.assert_allclose(f_obs, f_ref, atol=1e-7)
 
         p = P[:53].copy()
         q = Q[:31].copy()
-        L_ref = kernels.loglikeMissing(dense, p, q)
+        h = p @ q.T
+        L_ref = np.sum((dense * np.log(h) + (2.0 - dense) * np.log1p(-h))[called])
         L_obs = kernels.loglikeMissing(view, p, q)
         np.testing.assert_almost_equal(L_obs, L_ref, decimal=10)
 
-        x_ref = np.empty((17, 31), dtype=np.float32)
+        x_ref = np.where(called[3:20], dense[3:20] - 2.0 * f_ref[3:20, None], 0.0).astype(
+            np.float32
+        )
         x_obs = np.empty_like(x_ref)
-        utils._centeredChunk(dense, x_ref, f_ref, 3)
         utils._centeredChunk(view, x_obs, f_obs, 3)
         np.testing.assert_allclose(x_obs, x_ref, atol=1e-7)
 
-        p_ref = np.empty_like(p)
+        p_ref, _ = referenceEmMap(dense, p, q)
         p_obs = np.empty_like(p)
-        t_ref = np.zeros_like(q)
+        d = np.where(called, dense, 2.0 * h)
+        a, b = d / h, (2.0 - d) / (1.0 - h)
+        t_ref = (a - b).T @ p + b.sum(axis=0)[:, None]
         t_obs = np.zeros_like(q)
-        kernels.accelP(dense, p, p_ref, q, t_ref)
         kernels.accelP(view, p, p_obs, q, t_obs)
         np.testing.assert_allclose(p_obs, p_ref, atol=2e-12)
         np.testing.assert_allclose(t_obs, t_ref, atol=2e-10)
 
         p_sqp_ref, p_sqp = np.empty_like(p), np.empty_like(p)
         q_sqp_ref, q_sqp = np.empty_like(q), np.empty_like(q)
-        functions.sqpMap(dense, p, q, p_sqp_ref, q_sqp_ref, functions.sqpState(p, q, 19, 13))
+        functions.sqpMap(
+            packGenotypes(dense), p, q, p_sqp_ref, q_sqp_ref, functions.sqpState(p, q, 19, 13)
+        )
         functions.sqpMap(view, p, q, p_sqp, q_sqp, functions.sqpState(p, q, 19, 13))
         np.testing.assert_allclose(p_sqp, p_sqp_ref, atol=2e-12)
         np.testing.assert_allclose(q_sqp, q_sqp_ref, atol=2e-12)
@@ -195,8 +220,7 @@ class CrossValidationTest(unittest.TestCase):
         fold, folds, seed = 1, 3, 918273
         geno = G.copy()
         geno[::23, ::11] = 9
-        masked, _ = maskFold(geno, fold, folds, seed)
-        held = (geno != 9) & (masked == 9)
+        held = (geno != 9) & foldMask(geno.shape, fold, folds, seed)
         changed = geno.copy()
         changed[held] = 2 - changed[held]
         self.assertTrue(np.any(geno[held] != changed[held]))
@@ -215,8 +239,7 @@ class CrossValidationTest(unittest.TestCase):
         L[::11] = np.float32(1 / 3)
         L[1::13, ::5] = (0.0, 1e-30, 1.0)
         g = kernels.likelihoodData(L)
-        masked, _ = maskFold(np.zeros(L.shape[:2], dtype=np.uint8), fold, folds, seed)
-        held = masked == 9
+        held = foldMask(L.shape[:2], fold, folds, seed)
         changed = L.copy()
         changed[held] = (0.2, 0.6, 0.2)
         self.assertTrue(np.any(L[held] != changed[held]))
@@ -257,7 +280,7 @@ class CrossValidationTest(unittest.TestCase):
         seen = []
 
         ### Inspect and perturb one isolated fold start
-        def fit(_X, p, q, _q_nrm, _y, _rng, _run):
+        def fit(_X, p, q, _q_nrm, _y, _run):
             np.testing.assert_array_equal(p, p0)
             np.testing.assert_array_equal(q, q0)
             self.assertFalse(np.shares_memory(p, p0))
@@ -285,6 +308,7 @@ class CrossValidationTest(unittest.TestCase):
 
     def test_cv_reports_unsuccessful_fold_termination(self):
         G, _, P, Q = makeLikelihoodFixture(M=23, N=11)
+        G = packGenotypes(G)
         run = {"cv": 2, "iter": 1, "tole": 0.0, "check": 100, "quiet": True}
         fits = [
             {"conv": True, "status": "converged", "iter": 3},

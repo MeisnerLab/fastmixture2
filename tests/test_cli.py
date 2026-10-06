@@ -162,11 +162,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertEqual(defaults.initializationMarkerCount(M), expected)
         self.assertEqual(defaults.INITIALIZATION_MARKERS, 100_000)
         self.assertEqual(defaults.SVD_POWER_ITERATIONS, 5)
-        self.assertEqual(defaults.HYBRID_BATCHES, 32)
-        self.assertEqual(defaults.HYBRID_WARM_ITERATIONS, 2)
-        self.assertEqual(defaults.hybridBatches(2_499), 1)
-        self.assertEqual(defaults.hybridBatches(2_500), 2)
-        self.assertEqual(defaults.hybridBatches(1_000_000), 32)
+        self.assertEqual(defaults.GPU_SVD_MIN_SAMPLES, 256)
         self.assertEqual(defaults.GPU_SQP_EXACT_POLISH_ITERATIONS, 2)
         self.assertEqual(defaults.K_MAX, 128)
         self.assertEqual(defaults.SQP_MARKER_CHUNK, 65_536)
@@ -197,25 +193,27 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         )
         self.assertIn("Progress: Every 5 accepted iterations", gl_cfg)
         gl_cfg = app.methodInfo(gl_args, True, "unsupervised", 5)
-        self.assertIn(
-            "CUDA warm-up: marker-window EM/QN | float64 probabilities | float32 statistics",
-            gl_cfg,
-        )
         self.assertIn("CUDA refinement: Q-first SQP/ZAL | exact EM/QN rescue", gl_cfg)
-        self.assertIn("CUDA SQP statistics: float64", gl_cfg)
-        self.assertFalse(any("adaptive" in row for row in gl_cfg))
+        self.assertIn("CUDA float32 SQP statistics: adaptive at K <= 16", gl_cfg)
+        self.assertIn(
+            "CUDA probabilities, derivatives, solves and likelihood checks: float64", gl_cfg
+        )
+        self.assertIn("Streamed, resumed and K > 16 CUDA statistics: float64", gl_cfg)
         gpu_args = buildParser().parse_args(["--bfile", "panel", "--K", "3", "--gpu"])
         gpu_cfg = app.methodInfo(gpu_args, True, "unsupervised", 1)
         self.assertIn("SVD markers: <= 100,000", gpu_cfg)
         self.assertIn("SVD power iterations: 5", gpu_cfg)
+        self.assertIn("CUDA SVD samples: >= 256", gpu_cfg)
+        self.assertIn(
+            "CUDA ALS: >= 100,000 sampled markers | K <= 8 | float64 contractions", gpu_cfg
+        )
         self.assertIn("SVD marker selection: deterministic physical-order midpoints", gpu_cfg)
-        self.assertIn("CUDA warm-up: disabled", gpu_cfg)
         self.assertIn("CUDA float32 SQP statistics: adaptive", gpu_cfg)
+        self.assertIn("CUDA mixed phase: final 2 budgeted iterations use float64", gpu_cfg)
         proj_args = buildParser().parse_args(
             ["--bfile", "panel", "--K", "3", "--gpu", "--projection", "reference.P"]
         )
         proj_cfg = app.methodInfo(proj_args, True, "projection", 1)
-        self.assertIn("CUDA warm-up: disabled", proj_cfg)
         self.assertIn("CUDA float32 fixed-P SQP statistics: adaptive", proj_cfg)
         self.assertIn("Annotated projection A/T and C/G variants: rejected", proj_cfg)
         self.assertIn("Fixed-P SQP/ZAL depth: 3", proj_cfg)
@@ -303,8 +301,6 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                     "3",
                     "--iter",
                     "1",
-                    "--genotype-storage",
-                    "packed",
                     "--checkpoint",
                     str(ckpt),
                     "--out",
@@ -326,7 +322,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertNotIn("J. Meisner", text)
             self.assertIn("Loaded PLINK files.", text)
             self.assertIn("Data size: 40 samples, 80 SNPs.", text)
-            self.assertIn("\nInitialization and warm-up:\nSVD/ALS initialization.", text)
+            self.assertIn("\nInitialization:\nSVD/ALS initialization.", text)
             self.assertIn("Initial log-like:", text)
             self.assertNotIn("\nMode:", text)
             self.assertNotIn("\nDevice:", text)
@@ -365,8 +361,6 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                     "3",
                     "--iter",
                     "1",
-                    "--genotype-storage",
-                    "packed",
                     "--resume",
                     str(ckpt),
                     "--out",
@@ -439,8 +433,6 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                     "--tole",
                     "0",
                 ]
-                if not gl:
-                    args += ["--genotype-storage", "packed"]
                 for mode in ("supervised", "projection"):
                     with self.subTest(likelihood=gl, mode=mode):
                         fixed = mode == "projection"
@@ -449,14 +441,14 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                         saved, results = None, []
 
                         ### Run the real optimizer and inspect the resumed accepted state
-                        def inspect(data, p, q, nr, lab, rng, run, fixed=False):
+                        def inspect(data, p, q, nr, lab, run, fixed=False):
                             if saved is not None:
                                 np.testing.assert_array_equal(p, p0 if fixed else saved[0])
                                 np.testing.assert_array_equal(q, saved[1])
                                 self.assertEqual(run["off"], 1)
                                 self.assertAlmostEqual(run["L0"], saved[2], places=8)
                             before = kernels.loglikeMissing(data, p, q)
-                            res = fit(data, p, q, nr, lab, rng, run, fixed=fixed)
+                            res = fit(data, p, q, nr, lab, run, fixed=fixed)
                             self.assertGreaterEqual(res["like"], before - 1e-9)
                             np.testing.assert_allclose(
                                 res["like"],
@@ -521,7 +513,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         with redirect_stdout(console):
             functions.printTiming("Loaded PLINK files.", 1.0)
             functions.printTiming("SVD/ALS initialization.", 2.0)
-            functions.printTiming("Mini-batch QN warm-up (2 epochs).", 3.0)
+            functions.printTiming("Exact SQP/ZAL refinement.", 3.0)
             functions.printProgress(1, -1234.5, 4.0)
         rows = console.getvalue().splitlines()
         cols = [len(row.rsplit("(", 1)[0].expandtabs(8)) for row in rows]
@@ -577,7 +569,13 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             redirect_stdout(StringIO()),
         ):
             functions.sqpRun(
-                G, p, q, np.full(N, 2.0 * M), None, {"iter": 3, "tole": 0.0, "check": 1}, L0=0.0
+                packGenotypes(G),
+                p,
+                q,
+                np.full(N, 2.0 * M),
+                None,
+                {"iter": 3, "tole": 0.0, "check": 1},
+                L0=0.0,
             )
         self.assertEqual([x[0] for x in calls], [1, 2, 3])
         self.assertEqual([x[2] for x in calls], [1.0, 2.0, 3.0])
@@ -593,7 +591,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             saved.append((p_cur.copy(), q_cur.copy(), L, it))
 
         res = functions.sqpRun(
-            G,
+            packGenotypes(G),
             p,
             q,
             q_nrm,
@@ -609,13 +607,24 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
     def test_cli_defaults_and_mode_controls(self):
         parser = buildParser()
         args = parser.parse_args(["--bfile", "panel", "--K", "5"])
-        self.assertEqual(args.genotype_storage, "auto")
+        self.assertFalse(hasattr(args, "genotype_storage"))
         self.assertFalse(args.gpu)
         self.assertFalse(args.exact_cv)
         gpu_args = parser.parse_args(["--bfile", "panel", "--K", "5", "--gpu"])
         self.assertTrue(gpu_args.gpu)
         cv_args = parser.parse_args(["--bfile", "panel", "--K", "5", "--cv", "5", "--exact-cv"])
         self.assertTrue(cv_args.exact_cv)
+
+    def test_cli_rejects_removed_genotype_storage_option(self):
+        parser = buildParser()
+        self.assertNotIn("--genotype-storage", parser.format_help())
+        for storage in ("auto", "decoded", "packed"):
+            with self.subTest(storage=storage), redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as err:
+                    parser.parse_args(
+                        ["--bfile", "panel", "--K", "3", "--genotype-storage", storage]
+                    )
+                self.assertEqual(err.exception.code, 2)
 
     def test_allow_ambiguous_requires_projection(self):
         args = buildParser().parse_args(["--bfile", "panel", "--K", "5", "--allow-ambiguous"])
@@ -628,93 +637,6 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             utils.initializeUnsupervised(geno, K, np.random.default_rng(31), marker_count=0)
         with self.assertRaises(ValueError):
             utils.initializeUnsupervised(geno, K, np.random.default_rng(31), power_iterations=-1)
-
-    def test_hybrid_warm_phase_uses_one_check_and_restores_checkpoint(self):
-        p, q = P.copy(), Q.copy()
-        p_ref, q_ref = p.copy(), q.copy()
-
-        ### Degrade one warm state deliberately
-        def degrade(_g, p0, q0, *_args, s):
-            p0.fill(0.25)
-            q0.fill(1.0 / q0.shape[1])
-
-        ### Check the restored state passed to the exact tail
-        def inspect_tail(_g, tail_p, tail_q, *_args, L0=None, fixed=False):
-            np.testing.assert_array_equal(tail_p, p_ref)
-            np.testing.assert_array_equal(tail_q, q_ref)
-            self.assertEqual(L0, 10.0)
-            tail = _args[-1]
-            self.assertEqual(tail["iter"], 3)
-            self.assertEqual(tail.get("off", 0), 0)
-            return {"like": L0, "iter": 0, "conv": True}
-
-        with (
-            patch.object(functions, "quasi", side_effect=degrade),
-            patch.object(functions.kernels, "loglike", side_effect=(10.0, 5.0)) as like,
-            patch.object(functions, "likelihoodRun", side_effect=inspect_tail),
-        ):
-            res = functions.hybridRun(
-                kernels.likelihoodData(np.eye(3, dtype=np.float32)[G]),
-                p,
-                q,
-                np.full(N, 2.0 * M),
-                None,
-                np.random.default_rng(73),
-                {
-                    "iter": 3,
-                    "tole": 0.0,
-                    "check": 10,
-                    "batches": 4,
-                    "hybrid_warm_iterations": 2,
-                    "hybrid_min_block_markers": 1,
-                },
-            )
-
-        self.assertEqual(like.call_count, 2)
-        self.assertEqual(res["like"], 10.0)
-
-    def test_projection_warm_phase_restores_best_checkpoint(self):
-        p = P.copy()
-        q = Q.copy()
-        p_ref, q_ref = p.copy(), q.copy()
-
-        ### Degrade one projected warm state deliberately
-        def degrade(_g, _p, q0, *_args, s):
-            q0.fill(1.0 / q0.shape[1])
-
-        ### Check the restored projected state
-        def inspect_tail(_g, tail_p, tail_q, *_args, L0=None, fixed=False):
-            np.testing.assert_array_equal(tail_p, p_ref)
-            np.testing.assert_array_equal(tail_q, q_ref)
-            self.assertEqual(L0, 10.0)
-            return {"like": L0, "iter": 0, "conv": True}
-
-        with (
-            patch.object(functions, "quasi", side_effect=degrade),
-            patch.object(functions.kernels, "loglike", side_effect=(10.0, 5.0)),
-            patch.object(functions, "likelihoodRun", side_effect=inspect_tail),
-        ):
-            res = functions.hybridRun(
-                kernels.likelihoodData(np.eye(3, dtype=np.float32)[G]),
-                p,
-                q,
-                np.full(N, 2.0 * M),
-                None,
-                np.random.default_rng(77),
-                {
-                    "iter": 3,
-                    "tole": 0.0,
-                    "check": 10,
-                    "batches": 4,
-                    "hybrid_warm_iterations": 2,
-                    "hybrid_min_block_markers": 1,
-                },
-                fixed=True,
-            )
-
-        self.assertEqual(res["like"], 10.0)
-        np.testing.assert_array_equal(p, p_ref)
-        np.testing.assert_array_equal(q, q_ref)
 
     def test_supervised_and_projection_cli_modes(self):
         geno = G[:80, :40]

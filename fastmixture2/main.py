@@ -104,12 +104,6 @@ def buildParser():
         help="Tolerance in scaled log-likelihood units (1e-9)",
     )
     parser.add_argument(
-        "--genotype-storage",
-        choices=("auto", "packed", "decoded"),
-        default="auto",
-        help="Genotype representation used by hot kernels (auto)",
-    )
-    parser.add_argument(
         "--gpu",
         action="store_true",
         help="Use the optional auto-scaling CuPy/CUDA ancestry backend",

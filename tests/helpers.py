@@ -3,11 +3,12 @@
 __author__ = "Jonas Meisner"
 
 import gzip
+import sys
 import unittest
 
 import numpy as np
 
-from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp
+from fastmixture2 import defaults, functions, gpu, kernels, sqp
 from fastmixture2.kernels import isFoldMasked, packedGenotypes
 
 
@@ -27,7 +28,6 @@ def blasLikelihoodQ(L, Q, out, P, hess, grad, B, radius, samples=0, n0=0, fold=-
             B,
             work,
             True,
-            False,
             True,
             samples or L.shape[1],
             n0=n0,
@@ -41,8 +41,9 @@ def blasLikelihoodQ(L, Q, out, P, hess, grad, B, radius, samples=0, n0=0, fold=-
 ### Apply independent native statistics for BLAS regression checks
 def nativeSqpMap(G, P, Q, P_out, Q_out, S, y=None, score=False):
     ll = kernels.loglikeMissing(G, P, Q) if score else None
-    gl, pack = kernels.isLikelihood(G), kernels.isPacked(G)
-    data = G["data"] if gl or pack else G
+    gl = kernels.isLikelihood(G)
+    kernels.validateStorage(G)
+    data = G["data"]
     f, n, seed = kernels._mask(G)
     N = Q.shape[0]
     r = defaults.LIKELIHOOD_TRUST_RADIUS
@@ -51,10 +52,8 @@ def nativeSqpMap(G, P, Q, P_out, Q_out, S, y=None, score=False):
         h, g = S["hq"][: e - b], S["gq"][: e - b]
         if gl:
             sqp.updateLikelihoodQ(data, Q[b:e], Q_out[b:e], P, h, g, S["B"], r, N, b, f, n, seed)
-        elif pack:
-            sqp.updateQPackedFold(data, Q[b:e], Q_out[b:e], P, h, g, S["B"], N, b, f, n, seed)
         else:
-            sqp.updateQ(data, Q[b:e], Q_out[b:e], P, h, g, S["B"], b)
+            sqp.updateQPackedFold(data, Q[b:e], Q_out[b:e], P, h, g, S["B"], N, b, f, n, seed)
     if y is not None:
         kernels.superQ(Q_out, y)
     if P_out is None:
@@ -64,10 +63,8 @@ def nativeSqpMap(G, P, Q, P_out, Q_out, S, y=None, score=False):
         h, g = S["hp"][: e - b], S["gp"][: e - b]
         if gl:
             sqp.updateLikelihoodP(data[b:e], Q_out, P[b:e], P_out[b:e], h, g, r, b, f, n, seed)
-        elif pack:
-            sqp.updatePPackedFold(data[b:e], Q_out, P[b:e], P_out[b:e], h, g, N, b, f, n, seed)
         else:
-            sqp.updateP(data[b:e], Q_out, P[b:e], P_out[b:e], h, g)
+            sqp.updatePPackedFold(data[b:e], Q_out, P[b:e], P_out[b:e], h, g, N, b, f, n, seed)
     return ll
 
 
@@ -107,13 +104,33 @@ def writePlink(pfx, G, fam=None, bim=None):
     pfx.with_suffix(".bed").write_bytes(b"\x6c\x1b\x01" + packGenotypes(G)["data"].tobytes())
 
 
-### Decode one packed test fixture and apply its lazy fold mask
+### Compute the independent entry-level CV assignment
+def foldMask(shape, fold, folds, seed):
+    x = np.arange(np.prod(shape), dtype=np.uint64).reshape(shape)
+    with np.errstate(over="ignore"):
+        x += np.uint64(seed) + np.uint64(0x9E3779B97F4A7C15)
+        x = (x ^ (x >> 30)) * np.uint64(0xBF58476D1CE4E5B9)
+        x = (x ^ (x >> 27)) * np.uint64(0x94D049BB133111EB)
+    x ^= x >> 31
+    if sys.platform == "win32":
+        group = x % np.uint64(folds)
+    elif folds <= 1 << 32:
+        low = (x & np.uint64(0xFFFFFFFF)) * np.uint64(folds)
+        group = ((x >> 32) * np.uint64(folds) + (low >> 32)) >> 32
+    else:
+        group = np.fromiter((int(v) * folds >> 64 for v in x.flat), dtype=np.uint64)
+        group = group.reshape(shape)
+    return group == fold
+
+
+### Decode one packed fixture and apply its lazy fold mask
 def _unpack(G):
-    X = np.empty(kernels.genotypeShape(G), dtype=np.uint8)
-    q_nrm = np.zeros(X.shape[1])
-    shared.expandPacked(G["data"], X, q_nrm)
+    N = G["samples"]
+    shifts = np.arange(4, dtype=np.uint8) * 2
+    codes = ((G["data"][:, :, None] >> shifts) & 3).reshape(G["data"].shape[0], -1)
+    X = np.array([2, 9, 1, 0], dtype=np.uint8)[codes[:, :N]]
     if isFoldMasked(G):
-        shared.maskFold(X, G["fold"], G["folds"], G["fold_seed"])
+        X[foldMask(X.shape, G["fold"], G["folds"], G["fold_seed"])] = 9
     return X
 
 
@@ -184,6 +201,8 @@ def cudaAux(_cp):
 
 ### Build deterministic EM inputs for each storage layout
 def makeEmFixture(kind, M, N, K):
+    if kind not in ("packed", "likelihood"):
+        raise ValueError("EM fixtures require packed genotype or likelihood storage")
     rng = np.random.default_rng(7301)
     G = rng.integers(0, 3, (M, N), dtype=np.uint8)
     G[::7, ::9] = 9

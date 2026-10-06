@@ -181,7 +181,6 @@ class GpuCalledTest(unittest.TestCase):
                 None,
                 {"iter": 14, "tole": 0.0, "check": 100, "quiet": True},
                 0.0,
-                None,
                 False,
             )
         self.assertEqual(seen, [(it <= 12, it == 10) for it in range(1, 15)])
@@ -216,7 +215,6 @@ class GpuCalledTest(unittest.TestCase):
                         None,
                         {"iter": 2, "off": 1, "tole": 1.0, "check": 10, "quiet": True},
                         -100.0,
-                        None,
                         fixed,
                     )
                 args = finish.call_args.args
@@ -640,22 +638,22 @@ class GpuCalledTest(unittest.TestCase):
         with patch.object(gpu, "_backendTiles", return_value=iter(rows)):
             np.testing.assert_array_equal(gpu._foldCounts(D), expected)
 
-    def test_hybrid_gpu_dispatches_directly_without_cpu_warm_phase(self):
+    def test_hybrid_gpu_dispatches_directly_without_cpu_em(self):
         geno = packGenotypes(G)
         p = P.copy()
         q = Q.copy()
         q_nrm = np.full(N, 2.0 * M)
         expected = {"like": -123.0, "iter": 2, "conv": True}
-        run = {"iter": 2, "tole": 1e-9, "check": 5, "batches": 32, "gpu": True}
+        run = {"iter": 2, "tole": 1e-9, "check": 5, "gpu": True}
         with (
             patch.object(
-                functions, "quasi", side_effect=AssertionError("GPU path entered CPU warm phase")
-            ) as warm,
+                functions, "quasi", side_effect=AssertionError("GPU path entered CPU EM")
+            ) as em,
             patch.object(gpu, "sqpRun", return_value=expected) as mocked,
         ):
-            res = functions.hybridRun(geno, p, q, q_nrm, None, np.random.default_rng(4), run)
+            res = functions.hybridRun(geno, p, q, q_nrm, None, run)
         self.assertIs(res, expected)
-        warm.assert_not_called()
+        em.assert_not_called()
         mocked.assert_called_once()
         called = mocked.call_args.args
         self.assertIs(called[0], geno)
@@ -671,16 +669,12 @@ class GpuCalledTest(unittest.TestCase):
         run = {"iter": 2, "tole": 1e-9, "check": 1, "gpu": True}
         expected = {"like": -1.0, "iter": 2, "conv": True}
         with patch.object(gpu, "sqpRun", return_value=expected) as mocked:
-            res = functions.hybridRun(
-                geno, P.copy(), Q.copy(), q_nrm, y, np.random.default_rng(3), run
-            )
+            res = functions.hybridRun(geno, P.copy(), Q.copy(), q_nrm, y, run)
             self.assertIs(res, expected)
             self.assertIs(mocked.call_args.args[4], y)
             self.assertIs(mocked.call_args.kwargs["fixed"], False)
 
-            res = functions.hybridRun(
-                geno, P.copy(), Q.copy(), q_nrm, None, np.random.default_rng(3), run, fixed=True
-            )
+            res = functions.hybridRun(geno, P.copy(), Q.copy(), q_nrm, None, run, fixed=True)
             self.assertIs(res, expected)
             self.assertIs(mocked.call_args.args[4], None)
             self.assertIs(mocked.call_args.kwargs["fixed"], True)
@@ -702,12 +696,11 @@ class GpuCalledTest(unittest.TestCase):
             return P.copy(), Q.copy()
 
         ### Inspect one independently initialized masked CUDA fold
-        def fit(X, P0, Q0, q_nrm, y, run, L0=None, rng=None, fixed=False):
+        def fit(X, P0, Q0, q_nrm, y, run, L0=None, fixed=False):
             self.assertTrue(isFoldMasked(X))
             self.assertIs(y, None)
             self.assertIs(L0, None)
             self.assertIs(fixed, False)
-            self.assertIsNot(rng, None)
             self.assertTrue(run["gpu"])
             self.assertTrue(np.all(q_nrm > 0.0))
             seen.append((X["fold"], P0, Q0))
@@ -781,14 +774,7 @@ class CudaCalledTest(unittest.TestCase):
                         seen.append((it, L))
 
                     p, q = P.copy(), Q.copy()
-                    run = {
-                        "iter": 3,
-                        "tole": 0.0,
-                        "check": 100,
-                        "quiet": True,
-                        "warm": 0,
-                        "save": save,
-                    }
+                    run = {"iter": 3, "tole": 0.0, "check": 100, "quiet": True, "save": save}
                     nrm = np.full(13, 62.0)
                     with patch.object(defaults, "CHECKPOINT_INTERVAL", 1):
                         res = fn(G, p, q, nrm, None, run, fixed=fixed)

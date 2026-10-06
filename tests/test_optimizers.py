@@ -6,11 +6,12 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from helpers import assertValid, makeFixture, packGenotypes
+from helpers import assertValid, makeFixture, nativeSqpMap, packGenotypes, referenceEmMap
 
-from fastmixture2 import defaults, functions, kernels, shared, sqp
+from fastmixture2 import defaults, functions, kernels, sqp
 
-M, N, K, G, P, Q, BLOCK = makeFixture()
+M, N, K, D, P, Q, _ = makeFixture()
+G = packGenotypes(D)
 
 
 ### Check optimizers
@@ -28,22 +29,26 @@ class OptimizersTest(unittest.TestCase):
         q = Q.copy()
         q_nrm = np.full(N, 2.0 * M)
         expected = {"like": -123.0, "iter": 2, "conv": True}
-        run = {"iter": 2, "tole": 1e-9, "check": 5, "batches": 32}
+        run = {"iter": 2, "tole": 1e-9, "check": 5}
         with (
             patch.object(
                 functions, "quasi", side_effect=AssertionError("CPU path entered warm phase")
             ) as warm,
             patch.object(functions, "sqpRun", return_value=expected) as mocked,
         ):
-            res = functions.hybridRun(G, p, q, q_nrm, None, np.random.default_rng(4), run)
+            res = functions.hybridRun(G, p, q, q_nrm, None, run)
         self.assertIs(res, expected)
         warm.assert_not_called()
         mocked.assert_called_once()
         self.assertIs(mocked.call_args.kwargs["L0"], None)
 
-    def test_packed_mini_batch_qn_matches_decoded_path(self):
-        packed = packGenotypes(G)
-        dec = (
+    def test_packed_rescue_qn_matches_dense_em_reference(self):
+        p1, q1 = referenceEmMap(D, P, Q)
+        p2, q2 = referenceEmMap(D, p1, q1)
+        ref = [P.copy(), Q.copy(), np.zeros_like(Q), p1, p2, q1, q2]
+        kernels.jumpP(ref[0], ref[3], ref[4])
+        kernels.jumpQ(ref[1], ref[5], ref[6])
+        out = [
             P.copy(),
             Q.copy(),
             np.zeros_like(Q),
@@ -51,29 +56,25 @@ class OptimizersTest(unittest.TestCase):
             np.empty_like(P),
             np.empty_like(Q),
             np.empty_like(Q),
-        )
-        pack = tuple(x.copy() for x in dec)
-        functions.quasi(G, *dec, s=BLOCK)
-        functions.quasi(packed, *pack, s=BLOCK)
-        for x, y in zip(pack, dec, strict=True):
+        ]
+        functions.quasi(G, *out)
+        for x, y in zip(out, ref, strict=True):
             np.testing.assert_allclose(x, y, atol=1e-10, rtol=1e-12)
 
-    def test_packed_sqp_matches_decoded_sqp(self):
-        missing = G.copy()
+    def test_packed_sqp_matches_native_statistics(self):
+        missing = D.copy()
         missing[::13, ::7] = 9
-        for geno in (G, missing):
+        for geno in (D, missing):
             packed = packGenotypes(geno)
-            p_decoded = np.empty_like(P)
-            q_decoded = np.empty_like(Q)
-            p_packed = np.empty_like(P)
-            q_packed = np.empty_like(Q)
-            functions.sqpMap(geno, P, Q, p_decoded, q_decoded, functions.sqpState(P, Q, 47, 11))
-            functions.sqpMap(packed, P, Q, p_packed, q_packed, functions.sqpState(P, Q, 47, 11))
-            np.testing.assert_allclose(p_packed, p_decoded, atol=1e-12)
-            np.testing.assert_allclose(q_packed, q_decoded, atol=1e-12)
+            p_ref, q_ref = np.empty_like(P), np.empty_like(Q)
+            p_obs, q_obs = np.empty_like(P), np.empty_like(Q)
+            nativeSqpMap(packed, P, Q, p_ref, q_ref, functions.sqpState(P, Q, 47, 11))
+            functions.sqpMap(packed, P, Q, p_obs, q_obs, functions.sqpState(P, Q, 47, 11))
+            np.testing.assert_allclose(p_obs, p_ref, atol=1e-12)
+            np.testing.assert_allclose(q_obs, q_ref, atol=1e-12)
 
     def test_sample_shards_match_chunked_packed_sqp(self):
-        geno = G.copy()
+        geno = D.copy()
         geno[::13, ::7] = 9
         packed = packGenotypes(geno)
         p_chunked, q_chunked = np.empty_like(P), np.empty_like(Q)
@@ -83,7 +84,7 @@ class OptimizersTest(unittest.TestCase):
         np.testing.assert_allclose(p_streamed, p_chunked, atol=1e-12)
         np.testing.assert_allclose(q_streamed, q_chunked, atol=1e-12)
 
-    def test_blas_sqp_maps_match_packed_and_decoded_genotypes(self):
+    def test_blas_sqp_maps_match_native_packed_statistics(self):
         rng = np.random.default_rng(409)
         markers, samples = 23, 19
         geno = rng.integers(0, 3, (markers, samples), dtype=np.uint8)
@@ -96,13 +97,13 @@ class OptimizersTest(unittest.TestCase):
             q_ref = np.empty_like(q)
             packed_p = np.empty_like(p)
             packed_q = np.empty_like(q)
-            functions.sqpMap(geno, p, q, p_ref, q_ref, functions.sqpState(p, q, markers, samples))
+            nativeSqpMap(packed, p, q, p_ref, q_ref, functions.sqpState(p, q, markers, samples))
             functions.sqpMap(packed, p, q, packed_p, packed_q, functions.sqpState(p, q, markers, 7))
             np.testing.assert_allclose(packed_p, p_ref, atol=2e-12)
             np.testing.assert_allclose(packed_q, q_ref, atol=2e-12)
 
     def test_sqp_automatically_sample_shards_under_memory_bound(self):
-        packed = packGenotypes(G)
+        packed = G
         p_ref, p_obs = np.empty_like(P), np.empty_like(P)
         q_ref, q_obs = np.empty_like(Q), np.empty_like(Q)
         full = functions.sqpState(P, Q, M, N)
@@ -119,10 +120,10 @@ class OptimizersTest(unittest.TestCase):
     def test_sqp_map_improves_likelihood_and_preserves_constraints(self):
         p, q = P.copy(), Q.copy()
         p_next, q_next = np.empty_like(p), np.empty_like(q)
-        before = shared.loglike(G, p, q)
+        before = kernels.loglike(G, p, q)
         functions.sqpMap(G, p, q, p_next, q_next, functions.sqpState(p, q, 64, 13))
         assertValid(p_next, q_next)
-        self.assertGreaterEqual(shared.loglike(G, p_next, q_next), before)
+        self.assertGreaterEqual(kernels.loglike(G, p_next, q_next), before)
 
     def test_sqp_stack_capacity_matches_public_limit(self):
         k = defaults.K_MAX
@@ -132,7 +133,10 @@ class OptimizersTest(unittest.TestCase):
         q = np.full((1, k), 1.0 / k)
         q_next = np.empty_like(q)
         state = functions.sqpState(p, q, 2, 1)
-        sqp.updateQ(geno, q, q_next, p, state["hq"], state["gq"], state["B"], 0)
+        packed = packGenotypes(geno)
+        sqp.updateQPackedFold(
+            packed["data"], q, q_next, p, state["hq"], state["gq"], state["B"], 1, 0, -1, 1, 0
+        )
         self.assertTrue(np.all(np.isfinite(q_next)))
         np.testing.assert_allclose(q_next.sum(axis=1), 1.0, atol=1e-12)
 
@@ -154,7 +158,7 @@ class OptimizersTest(unittest.TestCase):
 
     def test_sqp_run_returns_monotone_best_estimate(self):
         p, q = P.copy(), Q.copy()
-        before = shared.loglike(G, p, q)
+        before = kernels.loglike(G, p, q)
         res = functions.sqpRun(
             G,
             p,
@@ -219,6 +223,7 @@ class OptimizersTest(unittest.TestCase):
             ]
         )
         q_nrm = 2.0 * np.sum(geno != 9, axis=0)
+        geno = packGenotypes(geno)
         before = kernels.loglikeMissing(geno, p, q)
         res = functions.sqpRun(
             geno, p, q, q_nrm, None, {"iter": 1, "tole": 0.0, "check": 10, "quiet": True}, L0=before
@@ -354,71 +359,22 @@ class OptimizersTest(unittest.TestCase):
 
     def test_hybrid_run_preserves_likelihood_and_constraints(self):
         p, q = P.copy(), Q.copy()
-        before = shared.loglike(G, p, q)
+        before = kernels.loglike(G, p, q)
         res = functions.hybridRun(
             G,
             p,
             q,
             np.full(N, 2.0 * M),
             None,
-            np.random.default_rng(71),
             {"iter": 3, "tole": 0.0, "check": 10, "m_chunk": 64, "n_chunk": 13},
         )
         self.assertGreaterEqual(res["like"], before)
         assertValid(p, q)
 
-    def test_hybrid_warm_phase_uses_contiguous_shuffled_windows(self):
-        gl = kernels.likelihoodData(np.eye(3, dtype=np.float32)[G])
-        mapped = dict(gl)
-        mapped["mapped"] = True
-        for geno in (gl, mapped):
-            blocks = []
-
-            ### Capture one selected marker window
-            def capture(_g, *_args, s):
-                blocks.append(s.copy())
-
-            with (
-                patch.object(functions, "quasi", side_effect=capture),
-                patch.object(functions.kernels, "loglike", side_effect=(10.0, 11.0)),
-                patch.object(
-                    functions, "likelihoodRun", return_value={"like": 11.0, "iter": 0, "conv": True}
-                ),
-            ):
-                functions.hybridRun(
-                    geno,
-                    P.copy(),
-                    Q.copy(),
-                    np.full(N, 2.0 * M),
-                    None,
-                    np.random.default_rng(91),
-                    {
-                        "iter": 2,
-                        "tole": 0.0,
-                        "check": 10,
-                        "batches": 4,
-                        "hybrid_warm_iterations": 1,
-                        "hybrid_min_block_markers": 1,
-                    },
-                )
-
-            self.assertEqual(len(blocks), 4)
-            for block in blocks:
-                np.testing.assert_array_equal(np.diff(block), 1)
-            np.testing.assert_array_equal(np.sort(np.concatenate(blocks)), np.arange(M))
-
-    def test_projection_batch_qn_uses_current_accel_q_api(self):
+    def test_projection_rescue_qn_uses_current_accel_q_api(self):
         q = Q.copy()
         functions.quasi(
-            G,
-            P.copy(),
-            q,
-            np.zeros_like(q),
-            None,
-            None,
-            np.empty_like(q),
-            np.empty_like(q),
-            s=BLOCK,
+            G, P.copy(), q, np.zeros_like(q), None, None, np.empty_like(q), np.empty_like(q)
         )
         np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-12)
 
@@ -454,13 +410,14 @@ class OptimizersTest(unittest.TestCase):
         self.assertFalse(res["conv"])
         np.testing.assert_array_equal(q, q_ref)
 
-    def test_projection_uses_monotone_fixed_p_sqp_for_packed_and_decoded(self):
-        missing = G.copy()
+    def test_projection_uses_monotone_fixed_p_sqp_across_sample_shards(self):
+        missing = D.copy()
         missing[::17, ::9] = 9
         q_nrm = 2.0 * np.sum(missing != 9, axis=0)
         res = []
         scores = []
-        for geno in (missing, packGenotypes(missing)):
+        geno = packGenotypes(missing)
+        for chunk in (13, N):
             p = P.copy()
             q = Q.copy()
             p_ref = p.copy()
@@ -471,8 +428,7 @@ class OptimizersTest(unittest.TestCase):
                 q,
                 q_nrm,
                 None,
-                np.random.default_rng(79),
-                {"iter": 4, "tole": 0.0, "check": 10, "n_chunk": 13},
+                {"iter": 4, "tole": 0.0, "check": 10, "n_chunk": chunk},
                 fixed=True,
             )
             np.testing.assert_array_equal(p, p_ref)

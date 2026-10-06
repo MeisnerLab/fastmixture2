@@ -45,10 +45,20 @@ class BootstrapPrecisionCudaTest(unittest.TestCase):
     def test_bootstrap_weights_share_the_stable_posterior_formula(self):
         cp = loadCupy()
         h = np.tile([1e-5, 0.3, 1.0 - 1e-5], 6)
-        L = np.repeat(np.float32([
-            [1, 0, 0], [0, 1, 0], [0, 0, 1],
-            [0.49, 0.02, 0.49], [0.001, 0.099, 0.9], [1 / 3] * 3,
-        ]), 3, axis=0)
+        L = np.repeat(
+            np.float32(
+                [
+                    [1, 0, 0],
+                    [0, 1, 0],
+                    [0, 0, 1],
+                    [0.49, 0.02, 0.49],
+                    [0.001, 0.099, 0.9],
+                    [1 / 3] * 3,
+                ]
+            ),
+            3,
+            axis=0,
+        )
         a, b = weights(L, h)
         src = gpu._CUDA_SOURCE + gpu._LIKELIHOOD_CUDA_SOURCE
         src += gpu._TILED_CUDA_SOURCE + gpu._BOOT_CUDA_SOURCE + _PROBE
@@ -93,9 +103,9 @@ class BootstrapPrecisionCudaTest(unittest.TestCase):
                         D = gpu._bootBackend(cp, np, G, P, q, y, run)
                         D["u"] = u
                         if "s" in D:
-                            D["s"][:u.size].set(u)
-                        D["w"][:u.size].set(w)
-                        p = D["P"][:u.size]
+                            D["s"][: u.size].set(u)
+                        D["w"][: u.size].set(w)
+                        p = D["P"][: u.size]
                         p.set(P[u])
                         cp.copyto(D["Q"], D["Q0"])
                         gpu._superQ(D, D["Q"])
@@ -111,14 +121,14 @@ class BootstrapPrecisionCudaTest(unittest.TestCase):
                         qr /= qr.sum(axis=1, keepdims=True)
                         if y is not None:
                             qr[y > 0] = q0[y > 0]
-                        po = None if fixed else D["P1"][:u.size]
+                        po = None if fixed else D["P1"][: u.size]
                         gpu._bootScan(D, p, D["Q"], po, D["Q1"])
                         np.testing.assert_allclose(D["Q1"].get(), qr, atol=2e-10, rtol=2e-10)
                         if not fixed:
                             np.testing.assert_allclose(po.get(), pr, atol=2e-10, rtol=2e-10)
                         L0 = gpu._bootScan(D, p, D["Q"])
                         L1 = gpu._bootScan(D, p if fixed else po, D["Q1"])
-                        p2 = None if fixed else D["P2"][:u.size]
+                        p2 = None if fixed else D["P2"][: u.size]
                         gpu._bootScan(D, p if fixed else po, D["Q1"], p2, D["Q2"])
                         L2 = gpu._bootScan(D, p if fixed else p2, D["Q2"])
                         ll = gpu._bootEmStep(D, L0)

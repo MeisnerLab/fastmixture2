@@ -96,7 +96,7 @@ import sys
 import numpy as np
 from scipy.linalg import cython_blas
 from threadpoolctl import threadpool_info
-from fastmixture2 import functions, sqp
+from fastmixture2 import functions, kernels, sqp
 from fastmixture2.main import setThreads
 
 cap = cython_blas.__pyx_capi__['dgemm']
@@ -129,7 +129,8 @@ new_cap = ct.pythonapi.PyCapsule_New
 new_cap.argtypes, new_cap.restype = [ct.c_void_p, ct.c_char_p, ct.c_void_p], ct.py_object
 cython_blas.__pyx_capi__['dgemm'] = new_cap(ct.cast(scan, ct.c_void_p), name, None)
 rng = np.random.default_rng(19)
-G = rng.integers(0, 3, (259, 269), dtype=np.uint8)
+B = rng.integers(0, 256, (259, (269 + 3) // 4), dtype=np.uint8)
+G = kernels.packedGenotypes(B, 269)
 K = 16
 P = rng.uniform(0.1, 0.9, (259, K))
 Q = rng.dirichlet(np.ones(K), 269)
@@ -152,8 +153,8 @@ for n in (1, 2):
             # A shared OpenMP runtime reports the outer team capacity
             assert all(p.num_threads == 1 or
                        (p in ob and p.num_threads == n) for p in blas)
-            sqp.updateBlas(G, L, P, Q, out, H, grad, V, work,
-                           q_side, False, False, len(Q))
+            sqp.updateBlas(G['data'], L, P, Q, out, H, grad, V, work,
+                           q_side, False, len(Q))
         assert seen and all(1 <= t <= n for t, _, _ in seen), seen
         expected = 1 if sys.platform == 'darwin' and apple is None else n
         assert max(t for t, _, _ in seen) == expected, seen

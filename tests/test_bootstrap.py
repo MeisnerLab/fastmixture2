@@ -25,7 +25,8 @@ from fastmixture2 import defaults, functions, gpu, kernels, sqp, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import buildParser
 
-M, N, K, G, P, Q, BLOCK = makeFixture()
+M, N, K, G0, P, Q, BLOCK = makeFixture()
+G = packGenotypes(G0)
 
 
 ### Check bootstrap
@@ -195,8 +196,7 @@ class BootstrapTest(unittest.TestCase):
     def test_weighted_stopping_counts_exclude_missing_and_uniform_entries(self):
         called = np.array([[0, 9, 2, 1], [9, 9, 9, 9], [1, 0, 9, 2]], np.uint8)
         u, w = np.arange(3, dtype=np.uint32), np.array([2, 7, 3], np.uint32)
-        for data in (called, packGenotypes(called)):
-            self.assertEqual(kernels.stoppingCountWeighted(data, u, w), 15.0)
+        self.assertEqual(kernels.stoppingCountWeighted(packGenotypes(called), u, w), 15.0)
         L = np.full((4, 4, 3), np.float32(1 / 3), np.float32)
         L[0, :2] = [0.8, 0.1, 0.1]
         L[2] = [0.1, 0.8, 0.1]
@@ -224,7 +224,7 @@ class BootstrapTest(unittest.TestCase):
         self.assertNotIn("converged", out.getvalue())
 
     def test_bootstrap_cli_writes_annotated_standard_errors(self):
-        geno = G[:80, :40]
+        geno = G0[:80, :40]
         parser = buildParser()
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
@@ -272,34 +272,31 @@ class BootstrapTest(unittest.TestCase):
         s = np.repeat(u, w)
         idx = np.arange(M, dtype=np.uint32)
         one = np.ones(M, dtype=np.uint32)
-        for geno in (G, packGenotypes(G)):
-            dup = G[s] if geno is G else packGenotypes(G[s])
-            for fixed in (False, True):
-                with self.subTest(packed=geno is not G, fixed=fixed):
-                    p, q = P.copy(), Q.copy()
-                    p_exp, q_exp = P[s].copy(), Q.copy()
-                    L = bootstrapStep(geno, p, q, u, w, fixed)
-                    L_exp = bootstrapStep(dup, p_exp, q_exp, idx, one, fixed)
-                    np.testing.assert_allclose(p[s], p_exp, atol=2e-13, rtol=2e-13)
-                    np.testing.assert_allclose(q, q_exp, atol=1e-12, rtol=2e-13)
-                    np.testing.assert_allclose(L, L_exp, atol=1e-10, rtol=2e-13)
-                    if fixed:
-                        np.testing.assert_array_equal(p, P)
+        dup = packGenotypes(G0[s])
+        for fixed in (False, True):
+            with self.subTest(fixed=fixed):
+                p, q = P.copy(), Q.copy()
+                p_exp, q_exp = P[s].copy(), Q.copy()
+                L = bootstrapStep(G, p, q, u, w, fixed)
+                L_exp = bootstrapStep(dup, p_exp, q_exp, idx, one, fixed)
+                np.testing.assert_allclose(p[s], p_exp, atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(q, q_exp, atol=1e-12, rtol=2e-13)
+                np.testing.assert_allclose(L, L_exp, atol=1e-10, rtol=2e-13)
+                if fixed:
+                    np.testing.assert_array_equal(p, P)
 
     def test_weighted_sqp_maps_match_repeated_markers_with_readonly_storage(self):
         u = np.array([0, 2, 3, 5, 8, 10, 13, 19, 21, 25, 31, 36], np.uint32)
         w = np.array([1, 3, 0, 2, 4, 0, 1, 2, 1, 3, 2, 1], np.uint32)
         s = np.repeat(u, w)
         for k in (3, 8, 64):
-            for kind in ("decoded", "packed", "likelihood"):
+            for kind in ("packed", "likelihood"):
                 for mode in ("joint", "fixed", "supervised"):
                     with self.subTest(K=k, kind=kind, mode=mode):
                         G, P, Q, _ = makeEmFixture(kind, 37, 67, k)
-                        data = G if kind == "decoded" else G["data"]
+                        data = G["data"]
                         data.flags.writeable = False
-                        if kind == "decoded":
-                            X = data[s].copy()
-                        elif kind == "packed":
+                        if kind == "packed":
                             X = kernels.packedGenotypes(data[s].copy(), Q.shape[0])
                         else:
                             X = kernels.likelihoodData(data[s].copy())
@@ -322,8 +319,8 @@ class BootstrapTest(unittest.TestCase):
                             self.assertFalse(P.flags.writeable)
                         else:
                             # Compare P solves at the same Q near simplex boundaries
-                            gl, pack = kernels.isLikelihood(X), kernels.isPacked(X)
-                            g = np.empty((0, 0), np.uint8) if gl else X["data"] if pack else X
+                            gl = kernels.isLikelihood(X)
+                            g = np.empty((0, 0), np.uint8) if gl else X["data"]
                             L = X["data"] if gl else np.empty((0, 0, 3), np.float32)
                             with Sr["blas"][0].limit(limits=1, user_api="blas"):
                                 sqp.updateBlas(
@@ -337,7 +334,6 @@ class BootstrapTest(unittest.TestCase):
                                     Sr["B"],
                                     Sr["blas"][1],
                                     False,
-                                    pack,
                                     gl,
                                     Q.shape[0],
                                     radius=defaults.LIKELIHOOD_TRUST_RADIUS,
@@ -493,7 +489,7 @@ class BootstrapTest(unittest.TestCase):
 
         fixed = {**run, "fixed": True}
         with redirect_stdout(StringIO()):
-            se = functions.bootRun(packGenotypes(G), p, q, None, np.random.default_rng(227), fixed)
+            se = functions.bootRun(G, p, q, None, np.random.default_rng(227), fixed)
         np.testing.assert_array_equal(p, P)
         np.testing.assert_array_equal(q, Q)
         np.testing.assert_allclose(se, 0.0, atol=1e-13)
@@ -503,9 +499,13 @@ class BootstrapTest(unittest.TestCase):
         called[0, 0] = 9
         u, w = functions.bootWeights(37, 7, np.random.default_rng(8431))
         s = np.repeat(u, w)
-        for data in (called, packGenotypes(called), G):
+        for data in (packGenotypes(called), G):
             with self.subTest(likelihood=kernels.isLikelihood(data), packed=kernels.isPacked(data)):
-                dup = kernels.likelihoodData(G["data"][s].copy()) if data is G else called[s].copy()
+                dup = (
+                    kernels.likelihoodData(G["data"][s].copy())
+                    if data is G
+                    else packGenotypes(called[s].copy())
+                )
                 L_ref = kernels.loglikeMissing(dup, P[s].copy(), Q)
                 self.assertAlmostEqual(kernels.loglikeWeighted(data, P, Q, u, w), L_ref, places=9)
 
@@ -673,7 +673,7 @@ class BootstrapTest(unittest.TestCase):
         se_ref = np.std(q_ref, axis=0, ddof=1)
         L = np.zeros((*called.shape, 3), np.float32)
         np.put_along_axis(L, called[..., None], 1.0, axis=2)
-        for data in (called, packGenotypes(called), kernels.likelihoodData(L)):
+        for data in (packGenotypes(called), kernels.likelihoodData(L)):
             with self.subTest(likelihood=kernels.isLikelihood(data), packed=kernels.isPacked(data)):
                 se = {}
                 for n_it in (3, 30, 300):
