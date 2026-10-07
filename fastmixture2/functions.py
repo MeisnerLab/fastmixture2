@@ -451,7 +451,7 @@ def sqpState(
         "m": m_chunk,
         "n": n_chunk,
         "blas": sqp.blasWorkspace(
-            K, m_chunk, n_chunk, fixed, defaults.SQP_BLAS_WORKSPACE_BYTES, score=score
+            K, m_chunk, n_chunk, fixed, defaults.SQP_MARKER_WORKSPACE_BYTES, score=score
         ),
         "B": simplexBasis(K),
         "hp": None if fixed else np.empty((m_chunk, K, K)),

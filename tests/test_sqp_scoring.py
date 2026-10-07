@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from helpers import _unpack, foldMask, makeEmFixture, packGenotypes
+from helpers import _unpack, cpuSqp, foldMask, makeEmFixture, packGenotypes
 
 from fastmixture2 import functions, kernels, sqp
 
@@ -35,11 +35,6 @@ def fixture(kind, k=3):
 ### Compute each input objective independently
 def values(x, p, q):
     h = p @ q.T
-    if x.ndim == 3:
-        h = np.clip(h, 1e-5, 1.0 - 1e-5)
-        u = 1.0 - h
-        v = x[..., 0] * u**2 + 2.0 * x[..., 1] * h * u + x[..., 2] * h**2
-        return np.log(np.maximum(v, 1e-300))
     v = np.where(x > 0, h, 1.0 - h) * np.where(x > 1, h, 1.0 - h)
     return np.log(np.where(x == 9, 1.0, v))
 
@@ -47,7 +42,6 @@ def values(x, p, q):
 ### Apply one native Q shard with its global sample offset
 def update(g, p, q, score, cols, fold=(-1, 1, 0)):
     data = g["data"]
-    gl = kernels.isLikelihood(g)
     b = q[cols]
     out = np.empty_like(b)
     h = np.full((out.shape[0], q.shape[1], q.shape[1]), np.nan)
@@ -55,8 +49,8 @@ def update(g, p, q, score, cols, fold=(-1, 1, 0)):
     pool, work = sqp.blasWorkspace(q.shape[1], p.shape[0], b.shape[0], score=score)
     with pool.limit(limits=1, user_api="blas"):
         ll = sqp.updateBlas(
-            np.empty((0, 0), np.uint8) if gl else data,
-            data if gl else np.empty((0, 0, 3), np.float32),
+            data,
+            None,
             p,
             b,
             out,
@@ -65,7 +59,7 @@ def update(g, p, q, score, cols, fold=(-1, 1, 0)):
             functions.simplexBasis(q.shape[1]),
             work,
             True,
-            gl,
+            False,
             q.shape[0],
             n0=cols.start,
             fold=fold[0],
@@ -80,19 +74,18 @@ class SqpScoringTest(unittest.TestCase):
     def test_scoring_preserves_statistics_and_matches_exact_objective(self):
         cols = slice(3, 135)
         for k in (3, 8):
-            for kind in ("packed", "likelihood"):
-                x, g, p, q = fixture(kind, k)
-                for fold in ((-1, 1, 0), (1, 3, 1881)):
-                    mask = foldMask(x.shape[:2], *fold)
-                    with self.subTest(K=k, kind=kind, fold=fold[0]):
-                        ref = update(g, p, q, False, cols, fold)
-                        got = update(g, p, q, True, cols, fold)
-                        self.assertIsNone(ref[0])
-                        for a, b in zip(got[1:], ref[1:]):
-                            np.testing.assert_allclose(a, b, atol=2e-10, rtol=2e-12)
-                        v = values(x[:, cols], p, q[cols])
-                        expected = np.where(mask[:, cols], 0.0, v).sum()
-                        np.testing.assert_allclose(got[0], expected, atol=2e-8, rtol=2e-13)
+            x, g, p, q = fixture("packed", k)
+            for fold in ((-1, 1, 0), (1, 3, 1881)):
+                mask = foldMask(x.shape[:2], *fold)
+                with self.subTest(K=k, fold=fold[0]):
+                    ref = update(g, p, q, False, cols, fold)
+                    got = update(g, p, q, True, cols, fold)
+                    self.assertIsNone(ref[0])
+                    for a, b in zip(got[1:], ref[1:]):
+                        np.testing.assert_allclose(a, b, atol=2e-10, rtol=2e-12)
+                    v = values(x[:, cols], p, q[cols])
+                    expected = np.where(mask[:, cols], 0.0, v).sum()
+                    np.testing.assert_allclose(got[0], expected, atol=2e-8, rtol=2e-13)
 
     def test_scored_workspaces_remain_bounded(self):
         for fixed in (False, True):
@@ -101,6 +94,8 @@ class SqpScoringTest(unittest.TestCase):
             self.assertGreaterEqual(b.shape[1], a.shape[1])
             if fixed:
                 self.assertGreater(b.shape[1], a.shape[1])
+            else:
+                self.assertEqual(b.shape[1], a.shape[1])
             self.assertLessEqual(b.nbytes, 1 << 20)
         with self.assertRaises(ValueError):
             sqp.blasWorkspace(8, 73, 141, limit=1, score=True)
@@ -210,6 +205,18 @@ class SqpScoringTest(unittest.TestCase):
             with self.subTest(mode=tuple(args) if args else "likelihood"):
                 with self.assertRaisesRegex(ValueError, "unweighted genotypes"):
                     functions.sqpMap(x, p, q, None, np.empty_like(q), s, score=True, **args)
+
+        for gl, q_side, kw in (
+            (True, True, {}),
+            (False, False, {}),
+            (False, True, {"markers": u, "weights": u}),
+        ):
+            x = np.ones((73, 141, 3), np.float32) if gl else g["data"]
+            out = np.empty_like(q if q_side else p)
+            h, grad = np.empty((out.shape[0], 3, 3)), np.empty_like(out)
+            with self.subTest(gl=gl, q_side=q_side, weights=bool(kw)):
+                with self.assertRaisesRegex(ValueError, "unweighted genotype Q"):
+                    cpuSqp(x, p, q, out, h, grad, q_side, gl, score=True, **kw)
 
     def test_unpaired_weights_cannot_bypass_validation_with_cached_q(self):
         _, g, p, q = fixture("packed")

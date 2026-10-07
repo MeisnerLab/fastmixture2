@@ -130,7 +130,6 @@ class GpuModesTest(unittest.TestCase):
                                 "L0": kernels.loglikeMissing(G, p, q),
                             }
                             with (
-                                patch.object(gpu, "_useBlas", return_value=True),
                                 patch.object(gpu, "_selectBackend", side_effect=backend),
                                 patch.object(gpu, "_sqpProposal", side_effect=step),
                                 patch.object(gpu, "_likelihoodProposal", side_effect=candidate),
@@ -188,7 +187,6 @@ class GpuModesTest(unittest.TestCase):
 
                 run = {"cv": 2, "iter": 14, "tole": 0.0, "check": 100, "quiet": True, "gpu": True}
                 with (
-                    patch.object(gpu, "_useBlas", return_value=True),
                     patch.object(functions, "hybridRun", side_effect=refit),
                     redirect_stdout(StringIO()),
                 ):

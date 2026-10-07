@@ -8,18 +8,19 @@ import unittest
 
 import numpy as np
 
-from fastmixture2 import defaults, functions, gpu, kernels, sqp
+from fastmixture2 import functions, gpu, kernels, sqp
 from fastmixture2.kernels import isFoldMasked, packedGenotypes
 
 
-### Apply BLAS likelihood Q statistics with explicit shard metadata
-def blasLikelihoodQ(L, Q, out, P, hess, grad, B, radius, samples=0, n0=0, fold=-1, folds=1, seed=0):
-    pool, work = sqp.blasWorkspace(Q.shape[1], P.shape[0], Q.shape[0], fixed=True)
-    G = np.empty((0, 0), dtype=np.uint8)
+### Apply production CPU statistics with explicit shard metadata
+def cpuSqp(X, P, Q, out, hess, grad, q_side, gl=False, B=None, **kw):
+    pool, work = sqp.blasWorkspace(Q.shape[1], P.shape[0], Q.shape[0], fixed=q_side)
+    B = functions.simplexBasis(Q.shape[1]) if B is None else B
+    N = kw.pop("samples", 0) or (X.shape[1] if gl else Q.shape[0])
     with pool.limit(limits=1, user_api="blas"):
-        sqp.updateBlas(
-            G,
-            L,
+        return sqp.updateBlas(
+            None if gl else X,
+            X if gl else None,
             P,
             Q,
             out,
@@ -27,45 +28,11 @@ def blasLikelihoodQ(L, Q, out, P, hess, grad, B, radius, samples=0, n0=0, fold=-
             grad,
             B,
             work,
-            True,
-            True,
-            samples or L.shape[1],
-            n0=n0,
-            fold=fold,
-            folds=folds,
-            seed=seed,
-            radius=radius,
+            q_side,
+            gl,
+            N,
+            **kw,
         )
-
-
-### Apply independent native statistics for BLAS regression checks
-def nativeSqpMap(G, P, Q, P_out, Q_out, S, y=None, score=False):
-    ll = kernels.loglikeMissing(G, P, Q) if score else None
-    gl = kernels.isLikelihood(G)
-    kernels.validateStorage(G)
-    data = G["data"]
-    f, n, seed = kernels._mask(G)
-    N = Q.shape[0]
-    r = defaults.LIKELIHOOD_TRUST_RADIUS
-    for b in range(0, N, S["n"]):
-        e = min(b + S["n"], N)
-        h, g = S["hq"][: e - b], S["gq"][: e - b]
-        if gl:
-            sqp.updateLikelihoodQ(data, Q[b:e], Q_out[b:e], P, h, g, S["B"], r, N, b, f, n, seed)
-        else:
-            sqp.updateQPackedFold(data, Q[b:e], Q_out[b:e], P, h, g, S["B"], N, b, f, n, seed)
-    if y is not None:
-        kernels.superQ(Q_out, y)
-    if P_out is None:
-        return ll
-    for b in range(0, P.shape[0], S["m"]):
-        e = min(b + S["m"], P.shape[0])
-        h, g = S["hp"][: e - b], S["gp"][: e - b]
-        if gl:
-            sqp.updateLikelihoodP(data[b:e], Q_out, P[b:e], P_out[b:e], h, g, r, b, f, n, seed)
-        else:
-            sqp.updatePPackedFold(data[b:e], Q_out, P[b:e], P_out[b:e], h, g, N, b, f, n, seed)
-    return ll
 
 
 ### Build a deterministic optimizer fixture

@@ -2,8 +2,9 @@
 
 __author__ = "Jonas Meisner"
 
+import mmap
 import os
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from math import isfinite
 from time import perf_counter
 
@@ -42,6 +43,22 @@ __device__ __forceinline__ bool gl_flat(const float *gl) {
     return gl_flat_triplet(gl[0], gl[1], gl[2]);
 }
 #endif
+
+// Evaluate signed GL derivatives in the selected statistics precision.
+template <typename T>
+__device__ __forceinline__ void gl_derivatives(
+        const float *gl, T h, T &score, T &weight) {
+    h = fmin(fmax(h, T(1e-5)), T(1) - T(1e-5));
+    const T u = T(1) - h;
+    const T l0 = T(gl[0]), l1 = T(gl[1]), l2 = T(gl[2]);
+    const T a = l0 - T(2) * l1 + l2;
+    const T den = fmax(
+        l0 * u * u + T(2) * l1 * h * u + l2 * h * h,
+        T(sizeof(T) == 4 ? 1e-30 : 1e-300)
+    );
+    score = (T(2) * (l1 - l0) + T(2) * a * h) / den;
+    weight = score * score - T(2) * a / den;
+}
 
 // Index the packed upper Hessian triangle.
 __device__ __forceinline__ int hess_idx(int row, int col) {
@@ -406,6 +423,7 @@ __device__ __forceinline__ void statistics(
 }
 
 // Accumulate P or Q statistics in float32.
+#if FM_K <= 3
 template <bool q_side>
 __device__ __forceinline__ void statistics32(
         const double *q, const double *p, float geno,
@@ -444,6 +462,7 @@ __device__ __forceinline__ void statistics32(
         }
     }
 }
+#endif
 
 // Reduce float32 or float64 statistics across one block.
 template <typename T>
@@ -568,6 +587,7 @@ extern "C" __global__ void update_q_packed(
 }
 
 // Update Q with resident float32 statistics.
+#if FM_K <= 3
 extern "C" __global__ __launch_bounds__(FM_BLOCK) void update_q_packed_fp32(
         const unsigned char *B, int M, int N, int L,
         const double *P, const double *Q, const double *basis,
@@ -604,6 +624,7 @@ extern "C" __global__ __launch_bounds__(FM_BLOCK) void update_q_packed_fp32(
         solve_q(H, g, q, basis, Q_out + (long long)n * FM_K);
     }
 }
+#endif
 
 // Accumulate streamed packed-genotype Q statistics.
 extern "C" __global__ void accumulate_q_packed(
@@ -697,6 +718,7 @@ extern "C" __global__ void update_p_packed(
 }
 
 // Update P with resident float32 statistics.
+#if FM_K <= 3
 extern "C" __global__ __launch_bounds__(FM_BLOCK) void update_p_packed_fp32(
         const unsigned char *B, int M, int N, int L,
         const double *P, const double *Q, double *P_out) {
@@ -731,6 +753,7 @@ extern "C" __global__ __launch_bounds__(FM_BLOCK) void update_p_packed_fp32(
         solve_p(H, g, p, P_out + (long long)m * FM_K);
     }
 }
+#endif
 
 // Convert one probability tile to called-genotype score and curvature.
 extern "C" __global__ void packed_weights32(
@@ -791,35 +814,30 @@ extern "C" __global__ void solve_p_statistics(
             out + (long long)m * FM_K);
 }
 
-// Accumulate SQP likelihood statistics.
+// Accumulate SQP likelihood statistics with exact boundary probabilities.
 template <typename T>
 __device__ __forceinline__ void like_stats(
         const float *gl, const double *p, const double *q,
         const double *feature, T *grad, T *hess) {
-    const float g0 = gl[0];
-    const float g1 = gl[1];
-    if (signbit(g0)) return;
-    if (gl_flat_triplet(g0, g1, gl[2])) return;
-    double h = 0.0;
+    if (signbit(gl[0]) || gl_flat(gl)) return;
+    T h = T(0), score, weight;
     #pragma unroll
-    for (int k = 0; k < FM_K; ++k) h += p[k] * q[k];
-    h = fmin(fmax(h, 1e-5), 1.0 - 1e-5);
-    const double u = 1.0 - h;
-    const double l0 = (double)g0;
-    const double l1 = (double)g1;
-    const double l2 = (double)gl[2];
-    const double a = l0 - 2.0 * l1 + l2;
-    const double den = fmax(
-        l0 * u * u + 2.0 * l1 * h * u + l2 * h * h, 1e-300
-    );
-    const double score = (2.0 * (l1 - l0) + 2.0 * a * h) / den;
-    const double weight = score * score - 2.0 * a / den;
+    for (int k = 0; k < FM_K; ++k) h += T(p[k]) * T(q[k]);
+    if (sizeof(T) == 4 && (h < 1e-3f || h > 1.0f - 1e-3f)) {
+        // Recompute extreme probabilities before taking their complement.
+        double h64 = 0.0, s, w;
+        #pragma unroll
+        for (int k = 0; k < FM_K; ++k) h64 += p[k] * q[k];
+        gl_derivatives(gl, h64, s, w);
+        score = T(s);
+        weight = T(w);
+    } else gl_derivatives(gl, h, score, weight);
     #pragma unroll
     for (int k = 0; k < FM_K; ++k) {
-        grad[k] += T(score) * T(feature[k]);
+        grad[k] += score * T(feature[k]);
         #pragma unroll
         for (int l = k; l < FM_K; ++l) {
-            hess[hess_idx(k, l)] += T(weight) * T(feature[k]) * T(feature[l]);
+            hess[hess_idx(k, l)] += weight * T(feature[k]) * T(feature[l]);
         }
     }
 }
@@ -839,7 +857,7 @@ __device__ __forceinline__ void trust_proposal(
     }
 }
 
-// Apply native SQP maps with float64 probabilities and constrained solves.
+// Apply native SQP maps with mixed statistics and float64 constrained solves.
 template <typename T, bool q_side>
 __device__ void sqp_likelihood(
         const float *gl, int M, int N, const double *P,
@@ -1075,13 +1093,10 @@ __device__ void tile_weights_impl(
         score[z] = weight[z] = T(0);
         return;
     }
-    const double h = fmin(fmax((double)score[z], 1e-5), 1.0 - 1e-5);
-    const double u = 1.0 - h;
-    const double a = (double)gl[0] - 2.0 * (double)gl[1] + (double)gl[2];
-    const double den = fmax(gl[0] * u * u + 2.0 * gl[1] * h * u + gl[2] * h * h, 1e-300);
-    const double s = (2.0 * (gl[1] - (double)gl[0]) + 2.0 * a * h) / den;
-    score[z] = T(s);
-    weight[z] = T(s * s - 2.0 * a / den);
+    T s, w;
+    gl_derivatives(gl, score[z], s, w);
+    score[z] = s;
+    weight[z] = w;
 #endif
     if (selected && q_side) {
         score[z] *= T(counts[m]);
@@ -2538,6 +2553,7 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f):
         tiles = _svdTiles(cp, np, G, None, K, defaults.GPU_SVD_WORKSPACE_BYTES)
         if f is None:
             f = _svdFrequencies(tiles)
+            utils._saveFrequencyCache(G, f)
         else:
             f = np.ascontiguousarray(f, dtype=np.float32)
             tiles["f_host"] = f
@@ -2577,14 +2593,15 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f):
 
 
 ### Size bounded statistics and cooperative solver tiles
-def _tiledRows(M, N, K, gl=False):
+def _tiledRows(M, N, K, fp32=True, limit=None):
+    limit = defaults.SQP_BLAS_WORKSPACE_BYTES if limit is None else limit
     kp = K * (K + 1) // 2
-    r = min(256, max(M, N))
+    r = min(1024, max(M, N))
     while r > 1:
         size = 8 * r * ((K + 2) ** 2 + K + 3 * kp) + 16 * r * r
-        if not gl:
+        if fp32:
             size += 4 * r * (3 * K + 3 * kp) + 8 * r * r
-        if size <= defaults.SQP_BLAS_WORKSPACE_BYTES:
+        if size <= limit:
             break
         r //= 2
     return r
@@ -2593,13 +2610,22 @@ def _tiledRows(M, N, K, gl=False):
 ### Allocate bounded cuBLAS statistics and global active-set tables
 def _tiledWorkspace(D, kern, mixed=True, rows=None):
     cp, K = D["cp"], D["K"]
-    r = _tiledRows(D["M"], D["N"], K, D.get("gl", False)) if rows is None else rows
+    limit = defaults.SQP_BLAS_WORKSPACE_BYTES
+    fp32 = not D.get("gl", False)
+    if D.get("mode") == "streamed":
+        # Reserve optimizer state before growing streamed workspaces
+        free, total = cp.cuda.runtime.memGetInfo()
+        reserve = _optimizerBytes(D["M"], D["N"], K, D["fixed"])
+        reserve += D.get("supervision_bytes", 0) + max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
+        space = free - reserve
+        limit = min(defaults.GPU_SQP_WORKSPACE_BYTES, max(limit, space))
+        if not mixed and space >= defaults.GPU_SQP_WORKSPACE_BYTES + defaults.GPU_SQP_STAT_BYTES:
+            fp32 = False
+    r = _tiledRows(D["M"], D["N"], K, fp32, limit) if rows is None else rows
     kp = K * (K + 1) // 2
     W = {
         "m": min(r, D.get("chunk", D["M"])),
         "n": r,
-        "g": cp.empty((r, K), dtype=cp.float64),
-        "h": cp.empty((r, kp), dtype=cp.float64),
         "tab": cp.empty((r, K + 2, K + 2), dtype=cp.float64),
         "solve": kern["tile_solve"],
     }
@@ -2615,6 +2641,14 @@ def _tiledWorkspace(D, kern, mixed=True, rows=None):
         if sfx:
             for key, shape in (("p32", (r, K)), ("q32", (r, K))):
                 W[key] = cp.empty(shape, dtype=dtype)
+    qn = r
+    if D.get("mode") == "streamed":
+        free, _ = cp.cuda.runtime.memGetInfo()
+        size = min(defaults.GPU_SQP_STAT_BYTES, max(0, free - reserve))
+        qn = min(D["N"], max(r, size // (8 * (K + kp)) // r * r))
+    W["qn"] = qn
+    W["g"] = cp.empty((max(r, qn), K), dtype=cp.float64)
+    W["h"] = cp.empty((max(r, qn), kp), dtype=cp.float64)
     return W
 
 
@@ -2736,7 +2770,8 @@ def _tiledBackend(
 
 ### Accumulate tiled gradients and packed Hessians
 def _tiledStats(
-    D, B, p, q, m0, n0, g, h, q_side, mixed, u=None, wts=None, copy_p=True, copy_q=True
+    D, B, p, q, m0, n0, g, h, q_side, mixed, u=None, wts=None, copy_p=True, copy_q=True,
+    outer=True,
 ):
     cp, np, W = D["cp"], D["np"], D["tiled"]
     sfx = "32" if mixed else ""
@@ -2760,7 +2795,8 @@ def _tiledStats(
     cp.matmul(s.T if q_side else s, x, out=t)
     g += t
     z = W["z" + sfx][: x.shape[0]]
-    W["outer" + sfx]((x.shape[0],), (128,), (np.int32(x.shape[0]), x, z))
+    if outer:
+        W["outer" + sfx]((x.shape[0],), (128,), (np.int32(x.shape[0]), x, z))
     t = W["t" + sfx][: h.size].reshape(h.shape)
     cp.matmul(w.T if q_side else w, z, out=t)
     h += t
@@ -2784,8 +2820,8 @@ def _tiledQMap(D, p, q, out, mixed=False):
     math = blas.getMathMode(handle)
     try:
         blas.setMathMode(handle, blas.CUBLAS_DEFAULT_MATH)
-        for b in range(0, D["N"], W["n"]):
-            e = min(b + W["n"], D["N"])
+        for b in range(0, D["N"], W["qn"]):
+            e = min(b + W["qn"], D["N"])
             g, h = W["g"][: e - b], W["h"][: e - b]
             g.fill(0)
             h.fill(0)
@@ -2793,6 +2829,10 @@ def _tiledQMap(D, p, q, out, mixed=False):
             if mixed:
                 qt = W["q32"][: e - b]
                 cp.copyto(qt, q[b:e], casting="unsafe")
+            parts = []
+            for c in range(0, e - b, W["n"]):
+                d = min(c + W["n"], e - b)
+                parts.append((b + c, qt[c:d], g[c:d], h[c:d]))
             tiles = (
                 ((0, D["M"], D["M"], D["G"]),)
                 if D["mode"] == "resident"
@@ -2801,8 +2841,15 @@ def _tiledQMap(D, p, q, out, mixed=False):
             for m0, m1, _, B in tiles:
                 for i in range(m0, m1, W["m"]):
                     j = min(i + W["m"], m1)
-                    _tiledStats(D, B, p[i:j], qt, i - m0, b, g, h, True, mixed, copy_q=False)
-            _tiledSolve(D, q[b:e], out[b:e], True, g, h)
+                    pt = p[i:j]
+                    for n0, qx, gx, hx in parts:
+                        _tiledStats(
+                            D, B, pt, qx, i - m0, n0, gx, hx, True, mixed,
+                            copy_q=False, outer=n0 == b,
+                        )
+            for n0, qx, gx, hx in parts:
+                n1 = n0 + qx.shape[0]
+                _tiledSolve(D, q[n0:n1], out[n0:n1], True, gx, hx)
     finally:
         blas.setMathMode(handle, math)
     _superQ(D, out)
@@ -2850,11 +2897,11 @@ def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False, reuse=False):
     names = ["update_q_packed", "packed_loglike"]
     if not fixed:
         names.append("update_p_packed")
-    if mixed:
+    blas = mixed and K >= 4
+    if mixed and not blas:
         names.append("update_q_packed_fp32")
         if not fixed:
             names.append("update_p_packed_fp32")
-    blas = mixed and _useBlas(M, N, K)
     if blas:
         names.extend(("packed_weights32", "outer32", "solve_q_statistics"))
         if not fixed:
@@ -2900,7 +2947,8 @@ def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False, reuse=False):
 
 ### Apply one resident packed Q map
 def _residentQMap(D, p, q, q_out, mixed=False):
-    if mixed and D.get("blas") is not None:
+    W = D.get("blas")
+    if mixed and W is not None:
         _blasMap(D, p, q, q_out, True)
     else:
         q_map = D["q_map32"] if mixed else D["q_map"]
@@ -2920,11 +2968,6 @@ def _residentMap(D, p, q, p_out, q_out, mixed=False):
     p_map = D["p_map32"] if mixed else D["p_map"]
     shared = D["stats_mem"] // 2 if mixed else D["stats_mem"]
     p_map((D["M"],), (D["block"],), (D["G"], *D["dims"], p, q_out, p_out), shared_mem=shared)
-
-
-### Keep small panels and small K on native CUDA statistics
-def _useBlas(M, N, K):
-    return K >= 4 and M * N >= defaults.GPU_SQP_BLAS_MIN_VALUES
 
 
 ### Allocate shared Q/P tiles and parameter mirrors
@@ -2947,8 +2990,7 @@ def _blasWorkspace(D, kern, reuse=False):
         "s": cp.empty(m * n, dtype=cp.float32),
         "w": cp.empty(m * n, dtype=cp.float32),
         "z": cp.empty((r, kp), dtype=cp.float32),
-        "g": cp.empty((r, K), dtype=cp.float32),
-        "h": cp.empty((r, kp), dtype=cp.float32),
+        "t": cp.empty(r * kp, dtype=cp.float32),
         "g64": cp.empty((r, K), dtype=cp.float64),
         "h64": cp.empty((r, kp), dtype=cp.float64),
         "hq": cp.empty((N, kp), dtype=cp.float32) if reuse and _qCacheBytes(N, K) else None,
@@ -2993,8 +3035,9 @@ def _blasMap(D, p, q, out, q_side, copy_p=True):
             )
         for b in range(0, owner, step):
             e = min(b + step, owner)
-            g, h = W["g"][: e - b], W["h"][: e - b]
             g64, h64 = W["g64"][: e - b], W["h64"][: e - b]
+            g = W["t"][: g64.size].reshape(g64.shape)
+            h = W["t"][: h64.size].reshape(h64.shape)
             for i in range(0, source, tile):
                 j = min(i + tile, source)
                 m0, n0 = (i, b) if q_side else (b, i)
@@ -3138,6 +3181,15 @@ def _prepareAsyncTiles(D):
         _releaseCuda(cp, sync=False)
 
 
+### Queue disjoint row copies into the existing pinned buffers
+def _copyRows(np, H, X, pool, n):
+    if pool is None:
+        np.copyto(H, X)
+        return ()
+    r = max(1, (X.shape[0] + n - 1) // n)
+    return [pool.submit(np.copyto, H[b : b + r], X[b : b + r]) for b in range(0, X.shape[0], r)]
+
+
 ### Overlap copies and kernels within the requested CPU budget
 def _asyncDeviceTiles(D, start=0, fill_cache=False):
     from concurrent.futures import ThreadPoolExecutor
@@ -3148,18 +3200,15 @@ def _asyncDeviceTiles(D, start=0, fill_cache=False):
         return
     bounds = range(start, M, chunk)
     cur = cp.cuda.get_current_stream()
-    ctx = (
-        nullcontext()
-        if int(os.environ.get("OMP_NUM_THREADS", "1")) < 2
-        else ThreadPoolExecutor(max_workers=1)
-    )
+    n = int(os.environ.get("OMP_NUM_THREADS", "1"))
+    ctx = nullcontext() if n < 2 else ThreadPoolExecutor(max_workers=n - 1)
     with ctx as pool:
         b = bounds[0]
         e = min(b + chunk, M)
         m, slot = e - b, 0
         if D["tile_copied"][slot]:
             D["copy_done"][slot].synchronize()
-        np.copyto(D["B_host"][slot][:m], G[b:e])
+        _copyRows(np, D["B_host"][slot][:m], G[b:e], None, n - 1)
         with D["copy_stream"]:
             if D["tile_used"][slot]:
                 D["copy_stream"].wait_event(D["compute_done"][slot])
@@ -3174,10 +3223,7 @@ def _asyncDeviceTiles(D, start=0, fill_cache=False):
                 m1, slot1 = e1 - b1, 1 - slot
                 if D["tile_copied"][slot1]:
                     D["copy_done"][slot1].synchronize()
-                if pool is None:
-                    np.copyto(D["B_host"][slot1][:m1], G[b1:e1])
-                else:
-                    fut = pool.submit(np.copyto, D["B_host"][slot1][:m1], G[b1:e1])
+                jobs = _copyRows(np, D["B_host"][slot1][:m1], G[b1:e1], pool, n - 1)
             cur.wait_event(D["copy_done"][slot])
             yield b, e, m, D["B"][slot][:m]
             if fill_cache and b < D.get("cache_rows", 0):
@@ -3185,8 +3231,8 @@ def _asyncDeviceTiles(D, start=0, fill_cache=False):
             D["compute_done"][slot].record(cur)
             D["tile_used"][slot] = True
             if i + 1 < len(bounds):
-                if pool is not None:
-                    fut.result()
+                for job in jobs:
+                    job.result()
                 with D["copy_stream"]:
                     if D["tile_used"][slot1]:
                         D["copy_stream"].wait_event(D["compute_done"][slot1])
@@ -3323,9 +3369,10 @@ def _maskFoldTile(D, b, m, B):
 
 ### Mask fresh device tiles while preserving cached masked prefixes
 def _foldTiles(D, tiles):
-    for b, e, m, B in tiles:
-        _maskFoldTile(D, b, m, B)
-        yield b, e, m, B
+    with closing(tiles):
+        for b, e, m, B in tiles:
+            _maskFoldTile(D, b, m, B)
+            yield b, e, m, B
 
 
 ### Count training entries on the device
@@ -3419,22 +3466,40 @@ def _foldDeviance(D, p, q):
     return float(dev), int(count)
 
 
+### Advise sequential reads only for readonly file-backed arrays
+def _mappedAdvice(X, np, name):
+    advice = getattr(mmap, name, None)
+    if X is None or advice is None or X.flags.writeable:
+        return
+    while X is not None and not isinstance(X, np.memmap):
+        X = getattr(X, "base", None)
+    if X is not None and X.mode == "r":
+        try:
+            X._mmap.madvise(advice)
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
 ### Yield device tiles for one streamed backend
 def _backendTiles(D, cache=False):
-    if D.get("async_tiles", False):
-        rows = D.get("cache_rows", 0) if cache else 0
-        if rows and D.get("cache_ready", False):
-            for b in range(0, rows, D["chunk"]):
-                e = min(b + D["chunk"], rows)
-                yield b, e, e - b, D["G_cache"][b:e]
-            yield from _foldTiles(D, _asyncDeviceTiles(D, rows))
-        else:
-            yield from _foldTiles(D, _asyncDeviceTiles(D, fill_cache=bool(rows)))
-            if rows:
-                D["cache_ready"] = True
-        return
-    tiles = _deviceTiles(D["B"], D["G_host"], D["chunk"])
-    yield from _foldTiles(D, tiles)
+    _mappedAdvice(D.get("G_host"), D.get("np"), "MADV_SEQUENTIAL")
+    try:
+        if D.get("async_tiles", False):
+            rows = D.get("cache_rows", 0) if cache else 0
+            if rows and D.get("cache_ready", False):
+                for b in range(0, rows, D["chunk"]):
+                    e = min(b + D["chunk"], rows)
+                    yield b, e, e - b, D["G_cache"][b:e]
+                yield from _foldTiles(D, _asyncDeviceTiles(D, rows))
+            else:
+                yield from _foldTiles(D, _asyncDeviceTiles(D, fill_cache=bool(rows)))
+                if rows:
+                    D["cache_ready"] = True
+            return
+        tiles = _deviceTiles(D["B"], D["G_host"], D["chunk"])
+        yield from _foldTiles(D, tiles)
+    finally:
+        _mappedAdvice(D.get("G_host"), D.get("np"), "MADV_NORMAL")
 
 
 ### Apply one streamed packed Q map
@@ -3885,7 +3950,7 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
     n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
     mixed = (not gl or Q.shape[1] <= 16) and not run.get("off", 0) and run.get("iter", 0) > n_tail
     cache = 0
-    if mixed and not gl and Q.shape[1] <= 16 and _useBlas(P.shape[0], Q.shape[0], Q.shape[1]):
+    if mixed and not gl and 4 <= Q.shape[1] <= 16:
         params += 4 * (P.size + Q.size)
         if (
             not fixed
@@ -3933,9 +3998,15 @@ def _cudaInfo(cp, D, run):
     if D.get("tiled") is not None:
         W = D["tiled"]
         logInfo(run, f"CUDA SQP: tiled cuBLAS | float64 sums and solve | {W['m']:,} x {W['n']:,}")
+        if W["qn"] > W["n"]:
+            size = (W["g"].nbytes + W["h"].nbytes) / 2**20
+            logInfo(run, f"CUDA Q span: {W['qn']:,} samples | {size:,.1f} MiB")
     if D.get("blas") is not None:
         W = D["blas"]
-        logInfo(run, f"CUDA cuBLAS: float32 products | float64 sums | {W['m']:,} x {W['n']:,}")
+        side = "Q" if W["solve_p"] is None else "Q/P"
+        logInfo(
+            run, f"CUDA cuBLAS: {side} | float32 products | float64 sums | {W['m']:,} x {W['n']:,}"
+        )
     if D["mode"] == "streamed":
         size = D["chunk"] * (D["N"] * 12 if D.get("gl", False) else D["L"])
         logInfo(run, f"CUDA tiles: {D['chunk']:,} SNPs | {size / 2**20:,.1f} MiB")
@@ -3950,7 +4021,6 @@ def _cudaInfo(cp, D, run):
 ### Form and exactly score one device proposal
 def _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False, tol=0.0):
     gl = D.get("gl", False)
-    args = (mixed,)
     if gl and "base" not in D:
         # Allocate optional exact-map reuse only when SQP refinement begins
         D["base"] = None
@@ -3970,14 +4040,14 @@ def _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False, tol=0.0)
     # First and second SQP maps
     if fixed:
         fn = D["sqp_q"] if gl else D["map_q"]
-        fn(D, p, q, q1, *args)
-        fn(D, p, q1, q2, *args)
+        fn(D, p, q, q1, mixed)
+        fn(D, p, q1, q2, mixed)
         E = Z["up"][0]
         ok = _zalExtrapolate(cp, E, q, E, E, q1, q2, Z, base=base)
     else:
         fn = D["sqp"] if gl else D["map"]
-        fn(D, p, q, p1, q1, *args)
-        fn(D, p1, q1, p2, q2, *args)
+        fn(D, p, q, p1, q1, mixed)
+        fn(D, p1, q1, p2, q2, mixed)
         ok = _zalExtrapolate(cp, p, q, p1, p2, q1, q2, Z, base=base)
 
     # ZAL extrapolation with exact scoring
@@ -4602,7 +4672,7 @@ def _bootBackend(cp, np, G, P, Q, y, run):
     _superQ(D, D["Q0"])
     kern = {n: mod.get_function(n) for n in ("tile_outer", "tile_solve")}
     kern["tile_weights"] = mod.get_function("boot_weights")
-    r = _tiledRows(M, N, K, gl)
+    r = _tiledRows(M, N, K, not gl)
     while True:
         try:
             D["tiled"] = _tiledWorkspace(D, kern, mixed=False, rows=r)

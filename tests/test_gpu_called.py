@@ -35,10 +35,36 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check GPU planning with CPU test doubles
 class GpuCalledTest(unittest.TestCase):
-    def test_gpu_blas_workspace_is_bounded_and_small_work_keeps_native_maps(self):
-        self.assertFalse(gpu._useBlas(500_000, 3406, 3))
-        self.assertFalse(gpu._useBlas(4096, 256, 8))
-        self.assertTrue(gpu._useBlas(16_384, 512, 4))
+    def test_gpu_small_resident_blas_dispatch_depends_only_on_k_and_precision(self):
+        cp = SimpleNamespace(
+            asarray=np.asarray,
+            empty=np.empty,
+            empty_like=np.empty_like,
+            float32=np.float32,
+            float64=np.float64,
+            cuda=SimpleNamespace(runtime=SimpleNamespace(deviceSynchronize=lambda: None)),
+        )
+        G = packGenotypes(np.zeros((23, 11), dtype=np.uint8))
+
+        def compileKernels(_cp, _K, _block, names, **_kwargs):
+            return {name: MagicMock() for name in names}, 0.0
+
+        for K in range(2, 17):
+            p, q = np.full((23, K), 0.4), np.full((11, K), 1 / K)
+            for mixed in (False, True):
+                for fixed in (False, True):
+                    with (
+                        self.subTest(K=K, mixed=mixed, fixed=fixed),
+                        patch.object(gpu, "_compileKernels", side_effect=compileKernels),
+                    ):
+                        D = gpu._residentBackend(cp, np, G, p, q, mixed=mixed, fixed=fixed)
+                    self.assertEqual(D["blas"] is not None, mixed and K >= 4)
+                    self.assertEqual(D["q_map32"] is not None, mixed and K < 4)
+                    self.assertEqual(D["p_map"] is None, fixed)
+                    if D["blas"] is not None:
+                        self.assertEqual(D["blas"]["solve_p"] is None, fixed)
+
+    def test_gpu_blas_workspace_is_bounded(self):
         for M, N, K in ((20_000, 330, 4), (500_000, 3406, 10), (1_000_000, 500_000, 16)):
             with self.subTest(M=M, N=N, K=K):
                 D = {
@@ -54,11 +80,42 @@ class GpuCalledTest(unittest.TestCase):
                     name: None for name in ("packed_weights32", "outer32", "solve_q_statistics")
                 }
                 W = gpu._blasWorkspace(D, kern)
-                size = sum(W[k].nbytes for k in ("s", "w", "z", "g", "h", "g64", "h64"))
+                size = sum(W[k].nbytes for k in ("s", "w", "z", "t", "g64", "h64"))
                 self.assertLessEqual(size, defaults.SQP_BLAS_WORKSPACE_BYTES)
                 self.assertLessEqual(W["m"], min(M, 2048))
                 self.assertLessEqual(W["n"], min(N, 4096))
                 self.assertEqual(W["p"].nbytes + W["q"].nbytes, 4 * K * (M + N))
+
+    def test_gpu_small_panel_memory_accounts_for_blas_mirrors(self):
+        M, N = 23, 11
+        G = packGenotypes(np.zeros((M, N), dtype=np.uint8))
+        total = 16 << 30
+        reserve = max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
+        for K in (3, 4, 5, 16):
+            p, q = np.full((M, K), 0.4), np.full((N, K), 1 / K)
+            for fixed in (False, True):
+                for it in (2, 10):
+                    size = G["data"].nbytes + 8 * (p.size + q.size)
+                    size += gpu._optimizerBytes(M, N, K, fixed) + 8 * M + (64 << 20)
+                    if K >= 4 and it > defaults.GPU_SQP_EXACT_POLISH_ITERATIONS:
+                        size += 4 * (p.size + q.size)
+                    for free in (size + reserve, size + reserve - 1):
+                        cp = SimpleNamespace(
+                            cuda=SimpleNamespace(
+                                runtime=SimpleNamespace(memGetInfo=lambda: (free, total))
+                            ),
+                            get_default_memory_pool=lambda: SimpleNamespace(
+                                free_all_blocks=lambda: None
+                            ),
+                        )
+                        with (
+                            self.subTest(K=K, fixed=fixed, it=it, free=free),
+                            patch.object(gpu, "_residentBackend", return_value="resident"),
+                            patch.object(gpu, "_streamedBackend", return_value="streamed"),
+                            patch.object(gpu, "_prepareOptimizer", side_effect=lambda D, *_args: D),
+                        ):
+                            mode = gpu._selectBackend(cp, np, G, p, q, {"iter": it}, fixed=fixed)
+                        self.assertEqual(mode, "resident" if free == size + reserve else "streamed")
 
     def test_gpu_q_cache_respects_k_and_the_memory_cap(self):
         cap = defaults.GPU_SQP_Q_CACHE_BYTES
@@ -99,7 +156,6 @@ class GpuCalledTest(unittest.TestCase):
         for data, run, args, expected in cases:
             with (
                 self.subTest(run=run, args=args, fold="fold" in data),
-                patch.object(gpu, "_useBlas", return_value=True),
                 patch.object(gpu, "_residentBackend", return_value="called") as resident,
                 patch.object(gpu, "_likelihoodResidentBackend", return_value="gl") as gl,
                 patch.object(gpu, "_prepareOptimizer", side_effect=lambda D, *_args: D),
@@ -110,12 +166,6 @@ class GpuCalledTest(unittest.TestCase):
                     gl.assert_called_once()
                 else:
                     self.assertEqual(resident.call_args.kwargs["reuse"], expected)
-        with (
-            patch.object(gpu, "_residentBackend", return_value="called") as resident,
-            patch.object(gpu, "_prepareOptimizer", side_effect=lambda D, *_args: D),
-        ):
-            gpu._selectBackend(cp, np, G, p, q, {"iter": 100})
-        self.assertFalse(resident.call_args.kwargs["reuse"])
 
     def test_gpu_q_cache_keeps_full_resident_maps_when_memory_is_tight(self):
         p, q = np.full((23, 10), 0.4), np.full((11, 10), 0.1)
@@ -132,7 +182,6 @@ class GpuCalledTest(unittest.TestCase):
             )
             with (
                 self.subTest(free=free),
-                patch.object(gpu, "_useBlas", return_value=True),
                 patch.object(gpu, "_residentBackend", return_value="resident") as resident,
                 patch.object(gpu, "_streamedBackend") as streamed,
                 patch.object(gpu, "_prepareOptimizer", side_effect=lambda D, *_args: D),
@@ -526,7 +575,7 @@ class GpuCalledTest(unittest.TestCase):
             list(gpu._backendTiles(D, cache=True))
         self.assertTrue(D["cache_ready"])
 
-    def test_gpu_host_copies_respect_one_and_two_threads(self):
+    def test_gpu_host_copies_respect_the_requested_threads(self):
         class Buffer:
             def __init__(self, data):
                 self.data = data
@@ -537,22 +586,35 @@ class GpuCalledTest(unittest.TestCase):
             def set(self, data, stream=None):
                 np.copyto(self.data, data)
 
-        for n in (1, 2):
-            seen = set()
+        for n in (1, 2, 16):
+            seen, lock = set(), threading.Lock()
+            completed, failed = set(), False
+            active, peak = 0, 0
 
             def copy(out, data):
-                seen.add(threading.get_ident())
-                np.copyto(out, data)
+                nonlocal active, peak
+                with lock:
+                    seen.add(threading.get_ident())
+                    active += 1
+                    peak = max(peak, active)
+                try:
+                    if failed and data[0, 0] == 51:
+                        raise RuntimeError("copy failed")
+                    np.copyto(out, data)
+                finally:
+                    with lock:
+                        active -= 1
+                        completed.add(int(data[0, 0]))
 
-            G = np.arange(21).reshape(7, 3)
+            G = np.arange(111).reshape(37, 3)
             D = {
                 "cp": SimpleNamespace(cuda=SimpleNamespace(get_current_stream=MagicMock)),
                 "np": SimpleNamespace(copyto=copy),
                 "G_host": G,
-                "M": 7,
-                "chunk": 3,
-                "B": tuple(Buffer(np.empty((3, 3), G.dtype)) for _ in range(2)),
-                "B_host": tuple(np.empty((3, 3), G.dtype) for _ in range(2)),
+                "M": 37,
+                "chunk": 17,
+                "B": tuple(Buffer(np.empty((17, 3), G.dtype)) for _ in range(2)),
+                "B_host": tuple(np.empty((17, 3), G.dtype) for _ in range(2)),
                 "copy_stream": MagicMock(),
                 "copy_done": (MagicMock(), MagicMock()),
                 "compute_done": (MagicMock(), MagicMock()),
@@ -564,9 +626,25 @@ class GpuCalledTest(unittest.TestCase):
                     "concurrent.futures.ThreadPoolExecutor", wraps=ThreadPoolExecutor
                 ) as pool:
                     rows = [X.data.copy() for _, _, _, X in gpu._asyncDeviceTiles(D)]
-            self.assertEqual(pool.call_count, n - 1)
-            self.assertEqual(len(seen), n)
+            self.assertEqual(pool.call_count, int(n > 1))
+            if n > 1:
+                pool.assert_called_once_with(max_workers=n - 1)
+            self.assertLessEqual(len(seen), n)
+            self.assertLessEqual(peak, max(1, n - 1))
+            self.assertEqual(active, 0)
+            if n < 3:
+                self.assertEqual(len(seen), n)
             np.testing.assert_array_equal(np.concatenate(rows), G)
+            if n == 16:
+                completed.clear()
+                failed = True
+                with (
+                    patch.dict(os.environ, OMP_NUM_THREADS=str(n)),
+                    self.assertRaisesRegex(RuntimeError, "copy failed"),
+                ):
+                    list(gpu._asyncDeviceTiles(D))
+                self.assertEqual(active, 0)
+                self.assertEqual(completed, {0, *range(51, 102, 6)})
 
     def test_gpu_streaming_tile_cache_reuses_final_partial_tile(self):
         cache = np.arange(30).reshape(10, 3)
@@ -799,6 +877,34 @@ class CudaCalledTest(unittest.TestCase):
                     with np.load(path, allow_pickle=False) as dat:
                         self.assertEqual("P" in dat.files, not fixed)
 
+    def test_cuda_small_blas_maps_refresh_parameters_without_q_cache(self):
+        cp = loadCupy()
+        rng = np.random.default_rng(742)
+        M, N = 257, 141
+        for K in (4, 5, 8, 10, 16):
+            p, q = rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N)
+            geno = rng.binomial(2, p @ q.T).astype(np.uint8)
+            geno[::13, ::11] = 9
+            G = packGenotypes(geno)
+            D = gpu._residentBackend(cp, np, G, p, q, mixed=True)
+            self.assertIsNone(D["blas"]["hq"])
+            po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
+            for mixed in (True, True, False):
+                with self.subTest(K=K, mixed=mixed):
+                    p, q = 0.98 * p + 0.01, 0.98 * q + 0.02 / K
+                    D["P"].set(p)
+                    D["Q"].set(q)
+                    pr, qr = np.empty_like(p), np.empty_like(q)
+                    functions.sqpMap(G, p, q, pr, qr, functions.sqpState(p, q))
+                    D["map"](D, D["P"], D["Q"], po, qo, mixed)
+                    a, b = po.get(), qo.get()
+                    tol = 2e-4 if mixed else 2e-10
+                    np.testing.assert_allclose(a, pr, atol=tol, rtol=tol)
+                    np.testing.assert_allclose(b, qr, atol=tol, rtol=tol)
+                    assertValid(a, b)
+            del D, po, qo
+        gpu._releaseCuda(cp)
+
     def test_cuda_q_cache_keeps_current_gradients_and_fresh_p_statistics(self):
         cp = loadCupy()
         rng = np.random.default_rng(741)
@@ -807,7 +913,7 @@ class CudaCalledTest(unittest.TestCase):
         geno[::13, ::11] = 9
         G = packGenotypes(geno)
         for K in (10, 12, 16):
-            with self.subTest(K=K), patch.object(gpu, "_useBlas", return_value=True):
+            with self.subTest(K=K):
                 p, q = rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N)
                 D = gpu._residentBackend(cp, np, G, p, q, mixed=True, reuse=True)
                 F = gpu._residentBackend(cp, np, G, p, q, mixed=True)
@@ -887,7 +993,6 @@ class CudaCalledTest(unittest.TestCase):
 
             with (
                 self.subTest(kind=kind),
-                patch.object(gpu, "_useBlas", return_value=True),
                 patch.object(defaults, "GPU_SQP_Q_REUSE_DELAY", 0),
                 patch.object(gpu, "_sqpProposal", side_effect=proposal),
             ):

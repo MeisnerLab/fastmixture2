@@ -32,8 +32,7 @@ class StatisticsCudaTest(unittest.TestCase):
         P, Q = rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N)
         G = rng.binomial(2, P @ Q.T).astype(np.uint8)
         G[::13, ::11] = 9
-        with patch.object(gpu, "_useBlas", return_value=True):
-            D = gpu._residentBackend(cp, np, packGenotypes(G), P, Q, mixed=True)
+        D = gpu._residentBackend(cp, np, packGenotypes(G), P, Q, mixed=True)
         W = D["blas"]
         solve, matmul = W["solve_p"], cp.matmul
         W["outer"] = MagicMock(wraps=W["outer"])
@@ -66,8 +65,7 @@ class StatisticsCudaTest(unittest.TestCase):
                 owners = (M + W["m"] - 1) // W["m"]
                 sources = (N + n - 1) // n
                 self.assertEqual(W["outer"].call_count, 1 if n == N else owners * sources)
-                self.assertIn(W["g"].data.ptr, used)
-                self.assertIn(W["h"].data.ptr, used)
+                self.assertEqual(used.count(W["t"].data.ptr), 2 * owners * sources)
                 assertValid(out.get(), Q)
         del D, W, out, q
         gpu._releaseCuda(cp)
@@ -81,7 +79,7 @@ class StatisticsCudaTest(unittest.TestCase):
         G[::13, ::11] = 9
         D = gpu._tiledBackend(cp, np, packGenotypes(G), P, Q)
         W, solve, copy = D["tiled"], gpu._tiledSolve, cp.copyto
-        W["m"], W["n"] = 79, 71
+        W["m"], W["n"], W["qn"] = 79, 71, 71
         p, q = D["P"], D["Q"]
         for _ in range(2):
             P, Q = p.get(), q.get()

@@ -193,7 +193,6 @@ class PrecisionCudaTest(unittest.TestCase):
 
                 run = {"iter": 20, "tole": 1e-7, "check": 100, "quiet": True, "save": save}
                 with (
-                    patch.object(gpu, "_useBlas", return_value=True),
                     patch.object(gpu, "_sqpProposal", side_effect=step),
                     patch.object(gpu, "_cpuEmProposal", side_effect=confirm),
                     patch.object(defaults, "CHECKPOINT_INTERVAL", 1),
@@ -235,7 +234,7 @@ class PrecisionCudaTest(unittest.TestCase):
         solve = gpu._tiledSolve
         maps = []
         for rows, cols in ((W["m"], W["n"]), (89, 71)):
-            W["m"], W["n"] = rows, cols
+            W["m"], W["n"], W["qn"] = rows, cols, cols
             states = []
 
             def record(D, x, out, q_side, g, h):
@@ -447,7 +446,12 @@ class PrecisionHostTest(unittest.TestCase):
             asarray=np.asarray,
             float32=np.float32,
             float64=np.float64,
-            cuda=SimpleNamespace(runtime=SimpleNamespace(deviceSynchronize=MagicMock())),
+            cuda=SimpleNamespace(
+                runtime=SimpleNamespace(
+                    deviceSynchronize=MagicMock(),
+                    memGetInfo=MagicMock(return_value=(15 << 30, 16 << 30)),
+                )
+            ),
         )
         g = packGenotypes(np.zeros((311, 279), np.uint8))
         for k in (17, 128):
@@ -482,7 +486,8 @@ class PrecisionHostTest(unittest.TestCase):
                     self.assertEqual("tile_weights32" in names, enabled)
                     self.assertEqual("tile_outer32" in names, enabled)
                     size = sum(a.nbytes for a in w.values() if isinstance(a, np.ndarray))
-                    self.assertLessEqual(size, defaults.SQP_BLAS_WORKSPACE_BYTES)
+                    limit = defaults.GPU_SQP_WORKSPACE_BYTES if stream else defaults.SQP_BLAS_WORKSPACE_BYTES
+                    self.assertLessEqual(size, limit)
                     del d, w
 
 

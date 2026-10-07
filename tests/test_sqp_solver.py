@@ -5,10 +5,8 @@ __author__ = "Jonas Meisner"
 import unittest
 
 import numpy as np
-from helpers import packGenotypes
+from helpers import cpuSqp, packGenotypes
 from scipy.optimize import minimize
-
-from fastmixture2 import functions, sqp
 
 
 ### Apply a native row solve and retain its reported quadratic
@@ -20,18 +18,9 @@ def update(g, p, q, q_side, gl=False):
     if gl:
         x = np.eye(3, dtype=np.float32)[np.minimum(g, 2)]
         x[g == 9] = np.float32(1 / 3)
-        if q_side:
-            sqp.updateLikelihoodQ(x, q, out, p, h, grad, functions.simplexBasis(k), 0.02)
-        else:
-            sqp.updateLikelihoodP(x, q, p, out, h, grad, 0.02)
     else:
-        b = packGenotypes(g)["data"]
-        if q_side:
-            sqp.updateQPackedFold(
-                b, q, out, p, h, grad, functions.simplexBasis(k), q.shape[0], 0, -1, 1, 0
-            )
-        else:
-            sqp.updatePPackedFold(b, q, p, out, h, grad, q.shape[0], 0, -1, 1, 0)
+        x = packGenotypes(g)["data"]
+    cpuSqp(x, p, q, out, h, grad, q_side, gl)
     return out, h, grad
 
 
@@ -178,12 +167,7 @@ class SqpSolverTest(unittest.TestCase):
                 x = q if q_side else p
                 out, h, grad = np.empty_like(x), np.empty((1, k, k)), np.empty_like(x)
                 with self.subTest(K=k, q_side=q_side):
-                    if q_side:
-                        sqp.updateLikelihoodQ(
-                            lks, q, out, p, h, grad, functions.simplexBasis(k), 0.02
-                        )
-                    else:
-                        sqp.updateLikelihoodP(lks, q, p, out, h, grad, 0.02)
+                    cpuSqp(lks, p, q, out, h, grad, q_side, gl=True)
                     self.assertLess(np.linalg.eigvalsh(h[0])[-1], 0.0)
                     self.assertGreater(np.max(np.abs(grad)), 1e-7)
                     np.testing.assert_allclose(out, x, atol=2e-14, rtol=0.0)

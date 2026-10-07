@@ -43,19 +43,45 @@ def fixture(K=3, M=137, N=53):
     return kernels.likelihoodData(L), rng.uniform(0.2, 0.8, p.shape), rng.dirichlet(np.ones(K), N)
 
 
-### Form independent signed statistics with the selected product precision
+### Derive signed curvature independently in the selected precision
+def derivatives(L, h, dtype):
+    x = L.astype(dtype)
+    skip = np.signbit(L[:, 0]) | ((L[:, 0] == L[:, 1]) & (L[:, 1] == L[:, 2]))
+    x[skip] = dtype(1 / 3)
+    h = np.clip(h.astype(dtype), dtype(1e-5), dtype(1) - dtype(1e-5))
+    u = dtype(1) - h
+    a = x[:, 0] - dtype(2) * x[:, 1] + x[:, 2]
+    den = np.maximum(
+        x[:, 0] * u * u + dtype(2) * x[:, 1] * h * u + x[:, 2] * h * h,
+        dtype(1e-30 if dtype == np.float32 else 1e-300),
+    )
+    s = (dtype(2) * (x[:, 1] - x[:, 0]) + dtype(2) * a * h) / den
+    return s, s * s - dtype(2) * a / den
+
+
+### Round each float32 dot step once to match CUDA fused products
+def probability32(p, q):
+    p, q = p.astype(np.float32).astype(np.float64), q.astype(np.float32).astype(np.float64)
+    h = np.zeros(p.shape[0], np.float32)
+    for k in range(p.shape[1]):
+        h[:] = p[:, k] * q[:, k] + h.astype(np.float64)
+    return h
+
+
+### Form independent guarded statistics with the selected product precision
 def stats(L, p, q, mixed):
-    x = L.astype(np.float64)
-    skip = np.signbit(x[:, 0]) | ((x[:, 0] == x[:, 1]) & (x[:, 1] == x[:, 2]))
-    x[skip] = 1 / 3
-    h = np.clip(np.sum(p * q, axis=1), 1e-5, 1 - 1e-5)
-    u = 1 - h
-    a = x[:, 0] - 2 * x[:, 1] + x[:, 2]
-    den = np.maximum(x[:, 0] * u * u + 2 * x[:, 1] * h * u + x[:, 2] * h * h, 1e-300)
-    s = (2 * (x[:, 1] - x[:, 0]) + 2 * a * h) / den
-    w = s * s - 2 * a / den
-    s[skip], w[skip] = 0, 0
     dtype = np.float32 if mixed else np.float64
+    h = np.sum(p * q, axis=1)
+    if mixed:
+        h32 = probability32(p, q)
+        s, w = derivatives(L, h32, np.float32)
+        guard = (h32 < np.float32(1e-3)) | (h32 > np.float32(1) - np.float32(1e-3))
+        s64, w64 = derivatives(L[guard], h[guard], np.float64)
+        s[guard], w[guard] = s64, w64
+    else:
+        s, w = derivatives(L, h, np.float64)
+    skip = np.signbit(L[:, 0]) | ((L[:, 0] == L[:, 1]) & (L[:, 1] == L[:, 2]))
+    s[skip], w[skip] = 0, 0
     s, w, f = s.astype(dtype), w.astype(dtype), p.astype(dtype)
     g = s[:, None] * f
     H = w[:, None, None] * f[:, :, None] * f[:, None, :]
@@ -76,6 +102,14 @@ class GlPrecisionCudaTest(unittest.TestCase):
             L[0], L[1], L[2] = [0, 0, 1], [1, 0, 0], [0.49, 0.02, 0.49]
             L[3:6] = np.float32(1 / 3)
             L[6:8, 0] *= -1
+            L[7] = [-0.0, 0.0, 1.0]
+            p[8:10] = 0.5
+            L[8] = [0.3333334, 0.3333332, 0.3333334]
+            L[9] = [0.3333332, 0.3333334, 0.3333332]
+            p[10], p[11] = 1e-5, 1 - 1e-5
+            q[[10, 11]] = 0
+            q[[10, 11], -1] = 1
+            L[10], L[11] = [0, 0, 1], [1, 0, 0]
             src = gpu._kernelSource(
                 gpu._CUDA_SOURCE + gpu._LIKELIHOOD_CUDA_SOURCE + _STATS_SOURCE,
                 K,
@@ -99,11 +133,67 @@ class GlPrecisionCudaTest(unittest.TestCase):
                         ),
                     )
                     got = out.get()
-                    np.testing.assert_allclose(
-                        got, stats(L, p, q, mixed), rtol=8e-7 if mixed else 2e-12, atol=2e-7
-                    )
+                    expected = stats(L, p, q, mixed)
+                    if mixed:
+                        # Independent float formulas allow contraction of scalar products.
+                        np.testing.assert_allclose(
+                            got, expected, rtol=16 * np.finfo(np.float32).eps, atol=2e-7
+                        )
+                        np.testing.assert_allclose(
+                            got[[0, 1, 10, 11]], expected[[0, 1, 10, 11]], rtol=8e-7, atol=2e-7
+                        )
+                    else:
+                        np.testing.assert_allclose(got, expected, rtol=2e-12, atol=2e-7)
+                    self.assertTrue(np.all(np.isfinite(got)))
                     self.assertTrue(np.all(got[2, K:] < 0))
+                    self.assertTrue(np.all(got[8, K:] < 0))
+                    self.assertTrue(np.all(got[9, K:] > 0))
                     np.testing.assert_array_equal(got[3:8], 0)
+        gpu._releaseCuda(cp)
+
+    def test_boundary_fixed_p_fit_preserves_scores_and_final_em_stationarity(self):
+        cp = loadCupy()
+        G, p, q = fixture(M=73, N=11)
+        p[0], p[1] = 1e-5, 1.0 - 1e-5
+        G["data"][0], G["data"][1] = [0, 0, 1], [1, 0, 0]
+        G["data"][2] = [0.49, 0.02, 0.49]
+        G["data"][3] = [0.3333334, 0.3333332, 0.3333334]
+        G["data"][4], G["data"][:, -1] = np.float32(1 / 3), np.float32(1 / 3)
+        p0, raw = p.copy(), G["data"].copy()
+        proposal = gpu._sqpProposal
+        phases, scores = [], []
+
+        def step(*args, **kwargs):
+            phases.append(args[10])
+            return proposal(*args, **kwargs)
+
+        def save(p, q, L, it):
+            np.testing.assert_array_equal(p, p0)
+            np.testing.assert_allclose(L, kernels.loglikeMissing(G, p, q), atol=1e-7, rtol=2e-13)
+            assertValid(p, q)
+            self.assertGreaterEqual(q.min(), 1e-5 / q.shape[1] - 1e-13)
+            scores.append(L)
+
+        nrm = np.full(q.shape[0], 2.0 * p.shape[0])
+        run = {"iter": 1_000, "tole": 1e-9, "check": 100, "quiet": True, "save": save}
+        with (
+            patch.object(gpu, "_sqpProposal", side_effect=step),
+            patch.object(defaults, "CHECKPOINT_INTERVAL", 1),
+        ):
+            res = gpu.likelihoodRun(G, p, q, nrm, None, run, fixed=True)
+        self.assertIn(res["status"], ("converged", "stalled optimization"))
+        self.assertTrue(phases[0])
+        self.assertGreaterEqual(len(phases), defaults.LIKELIHOOD_CONVERGENCE_WINDOW + 1)
+        self.assertTrue(all(not x for x in phases[-defaults.LIKELIHOOD_CONVERGENCE_WINDOW :]))
+        self.assertTrue(all(b >= a - 1e-7 for a, b in zip(scores, scores[1:])))
+        np.testing.assert_array_equal(G["data"], raw)
+
+        # Independently check stationarity even if rounding rejects the final step.
+        d = gpu._likelihoodResidentBackend(cp, np, G, p, q, fixed=True)
+        qo = cp.empty_like(d["Q"])
+        d["map_q"](d, d["P"], d["Q"], qo)
+        L = d["likelihood"](d, d["P"], qo)
+        self.assertLessEqual(L - res["like"], run["tole"] * kernels.stoppingCount(G, nrm) + 1e-7)
         gpu._releaseCuda(cp)
 
     def test_actual_fits_preserve_modes_masks_and_resume_precision(self):

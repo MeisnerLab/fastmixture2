@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from helpers import assertValid, makeFixture, nativeSqpMap, packGenotypes, referenceEmMap
+from helpers import assertValid, cpuSqp, makeFixture, packGenotypes, referenceEmMap
 
 from fastmixture2 import defaults, functions, kernels, sqp
 
@@ -61,18 +61,6 @@ class OptimizersTest(unittest.TestCase):
         for x, y in zip(out, ref, strict=True):
             np.testing.assert_allclose(x, y, atol=1e-10, rtol=1e-12)
 
-    def test_packed_sqp_matches_native_statistics(self):
-        missing = D.copy()
-        missing[::13, ::7] = 9
-        for geno in (D, missing):
-            packed = packGenotypes(geno)
-            p_ref, q_ref = np.empty_like(P), np.empty_like(Q)
-            p_obs, q_obs = np.empty_like(P), np.empty_like(Q)
-            nativeSqpMap(packed, P, Q, p_ref, q_ref, functions.sqpState(P, Q, 47, 11))
-            functions.sqpMap(packed, P, Q, p_obs, q_obs, functions.sqpState(P, Q, 47, 11))
-            np.testing.assert_allclose(p_obs, p_ref, atol=1e-12)
-            np.testing.assert_allclose(q_obs, q_ref, atol=1e-12)
-
     def test_sample_shards_match_chunked_packed_sqp(self):
         geno = D.copy()
         geno[::13, ::7] = 9
@@ -83,24 +71,6 @@ class OptimizersTest(unittest.TestCase):
         functions.sqpMap(packed, P, Q, p_streamed, q_streamed, functions.sqpState(P, Q, 47, 7))
         np.testing.assert_allclose(p_streamed, p_chunked, atol=1e-12)
         np.testing.assert_allclose(q_streamed, q_chunked, atol=1e-12)
-
-    def test_blas_sqp_maps_match_native_packed_statistics(self):
-        rng = np.random.default_rng(409)
-        markers, samples = 23, 19
-        geno = rng.integers(0, 3, (markers, samples), dtype=np.uint8)
-        geno[::5, ::4] = 9
-        packed = packGenotypes(geno)
-        for components in (*range(2, 17), 17):
-            p = rng.uniform(0.1, 0.9, (markers, components))
-            q = rng.dirichlet(np.ones(components), samples)
-            p_ref = np.empty_like(p)
-            q_ref = np.empty_like(q)
-            packed_p = np.empty_like(p)
-            packed_q = np.empty_like(q)
-            nativeSqpMap(packed, p, q, p_ref, q_ref, functions.sqpState(p, q, markers, samples))
-            functions.sqpMap(packed, p, q, packed_p, packed_q, functions.sqpState(p, q, markers, 7))
-            np.testing.assert_allclose(packed_p, p_ref, atol=2e-12)
-            np.testing.assert_allclose(packed_q, q_ref, atol=2e-12)
 
     def test_sqp_automatically_sample_shards_under_memory_bound(self):
         packed = G
@@ -134,8 +104,16 @@ class OptimizersTest(unittest.TestCase):
         q_next = np.empty_like(q)
         state = functions.sqpState(p, q, 2, 1)
         packed = packGenotypes(geno)
-        sqp.updateQPackedFold(
-            packed["data"], q, q_next, p, state["hq"], state["gq"], state["B"], 1, 0, -1, 1, 0
+        cpuSqp(
+            packed["data"],
+            p,
+            q,
+            q_next,
+            state["hq"],
+            state["gq"],
+            q_side=True,
+            B=state["B"],
+            samples=1,
         )
         self.assertTrue(np.all(np.isfinite(q_next)))
         np.testing.assert_allclose(q_next.sum(axis=1), 1.0, atol=1e-12)

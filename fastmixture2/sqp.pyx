@@ -11,7 +11,7 @@ from cython.parallel import parallel, prange
 from libc.math cimport fabs, fmax, fmin
 from libc.stddef cimport size_t
 from libc.stdint cimport int64_t, uint8_t, uint32_t, uint64_t, uintptr_t
-from fastmixture2.packed cimport decodeCode, decodePacked, flatLikelihood, heldOut
+from fastmixture2.packed cimport decodePacked, flatLikelihood, heldOut
 from fastmixture2.threads cimport fm_blas_init, fm_blas_restore, fm_blas_serial
 
 ctypedef uint8_t u8
@@ -42,19 +42,17 @@ cdef extern from *:
 
     static inline double fm_sqp_log_products(
             double *x, double *out, size_t rows, size_t cols,
-            size_t group, const uint32_t *weights) {
-        const size_t groups = (cols + group - 1) / group;
+            size_t group) {
         size_t count = 0;
         double extra = 0.0;
         for (size_t row = 0; row < rows; ++row) {
-            const double wt = weights == NULL ? 1.0 : (double)weights[row];
             for (size_t i = 0; i < cols; i += group) {
                 const size_t end = i + group < cols ? i + group : cols;
                 double prod = 1.0;
                 for (size_t j = i; j < end; ++j) prod *= x[row * cols + j];
                 if (prod < 1e-280) {
                     for (size_t j = i; j < end; ++j)
-                        extra += wt * log(x[row * cols + j]);
+                        extra += log(x[row * cols + j]);
                     prod = 1.0;
                 }
                 x[count++] = prod;
@@ -67,20 +65,12 @@ cdef extern from *:
         #pragma omp simd
         for (size_t i = 0; i < count; ++i) out[i] = log(x[i]);
         #endif
-        if (weights == NULL) {
-            for (size_t i = 0; i < count; ++i) extra += out[i];
-        } else {
-            for (size_t row = 0; row < rows; ++row) {
-                double s = 0.0;
-                for (size_t i = 0; i < groups; ++i) s += out[row * groups + i];
-                extra += (double)weights[row] * s;
-            }
-        }
+        for (size_t i = 0; i < count; ++i) extra += out[i];
         return extra;
     }
     """
     f64 fm_sqp_log_products(
-        f64*, f64*, size_t, size_t, size_t, const u32*
+        f64*, f64*, size_t, size_t, size_t
     ) noexcept nogil
 
 # Cython requires anonymous enum constants for fixed-size stack arrays
@@ -477,60 +467,6 @@ cdef inline void _solvePRow(
         out[row, k] = fmin(fmax(P[row, k] + dlt[k], 1e-5), 1.0 - 1e-5)
 
 
-### Accumulate reference genotype score statistics
-cdef inline void _statistics(
-        const f64* q, const f64* p, f64* grad,
-        f64* hess, int K, f64 geno
-    ) noexcept nogil:
-    cdef:
-        int k, l
-        f64 prob = 0.0
-        f64 s1, s0, s, w
-    for k in range(K):
-        prob += q[k] * p[k]
-    prob = fmax(fmin(prob, 1.0 - 1e-10), 1e-10)
-    s1 = geno / prob
-    s0 = (2.0 - geno) / (1.0 - prob)
-    s = s1 - s0
-    w = s1 / prob + s0 / (1.0 - prob)
-
-    # Drop normal terms since feasible Q steps sum to zero
-    for k in range(K):
-        grad[k] += s * p[k]
-        for l in range(k, K):
-            hess[k * K + l] += w * p[k] * p[l]
-
-
-### Accumulate one genotype-likelihood SQP block
-cdef inline void _likelihoodStatistics(
-        const f32* gl, const f64* p, const f64* q,
-        const f64* x, f64* grad, f64* hess, int K
-    ) noexcept nogil:
-    cdef:
-        int k, l
-        f32 g0 = gl[0]
-        f32 g1 = gl[1]
-        f64 h = 0.0
-        f64 u, l0, l1, l2, a, den, s, w
-    if flatLikelihood(g0, g1, gl[2]):
-        return
-    for k in range(K):
-        h += p[k] * q[k]
-    h = fmin(fmax(h, 1e-5), 1.0 - 1e-5)
-    u = 1.0 - h
-    l0 = <f64>g0
-    l1 = <f64>g1
-    l2 = <f64>gl[2]
-    a = l0 - 2.0 * l1 + l2
-    den = fmax(l0 * u * u + 2.0 * l1 * h * u + l2 * h * h, 1e-300)
-    s = (2.0 * (l1 - l0) + 2.0 * a * h) / den
-    w = s * s - 2.0 * a / den
-    for k in range(K):
-        grad[k] += s * x[k]
-        for l in range(k, K):
-            hess[k * K + l] += w * x[k] * x[l]
-
-
 ### Limit one solved row to the likelihood trust radius
 cdef inline void _trustRow(const f64* x, f64* out, int K, f64 r) noexcept nogil:
     cdef:
@@ -561,174 +497,6 @@ cdef inline void _trustSimplexRow(
         out[k] -= floor
         idx[k] = k
     _projectSimplexShifted(out, idx, K, floor)
-
-
-### Update Q from exact genotype-likelihood SQP curvature
-cpdef void updateLikelihoodQ(
-        const f32[:, :, ::1] G, const f64[:, ::1] Q,
-        f64[:, ::1] out, const f64[:, ::1] P,
-        f64[:, :, ::1] hess, f64[:, ::1] grad,
-        const f64[:, ::1] basis, f64 radius,
-        Py_ssize_t samples=0, Py_ssize_t n0=0,
-        Py_ssize_t fold=-1, Py_ssize_t folds=1,
-        uint64_t seed=0
-    ) noexcept nogil:
-    cdef:
-        int M = G.shape[0]
-        int N = Q.shape[0]
-        int K = Q.shape[1]
-        Py_ssize_t N_all = samples if samples > 0 else G.shape[1]
-        int i, j, k, l
-    for i in prange(N, schedule="static"):
-        # Store one Hessian triangle, then mirror it before the solve
-        for k in range(K):
-            grad[i, k] = 0.0
-            for l in range(k, K):
-                hess[i, k, l] = 0.0
-        for j in range(M):
-            if fold >= 0 and heldOut(j, n0 + i, N_all, fold, folds, seed):
-                continue
-            _likelihoodStatistics(
-                &G[j, n0 + i, 0], &P[j, 0], &Q[i, 0], &P[j, 0],
-                &grad[i, 0], &hess[i, 0, 0], K
-            )
-        for k in range(K):
-            for l in range(k):
-                hess[i, k, l] = hess[i, l, k]
-        _solveQRow(Q, out, hess, grad, basis, i, K, False)
-        _trustSimplexRow(&Q[i, 0], &out[i, 0], K, radius, 1e-5)
-
-
-### Update P from exact genotype-likelihood SQP curvature
-cpdef void updateLikelihoodP(
-        const f32[:, :, ::1] G, const f64[:, ::1] Q,
-        const f64[:, ::1] P, f64[:, ::1] out,
-        f64[:, :, ::1] hess, f64[:, ::1] grad, f64 radius,
-        Py_ssize_t m0=0, Py_ssize_t fold=-1,
-        Py_ssize_t folds=1, uint64_t seed=0
-    ) noexcept nogil:
-    cdef:
-        int M = G.shape[0]
-        int N = G.shape[1]
-        int K = P.shape[1]
-        int i, j, k, l
-    for j in prange(M, schedule="guided", chunksize=64):
-        for k in range(K):
-            grad[j, k] = 0.0
-            for l in range(k, K):
-                hess[j, k, l] = 0.0
-        for i in range(N):
-            if fold >= 0 and heldOut(m0 + j, i, N, fold, folds, seed):
-                continue
-            _likelihoodStatistics(
-                &G[j, i, 0], &P[j, 0], &Q[i, 0], &Q[i, 0],
-                &grad[j, 0], &hess[j, 0, 0], K
-            )
-        for k in range(K):
-            for l in range(k):
-                hess[j, k, l] = hess[j, l, k]
-        _solvePRow(P, out, hess, grad, j, K)
-
-        # Limit curvature steps before the final box projection
-        _trustRow(&P[j, 0], &out[j, 0], K, radius)
-        for k in range(K):
-            out[j, k] = fmin(fmax(out[j, k], 1e-5), 1.0 - 1e-5)
-
-
-### Accumulate one fold-masked packed P row
-cdef inline void _packedPFoldStatistics(
-        const f64[:, ::1] Q, const u8* row, const f64* p,
-        f64* hess, f64* grad, const Py_ssize_t marker,
-        const Py_ssize_t N, const int K, const Py_ssize_t fold,
-        const Py_ssize_t folds, const uint64_t seed
-    ) noexcept nogil:
-    cdef:
-        u8 byte, geno
-        Py_ssize_t i = 0
-    while i + 4 <= N:
-        byte = row[i >> 2]
-        geno = decodeCode(byte & 3)
-        if geno != 9 and not heldOut(marker, i, N, fold, folds, seed):
-            _statistics(p, &Q[i, 0], grad, hess, K, <f64>geno)
-        geno = decodeCode((byte >> 2) & 3)
-        if geno != 9 and not heldOut(marker, i + 1, N, fold, folds, seed):
-            _statistics(p, &Q[i + 1, 0], grad, hess, K, <f64>geno)
-        geno = decodeCode((byte >> 4) & 3)
-        if geno != 9 and not heldOut(marker, i + 2, N, fold, folds, seed):
-            _statistics(p, &Q[i + 2, 0], grad, hess, K, <f64>geno)
-        geno = decodeCode(byte >> 6)
-        if geno != 9 and not heldOut(marker, i + 3, N, fold, folds, seed):
-            _statistics(p, &Q[i + 3, 0], grad, hess, K, <f64>geno)
-        i += 4
-    while i < N:
-        geno = decodePacked(row, i)
-        if geno != 9 and not heldOut(marker, i, N, fold, folds, seed):
-            _statistics(p, &Q[i, 0], grad, hess, K, <f64>geno)
-        i += 1
-
-
-### Update Q from fold-masked packed genotypes
-cpdef void updateQPackedFold(
-        const u8[:, ::1] B, const f64[:, ::1] Q,
-        f64[:, ::1] out, const f64[:, ::1] P,
-        f64[:, :, ::1] hess, f64[:, ::1] grad,
-        const f64[:, ::1] basis, const Py_ssize_t samples,
-        const Py_ssize_t n0,
-        const Py_ssize_t fold, const Py_ssize_t folds,
-        const uint64_t seed
-    ) noexcept nogil:
-    cdef:
-        int M = B.shape[0]
-        int N = Q.shape[0]
-        int K = Q.shape[1]
-        int i, j, k, l
-        Py_ssize_t s
-        f64 d
-    for i in prange(N, schedule="static"):
-        for k in range(K):
-            grad[i, k] = 0.0
-            for l in range(k, K):
-                hess[i, k, l] = 0.0
-        s = n0 + i
-        for j in range(M):
-            if heldOut(j, s, samples, fold, folds, seed):
-                continue
-            d = <f64>decodePacked(&B[j, 0], s)
-            if d == 9.0:
-                continue
-            _statistics(&Q[i, 0], &P[j, 0], &grad[i, 0], &hess[i, 0, 0], K, d)
-        for k in range(K):
-            for l in range(k):
-                hess[i, k, l] = hess[i, l, k]
-        _solveQRow(Q, out, hess, grad, basis, i, K)
-
-
-### Update P from fold-masked packed genotypes
-cpdef void updatePPackedFold(
-        const u8[:, ::1] B, const f64[:, ::1] Q,
-        const f64[:, ::1] P, f64[:, ::1] out,
-        f64[:, :, ::1] hess, f64[:, ::1] grad,
-        const Py_ssize_t N, const Py_ssize_t m0,
-        const Py_ssize_t fold,
-        const Py_ssize_t folds, const uint64_t seed
-    ) noexcept nogil:
-    cdef:
-        int M = B.shape[0]
-        int K = P.shape[1]
-        int j, k, l
-    for j in prange(M, schedule="static"):
-        for k in range(K):
-            grad[j, k] = 0.0
-            for l in range(k, K):
-                hess[j, k, l] = 0.0
-        _packedPFoldStatistics(
-            Q, &B[j, 0], &P[j, 0], &hess[j, 0, 0],
-            &grad[j, 0], m0 + j, N, K, fold, folds, seed
-        )
-        for k in range(K):
-            for l in range(k):
-                hess[j, k, l] = hess[j, l, k]
-        _solvePRow(P, out, hess, grad, j, K)
 
 
 ### Preserve the native team when a shared OpenMP BLAS setter changes it
@@ -762,8 +530,8 @@ def blasWorkspace(
     if not fixed:
         tiles = max(tiles, (<Py_ssize_t>M + 63) // 64)
         width = max(width, 2 * 64 * 128 + 128 * kp + 64 * (kp + K) + 64 * K)
-    if score:
-        width += 64 * (64 if fixed else 128) * 9 // 8
+    if score and fixed:
+        width += 64 * 64 * 17 // 16
     if limit < width * 8:
         raise ValueError("BLAS workspace limit cannot hold one tile")
     nt = min(nt, max(1, tiles), limit // (width * 8))
@@ -890,72 +658,41 @@ cdef inline void _tileValuesWeighted(
                 w[off + i] *= wt
 
 
-### Score the input tile while forming its exact statistics
+### Score a called-genotype tile while forming its Q statistics
 cdef inline f64 _tileValuesScored(
-        const u8[:, ::1] G, const f32[:, :, ::1] L,
-        f64* t, f64* w, f64* v, f64* logs,
-        int j0, int i0, int jm, int ni, bint gl,
+        const u8[:, ::1] G, f64* t, f64* w, f64* v, f64* logs,
+        int j0, int i0, int jm, int ni,
         Py_ssize_t m0, Py_ssize_t n0, Py_ssize_t samples,
-        Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
-        const u32* markers, const u32* weights, bint q_side
+        Py_ssize_t fold, Py_ssize_t folds, uint64_t seed
     ) noexcept nogil:
     cdef:
-        int j, i, idx, off
-        Py_ssize_t row, marker
+        int j, i, idx, row
         u8 d
-        f64 h, u, s1, s0, l0, l1, l2, a, den, z, inv, ih, ia, wt
-        const u32* ws = NULL
-    if weights != NULL:
-        ws = weights + j0
+        f64 h, u, s1, s0, inv, ih, ia
     for j in range(jm):
-        off = j * ni
-        row = j0 + j if markers == NULL else markers[j0 + j]
-        marker = m0 + row if markers == NULL else row
-        wt = 1.0 if weights == NULL else <f64>weights[j0 + j]
+        row = j0 + j
         for i in range(ni):
-            idx = off + i
-            if wt == 0.0 or (fold >= 0 and heldOut(
-                    marker, n0 + i0 + i, samples, fold, folds, seed)):
+            idx = j * ni + i
+            if fold >= 0 and heldOut(m0 + row, n0 + i0 + i, samples, fold, folds, seed):
                 t[idx] = w[idx] = 0.0
                 v[idx] = 1.0
                 continue
-            if gl:
-                l0 = L[row, n0 + i0 + i, 0]
-                l1 = L[row, n0 + i0 + i, 1]
-                l2 = L[row, n0 + i0 + i, 2]
-                if flatLikelihood(<f32>l0, <f32>l1, <f32>l2):
-                    t[idx] = w[idx] = 0.0
-                    v[idx] = fmax(l0, 1e-300)
-                    continue
-                h = fmin(fmax(t[idx], 1e-5), 1.0 - 1e-5)
-                u = 1.0 - h
-                a = l0 - 2.0 * l1 + l2
-                den = fmax(l0 * u * u + 2.0 * l1 * h * u + l2 * h * h, 1e-300)
-                z = (2.0 * (l1 - l0) + 2.0 * a * h) / den
-                v[idx] = den
-                t[idx] = z
-                w[idx] = z * z - 2.0 * a / den
-            else:
-                d = decodePacked(&G[row, 0], n0 + i0 + i)
-                if d == 9:
-                    t[idx] = w[idx] = 0.0
-                    v[idx] = 1.0
-                    continue
-                h = t[idx]
-                u = 1.0 - h
-                v[idx] = (h if d > 0 else u) * (h if d > 1 else u)
-                h = fmin(fmax(h, 1e-10), 1.0 - 1e-10)
-                u = 1.0 - h
-                inv = 1.0 / (h * u)
-                ih, ia = u * inv, h * inv
-                s1, s0 = <f64>d * ih, (2.0 - <f64>d) * ia
-                t[idx] = s1 - s0
-                w[idx] = s1 * ih + s0 * ia
-        if q_side and weights != NULL:
-            for i in range(ni):
-                t[off + i] *= wt
-                w[off + i] *= wt
-    return fm_sqp_log_products(v, logs, jm, ni, 8 if gl else 16, ws)
+            d = decodePacked(&G[row, 0], n0 + i0 + i)
+            if d == 9:
+                t[idx] = w[idx] = 0.0
+                v[idx] = 1.0
+                continue
+            h = t[idx]
+            u = 1.0 - h
+            v[idx] = (h if d > 0 else u) * (h if d > 1 else u)
+            h = fmin(fmax(h, 1e-10), 1.0 - 1e-10)
+            u = 1.0 - h
+            inv = 1.0 / (h * u)
+            ih, ia = u * inv, h * inv
+            s1, s0 = <f64>d * ih, (2.0 - <f64>d) * ia
+            t[idx] = s1 - s0
+            w[idx] = s1 * ih + s0 * ia
+    return fm_sqp_log_products(v, logs, jm, ni, 16)
 
 
 ### Gather one bounded marker tile without reading zero-weight rows
@@ -1000,7 +737,7 @@ def updateBlas(
         int M = P.shape[0], N = Q.shape[0], K = Q.shape[1], kp = K * (K + 1) // 2
         int tj = 64, ti = 128
         int nt = min(work.shape[0], omp.omp_get_max_threads())
-        int tiles, owner, source, mode
+        int tiles, owner, source, mode = 0
         Py_ssize_t width
         f64* t = NULL
         f64* w = NULL
@@ -1018,6 +755,8 @@ def updateBlas(
         Py_ssize_t pos
         bint ordered = True
         int blk, beg, end, j0, i0, jm, ni, idx, row, k, l, c, count, jb, ib
+    if score and (gl or not q_side or markers is not None or weights is not None):
+        raise ValueError("Scored updates require unweighted genotype Q statistics")
     if _blas32 == NULL and _blas64 == NULL:
         raise RuntimeError("Create the BLAS workspace before updating statistics")
     if not 2 <= K <= K_MAX or nt < 1:
@@ -1048,7 +787,7 @@ def updateBlas(
     nt = min(nt, tiles) if _blas_parallel else 1
     width = 2 * tj * ti + source * kp + owner * (kp + K) + tj * K
     if score:
-        width += tj * ti + tj * ((ti + 7) // 8)
+        width += tj * ti + tj * ((ti + 15) // 16)
         import numpy as np
         parts = np.empty(tiles)
     if work.shape[1] < width:
@@ -1087,8 +826,8 @@ def updateBlas(
                     _gemm('N', 'T', jm, ni, K, p, K, &Q[i0, 0], K, 0.0, t, ni)
                     if score:
                         ll = ll + _tileValuesScored(
-                            G, L, t, w, v, logs, j0, i0, jm, ni, gl,
-                            m0, n0, samples, fold, folds, seed, ms, ws, True
+                            G, t, w, v, logs, j0, i0, jm, ni,
+                            m0, n0, samples, fold, folds, seed
                         )
                     elif ms == NULL:
                         _tileValues(
@@ -1115,12 +854,7 @@ def updateBlas(
                     i0 = ib * ti
                     ni = min(ti, N - i0)
                     _gemm('N', 'T', jm, ni, K, p, K, &Q[i0, 0], K, 0.0, t, ni)
-                    if score:
-                        ll = ll + _tileValuesScored(
-                            G, L, t, w, v, logs, j0, i0, jm, ni, gl,
-                            m0, n0, samples, fold, folds, seed, ms, ws, False
-                        )
-                    elif ms == NULL:
+                    if ms == NULL:
                         _tileValues(
                             G, L, t, w, j0, i0, jm, ni, gl,
                             m0, n0, samples, fold, folds, seed

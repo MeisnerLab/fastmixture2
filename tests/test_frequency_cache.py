@@ -40,6 +40,17 @@ def makeCachedFixture(tmp_path):
 
 ### Check frequency cache
 class FrequencyCacheTest(unittest.TestCase):
+    def test_metadata_keeps_its_generation_when_cache_is_replaced(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            source, cache, G, _ = makeCachedFixture(root)
+            saved = json.loads(Path(f"{cache}.json").read_text())
+            replacement = root / "replacement.npy"
+            np.save(replacement, G["data"][..., ::-1])
+            os.replace(replacement, cache)
+            utils._writeLikelihoodMeta(cache, saved)
+            self.assertIsNone(utils._openLikelihoodCache(cache, utils._beagleKey(source)))
+
     def test_cached_initialization_reuses_exact_frequencies_without_native_scan(self):
         with tempfile.TemporaryDirectory() as dr:
             tmp_path = Path(dr)

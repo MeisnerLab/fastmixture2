@@ -2,17 +2,47 @@
 
 __author__ = "Jonas Meisner"
 
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from helpers import loadCupy, packGenotypes
+from helpers import loadCupy, packGenotypes, writeBeagle
 
-from fastmixture2 import defaults, gpu, kernels
+from fastmixture2 import defaults, gpu, kernels, utils
 
 
 ### Check the actual cached and streamed CUDA SVD paths
 class SvdCacheTest(unittest.TestCase):
+    def test_likelihood_initialization_saves_and_reuses_device_frequencies(self):
+        loadCupy()
+        rng = np.random.default_rng(956)
+        L = rng.dirichlet([0.4, 0.4, 0.4], (31, 257))
+        scan, observed = gpu._svdFrequencies, []
+
+        def frequencies(T):
+            f = scan(T)
+            observed.append(f.copy())
+            return f
+
+        with tempfile.TemporaryDirectory() as dr:
+            source, cache = Path(dr) / "panel.beagle.gz", Path(dr) / "panel.gl.npy"
+            writeBeagle(source, L)
+            G, _, _, _, _ = utils.readBeagle(source, cache)
+            key = utils._likelihoodCacheKey(cache)
+            with patch.object(gpu, "_svdFrequencies", side_effect=frequencies):
+                p0, q0 = gpu.initializeUnsupervised(G, 3, np.random.default_rng(957))
+            self.assertEqual(len(observed), 1)
+            self.assertEqual(utils._likelihoodCacheKey(cache), key)
+            loaded, _, _, _, reused = utils.readBeagle(source, cache)
+            self.assertTrue(reused and "freq" in loaded)
+            np.testing.assert_array_equal(loaded["freq"], observed[0])
+            with patch.object(gpu, "_svdFrequencies", side_effect=AssertionError("GL rescanned")):
+                p1, q1 = gpu.initializeUnsupervised(loaded, 3, np.random.default_rng(957))
+            np.testing.assert_allclose(p1, p0, atol=2e-6, rtol=2e-6)
+            np.testing.assert_allclose(q1, q0, atol=2e-6, rtol=2e-6)
+
     def test_cached_svd_matches_streamed_tiles(self):
         cp = loadCupy()
         rng = np.random.default_rng(957)

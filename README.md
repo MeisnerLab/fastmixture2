@@ -70,27 +70,31 @@ PLINK cuBLAS uses float32 tile products with float64 accumulation.
 
 Genotype-likelihood fits use Q-first SQP/ZAL on both CPU and CUDA, with exact
 EM/QN rescue and an independent EM check before convergence. Resident CUDA
-fits at K <= 16 start with float32 statistic products and reductions, then
-switch to float64 refinement. Probabilities, derivatives, solves and scores
-stay in float64. CPU and CUDA start directly with SQP. `--iter` limits refinement.
+fits at K <= 16 start with float32 probabilities, derivatives and statistics,
+then switch to float64 refinement. Near frequency bounds, GL probabilities
+and derivatives use float64. Parameters, solves and scores stay in float64.
+CPU and CUDA start directly with SQP. `--iter` limits refinement.
 
 CPU SQP uses tiled BLAS statistics for Q and P at every supported K.
 This applies to PLINK and genotype likelihoods in all modes.
-Tile scratch and optional update caches are each capped at 64 MiB.
+Tile scratch uses the 512 MiB CPU workspace ceiling. Optional update caches
+remain capped at 64 MiB.
 
-At K <= 16, larger PLINK panels with K >= 4 use tiled cuBLAS for float32
-products. Small panels retain native kernels. The cuBLAS tiles share at most
-64 MiB of scratch and keep float32 copies of P and Q. Solves, likelihood
-checks and final refinement remain in float64.
+Resident PLINK CUDA uses native kernels at K = 2..3 and tiled cuBLAS for
+Q and P at K = 4..16 during float32 refinement, regardless of dataset size.
+Tiles share at most 64 MiB of scratch and keep float32 copies of P and Q.
+Solves and likelihood checks remain in float64. Final refinement and
+streamed fits at K <= 16 use native float64 kernels.
 Unsupervised resident PLINK fits at K = 10..16 keep the first eight iterations
 fresh, then alternate Q-Hessian reuse during float32 refinement. The cache is
 capped at 64 MiB. Weak cached proposals retry with fresh curvature, and
 float64 refinement always uses fresh curvature.
 
 At K > 16, CUDA uses tiled cuBLAS statistics and a cooperative active-set
-solver for both input formats. Statistics and solver scratch share a 64 MiB
-budget, with fresh curvature throughout. Larger K still increases compute
-cost, especially for the quadratic solves.
+solver for both input formats. Resident and bootstrap maps share 64 MiB of
+scratch. Streamed maps allow up to 128 MiB of compute scratch and 512 MiB of
+Q statistics, with free-VRAM guards. Curvature stays fresh. Larger K still
+increases compute cost, especially for the quadratic solves.
 
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-9`.
 `--threads` caps CPU computation, including BLAS and GPU host copies.
@@ -230,6 +234,10 @@ For Beagle, it is the frequency of allele2.
 
 The log distinguishes convergence, iteration limits, stalled optimization and
 numerical failure. Unsuccessful fits retain the best accepted parameters.
+
+Parallel jobs should use distinct output prefixes. Build each likelihood cache
+with one job, then reuse it across fits, or use a separate cache path per job.
+fastmixture2 does not create filesystem locks or require private lock directories.
 
 ## Authors and license
 

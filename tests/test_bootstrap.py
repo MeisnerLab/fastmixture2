@@ -370,9 +370,13 @@ class BootstrapTest(unittest.TestCase):
                         P if fixed else P[s].copy(), Q, pr1, pr2, qr1, qr2, Zr
                     )
                     self.assertEqual(ok, ref)
-                    np.testing.assert_allclose(q1, qr1, atol=2e-9, rtol=2e-9)
+
+                    # Duplicate histories amplify float32 correction rounding
+                    np.testing.assert_allclose(q1, qr1, atol=2e-9, rtol=np.finfo(np.float32).eps)
                     if not fixed:
-                        np.testing.assert_allclose(p1[s], pr1, atol=2e-9, rtol=2e-9)
+                        np.testing.assert_allclose(
+                            p1[s], pr1, atol=2e-9, rtol=np.finfo(np.float32).eps
+                        )
                     d = Z["n"]
                     self.assertEqual(d, Zr["n"])
                     if d:
@@ -1082,7 +1086,11 @@ class CudaBootstrapTest(unittest.TestCase):
                             self.assertIn(
                                 "CUDA (streamed)" if stream else "CUDA (resident)", out.getvalue()
                             )
-                            np.testing.assert_allclose(se, ref, atol=2e-8, rtol=2e-7)
+
+                            # FP32 ZAL can differ when the CPU lacks fused multiply-add.
+                            np.testing.assert_allclose(
+                                se, ref, atol=2e-8, rtol=8 * np.finfo(np.float32).eps
+                            )
                             np.testing.assert_array_equal(se[:3], 0)
                             np.testing.assert_array_equal(P, p0)
                             np.testing.assert_array_equal(Q, q0)

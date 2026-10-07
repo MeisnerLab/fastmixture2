@@ -14,8 +14,8 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 from helpers import (
-    blasLikelihoodQ,
     bootstrapStep,
+    cpuSqp,
     cudaAux,
     loadCupy,
     makeLikelihoodFixture,
@@ -65,16 +65,40 @@ class LikelihoodsTest(unittest.TestCase):
                     po = None if fixed else np.empty_like(P)
                     qo, ref = np.empty_like(Q), np.empty_like(Q)
                     r = defaults.LIKELIHOOD_TRUST_RADIUS
-                    functions.sqp.updateLikelihoodQ(
-                        X["data"], Q, ref, P, S["hq"], S["gq"], S["B"], r, Q.shape[0], 0, f, n, seed
+                    cpuSqp(
+                        X["data"],
+                        P,
+                        Q,
+                        ref,
+                        S["hq"],
+                        S["gq"],
+                        q_side=True,
+                        B=S["B"],
+                        gl=True,
+                        radius=r,
+                        samples=Q.shape[0],
+                        fold=f,
+                        folds=n,
+                        seed=seed,
                     )
                     kernels.superQ(ref, y)
                     functions.sqpMap(X, P, Q, po, qo, S, y)
                     np.testing.assert_allclose(qo, ref, atol=2e-13, rtol=0)
                     if not fixed:
                         expected = np.empty_like(P)
-                        functions.sqp.updateLikelihoodP(
-                            X["data"], ref, P, expected, S["hp"], S["gp"], r, 0, f, n, seed
+                        cpuSqp(
+                            X["data"],
+                            P,
+                            ref,
+                            expected,
+                            S["hp"],
+                            S["gp"],
+                            q_side=False,
+                            gl=True,
+                            radius=r,
+                            fold=f,
+                            folds=n,
+                            seed=seed,
                         )
                         np.testing.assert_allclose(po, expected, atol=2e-13, rtol=0)
 
@@ -334,22 +358,17 @@ class LikelihoodsTest(unittest.TestCase):
             np.testing.assert_allclose(Q1, Q, atol=2e-15, rtol=0.0)
 
             B = functions.simplexBasis(K)
-            p_out, q_out, q_blas = np.empty_like(P), np.empty_like(Q), np.empty_like(Q)
+            p_out, q_out = np.empty_like(P), np.empty_like(Q)
             p_hess, p_grad = np.empty((M, K, K)), np.empty_like(P)
             q_hess, q_grad = np.empty((N, K, K)), np.empty_like(Q)
-            hess_blas, grad_blas = np.empty_like(q_hess), np.empty_like(q_grad)
-            functions.sqp.updateLikelihoodP(L, Q, P, p_out, p_hess, p_grad, 0.02)
-            functions.sqp.updateLikelihoodQ(L, Q, q_out, P, q_hess, q_grad, B, 0.02)
-            blasLikelihoodQ(L, Q, q_blas, P, hess_blas, grad_blas, B, 0.02)
+            cpuSqp(L, P, Q, p_out, p_hess, p_grad, q_side=False, gl=True)
+            cpuSqp(L, P, Q, q_out, q_hess, q_grad, q_side=True, B=B, gl=True)
             np.testing.assert_array_equal(p_hess, 0.0)
             np.testing.assert_array_equal(p_grad, 0.0)
             np.testing.assert_array_equal(q_hess, 0.0)
             np.testing.assert_array_equal(q_grad, 0.0)
-            np.testing.assert_array_equal(hess_blas, q_hess)
-            np.testing.assert_array_equal(grad_blas, q_grad)
             np.testing.assert_allclose(p_out, P, atol=2e-15, rtol=0.0)
             np.testing.assert_allclose(q_out, Q, atol=2e-15, rtol=0.0)
-            np.testing.assert_array_equal(q_blas, q_out)
 
             f = np.empty(M, dtype=np.float32)
             empty = np.empty_like(f)
@@ -370,22 +389,27 @@ class LikelihoodsTest(unittest.TestCase):
             Q[1] /= Q[1].sum()
             B = functions.simplexBasis(K)
             for radius in (0.0, 1e-12, 0.02, 1.0, np.inf):
-                out, blas = np.empty_like(Q), np.empty_like(Q)
+                out = np.empty_like(Q)
                 hess, grad = np.empty((4, K, K)), np.empty_like(Q)
-                hess_blas, grad_blas = np.empty_like(hess), np.empty_like(grad)
-                functions.sqp.updateLikelihoodQ(
-                    G["data"], Q, out, P, hess, grad, B, radius, 4, 0, 1, 5, 1881
+                cpuSqp(
+                    G["data"],
+                    P,
+                    Q,
+                    out,
+                    hess,
+                    grad,
+                    q_side=True,
+                    B=B,
+                    gl=True,
+                    radius=radius,
+                    samples=4,
+                    fold=1,
+                    folds=5,
+                    seed=1881,
                 )
-                blasLikelihoodQ(
-                    G["data"], Q, blas, P, hess_blas, grad_blas, B, radius, 4, 0, 1, 5, 1881
-                )
-                np.testing.assert_allclose(blas, out, atol=2e-13, rtol=2e-13)
-                np.testing.assert_allclose(hess_blas, hess, atol=2e-13, rtol=2e-13)
-                np.testing.assert_allclose(grad_blas, grad, atol=2e-13, rtol=2e-13)
-                for q_out in (out, blas):
-                    self.assertGreaterEqual(np.min(q_out), 1e-05 - 2e-16)
-                    self.assertLessEqual(np.max(q_out), 1.0 - (K - 1) * 1e-05 + 2e-15)
-                    np.testing.assert_allclose(q_out.sum(axis=1), 1.0, atol=2e-15, rtol=0.0)
+                self.assertGreaterEqual(np.min(out), 1e-05 - 2e-16)
+                self.assertLessEqual(np.max(out), 1.0 - (K - 1) * 1e-05 + 2e-15)
+                np.testing.assert_allclose(out.sum(axis=1), 1.0, atol=2e-15, rtol=0.0)
 
     def test_likelihood_bootstrap_map_matches_materialized_markers(self):
         _, G, P, Q = makeLikelihoodFixture(M=60, N=20)
@@ -775,39 +799,6 @@ class LikelihoodsTest(unittest.TestCase):
         np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12)
         cp.get_default_memory_pool().free_all_blocks()
 
-    def test_likelihood_blas_q_matches_native_with_shard_offset(self):
-        _, G, P, Q = makeLikelihoodFixture(M=83, N=29, K=4)
-        B = functions.simplexBasis(4)
-        radius = defaults.LIKELIHOOD_TRUST_RADIUS
-        beg, end = 3, 27
-        q = Q[beg:end]
-        for fold, folds, seed in ((-1, 1, 0), (2, 5, 1881)):
-            out, blas = np.empty_like(q), np.empty_like(q)
-            hess = np.empty((q.shape[0], 4, 4))
-            grad = np.empty_like(q)
-            hess_blas, grad_blas = np.empty_like(hess), np.empty_like(grad)
-            functions.sqp.updateLikelihoodQ(
-                G["data"], q, out, P, hess, grad, B, radius, Q.shape[0], beg, fold, folds, seed
-            )
-            blasLikelihoodQ(
-                G["data"],
-                q,
-                blas,
-                P,
-                hess_blas,
-                grad_blas,
-                B,
-                radius,
-                Q.shape[0],
-                beg,
-                fold,
-                folds,
-                seed,
-            )
-            np.testing.assert_allclose(blas, out, atol=2e-13, rtol=2e-13)
-            np.testing.assert_allclose(grad_blas, grad, atol=2e-13, rtol=2e-13)
-            np.testing.assert_allclose(hess_blas, hess, atol=2e-13, rtol=2e-13)
-
     def test_likelihood_p_map_retains_empty_training_row(self):
         L = np.array([[[0.8, 0.1, 0.1]]], dtype=np.float32)
         P = np.array([[0.2, 0.5, 0.8]])
@@ -824,7 +815,20 @@ class LikelihoodsTest(unittest.TestCase):
                 fold = f
                 break
         self.assertGreaterEqual(fold, 0)
-        functions.sqp.updateLikelihoodP(L, Q, P, out, hess, grad, 0.25, 0, fold, folds, seed)
+        cpuSqp(
+            L,
+            P,
+            Q,
+            out,
+            hess,
+            grad,
+            q_side=False,
+            gl=True,
+            radius=0.25,
+            fold=fold,
+            folds=folds,
+            seed=seed,
+        )
         np.testing.assert_array_equal(out, P)
 
     def test_likelihood_fold_count_requires_informative_training_entry(self):
@@ -1126,8 +1130,13 @@ class LikelihoodsTest(unittest.TestCase):
                     ) as step:
                         res = functions.hybridRun(X, p, q, nrm, y, run, fixed=fixed)
                     self.assertGreater(step.call_count, 0)
-                    for key in ("like", "iter", "conv", "status"):
+                    for key in ("iter", "conv", "status"):
                         self.assertEqual(res[key], ref[key])
+
+                    # Parallel score reductions may differ in their last few bits
+                    self.assertAlmostEqual(
+                        res["like"], ref["like"], delta=8 * abs(np.spacing(ref["like"]))
+                    )
                     np.testing.assert_array_equal(p, a)
                     np.testing.assert_array_equal(q, b)
                     self.assertGreaterEqual(res["like"], before)

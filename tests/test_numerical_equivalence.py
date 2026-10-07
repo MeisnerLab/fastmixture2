@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from helpers import blasLikelihoodQ, foldMask, loadCupy, makeFixture, packGenotypes
+from helpers import cpuSqp, foldMask, loadCupy, makeFixture, packGenotypes
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp, utils
 
@@ -114,7 +114,7 @@ class CpuEquivalenceTest(unittest.TestCase):
                 data = packGenotypes(g)
                 out = np.empty_like(p)
                 hp, gp = np.empty((5, k, k)), np.empty_like(p)
-                sqp.updatePPackedFold(data["data"], q, p, out, hp, gp, q.shape[0], 0, -1, 1, 0)
+                cpuSqp(data["data"], p, q, out, hp, gp, q_side=False, samples=q.shape[0])
                 np.testing.assert_allclose(out, ref, atol=5e-13, rtol=5e-13)
 
     def test_packed_statistics_match_dense_derivatives(self):
@@ -203,17 +203,16 @@ class CpuEquivalenceTest(unittest.TestCase):
             hp, gp, po = np.empty((m, k, k)), np.empty_like(p), np.empty_like(p)
             hq, gq, qo = np.empty((n, k, k)), np.empty_like(q), np.empty_like(q)
             with self.subTest(K=k):
-                sqp.updateLikelihoodP(x, q, p, po, hp, gp, 0.02)
+                cpuSqp(x, p, q, po, hp, gp, q_side=False, gl=True)
                 np.testing.assert_allclose(gp, s @ q, atol=2e-13, rtol=2e-13)
                 np.testing.assert_allclose(
                     hp, np.einsum("mn,nk,nl->mkl", w, q, q), atol=2e-13, rtol=2e-13
                 )
-                for fn in (sqp.updateLikelihoodQ, blasLikelihoodQ):
-                    fn(x, q, qo, p, hq, gq, functions.simplexBasis(k), 0.02)
-                    np.testing.assert_allclose(gq, s.T @ p, atol=2e-13, rtol=2e-13)
-                    np.testing.assert_allclose(
-                        hq, np.einsum("mn,mk,ml->nkl", w, p, p), atol=2e-13, rtol=2e-13
-                    )
+                cpuSqp(x, p, q, qo, hq, gq, q_side=True, gl=True)
+                np.testing.assert_allclose(gq, s.T @ p, atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(
+                    hq, np.einsum("mn,mk,ml->nkl", w, p, p), atol=2e-13, rtol=2e-13
+                )
 
     def test_likelihood_scores_match_extended_precision_across_tiles(self):
         rng = np.random.default_rng(703)

@@ -61,8 +61,6 @@ def _samePath(a, b):
 
 ### Check input and output paths for aliases
 def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
-    from fastmixture2.utils import lockPath
-
     inputs = (
         [
             ("BED input", f"{args.bfile}.bed"),
@@ -95,12 +93,11 @@ def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
             ("Likelihood cache", cache),
             ("Likelihood cache metadata", f"{cache}.json"),
             ("Likelihood frequency cache", f"{cache}.freq.npy"),
-            ("Likelihood cache lock", lockPath(cache)),
         ]
     if ckpt is not None:
         writes.append(("Checkpoint", ckpt))
     txn = _transactionPath(q_path)
-    writes += [("Output transaction", txn), ("Output transaction lock", lockPath(txn))]
+    writes.append(("Output transaction", txn))
 
     for i, (name, pth) in enumerate(writes):
         if os.path.isdir(pth):
@@ -138,13 +135,6 @@ def _stagePath(stack, pth):
 ### Derive the transaction path from the Q output
 def _transactionPath(q_path):
     return f"{os.path.abspath(q_path)}.transaction"
-
-
-### Serialize publishers sharing one output prefix
-def _outputLock(txn):
-    from fastmixture2.utils import fileLock, lockPath
-
-    return fileLock(lockPath(txn))
 
 
 ### Flush one directory after atomic metadata changes
@@ -343,49 +333,48 @@ def _publishOutputs(pairs, recovery=None):
     ]
     txn = _transactionPath(pairs[0][1])
     allowed = [pth for _, pth in pairs] if recovery is None else recovery
-    with _outputLock(txn):
-        _recoverOutputs(txn, allowed)
-        for tmp, _ in pairs:
-            if tmp is not None:
-                _syncFile(tmp)
-        rows = []
-        for _, pth in pairs:
-            original = os.path.lexists(pth)
-            old = (
-                os.path.join(
-                    os.path.dirname(pth), f".{os.path.basename(pth)}.{uuid.uuid4().hex}.rollback"
-                )
-                if original
-                else None
+    _recoverOutputs(txn, allowed)
+    for tmp, _ in pairs:
+        if tmp is not None:
+            _syncFile(tmp)
+    rows = []
+    for _, pth in pairs:
+        original = os.path.lexists(pth)
+        old = (
+            os.path.join(
+                os.path.dirname(pth), f".{os.path.basename(pth)}.{uuid.uuid4().hex}.rollback"
             )
-            rows.append({"target": pth, "backup": old, "original": original})
-        dat = {"version": OUTPUT_TRANSACTION_VERSION, "state": "preparing", "files": rows}
+            if original
+            else None
+        )
+        rows.append({"target": pth, "backup": old, "original": original})
+    dat = {"version": OUTPUT_TRANSACTION_VERSION, "state": "preparing", "files": rows}
+    _writeTransaction(txn, dat)
+    try:
+        # Prefer hard links for rollback copies
+        for row in rows:
+            if row["backup"] is not None:
+                _cloneOutput(row["target"], row["backup"])
+        for dr in {os.path.dirname(row["target"]) for row in rows}:
+            _syncDir(dr)
+        dat["state"] = "publishing"
         _writeTransaction(txn, dat)
+        for tmp, pth in pairs:
+            if tmp is None:
+                _removeFile(pth)
+            else:
+                os.replace(tmp, pth)
+        for dr in {os.path.dirname(row["target"]) for row in rows}:
+            _syncDir(dr)
+        dat["state"] = "committed"
+        _writeTransaction(txn, dat)
+    except BaseException as err:
         try:
-            # Prefer hard links for rollback copies
-            for row in rows:
-                if row["backup"] is not None:
-                    _cloneOutput(row["target"], row["backup"])
-            for dr in {os.path.dirname(row["target"]) for row in rows}:
-                _syncDir(dr)
-            dat["state"] = "publishing"
-            _writeTransaction(txn, dat)
-            for tmp, pth in pairs:
-                if tmp is None:
-                    _removeFile(pth)
-                else:
-                    os.replace(tmp, pth)
-            for dr in {os.path.dirname(row["target"]) for row in rows}:
-                _syncDir(dr)
-            dat["state"] = "committed"
-            _writeTransaction(txn, dat)
-        except BaseException as err:
-            try:
-                _recoverOutputs(txn, allowed)
-            except OSError as recovery:
-                raise recovery from err
-            raise
-        _finishTransaction(txn, dat, strict=False)
+            _recoverOutputs(txn, allowed)
+        except OSError as recovery:
+            raise recovery from err
+        raise
+    _finishTransaction(txn, dat, strict=False)
 
 
 ### Write one tab-indented log section
@@ -538,7 +527,8 @@ def methodInfo(args, use_gpu, mode, check):
             res += [
                 "CUDA refinement: Q-first SQP/ZAL | exact EM/QN rescue",
                 "CUDA float32 SQP statistics: adaptive at K <= 16",
-                "CUDA probabilities, derivatives, solves and likelihood checks: float64",
+                "CUDA mixed probabilities and derivatives: float32 with float64 boundary checks",
+                "CUDA parameters, solves and likelihood checks: float64",
                 "Streamed, resumed and K > 16 CUDA statistics: float64",
             ]
         else:
@@ -547,9 +537,12 @@ def methodInfo(args, use_gpu, mode, check):
         prefix = "fixed-P " if fixed else ""
         res += [
             f"CUDA float32 {prefix}SQP statistics: adaptive",
-            f"CUDA mixed phase: final {defaults.GPU_SQP_EXACT_POLISH_ITERATIONS:,} budgeted iterations use float64",
             "Streamed and resumed CUDA statistics: float64",
         ]
+    if use_gpu:
+        res.append(
+            f"CUDA mixed phase: final {defaults.GPU_SQP_EXACT_POLISH_ITERATIONS:,} budgeted iterations use float64"
+        )
     else:
         res.append("CPU SQP statistics: float64")
     if not gl:
@@ -783,9 +776,8 @@ def _run(args, stack):
     out_dir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(out_dir, exist_ok=True)
     txn = _transactionPath(q_path)
-    with _outputLock(txn):
-        # Recover outputs previously grouped with this Q
-        _recoverOutputs(txn, (q_path, p_path, se_path, log_path))
+    # Recover outputs previously grouped with this Q
+    _recoverOutputs(txn, (q_path, p_path, se_path, log_path))
     ts0 = time()
     log_tmp = _stagePath(stack, log_path)
     print("------------------------------------------------------")

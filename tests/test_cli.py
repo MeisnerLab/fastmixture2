@@ -192,12 +192,15 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             gl_args, False, "unsupervised", defaults.LIKELIHOOD_PROGRESS_INTERVAL
         )
         self.assertIn("Progress: Every 5 accepted iterations", gl_cfg)
+        self.assertIn("CPU SQP statistics: float64", gl_cfg)
         gl_cfg = app.methodInfo(gl_args, True, "unsupervised", 5)
         self.assertIn("CUDA refinement: Q-first SQP/ZAL | exact EM/QN rescue", gl_cfg)
         self.assertIn("CUDA float32 SQP statistics: adaptive at K <= 16", gl_cfg)
         self.assertIn(
-            "CUDA probabilities, derivatives, solves and likelihood checks: float64", gl_cfg
+            "CUDA mixed probabilities and derivatives: float32 with float64 boundary checks", gl_cfg
         )
+        self.assertIn("CUDA parameters, solves and likelihood checks: float64", gl_cfg)
+        self.assertIn("CUDA mixed phase: final 2 budgeted iterations use float64", gl_cfg)
         self.assertIn("Streamed, resumed and K > 16 CUDA statistics: float64", gl_cfg)
         gpu_args = buildParser().parse_args(["--bfile", "panel", "--K", "3", "--gpu"])
         gpu_cfg = app.methodInfo(gpu_args, True, "unsupervised", 1)

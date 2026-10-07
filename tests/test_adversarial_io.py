@@ -4,7 +4,6 @@ __author__ = "Jonas Meisner"
 
 import gzip
 import json
-import multiprocessing
 import os
 import tempfile
 import unittest
@@ -31,64 +30,55 @@ def _writeBeagle(pth, M=4, N=3):
             out.write(f"m{j} A C {vals}\n")
 
 
-### Attempt to take one cache lock in a child process
-def _takeLock(cache, pipe):
-    pipe.send("waiting")
-    with utils.fileLock(utils.lockPath(cache)):
-        pipe.send("acquired")
-    pipe.close()
-
-
 ### Check adversarial io
 class AdversarialIoTest(unittest.TestCase):
-    def test_locks_share_a_private_directory_and_keep_their_inodes(self):
+    def test_outputs_and_caches_ignore_obsolete_lock_directories(self):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
-            alias = root / "alias"
-            alias.symlink_to(root, target_is_directory=True)
-            cache, txn = root / "cache.npy", root / "run.txn"
-            lock = Path(utils.lockPath(cache))
-            self.assertEqual(utils.lockPath(alias / cache.name), str(lock))
-            self.assertEqual(Path(utils.lockPath(txn)).parent, lock.parent)
-            self.assertNotEqual(utils.lockPath(txn), str(lock))
-            with utils.fileLock(utils.lockPath(cache)):
-                inode = lock.stat().st_ino
-                self.assertEqual(lock.parent.stat().st_mode & 0o777, 0o700)
-                self.assertEqual(lock.stat().st_mode & 0o777, 0o600)
-                with app._outputLock(txn):
-                    self.assertEqual(len(list(lock.parent.iterdir())), 2)
-            with utils.fileLock(utils.lockPath(cache)):
-                self.assertEqual(lock.stat().st_ino, inode)
-            self.assertFalse(Path(str(cache) + ".lock").exists())
+            root.chmod(0o755)
+            old = root / ".fastmixture2.locks"
+            old.write_text("unused\n")
+            beagle, cache = root / "tiny.beagle.gz", root / "tiny.gl.npy"
+            _writeBeagle(beagle)
+            G, _, M, _, cached = utils.readBeagle(beagle, cache)
+            self.assertFalse(cached)
+            f = np.empty(M, np.float32)
+            kernels.estimateFreq(G, f)
+            utils._saveFrequencyCache(G, f)
+            loaded, _, _, _, cached = utils.readBeagle(beagle, cache)
+            self.assertTrue(cached)
+            np.testing.assert_array_equal(loaded["data"], G["data"])
+            np.testing.assert_array_equal(loaded["freq"], f)
 
-    def test_locks_reject_links_and_shared_permissions(self):
+            stage, target = root / "fit.stage", root / "fit.Q"
+            target.write_text("previous\n")
+            stage.write_text("accepted\n")
+            app._publishOutputs([(stage, target)])
+            self.assertEqual(target.read_text(), "accepted\n")
+            self.assertEqual(old.read_text(), "unused\n")
+            self.assertFalse(stage.exists())
+            self.assertFalse(Path(app._transactionPath(target)).exists())
+
+    def test_likelihood_cache_rejects_replacement_during_open(self):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
-            lock = Path(utils.lockPath(root / "cache.npy"))
-            other = root / "other"
-            other.mkdir(mode=0o700)
-            lock.parent.symlink_to(other, target_is_directory=True)
-            with self.assertRaises(OSError):
-                utils.fileLock(lock)
-            lock.parent.unlink()
-            lock.parent.mkdir(mode=0o700)
-            lock.parent.chmod(0o755)
-            with self.assertRaises(OSError):
-                utils.fileLock(lock)
-            lock.parent.chmod(0o700)
-            target = other / "file"
-            target.touch(mode=0o600)
-            for hard in (False, True):
-                if hard:
-                    os.link(target, lock)
-                else:
-                    lock.symlink_to(target)
-                with self.assertRaises(OSError):
-                    utils.fileLock(lock)
-                lock.unlink()
-            lock.touch(mode=0o644)
-            with self.assertRaises(OSError):
-                utils.fileLock(lock)
+            beagle, cache = root / "tiny.beagle.gz", root / "tiny.gl.npy"
+            _writeBeagle(beagle)
+            G, _, _, _, _ = utils.readBeagle(beagle, cache)
+            expected = G["data"].copy()
+            replacement = root / "replacement.npy"
+            np.save(replacement, expected[..., ::-1])
+            load = np.load
+
+            def replace(*args, **kwargs):
+                os.replace(replacement, cache)
+                return load(*args, **kwargs)
+
+            with patch.object(utils.np, "load", side_effect=replace):
+                self.assertIsNone(utils._openLikelihoodCache(cache, utils._beagleKey(beagle)))
+            G, _, _, _, cached = utils.readBeagle(beagle, cache)
+            self.assertFalse(cached)
+            np.testing.assert_array_equal(G["data"], expected)
 
     def test_interrupted_text_write_preserves_output_and_removes_staging(self):
         with tempfile.TemporaryDirectory() as dr:
@@ -104,18 +94,6 @@ class AdversarialIoTest(unittest.TestCase):
                 utils._atomicText(pth, write)
             self.assertEqual(pth.read_text(), "original\n")
             self.assertEqual(list(Path(dr).iterdir()), [pth])
-
-    def test_failed_lock_acquisition_closes_its_descriptor(self):
-        with tempfile.TemporaryDirectory() as dr:
-            with (
-                patch.object(utils.fcntl, "flock", side_effect=OSError("lock failed")),
-                patch.object(utils.os, "close", wraps=os.close) as close,
-                self.assertRaisesRegex(OSError, "lock failed"),
-            ):
-                utils.fileLock(Path(dr) / "fit.lock")
-            close.assert_called_once()
-            with self.assertRaises(OSError):
-                os.fstat(close.call_args.args[0])
 
     def test_scientific_notation_preserves_normalized_triplets(self):
         x = np.empty((1, 3), dtype=np.float32)
@@ -254,21 +232,6 @@ class AdversarialIoTest(unittest.TestCase):
             ):
                 utils.readBeagle(beagle, cache)
             self.assertFalse(Path(f"{cache}.json").exists())
-
-    def test_likelihood_cache_lock_excludes_a_second_process(self):
-        with tempfile.TemporaryDirectory() as dr:
-            cache = str(Path(dr) / "tiny.gl.npy")
-            recv, send = multiprocessing.Pipe(False)
-            ctx = multiprocessing.get_context("spawn")
-            with utils.fileLock(utils.lockPath(cache)):
-                proc = ctx.Process(target=_takeLock, args=(cache, send))
-                proc.start()
-                self.assertEqual(recv.recv(), "waiting")
-                self.assertFalse(recv.poll(0.1))
-            self.assertTrue(recv.poll(2.0))
-            self.assertEqual(recv.recv(), "acquired")
-            proc.join(2.0)
-            self.assertEqual(proc.exitcode, 0)
 
     def test_output_paths_cannot_alias_inputs(self):
         parser = buildParser()

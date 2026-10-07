@@ -1,9 +1,8 @@
-"""Check fused native CUDA maps against CPU BLAS in both precisions."""
+"""Check resident CUDA maps against CPU BLAS in both precisions."""
 
 __author__ = "Jonas Meisner"
 
 import unittest
-from unittest.mock import patch
 
 import numpy as np
 from helpers import assertValid, loadCupy, packGenotypes
@@ -32,7 +31,7 @@ def fixture(K, gl):
     return kernels.likelihoodData(L), p, q
 
 
-class NativePrecisionCudaTest(unittest.TestCase):
+class ResidentPrecisionCudaTest(unittest.TestCase):
     def _checkMaps(self, gl):
         cp = loadCupy()
         for K in range(2, 17):
@@ -44,10 +43,8 @@ class NativePrecisionCudaTest(unittest.TestCase):
             if gl:
                 D = gpu._likelihoodResidentBackend(cp, np, G, p, q, mixed=True)
             else:
-                # Compare native maps directly without cuBLAS or optimizer rescue
-                with patch.object(gpu, "_useBlas", return_value=False):
-                    D = gpu._residentBackend(cp, np, G, p, q, mixed=True)
-                self.assertIsNone(D["blas"])
+                D = gpu._residentBackend(cp, np, G, p, q, mixed=True)
+                self.assertEqual(D["blas"] is not None, K >= 4)
             po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
             fn, q_fn = (D["sqp"], D["sqp_q"]) if gl else (D["map"], D["map_q"])
             for mixed in (False, True):
@@ -68,7 +65,7 @@ class NativePrecisionCudaTest(unittest.TestCase):
             del D, po, qo
         gpu._releaseCuda(cp)
 
-    def test_called_native_maps_match_cpu_blas(self):
+    def test_called_resident_maps_match_cpu_blas(self):
         self._checkMaps(False)
 
     def test_likelihood_native_maps_match_cpu_blas(self):

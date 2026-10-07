@@ -117,7 +117,7 @@ class GpuSafetyTest(unittest.TestCase):
         q = np.array([[0.25, 0.75], [0.6, 0.4]])
         G = np.array([[0, 1], [2, 1], [1, 0]])
         po, qo = np.empty_like(p), np.empty_like(q)
-        copies = []
+        copies, stats = [], []
 
         ### Record mirror conversions while keeping real array arithmetic
         def copyto(out, x, **kwargs):
@@ -138,10 +138,12 @@ class GpuSafetyTest(unittest.TestCase):
             z[:] = x[:, i] * x[:, j]
 
         def solveQ(_grid, _block, args):
+            stats.append((True, args[3].copy(), args[4].copy()))
             args[-1][:] = (0.3, 0.7)
 
         def solveP(_grid, _block, args):
-            _n, x, g, _h, out = args
+            _n, x, g, h, out = args
+            stats.append((False, g.copy(), h.copy()))
             out[:] = x + 1e-3 * g
 
         def superQ(_D, out):
@@ -183,11 +185,24 @@ class GpuSafetyTest(unittest.TestCase):
             "solve_p_statistics": solveP,
         }
         W = D["blas"] = gpu._blasWorkspace(D, kern)
+        W["m"], W["n"] = 2, 1
         with patch.object(gpu, "_superQ", side_effect=superQ):
             gpu._residentMap(D, p, q, po, qo, mixed=True)
         self.assertEqual([name for name, _ in copies], ["p", "q", "q"])
         np.testing.assert_array_equal(copies[-1][1], qo)
         np.testing.assert_array_equal(qo, ((1.0, 0.0), (0.3, 0.7)))
+
+        # Check both contractions after the shared scratch has been overwritten
+        for q_side in (True, False):
+            x = p if q_side else qo
+            prob = p @ (q if q_side else qo).T
+            s = G / prob - (2 - G) / (1 - prob)
+            w = G / prob**2 + (2 - G) / (1 - prob) ** 2
+            i, j = np.triu_indices(x.shape[1])
+            refs = ((s.T if q_side else s) @ x, (w.T if q_side else w) @ (x[:, i] * x[:, j]))
+            for a, ref in enumerate(refs, 1):
+                got = np.concatenate([row[a] for row in stats if row[0] == q_side])
+                np.testing.assert_allclose(got, ref, atol=2e-5, rtol=2e-6)
 
         ### P statistics must consume the updated Q mirror
         p32, q32 = p.astype(np.float32), qo.astype(np.float32)

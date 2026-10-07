@@ -9,15 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from helpers import (
-    _unpack,
-    assertValid,
-    blasLikelihoodQ,
-    foldMask,
-    makeEmFixture,
-    nativeSqpMap,
-    packGenotypes,
-)
+from helpers import _unpack, assertValid, cpuSqp, foldMask, makeEmFixture, packGenotypes
 
 from fastmixture2 import defaults, functions, kernels, shared, sqp
 
@@ -106,42 +98,8 @@ class CpuScalingTest(unittest.TestCase):
         else:
             self.fail("Expected one fold to hold out the only observation")
 
-    def test_blas_q_tiles_match_sample_scans_with_masks_and_tails(self):
-        for K in (2, 3, 4, 7, 16, 17):
-            with self.subTest(K=K):
-                with tempfile.TemporaryDirectory() as dr:
-                    tmp_path = Path(dr)
-                    N = 137 if K < 8 else 1021
-                    G, P, Q, _ = makeEmFixture("packed", 1031, N, K)
-                    np.save(tmp_path / "genotypes.npy", G["data"])
-                    G["data"] = np.load(tmp_path / "genotypes.npy", mmap_mode="r")
-                    G["mapped"] = True
-                    for masked in (False, True):
-                        X = kernels.foldView(G, 1, 3, 1881) if masked else G
-                        expected = np.empty_like(Q)
-                        actual = np.empty_like(Q)
-                        T = functions.sqpState(P, Q, fixed=True)
-                        S = functions.sqpState(P, Q, fixed=True)
-                        nativeSqpMap(X, P, Q, None, expected, T)
-                        functions.sqpMap(X, P, Q, None, actual, S)
-                        np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=1e-7)
 
-    def test_likelihood_q_tiles_match_sample_scans_with_masks_and_tails(self):
-        with tempfile.TemporaryDirectory() as dr:
-            tmp_path = Path(dr)
-            G, P, Q, _ = makeEmFixture("likelihood", 1031, 1021, 16)
-            np.save(tmp_path / "likelihoods.npy", G["data"])
-            L = np.load(tmp_path / "likelihoods.npy", mmap_mode="r")
-            S = functions.sqpState(P, Q, fixed=True)
-            expected, actual = np.empty_like(Q), np.empty_like(Q)
-            H = np.empty((Q.shape[0], Q.shape[1], Q.shape[1]))
-            grad = np.empty_like(Q)
-            sqp.updateLikelihoodQ(L, Q, expected, P, H, grad, S["B"], 0.02, 0, 0, 1, 3, 1881)
-            blasLikelihoodQ(L, Q, actual, P, S["hq"], S["gq"], S["B"], 0.02, 0, 0, 1, 3, 1881)
-            np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=1e-12)
-
-
-### Compare the production BLAS path with independent native statistics
+### Check BLAS statistics, workspaces and threading
 class BlasTest(unittest.TestCase):
     def test_all_components_and_panel_sizes_use_blas(self):
         for k in (2, 3, 4, 5, 6, 7, 8, 16, 128):
@@ -152,7 +110,9 @@ class BlasTest(unittest.TestCase):
                         S = functions.sqpState(p, q, fixed=fixed)
                         self.assertIsNotNone(S["blas"])
                         self.assertEqual(S["hp"] is None, fixed)
-                        self.assertLessEqual(S["blas"][1].nbytes, defaults.SQP_BLAS_WORKSPACE_BYTES)
+                        self.assertLessEqual(
+                            S["blas"][1].nbytes, defaults.SQP_MARKER_WORKSPACE_BYTES
+                        )
 
     def test_scratch_is_bounded_independently_of_panel_size(self):
         limit = 20 << 20
@@ -172,80 +132,59 @@ class BlasTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sqp.blasWorkspace(k, m, n)
 
-    def test_statistics_match_native_shards_masks_and_tile_tails(self):
+    def test_statistics_match_float64_shards_masks_and_tile_tails(self):
         for k in (2, 3, 4, 5, 6, 7, 8, 17, 32, 128):
             for kind in ("packed", "likelihood"):
                 G, P, Q, _ = makeEmFixture(kind, 259, 269, k)
+                gl = kernels.isLikelihood(G)
+                h = np.clip(P @ Q.T, 1e-5 if gl else 1e-10, 1 - (1e-5 if gl else 1e-10))
+                if gl:
+                    l0, l1, l2 = G["data"].astype(float).transpose(2, 0, 1)
+                    a, u = l0 - 2 * l1 + l2, 1 - h
+                    den = np.maximum(l0 * u**2 + 2 * l1 * h * u + l2 * h**2, 1e-300)
+                    s = (2 * (l1 - l0) + 2 * a * h) / den
+                    w = s**2 - 2 * a / den
+                    obs = (l0 != l1) | (l1 != l2)
+                else:
+                    d = _unpack(G).astype(float)
+                    s = d / h - (2 - d) / (1 - h)
+                    w = d / h**2 + (2 - d) / (1 - h) ** 2
+                    obs = d != 9
                 for masked in (False, True):
-                    X = kernels.maskFold(G, 1, 3, 1881)[0] if masked else G
-                    data = X["data"]
+                    f = 1 if masked else -1
+                    keep = obs & ~foldMask(h.shape, f, 3, 1881)
+                    z, t = np.where(keep, s, 0), np.where(keep, w, 0)
+                    data = G["data"]
                     data.flags.writeable = False
-                    f, n, s = kernels._mask(X)
-                    gl = kernels.isLikelihood(X)
-                    g = np.empty((0, 0), np.uint8) if gl else data
-                    lks = data if gl else np.empty((0, 0, 3), np.float32)
-                    pool, work = sqp.blasWorkspace(k, 259, 269)
-                    basis = functions.simplexBasis(k)
-                    for side in ("q", "p"):
-                        with self.subTest(K=k, kind=kind, masked=masked, side=side):
-                            q = Q[3:264] if side == "q" else Q
-                            p = P if side == "q" else P[5:254]
-                            out = np.empty_like(q if side == "q" else p)
-                            H = np.empty((out.shape[0], k, k))
-                            grad = np.empty_like(out)
-                            ref = out.copy(), H.copy(), grad.copy()
-                            if side == "q":
-                                if gl:
-                                    sqp.updateLikelihoodQ(
-                                        data,
-                                        q,
-                                        ref[0],
-                                        p,
-                                        ref[1],
-                                        ref[2],
-                                        basis,
-                                        0.02,
-                                        269,
-                                        3,
-                                        f,
-                                        n,
-                                        s,
-                                    )
-                                else:
-                                    sqp.updateQPackedFold(
-                                        data, q, ref[0], p, ref[1], ref[2], basis, 269, 3, f, n, s
-                                    )
-                            elif gl:
-                                sqp.updateLikelihoodP(
-                                    data[5:254], q, p, ref[0], ref[1], ref[2], 0.02, 5, f, n, s
-                                )
-                            else:
-                                sqp.updatePPackedFold(
-                                    data[5:254], q, p, ref[0], ref[1], ref[2], 269, 5, f, n, s
-                                )
-                            with pool.limit(limits=1, user_api="blas"):
-                                sqp.updateBlas(
-                                    g if side == "q" or gl else g[5:254],
-                                    lks if side == "q" else lks[5:254],
-                                    p,
-                                    q,
-                                    out,
-                                    H,
-                                    grad,
-                                    basis,
-                                    work,
-                                    side == "q",
-                                    gl,
-                                    269,
-                                    n0=3 if side == "q" else 0,
-                                    m0=0 if side == "q" else 5,
-                                    fold=f,
-                                    folds=n,
-                                    seed=s,
-                                )
-                            np.testing.assert_allclose(H, ref[1], atol=2e-10, rtol=2e-12)
-                            np.testing.assert_allclose(grad, ref[2], atol=2e-11, rtol=2e-12)
-                            np.testing.assert_allclose(out, ref[0], atol=2e-10, rtol=2e-9)
+                    for q_side in (False, True):
+                        with self.subTest(K=k, kind=kind, masked=masked, q_side=q_side):
+                            p, q = (P, Q[3:264]) if q_side else (P[5:254], Q)
+                            rows = slice(3, 264) if q_side else slice(5, 254)
+                            x = P if q_side else Q
+                            g_ref = ((z.T if q_side else z) @ x)[rows]
+                            h_ref = np.einsum(
+                                "ij,jk,jl->ikl", (t.T if q_side else t)[rows], x, x, optimize=True
+                            )
+                            out = np.empty_like(q if q_side else p)
+                            H, grad = np.empty((out.shape[0], k, k)), np.empty_like(out)
+                            cpuSqp(
+                                data if q_side else data[5:254],
+                                p,
+                                q,
+                                out,
+                                H,
+                                grad,
+                                q_side=q_side,
+                                gl=gl,
+                                samples=269,
+                                n0=3 if q_side else 0,
+                                m0=0 if q_side else 5,
+                                fold=f,
+                                folds=3,
+                                seed=1881,
+                            )
+                            np.testing.assert_allclose(H, h_ref, atol=2e-10, rtol=2e-12)
+                            np.testing.assert_allclose(grad, g_ref, atol=2e-11, rtol=2e-12)
 
     def test_called_statistics_match_float64_algebra_at_clipped_bounds(self):
         for k in (2, 8):
@@ -364,7 +303,9 @@ class BlasTest(unittest.TestCase):
                             S = functions.sqpState(P, Q, 73, 65, fixed=fixed)
                             p, pr = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
                             q, qr = np.empty_like(Q), np.empty_like(Q)
-                            nativeSqpMap(X, P, Q, pr, qr, S, y)
+                            functions.sqpMap(
+                                X, P, Q, pr, qr, functions.sqpState(P, Q, fixed=fixed), y
+                            )
                             with patch.object(sqp, "updateBlas", wraps=sqp.updateBlas) as update:
                                 functions.sqpMap(X, P, Q, p, q, S, y)
                             with self.subTest(K=k, kind=kind, masked=masked, mode=mode):
@@ -392,7 +333,7 @@ class BlasTest(unittest.TestCase):
                         S = functions.sqpState(P, Q, 29, 32)
                         p, pr = np.empty_like(P), np.empty_like(P)
                         q, qr = np.full_like(Q, np.nan), np.empty_like(Q)
-                        nativeSqpMap(G, P, Q, pr, qr, S, y)
+                        functions.sqpMap(G, P, Q, pr, qr, functions.sqpState(P, Q), y)
                         qs, ps = [], []
                         fn = sqp.updateBlas
 
@@ -412,29 +353,6 @@ class BlasTest(unittest.TestCase):
                         np.testing.assert_allclose(p, pr, atol=2e-11, rtol=2e-10)
                         for q1 in ps:
                             np.testing.assert_array_equal(q1, q)
-
-    def test_packed_low_k_optimizer_matches_native_with_fold_masks(self):
-        opts = {"iter": 3, "tole": 1e-9, "check": 1, "quiet": True, "m_chunk": 73, "n_chunk": 65}
-        for k in range(2, 8):
-            G, P, Q, _ = makeEmFixture("packed", 259, 269, k)
-            count = np.empty(Q.shape[0])
-            shared.countPackedRows(G["data"], count, Q.shape[0])
-            for masked in (False, True):
-                X, nr = kernels.maskFold(G, 1, 3, 1881) if masked else (G, count)
-                results = []
-                for fn in (nativeSqpMap, functions.sqpMap):
-                    p, q = P.copy(), Q.copy()
-                    with patch.object(functions, "sqpMap", side_effect=fn):
-                        res = functions.sqpRun(X, p, q, nr, None, opts)
-                    results.append((p, q, res))
-                with self.subTest(K=k, masked=masked):
-                    for i in (0, 1):
-                        np.testing.assert_allclose(
-                            results[0][i], results[1][i], atol=2e-9, rtol=2e-9
-                        )
-                    self.assertAlmostEqual(results[0][2]["like"], results[1][2]["like"], places=6)
-                    self.assertEqual(results[0][2]["status"], results[1][2]["status"])
-                    self.assertEqual(results[0][2]["iter"], results[1][2]["iter"])
 
     def test_nested_blas_preserves_workers_and_restores_limits(self):
         G, P, Q, _ = makeEmFixture("packed", 131, 137, 8)
@@ -473,7 +391,7 @@ class BlasTest(unittest.TestCase):
                     functions.sqpMap(G, P, Q, None, np.empty_like(Q), S)
             self.assertEqual(pool.info(), before)
 
-    def test_boundary_and_empty_rows_preserve_native_updates(self):
+    def test_boundary_and_empty_rows_preserve_sharded_updates(self):
         G, P, Q, _ = makeEmFixture("packed", 131, 137, 8)
         G = _unpack(G)
         P[:2] = 1e-5
@@ -483,20 +401,19 @@ class BlasTest(unittest.TestCase):
         G[:, 9] = 9
         X = packGenotypes(G)
         maps = []
-        for fn in (nativeSqpMap, functions.sqpMap):
-            S = functions.sqpState(P, Q, 73, 65)
+        for m, n in ((131, 137), (73, 65)):
+            S = functions.sqpState(P, Q, m, n)
             p, q = np.empty_like(P), np.empty_like(Q)
-            fn(X, P, Q, p, q, S)
+            functions.sqpMap(X, P, Q, p, q, S)
             maps.append((p, q))
             np.testing.assert_array_equal(p[4], P[4])
+            assertValid(p, q)
         for a, b in zip(maps[0], maps[1], strict=True):
             # Extreme rows amplify reordered sums in the QP solve
             np.testing.assert_allclose(a, b, atol=1e-6, rtol=0)
         like = [kernels.loglikeMissing(X, p, q) for p, q in maps]
         tol = defaults.OPTIMIZER_TOLERANCE * np.count_nonzero(G != 9)
         self.assertLess(abs(like[0] - like[1]), tol)
-        for p, q in maps:
-            assertValid(p, q)
 
 
 if __name__ == "__main__":

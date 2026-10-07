@@ -2,16 +2,13 @@
 
 __author__ = "Jonas Meisner"
 
-import fcntl
 import gzip
-import hashlib
 import json
 import os
-import stat
 import struct
 import tempfile
 import zlib
-from contextlib import ExitStack, nullcontext, suppress
+from contextlib import suppress
 from os.path import getsize
 
 import numpy as np
@@ -257,11 +254,14 @@ def _openLikelihoodCache(cache, key):
             return None
         if any(saved.get(name) != value for name, value in key.items()):
             return None
-        if any(saved.get(name) != value for name, value in _likelihoodCacheKey(cache).items()):
+        cache_key = _likelihoodCacheKey(cache)
+        if any(saved.get(name) != value for name, value in cache_key.items()):
             return None
         M, N = int(saved["markers"]), int(saved["samples"])
         _validateDimensions(M, N)
         L = np.load(cache, mmap_mode="r", allow_pickle=False)
+        if _likelihoodCacheKey(cache) != cache_key:
+            return None
     except (EOFError, FileNotFoundError, KeyError, OSError, OverflowError, TypeError, ValueError):
         return None
     if not isinstance(L, np.ndarray):
@@ -288,9 +288,12 @@ def _readFrequencyCache(cache, M, key):
         freq = saved.get("frequencies", {})
         if freq.get("version") != defaults.LIKELIHOOD_FREQUENCY_VERSION:
             return None
-        if any(freq.get(name) != val for name, val in _likelihoodCacheKey(pth).items()):
+        freq_key = _likelihoodCacheKey(pth)
+        if any(freq.get(name) != val for name, val in freq_key.items()):
             return None
         f = np.load(pth, mmap_mode="r", allow_pickle=False)
+        if _likelihoodCacheKey(pth) != freq_key:
+            return None
         if not isinstance(f, np.ndarray):
             f.close()
             return None
@@ -314,30 +317,29 @@ def _saveFrequencyCache(G, f):
     pth = f"{cache}.freq.npy"
     tmp = None
     try:
-        with fileLock(lockPath(cache)):
-            if _likelihoodCacheKey(cache) != key:
-                return
-            with open(f"{cache}.json") as src:
-                saved = json.load(src)
-            if any(saved.get(name) != val for name, val in key.items()):
-                return
-            if _readFrequencyCache(cache, f.size, key) is not None:
-                return
-            dr = os.path.dirname(os.path.abspath(pth))
-            fd, tmp = tempfile.mkstemp(prefix=".fastmixture2-freq-", dir=dr)
-            with os.fdopen(fd, "wb") as out:
-                np.save(out, f, allow_pickle=False)
-                out.flush()
-                os.fsync(out.fileno())
-            os.replace(tmp, pth)
-            tmp = None
-            if _likelihoodCacheKey(cache) != key:
-                return
-            saved["frequencies"] = {
-                "version": defaults.LIKELIHOOD_FREQUENCY_VERSION,
-                **_likelihoodCacheKey(pth),
-            }
-            _writeLikelihoodMeta(cache, saved)
+        if _likelihoodCacheKey(cache) != key:
+            return
+        with open(f"{cache}.json") as src:
+            saved = json.load(src)
+        if any(saved.get(name) != val for name, val in key.items()):
+            return
+        if _readFrequencyCache(cache, f.size, key) is not None:
+            return
+        dr = os.path.dirname(os.path.abspath(pth))
+        fd, tmp = tempfile.mkstemp(prefix=".fastmixture2-freq-", dir=dr)
+        with os.fdopen(fd, "wb") as out:
+            np.save(out, f, allow_pickle=False)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, pth)
+        tmp = None
+        if _likelihoodCacheKey(cache) != key:
+            return
+        saved["frequencies"] = {
+            "version": defaults.LIKELIHOOD_FREQUENCY_VERSION,
+            **_likelihoodCacheKey(pth),
+        }
+        _writeLikelihoodMeta(cache, saved)
     except (OSError, ValueError, TypeError, AttributeError):
         # Frequency reuse is optional even when an existing cache is read-only
         pass
@@ -347,51 +349,13 @@ def _saveFrequencyCache(G, f):
                 os.unlink(tmp)
 
 
-### Name a stable lock beside the target's resolved parent directory
-def lockPath(pth):
-    dr, name = os.path.split(os.path.abspath(pth))
-    dr = os.path.realpath(dr)
-    key = hashlib.sha256(os.fsencode(os.path.join(dr, name))).hexdigest()
-    return os.path.join(dr, ".fastmixture2.locks", key)
-
-
-### Hold an exclusive lock without unlinking its shared inode
-def fileLock(pth):
-    dr = os.path.dirname(os.path.abspath(pth))
-    if os.path.basename(dr) == ".fastmixture2.locks":
-        os.makedirs(os.path.dirname(dr), exist_ok=True)
-        with suppress(FileExistsError):
-            os.mkdir(dr, 0o700)
-        st = os.lstat(dr)
-        if (
-            not stat.S_ISDIR(st.st_mode)
-            or st.st_uid != os.geteuid()
-            or stat.S_IMODE(st.st_mode) & 0o077
-        ):
-            raise OSError("Locks require a private directory owned by this user")
-    with ExitStack() as stack:
-        fd = os.open(pth, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        stack.callback(os.close, fd)
-        st = os.fstat(fd)
-        if (
-            not stat.S_ISREG(st.st_mode)
-            or st.st_nlink != 1
-            or st.st_uid != os.geteuid()
-            or stat.S_IMODE(st.st_mode) & 0o077
-        ):
-            raise OSError("Locks must be private regular files")
-        fcntl.flock(fd, fcntl.LOCK_EX)
-        stack.callback(fcntl.flock, fd, fcntl.LOCK_UN)
-        return stack.pop_all()
-
-
 ### Atomically save likelihood-cache metadata
 def _writeLikelihoodMeta(cache, key):
     meta = f"{cache}.json"
     dr = os.path.dirname(os.path.abspath(meta))
     fd, tmp = tempfile.mkstemp(prefix=".fastmixture2-gl-", dir=dr)
     try:
-        key = {**key, **_likelihoodCacheKey(cache)}
+        key = {**_likelihoodCacheKey(cache), **key}
         with os.fdopen(fd, "w") as out:
             json.dump(key, out, sort_keys=True)
             out.write("\n")
@@ -523,28 +487,26 @@ def readBeagle(beagle, cache=None, meta=None):
             meta.seek(0)
             meta.truncate()
 
-        lock = nullcontext() if cache is None else fileLock(lockPath(cache))
-        with lock:
-            src_key = _beagleKey(beagle)
-            L = _openLikelihoodCache(cache, src_key)
-            cached = L is not None
-            if L is None:
-                if cache is None:
-                    L, M, N = _temporaryBeagle(beagle, meta)
-                else:
-                    L, M, N = _cacheBeagle(beagle, cache, meta)
-                if cache is not None:
-                    _writeLikelihoodMeta(cache, {**src_key, "markers": M, "samples": N})
+        src_key = _beagleKey(beagle)
+        L = _openLikelihoodCache(cache, src_key)
+        cached = L is not None
+        if L is None:
+            if cache is None:
+                L, M, N = _temporaryBeagle(beagle, meta)
             else:
-                M, N = L.shape[:2]
-            freq, freq_key = None, None
+                L, M, N = _cacheBeagle(beagle, cache, meta)
             if cache is not None:
-                freq_key = _likelihoodCacheKey(cache)
-                freq = _readFrequencyCache(cache, M, freq_key)
+                _writeLikelihoodMeta(cache, {**src_key, "markers": M, "samples": N})
+        else:
+            M, N = L.shape[:2]
+        freq, freq_key = None, None
+        if cache is not None:
+            freq_key = _likelihoodCacheKey(cache)
+            freq = _readFrequencyCache(cache, M, freq_key)
 
-            # Detect replacement during cache validation or parsing
-            if _beagleKey(beagle) != src_key:
-                raise ValueError("Beagle input changed while reading")
+        # Detect replacement during cache validation or parsing
+        if _beagleKey(beagle) != src_key:
+            raise ValueError("Beagle input changed while reading")
         if meta is not None:
             meta.seek(0)
         G = likelihoodData(L, mapped=isinstance(L, np.memmap), check=False)
