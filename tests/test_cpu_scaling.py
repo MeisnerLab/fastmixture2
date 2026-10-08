@@ -128,12 +128,12 @@ class BlasTest(unittest.TestCase):
                     self.assertEqual(large.shape, full.shape)
         with self.assertRaises(ValueError):
             sqp.blasWorkspace(128, 513, 1_021, limit=1)
-        for k, m, n in ((1, 19, 23), (129, 19, 23), (8, -1, 23), (8, 19, 0)):
+        for k, m, n in ((0, 19, 23), (129, 19, 23), (8, -1, 23), (8, 19, 0)):
             with self.assertRaises(ValueError):
                 sqp.blasWorkspace(k, m, n)
 
     def test_statistics_match_float64_shards_masks_and_tile_tails(self):
-        for k in (2, 3, 4, 5, 6, 7, 8, 17, 32, 128):
+        for k in (1, 2, 3, 4, 5, 6, 7, 8, 17, 32, 128):
             for kind in ("packed", "likelihood"):
                 G, P, Q, _ = makeEmFixture(kind, 259, 269, k)
                 gl = kernels.isLikelihood(G)

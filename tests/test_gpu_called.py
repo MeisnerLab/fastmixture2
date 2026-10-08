@@ -59,8 +59,8 @@ class GpuCalledTest(unittest.TestCase):
                     ):
                         D = gpu._residentBackend(cp, np, G, p, q, mixed=mixed, fixed=fixed)
                     self.assertEqual(D["blas"] is not None, mixed and K >= 4)
-                    self.assertEqual(D["q_map32"] is not None, mixed and K < 4)
-                    self.assertEqual(D["p_map"] is None, fixed)
+                    self.assertEqual(D["q_sqp32"] is not None, mixed and K < 4)
+                    self.assertEqual(D["p_sqp"] is None, fixed)
                     if D["blas"] is not None:
                         self.assertEqual(D["blas"]["solve_p"] is None, fixed)
 
@@ -359,7 +359,7 @@ class GpuCalledTest(unittest.TestCase):
         self.assertIn("update_q_packed_fp32", requested)
         self.assertNotIn("update_p_packed", requested)
         self.assertNotIn("update_p_packed_fp32", requested)
-        self.assertTrue(D["map"] is None and D["p_map"] is None and (D["p_map32"] is None))
+        self.assertTrue(D["map"] is None and D["p_sqp"] is None and (D["p_sqp32"] is None))
 
     def test_gpu_kernel_compilation_omits_name_expressions(self):
         calls = {}
@@ -430,11 +430,11 @@ class GpuCalledTest(unittest.TestCase):
             "N": q.shape[0],
             "M": p.shape[0],
             "block": 32,
-            "stats_mem": 256,
-            "q_map": qMap,
-            "q_map32": None,
-            "p_map": pMap,
-            "p_map32": None,
+            "sqp_mem": 256,
+            "q_sqp": qMap,
+            "q_sqp32": None,
+            "p_sqp": pMap,
+            "p_sqp32": None,
             "G": np.empty((1, 1), dtype=np.uint8),
             "dims": (p.shape[0], q.shape[0], 1),
             "V": np.eye(K),

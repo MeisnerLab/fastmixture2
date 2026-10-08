@@ -35,9 +35,9 @@ class LikelihoodsTest(unittest.TestCase):
         _, G, _, _ = makeLikelihoodFixture(M=7, N=5, K=3)
         rng = np.random.default_rng(7)
         nrm = np.full(5, 14.0)
-        for K in (1, 129):
+        for K in (0, 129):
             P = np.full((7, K), 0.5)
-            Q = np.full((5, K), 1.0 / K)
+            Q = np.full((5, K), 1.0 / max(1, K))
             calls = (
                 lambda: functions.likelihoodRun(G, P, Q, nrm, None, {}),
                 lambda: functions.hybridRun(G, P, Q, nrm, None, {}),
@@ -46,10 +46,10 @@ class LikelihoodsTest(unittest.TestCase):
                 lambda: app.cvRun(G, P, Q, nrm, K, rng, {}),
             )
             for i, call in enumerate(calls):
-                with self.subTest(K=K, entry=i), self.assertRaisesRegex(ValueError, "K=2..128"):
+                with self.subTest(K=K, entry=i), self.assertRaisesRegex(ValueError, "K=1..128"):
                     call()
                 np.testing.assert_array_equal(P, np.full((7, K), 0.5))
-                np.testing.assert_array_equal(Q, np.full((5, K), 1.0 / K))
+                np.testing.assert_array_equal(Q, np.full((5, K), 1.0 / max(1, K)))
 
     def test_likelihood_sqp_uses_updated_supervised_q_for_p(self):
         _, G, P, Q = makeLikelihoodFixture(M=31, N=19, K=3)
@@ -563,23 +563,30 @@ class LikelihoodsTest(unittest.TestCase):
 
         D = {
             "cp": cp,
+            "M": 11,
             "N": 7,
+            "G": "gl",
+            "dims": (11, 7),
             "block": 32,
+            "p_map": p_fn,
+            "q_map": q_fn,
+            "p_mem": 64,
+            "q_mem": 32,
             "q_stream": q_stream,
             "map_ready": event("ready"),
             "q_done": event("done"),
         }
-        gpu._pairedMap(D, p_fn, q_fn, 11, ("pa",), ("qa",), 64, 32)
+        gpu._likelihoodResidentMap(D, "p", "q", "po", "qo")
         self.assertEqual(
             log,
             [
                 ("ready", "record", "current"),
                 ("q", "wait", "ready"),
                 ("q", "enter"),
-                ("q", (7,), (32,), ("qa",), 32),
+                ("q", (7,), (32,), ("gl", 11, 7, "p", "q", "qo"), 32),
                 ("done", "record", "q"),
                 ("q", "exit"),
-                ("p", (11,), (32,), ("pa",), 64),
+                ("p", (11,), (32,), ("gl", 11, 7, "p", "q", "po"), 64),
                 ("current", "wait", "done"),
             ],
         )

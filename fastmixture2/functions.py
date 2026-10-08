@@ -45,8 +45,6 @@ def printStatus(status):
 
 ### Log and return the optimizer result
 def finishRun(run, L, n, conv, status, sec):
-    logInfo(run, f"Optimizer status: {status}")
-    logInfo(run, f"Optimizer iterations: {n:,}")
     logInfo(run, f"Optimizer elapsed: {sec:,.1f} s")
     if not run.get("quiet", False):
         printStatus(status)
@@ -652,8 +650,9 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     conv = False
     mode = "Q" if fixed else "Q and P"
     quiet = run.get("quiet", False)
-    logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | depth {Z['d']:,}")
+    logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
     logInfo(run, f"Initial log-likelihood: {L:,.1f}")
+    logInfo(run, "Precision: float64 SQP statistics and likelihood checks")
     if not quiet:
         print(f"Initial log-like: {L:,.1f}")
         print()
@@ -677,22 +676,23 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
             L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
             A1 = P if fixed else (P1 if first else P2)
             B1 = Q1 if first else Q2
-        if not np.isfinite(L1) or L1 < L:
+        if not np.isfinite(L1) or (L1 < L and scoreImproves(L, L1)):
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
 
-        dL = L1 - L
+        dL = max(0.0, L1 - L)
 
-        # Rotate accepted and scratch buffers
-        if B1 is Q1:
-            if not fixed:
-                P, P1 = A1, P
-            Q, Q1 = B1, Q
-        else:
-            if not fixed:
-                P, P2 = A1, P
-            Q, Q2 = B1, Q
-        L = L1
+        # Keep accepted buffers when only scoring roundoff lowers the objective
+        if L1 >= L:
+            if B1 is Q1:
+                if not fixed:
+                    P, P1 = A1, P
+                Q, Q1 = B1, Q
+            else:
+                if not fixed:
+                    P, P2 = A1, P
+                Q, Q2 = B1, Q
+            L = L1
 
         # Check a small SQP gain against the EM/QN map
         if not rescued and dL <= tole * nrm:
@@ -852,6 +852,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     quiet = run.get("quiet", False)
     logInfo(run, f"Optimizer: {method}")
     logInfo(run, f"Initial log-likelihood: {L:,.1f}")
+    logInfo(run, "Precision: float64 SQP statistics and likelihood checks")
     if not quiet:
         print(f"Initial log-like: {L:,.1f}")
         print()
@@ -872,22 +873,23 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
             if T is None:
                 T = np.zeros_like(Q)
             L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
-        if not np.isfinite(L1) or L1 < L:
+        if not np.isfinite(L1) or (L1 < L and scoreImproves(L, L1)):
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
 
-        dL = L1 - L
+        dL = max(0.0, L1 - L)
 
-        # Rotate accepted and proposal buffers without allocating
-        if first:
-            if not fixed:
-                P, P1 = P1, P
-            Q, Q1 = Q1, Q
-        else:
-            if not fixed:
-                P, P2 = P2, P
-            Q, Q2 = Q2, Q
-        L = L1
+        # Keep accepted buffers when only scoring roundoff lowers the objective
+        if L1 >= L:
+            if first:
+                if not fixed:
+                    P, P1 = P1, P
+                Q, Q1 = Q1, Q
+            else:
+                if not fixed:
+                    P, P2 = P2, P
+                Q, Q2 = Q2, Q
+            L = L1
 
         # Confirm a quiet window with an independent plain EM map
         if win_n == 0:

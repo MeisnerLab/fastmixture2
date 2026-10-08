@@ -15,6 +15,27 @@ from fastmixture2 import defaults, gpu, kernels, utils
 
 ### Check the actual cached and streamed CUDA SVD paths
 class SvdCacheTest(unittest.TestCase):
+    def test_single_population_cached_frequencies_skip_svd_storage(self):
+        cp = loadCupy()
+        try:
+            rng = np.random.default_rng(955)
+            L = rng.dirichlet([0.4, 0.4, 0.4], (31, 257)).astype(np.float32)
+            G = kernels.likelihoodData(L)
+            f = np.linspace(0.2, 0.8, 31, dtype=np.float32)
+            for cached in (False, True):
+                X = {**G, "freq": f} if cached else G
+                with (
+                    self.subTest(cached=cached),
+                    patch.object(gpu, "_svdTiles", side_effect=AssertionError("SVD allocated")),
+                ):
+                    p, q = gpu.initializeUnsupervised(
+                        X, 1, np.random.default_rng(956), f=None if cached else f
+                    )
+                np.testing.assert_array_equal(p[:, 0], f.astype(float))
+                np.testing.assert_array_equal(q, np.ones((257, 1)))
+        finally:
+            gpu._releaseCuda(cp)
+
     def test_likelihood_initialization_saves_and_reuses_device_frequencies(self):
         loadCupy()
         rng = np.random.default_rng(956)

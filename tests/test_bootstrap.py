@@ -262,7 +262,7 @@ class BootstrapTest(unittest.TestCase):
             self.assertIn("Bootstrap uncertainty using 2 replicates.", console.getvalue())
             self.assertIn(f"Saved Q standard errors as {qth}", console.getvalue())
             log = Path(f"{out}.K3.s42.log").read_text()
-            self.assertIn("\tBootstrap uncertainty: 2 moving-block replicates\n", log)
+            self.assertIn("| 2 replicates | 10 SNP blocks |", log)
             self.assertIn("SNP blocks | 1 chromosomes | 3 SQP/ZAL refit iterations | CPU", log)
             self.assertIn(f"\tQ standard errors: {qth}\n", log)
 

@@ -74,7 +74,7 @@ def buildParser():
         metavar="INT",
         type=int,
         required=True,
-        help=f"Number of ancestral components (2..{defaults.K_MAX})",
+        help=f"Number of ancestral components (1..{defaults.K_MAX})",
     )
     parser.add_argument(
         "-t", "--threads", metavar="INT", type=int, default=1, help="Number of threads (1)"
@@ -133,7 +133,7 @@ def buildParser():
     parser.add_argument(
         "--exact-cv",
         action="store_true",
-        help="Use leakage-free independent masked SVD/ALS starts for every CV fold",
+        help="Use leakage-free independent training starts for every CV fold",
     )
     parser.add_argument(
         "--bootstrap",

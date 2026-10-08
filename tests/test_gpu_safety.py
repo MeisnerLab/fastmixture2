@@ -177,6 +177,7 @@ class GpuSafetyTest(unittest.TestCase):
             "G": G,
             "V": object(),
             "dims": (*G.shape, G.shape[1]),
+            "L": G.shape[1],
         }
         kern = {
             "packed_weights32": weights,
@@ -290,7 +291,7 @@ class GpuSafetyTest(unittest.TestCase):
 
         with patch.object(defaults, "gpuTileBytes", return_value=8):
             with patch.object(gpu, "_prepareOptimizer", side_effect=lambda D, *_args: D):
-                out = gpu._streamedRetry(cp, np, streamed, G, P, Q, {}, False, False, 0)
+                out = gpu._streamedRetry(cp, np, streamed, G, P, Q, {}, False, 0)
         self.assertEqual(out, "streamed")
         self.assertEqual(seen, [(8, True), (4, True), (2, True)])
 
@@ -321,7 +322,7 @@ class GpuSafetyTest(unittest.TestCase):
             patch.object(defaults, "gpuTileBytes", return_value=2),
             self.assertRaisesRegex(ValueError, "one packed genotype marker tile"),
         ):
-            gpu._streamedRetry(cp, np, streamed, G, P, Q, {}, False, False, 0)
+            gpu._streamedRetry(cp, np, streamed, G, P, Q, {}, False, 0)
 
     def test_gpu_streamed_retry_includes_optimizer_allocations(self):
         G, P, Q, _ = _state(M=4, N=5, K=3)
@@ -343,7 +344,7 @@ class GpuSafetyTest(unittest.TestCase):
             patch.object(defaults, "gpuTileBytes", return_value=8),
             patch.object(gpu, "_prepareOptimizer", side_effect=prepare),
         ):
-            out = gpu._streamedRetry(cp, np, streamed, G, P, Q, {}, False, False, 0)
+            out = gpu._streamedRetry(cp, np, streamed, G, P, Q, {}, False, 0)
         self.assertEqual(out["size"], 2)
         self.assertEqual(seen, [8, 4, 2])
 
@@ -362,7 +363,7 @@ class GpuSafetyTest(unittest.TestCase):
         gpu._likelihoodResidentMap(D, D["P"], D["Q"], p1, q1)
         np.testing.assert_allclose(cp.asnumpy(p1), P, atol=2e-15, rtol=0.0)
         np.testing.assert_allclose(cp.asnumpy(q1), Q, atol=2e-15, rtol=0.0)
-        gpu._likelihoodResidentSqp(D, D["P"], D["Q"], p1, q1)
+        gpu._residentMap(D, D["P"], D["Q"], p1, q1)
         np.testing.assert_allclose(cp.asnumpy(p1), P, atol=2e-15, rtol=0.0)
         np.testing.assert_allclose(cp.asnumpy(q1), Q, atol=2e-15, rtol=0.0)
 
@@ -567,7 +568,6 @@ class GpuSafetyTest(unittest.TestCase):
                 "q_sqp": updateQ,
                 "q_sqp_acc": lambda *_args, **_kwargs: calls.append("acc"),
                 "q_sqp_solve": updateQ,
-                "q_trust": lambda *_args: calls.append("trust"),
                 "q_stat": np.empty_like(q),
                 "H_q": np.empty((3, 3)),
             }
@@ -578,8 +578,8 @@ class GpuSafetyTest(unittest.TestCase):
                 if stream:
                     gpu._likelihoodStreamedSqp(D, p, q, po, qo)
                 else:
-                    gpu._likelihoodResidentSqp(D, p, q, po, qo)
-            ref = ["acc", "acc", "q", "trust", "super", "p", "p"] if stream else ["q", "super", "p"]
+                    gpu._residentMap(D, p, q, po, qo)
+            ref = ["acc", "acc", "q", "super", "p", "p"] if stream else ["q", "super", "p"]
             self.assertEqual(calls, ref)
 
     def test_gpu_sqp_tie_uses_scalar_fallback(self):

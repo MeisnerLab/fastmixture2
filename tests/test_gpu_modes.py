@@ -153,7 +153,7 @@ class GpuModesTest(unittest.TestCase):
                             self.assertLessEqual(res["iter"], run["iter"])
                             self.assertNotEqual(res["status"], "numerical failure")
                             self.assertTrue(any(not x for x in phases))
-                            self.assertEqual(any(phases), not stream and (not is_gl or K <= 16))
+                            self.assertEqual(any(phases), not stream)
                             np.testing.assert_array_equal(G["data"], raw)
         gpu._releaseCuda(cp)
 

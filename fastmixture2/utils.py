@@ -734,7 +734,7 @@ def prepareFrequencies(f, strict):
         np.clip(f, 1e-5, 1.0 - 1e-5, out=f)
 
 
-### Initialize P/Q with randomized SVD and ALS
+### Initialize P/Q from pooled frequencies or SVD/ALS
 def initializeUnsupervised(
     G, K, rng, strict=True, marker_count=None, power_iterations=None, als=None
 ):
@@ -748,6 +748,8 @@ def initializeUnsupervised(
     kernels.estimateFreq(G, f, empty=-1.0)
     _saveFrequencyCache(G, f)
     prepareFrequencies(f, strict)
+    if K == 1:
+        return np.clip(f[:, None].astype(float), 1e-5, 1.0 - 1e-5), np.ones((N, 1))
 
     B = defaults.initializationMarkerCount(M) if marker_count is None else min(M, int(marker_count))
     if B <= 0:

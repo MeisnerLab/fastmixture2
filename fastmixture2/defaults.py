@@ -74,8 +74,8 @@ OUTPUT_FORMAT = "%.10f"
 
 ### Validate K
 def validateK(K):
-    if not isinstance(K, Integral) or not 2 <= K <= K_MAX:
-        raise ValueError(f"Please select K=2..{K_MAX}")
+    if not isinstance(K, Integral) or isinstance(K, bool) or not 1 <= K <= K_MAX:
+        raise ValueError(f"Please select K=1..{K_MAX}")
     return int(K)
 
 

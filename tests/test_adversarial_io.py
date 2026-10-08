@@ -707,7 +707,7 @@ class AdversarialIoTest(unittest.TestCase):
         args = buildParser().parse_args(
             ["--beagle", "missing.gz", "-k", "129", "--supervised", "missing.pop"]
         )
-        with self.assertRaisesRegex(ValueError, "K=2..128"):
+        with self.assertRaisesRegex(ValueError, "K=1..128"):
             app._validateArgs(args)
 
     def test_cuda_availability_is_checked_before_input_identity(self):

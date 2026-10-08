@@ -71,8 +71,8 @@ class LargePlanTest(unittest.TestCase):
             self.assertEqual(advice.call_args_list, [call(2), call(0)])
 
     def test_workspace_is_bounded_independently_of_panel_dimensions(self):
-        names = ("tile_weights", "tile_weights32", "tile_outer", "tile_outer32", "tile_solve")
-        for K in (17, 32, 64, 96, 128):
+        names = ("tile_weights", "tile_weights32", "likelihood_weights32", "tile_outer", "tile_outer32", "tile_solve")
+        for K in (17, 32, 64, 96, 100, 128):
             for gl in (False, True):
                 D = {"cp": np, "M": 1_000_000, "N": 500_000, "K": K, "gl": gl}
                 W = gpu._tiledWorkspace(D, dict.fromkeys(names))
@@ -81,6 +81,8 @@ class LargePlanTest(unittest.TestCase):
                     self.assertLessEqual(size, defaults.SQP_BLAS_WORKSPACE_BYTES)
                     self.assertLessEqual(W["m"], 1024)
                     self.assertLessEqual(W["n"], 1024)
+                    self.assertEqual(W["s32"].dtype, np.float32)
+                    self.assertEqual(W["h"].dtype, np.float64)
                     self.assertEqual(gpu._kernelConfiguration(K), (128, 0, 1024))
 
     def test_streamed_q_span_is_bounded_without_allocating_panel_statistics(self):
@@ -115,6 +117,7 @@ class LargePlanTest(unittest.TestCase):
                                 if key not in ("g", "h") and hasattr(x, "nbytes")
                             )
                             self.assertLessEqual(size, defaults.GPU_SQP_WORKSPACE_BYTES)
+                            self.assertNotIn("s32", W)
                             if shape is not None:
                                 self.assertEqual(W["g"].shape, shape)
                             shape = W["g"].shape
@@ -186,6 +189,7 @@ class LargePlanTest(unittest.TestCase):
                         self.assertEqual(W["qn"], W["n"])
                         self.assertEqual(W["g"].shape[0], W["n"])
                         self.assertEqual(W["h"].shape[0], W["n"])
+                        self.assertNotIn("s32", W)
 
     def test_streamed_exact_tiles_grow_only_with_both_workspace_caps_available(self):
         M, N, total = 1_000_000, 500_000, 16 << 30
@@ -273,7 +277,7 @@ class LargePlanTest(unittest.TestCase):
 
     def test_invalid_k_is_rejected_before_loading_cuda(self):
         for gl in (False, True):
-            for K in (1, 129):
+            for K in (0, 129):
                 G, P, Q = fixture(K, gl)
                 fit = gpu.likelihoodRun if gl else gpu.sqpRun
                 nrm = np.full(Q.shape[0], 2.0 * P.shape[0])
@@ -283,7 +287,7 @@ class LargePlanTest(unittest.TestCase):
                         lambda: gpu.bootRun(G, P, Q, None, np.random.default_rng(7), {}),
                         lambda: gpu.initializeUnsupervised(G, K, np.random.default_rng(7)),
                     ):
-                        with self.assertRaisesRegex(ValueError, "K=2..128"):
+                        with self.assertRaisesRegex(ValueError, "K=1..128"):
                             call()
                     load.assert_not_called()
 
@@ -617,6 +621,111 @@ class LargeCudaTest(unittest.TestCase):
         np.testing.assert_allclose(g.get(), s.T @ P[:7], atol=1e-12, rtol=1e-12)
         np.testing.assert_allclose(h.get(), w.T @ (P[:7, i] * P[:7, j]), atol=1e-12, rtol=1e-12)
         del D, W, g, h
+        gpu._releaseCuda(cp)
+
+    def test_mixed_gl_statistics_preserve_boundaries_curvature_and_tails(self):
+        cp = loadCupy()
+        eps = np.finfo(np.float32).eps
+        gamma = 16 * eps / (1 - 16 * eps)
+        for K in (17, 32, 64, 128):
+            rng = np.random.default_rng(20261008 + K)
+            M, N = 143, 149
+            P = rng.uniform(0.1, 0.9, (M, K))
+            Q = rng.dirichlet(np.ones(K), N)
+            Q[:K] = np.eye(K) * (1 - K * 1e-5) + 1e-5
+            L = rng.dirichlet([0.3, 0.4, 0.3], (M, N)).astype(np.float32)
+            P[0], P[1], P[2], P[4], P[5] = 1e-5, 1 - 1e-5, 0.5, 0.5, 0.5
+            L[0], L[1], L[2], L[3] = [0, 0, 1], [1, 0, 0], [0.49, 0.02, 0.49], np.float32(1 / 3)
+            L[4], L[5] = [0.3333334, 0.3333332, 0.3333334], [0.3333332, 0.3333334, 0.3333332]
+            L[:, -1] = np.float32(1 / 3)
+            G = kernels.likelihoodData(L)
+            G["data"][6] = [-0.0, 0.0, 1.0]
+            G["data"][7, ::2, 0] *= -1
+            D = gpu._likelihoodResidentBackend(cp, np, G, P, Q, mixed=True)
+            W = D["tiled"]
+            a, b = np.triu_indices(K)
+            for q_side in (True, False):
+                owner, source = (N, M) if q_side else (M, N)
+                step, tile = (41, 37) if q_side else (37, 41)
+                for lo in range(0, owner, step):
+                    hi = min(lo + step, owner)
+                    g, h = W["g"][:hi - lo], W["h"][:hi - lo]
+                    g.fill(0)
+                    h.fill(0)
+                    gr, hr = np.zeros(g.shape), np.zeros(h.shape)
+                    ga, ha = np.zeros(g.shape), np.zeros(h.shape)
+                    for i in range(0, source, tile):
+                        j = min(i + tile, source)
+                        m0, n0 = (i, lo) if q_side else (lo, i)
+                        m1, n1 = (j, hi) if q_side else (hi, j)
+                        p, q = D["P"][m0:m1], D["Q"][n0:n1]
+                        pp, qq = P[m0:m1], Q[n0:n1]
+                        pm, qm = pp.astype(np.float32), qq.astype(np.float32)
+                        cp.copyto(W["p32"][:p.shape[0]], p, casting="unsafe")
+                        cp.copyto(W["q32"][:q.shape[0]], q, casting="unsafe")
+                        s = W["s32"][:p.shape[0] * q.shape[0]].reshape(p.shape[0], q.shape[0])
+                        cp.matmul(W["p32"][:p.shape[0]], W["q32"][:q.shape[0]].T, out=s)
+                        prob = s.get()
+                        ideal = pm.astype(float) @ qm.astype(float).T
+                        dot = (K + 2) * eps / (1 - (K + 2) * eps)
+                        self.assertTrue(np.all(np.abs(prob - ideal) <= dot * np.abs(ideal)))
+                        guard = (prob < np.float32(1e-3)) | (prob > np.float32(1) - np.float32(1e-3))
+                        prob = np.clip(np.where(guard, pp @ qq.T, prob.astype(float)), 1e-5, 1 - 1e-5)
+                        x = G["data"][m0:m1, n0:n1].astype(float)
+                        mask = np.signbit(x[..., 0]) | ((x[..., 0] == x[..., 1]) & (x[..., 1] == x[..., 2]))
+                        x[mask] = 1 / 3
+                        u = 1 - prob
+                        c = x[..., 0] - 2 * x[..., 1] + x[..., 2]
+                        den = x[..., 0] * u * u + 2 * x[..., 1] * prob * u + x[..., 2] * prob * prob
+                        sr = (2 * (x[..., 1] - x[..., 0]) + 2 * c * prob) / den
+                        wr = sr * sr - 2 * c / den
+                        sr[mask], wr[mask] = 0, 0
+
+                        # Include cancelled operands in the derivative rounding bounds.
+                        coeff = np.abs(x[..., 0]) + 2 * np.abs(x[..., 1]) + np.abs(x[..., 2])
+                        num = 2 * (np.abs(x[..., 1]) + np.abs(x[..., 0])) + 2 * coeff * np.abs(prob)
+                        sb = gamma * (num / den + np.abs(sr))
+                        wb = gamma * (sr * sr + 2 * np.abs(c) / den + 2 * coeff / den)
+                        wb += (2 * np.abs(sr) + sb) * sb
+                        gpu._tiledStats(
+                            D, D["G"], p, q, m0, n0, g, h, q_side, True,
+                            copy_p=False, copy_q=False,
+                        )
+                        s, w = W["s32"][:sr.size].get().reshape(sr.shape), W["w32"][:sr.size].get().reshape(sr.shape)
+                        with self.subTest(K=K, q_side=q_side, m0=m0, n0=n0):
+                            np.testing.assert_array_equal(s[mask], 0)
+                            np.testing.assert_array_equal(w[mask], 0)
+                            self.assertTrue(np.all(np.abs(s - sr) <= sb))
+                            self.assertTrue(np.all(np.abs(w - wr) <= wb))
+                            np.testing.assert_allclose(s[guard], sr[guard], rtol=2e-6, atol=1e-6)
+                            np.testing.assert_allclose(w[guard], wr[guard], rtol=2e-6, atol=1e-6)
+                            if m0 == 0 and n0 == 0:
+                                self.assertTrue(np.all(w[2] < 0) and np.all(w[4] < 0) and np.all(w[5] > 0))
+                        f = pm if q_side else qm
+                        z = (f[:, a] * f[:, b]).astype(float)
+                        s, w, f = s.astype(float), w.astype(float), f.astype(float)
+                        ss, ww = (s.T, w.T) if q_side else (s, w)
+                        gr += ss @ f
+                        hr += ww @ z
+                        ga += np.abs(ss) @ np.abs(f)
+                        ha += np.abs(ww) @ np.abs(z)
+                    with self.subTest(K=K, q_side=q_side, lo=lo):
+                        self.assertTrue(np.all(np.abs(g.get() - gr) <= 64 * eps * ga + 1e-6))
+                        self.assertTrue(np.all(np.abs(h.get() - hr) <= 64 * eps * ha + 1e-6))
+            weights = W["weights32"]
+
+            def check(*args, **kwargs):
+                self.assertEqual(args[2][-2].dtype, cp.float64)
+                self.assertEqual(args[2][-1].dtype, cp.float64)
+                return weights(*args, **kwargs)
+
+            p, q = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
+            with patch.dict(W, weights32=check), self.subTest(K=K):
+                D["sqp"](D, D["P"], D["Q"], p, q, True)
+                assertValid(p.get(), q.get())
+                np.testing.assert_array_equal(D["P"].get(), P)
+                np.testing.assert_array_equal(D["Q"].get(), Q)
+            del D, W, p, q, g, h
         gpu._releaseCuda(cp)
 
     def test_high_k_likelihood_em_matches_cpu_and_streaming(self):

@@ -10,22 +10,38 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+from scipy.optimize import minimize_scalar
 from helpers import (
     _unpack,
     foldMask,
+    loadCupy,
     makeFixture,
     makeLikelihoodFixture,
     packGenotypes,
     referenceEmMap,
+    writeBeagle,
     writePlink,
 )
 
-from fastmixture2 import defaults, functions, kernels, utils
+from fastmixture2 import defaults, functions, gpu, kernels, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.kernels import isFoldMasked, isMemoryMapped, maskFold, packedGenotypes
 from fastmixture2.main import buildParser
 
 M, N, K, G, P, Q, BLOCK = makeFixture()
+
+
+### Build one population with called and one-hot likelihood observations
+def singlePopulation(N=37):
+    rng = np.random.default_rng(571)
+    f = np.linspace(0.3, 0.7, 29)
+    x = rng.binomial(2, np.broadcast_to(f[:, None], (f.size, N))).astype(np.uint8)
+    x[::5, ::7] = 9
+    L = np.zeros((*x.shape, 3), dtype=np.float32)
+    for a in range(3):
+        L[..., a][x == a] = 1.0
+    L[x == 9] = np.float32(1 / 3)
+    return x, kernels.likelihoodData(L)
 
 
 ### Check cross validation
@@ -320,6 +336,196 @@ class CrossValidationTest(unittest.TestCase):
         self.assertFalse(res["conv"])
         self.assertEqual(res["folds"][1]["status"], "numerical failure")
         self.assertIn("2 (numerical failure)", out.getvalue())
+
+
+### Verify K=1 against pooled frequencies and independent held-out scores
+class SinglePopulationCVTest(unittest.TestCase):
+    def test_cli_accepts_single_population_fast_and_exact_cv(self):
+        x, gl = singlePopulation()
+        parser = buildParser()
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            bed, beagle = root / "panel", root / "panel.beagle.gz"
+            writePlink(bed, x)
+            writeBeagle(beagle, gl["data"])
+            for option, src in (("--bfile", bed), ("--beagle", beagle)):
+                for exact in (False, True):
+                    with self.subTest(input=option, exact=exact):
+                        args = parser.parse_args(
+                            [option, str(src), "--K", "1", "--cv", "3"]
+                            + (["--exact-cv"] if exact else [])
+                        )
+                        app._validateArgs(args)
+
+    def checkCV(self, cuda):
+        x, gl = singlePopulation()
+        call = x != 9
+        full = np.where(call, x, 0).sum(axis=1) / (2.0 * call.sum(axis=1))
+        init = gpu.initializeUnsupervised if cuda else utils.initializeUnsupervised
+        fit = functions.hybridRun
+        seed, folds = 9301, 3
+        s = int(
+            np.random.default_rng(seed).integers(0, np.iinfo(np.uint64).max, dtype=np.uint64)
+        )
+        for G in (packGenotypes(x), gl):
+            is_gl = kernels.isLikelihood(G)
+            raw = G["data"].copy()
+            p0, q0 = init(G, 1, np.random.default_rng(719))
+            np.testing.assert_allclose(p0[:, 0], full, atol=4e-8, rtol=0.0)
+            np.testing.assert_array_equal(q0, np.ones((x.shape[1], 1)))
+            nrm = np.full(x.shape[1], 2.0 * x.shape[0]) if is_gl else 2.0 * call.sum(axis=0)
+            for hot in (False, True):
+                with self.subTest(cuda=cuda, gl=is_gl, warm=hot):
+                    scores = []
+
+                    # Inspect actual fits against the analytical one-population MLE
+                    def refit(X, p, q, q_nrm, y, run):
+                        f = len(scores)
+                        held = foldMask(x.shape, f, folds, s)
+                        train = call & ~held
+                        freq = np.where(train, x, 0).sum(axis=1) / (2.0 * train.sum(axis=1))
+                        freq = np.clip(freq, 1e-5, 1.0 - 1e-5)
+                        np.testing.assert_allclose(
+                            p[:, 0], full if hot else freq, atol=4e-8, rtol=0.0
+                        )
+                        res = fit(X, p, q, q_nrm, y, run)
+                        self.assertTrue(res["conv"], res)
+                        np.testing.assert_allclose(
+                            q, 1.0, atol=2.0 * np.finfo(float).eps, rtol=0.0
+                        )
+                        np.testing.assert_allclose(p[:, 0], freq, atol=2e-7, rtol=0.0)
+                        h = freq[:, None]
+                        if is_gl:
+                            L = gl["data"].astype(np.float64)
+                            v = L[..., 0] * (1.0 - h) ** 2
+                            v += 2.0 * L[..., 1] * h * (1.0 - h) + L[..., 2] * h * h
+                            dev, count = -np.log(v[held]).sum(), int(held.sum())
+                        else:
+                            held &= call
+                            d = x[held].astype(np.float64)
+                            h = np.broadcast_to(2.0 * h, x.shape)[held]
+                            dev = np.sum(
+                                d * np.log(np.maximum(d / h, 1e-300))
+                                + (2.0 - d)
+                                * np.log(np.maximum((2.0 - d) / (2.0 - h), 1e-300))
+                            )
+                            count = int(held.sum())
+                        if cuda:
+                            obs = res["cv_dev"], res["cv_count"]
+                        else:
+                            obs = kernels.devianceFold(G, p, q, f, folds, s)
+                        self.assertEqual(obs[1], count)
+                        np.testing.assert_allclose(
+                            obs[0] / count, dev / count, atol=2e-7, rtol=0.0
+                        )
+                        scores.append(dev / count)
+                        return res
+
+                    run = {"cv": folds, "iter": 80, "tole": 1e-12, "check": 100, "gpu": cuda}
+                    with (
+                        patch.object(functions, "hybridRun", side_effect=refit),
+                        redirect_stdout(StringIO()),
+                    ):
+                        res = app.cvRun(
+                            G, p0 if hot else None, q0 if hot else None, nrm, 1,
+                            np.random.default_rng(seed), run,
+                        )
+                    self.assertTrue(res["conv"])
+                    self.assertEqual(len(scores), folds)
+                    np.testing.assert_allclose(res["avg"], np.mean(scores), atol=2e-7, rtol=0.0)
+                    np.testing.assert_allclose(res["std"], np.std(scores), atol=2e-7, rtol=0.0)
+                    np.testing.assert_allclose(p0[:, 0], full, atol=4e-8, rtol=0.0)
+                    np.testing.assert_array_equal(q0, np.ones_like(q0))
+                    np.testing.assert_array_equal(G["data"], raw)
+
+    def checkBounds(self, cuda):
+        init = gpu.initializeUnsupervised if cuda else utils.initializeUnsupervised
+        want = np.array([1e-5, 1.0 - 1e-5, 0.5])
+        for N in (37, defaults.GPU_SVD_MIN_SAMPLES + 1):
+            x = np.zeros((3, N), dtype=np.uint8)
+            x[1], x[2] = 2, 9
+            L = np.zeros((3, N, 3), dtype=np.float32)
+            L[0, :, 0], L[1, :, 2], L[2] = 1.0, 1.0, np.float32(1 / 3)
+            for G in (packGenotypes(x), kernels.likelihoodData(L)):
+                with self.subTest(cuda=cuda, gl=kernels.isLikelihood(G), N=N):
+                    p, q = init(G, 1, np.random.default_rng(715), strict=False)
+                    for a in (p, q):
+                        self.assertEqual(a.dtype, np.float64)
+                        self.assertTrue(a.flags.c_contiguous)
+                    self.assertTrue(np.all((p >= 1e-5) & (p <= 1.0 - 1e-5)))
+                    self.assertEqual(p[2, 0], 0.5)
+                    np.testing.assert_array_less(
+                        np.abs(p[:, 0] - want), np.spacing(want.astype(np.float32))
+                    )
+                    np.testing.assert_array_equal(q, np.ones((N, 1)))
+
+    def checkLikelihoodMLE(self, cuda):
+        rng = np.random.default_rng(814)
+        u = rng.uniform(0.05, 0.95, (5, 31))
+        L = np.stack((u, np.full_like(u, 0.5), 1.0 - u), axis=2).astype(np.float32)
+        L /= L.sum(axis=2, keepdims=True)
+        G = kernels.likelihoodData(L)
+        ref, like = np.empty(5), 0.0
+        for m, row in enumerate(L.astype(np.float64)):
+            # Each uncertain triplet gives a nearly affine HW likelihood
+            def loss(f):
+                return -np.log(
+                    row[:, 0] * (1.0 - f) ** 2
+                    + 2.0 * row[:, 1] * f * (1.0 - f)
+                    + row[:, 2] * f * f
+                ).sum()
+
+            res = minimize_scalar(
+                loss, bounds=(1e-5, 1.0 - 1e-5), method="bounded", options={"xatol": 1e-14}
+            )
+            self.assertTrue(res.success)
+            ref[m], like = res.x, like - res.fun
+        init = gpu.initializeUnsupervised if cuda else utils.initializeUnsupervised
+        p, q = init(G, 1, np.random.default_rng(714))
+        run = {"iter": 120, "tole": 1e-12, "check": 100, "quiet": True, "gpu": cuda}
+        res = functions.hybridRun(G, p, q, np.full(31, 10.0), None, run)
+        self.assertTrue(res["conv"], res)
+        np.testing.assert_allclose(q, 1.0, atol=2.0 * np.finfo(float).eps, rtol=0.0)
+        np.testing.assert_allclose(p[:, 0], ref, atol=2e-6, rtol=0.0)
+        np.testing.assert_allclose(res["like"], like, atol=1e-8, rtol=0.0)
+        np.testing.assert_allclose(kernels.loglike(G, p, q), like, atol=1e-8, rtol=0.0)
+
+    def test_single_population_cpu_bounds_and_uncertain_likelihood_mle(self):
+        self.checkBounds(False)
+        self.checkLikelihoodMLE(False)
+
+    def test_single_population_cuda_bounds_and_uncertain_likelihood_mle(self):
+        cp = loadCupy()
+        try:
+            self.checkBounds(True)
+            self.checkLikelihoodMLE(True)
+        finally:
+            gpu._releaseCuda(cp)
+
+    def test_called_and_likelihood_cv_match_single_population_cpu_truth(self):
+        self.checkCV(False)
+
+    def test_called_and_likelihood_cv_match_single_population_cuda_truth(self):
+        cp = loadCupy()
+        try:
+            self.checkCV(True)
+        finally:
+            gpu._releaseCuda(cp)
+
+    def test_cuda_single_population_start_bypasses_the_sample_svd_threshold(self):
+        cp = loadCupy()
+        try:
+            x, gl = singlePopulation(defaults.GPU_SVD_MIN_SAMPLES + 1)
+            call = x != 9
+            f = np.where(call, x, 0).sum(axis=1) / (2.0 * call.sum(axis=1))
+            for G in (packGenotypes(x), gl):
+                with self.subTest(gl=kernels.isLikelihood(G)):
+                    p, q = gpu.initializeUnsupervised(G, 1, np.random.default_rng(713))
+                    self.assertEqual(p.shape, (x.shape[0], 1))
+                    np.testing.assert_allclose(p[:, 0], f, atol=4e-8, rtol=0.0)
+                    np.testing.assert_array_equal(q, np.ones((x.shape[1], 1)))
+        finally:
+            gpu._releaseCuda(cp)
 
 
 if __name__ == "__main__":

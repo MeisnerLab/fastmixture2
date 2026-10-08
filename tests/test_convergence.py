@@ -295,8 +295,119 @@ def checkStationary(test, cuda=False):
         np.testing.assert_allclose(q, Q, atol=1e-15, rtol=0.0)
 
 
+### Hold roundoff retreats without accepting scratch or bypassing real EM
+def checkRoundoff(test, cuda=False):
+    if cuda:
+        loadCupy()
+    called, G, P, Q = makeLikelihoodFixture(M=31, N=13, K=3)
+    win = defaults.LIKELIHOOD_CONVERGENCE_WINDOW
+    module = gpu if cuda else functions
+    for X in (packGenotypes(called), G):
+        gl = kernels.isLikelihood(X)
+        a, b = emMap(X, P, Q)
+        test.assertGreater(kernels.loglike(X, a, b) - kernels.loglike(X, P, Q), 1e-3)
+        for kind in ("roundoff", "retreat", "nan"):
+            with test.subTest(cuda=cuda, gl=gl, rejected=kind):
+                p, q, log, saved = P.copy(), Q.copy(), [], []
+                first = True
+
+                def rejected(L, p, q, p1, p2, q1, q2):
+                    p1.fill(0.17)
+                    p2.fill(0.83)
+                    q1[:] = q[:, ::-1]
+                    q2.fill(1.0 / q.shape[1])
+                    val = np.nextafter(L, -np.inf) if kind == "roundoff" else L - 1.0
+                    return np.nan if kind == "nan" else val
+
+                def candidate(p, q, p1, p2, q1, q2, L, like):
+                    nonlocal first
+                    if first:
+                        first = False
+                        if cuda:
+                            p1.set(a)
+                            q1.set(b)
+                        else:
+                            p1[:], q1[:] = a, b
+                        return like(p1, q1), True
+                    return rejected(L, p, q, p1, p2, q1, q2), True
+
+                def cpuStep(g, p, q, p1, p2, q1, q2, *args):
+                    like, L = (args[1], args[2]) if gl else (args[2], args[3])
+                    val, take = candidate(
+                        p, q, p1, p2, q1, q2, L, lambda p, q: like(g, p, q)
+                    )
+                    return (val, take) if gl else (p1, q1, val)
+
+                def cpuEm(g, p, q, p1, p2, q1, q2, t, like, L, *args):
+                    return rejected(L, p, q, p1, p2, q1, q2), True
+
+                def cudaStep(cp, d, p, q, p1, p2, q1, q2, z, L, *args):
+                    return candidate(
+                        p, q, p1, p2, q1, q2, L, lambda p, q: d["likelihood"](d, p, q)
+                    )
+
+                def cudaEm(d, g, host, p, q, p1, p2, q1, q2, L, *args):
+                    return rejected(L, p, q, p1, p2, q1, q2), True
+
+                def save(p, q, L, it):
+                    test.assertAlmostEqual(L, kernels.loglike(X, p, q), places=8)
+                    saved.append((p.copy(), q.copy(), L, it))
+
+                limit = 2 * win + 2 if gl else 5
+                runner = module.likelihoodRun if gl else module.sqpRun
+                prop = (
+                    "_sqpProposal" if cuda else "_likelihoodSqpCandidate" if gl else "_sqpCandidate"
+                )
+                em = "_cpuEmProposal" if cuda else "_emCandidate"
+                run = {
+                    "iter": limit, "tole": 1e-3 / kernels.stoppingCount(X, np.full(13, 62.0)),
+                    "check": 100, "quiet": True, "save": save, "log": log.append,
+                }
+                with (
+                    patch.object(module, prop, side_effect=cudaStep if cuda else cpuStep),
+                    patch.object(module, em, side_effect=cudaEm if cuda else cpuEm),
+                    patch.object(defaults, "CHECKPOINT_INTERVAL", 1),
+                ):
+                    res = runner(X, p, q, np.full(13, 62.0), None, run)
+                gains = 0
+                for prev, now in zip(saved, saved[1:]):
+                    test.assertGreaterEqual(now[2], prev[2])
+                    if kernels.scoreImproves(now[2], prev[2]):
+                        gains += 1
+                        u, v = emMap(X, *prev[:2])
+                        np.testing.assert_allclose(now[0], u, atol=2e-12, rtol=0.0)
+                        np.testing.assert_allclose(now[1], v, atol=2e-12, rtol=0.0)
+                    else:
+                        np.testing.assert_array_equal(now[0], prev[0])
+                        np.testing.assert_array_equal(now[1], prev[1])
+                if kind == "roundoff":
+                    test.assertEqual(res["conv"], not gl)
+                    test.assertEqual(res["status"], "iteration limit" if gl else "converged")
+                    rescues = sum("accepted final EM improvement" in x for x in log)
+                    test.assertEqual(gains, 1 + rescues)
+                    if gl:
+                        test.assertGreater(rescues, 0)
+                        test.assertEqual(res["iter"], limit)
+                    else:
+                        test.assertEqual(gains, 1)
+                else:
+                    test.assertFalse(res["conv"])
+                    test.assertEqual(
+                        res["status"],
+                        "stalled optimization" if kind == "retreat" else "numerical failure",
+                    )
+                    test.assertEqual(res["iter"], 2)
+                    test.assertEqual(gains, 1)
+                np.testing.assert_array_equal(p, saved[-1][0])
+                np.testing.assert_array_equal(q, saved[-1][1])
+                test.assertEqual(res["like"], saved[-1][2])
+
+
 ### Test CPU convergence and scalar acceleration with native kernels
 class ConvergenceTest(unittest.TestCase):
+    def test_roundoff_rejections_preserve_state_and_em_checks(self):
+        checkRoundoff(self)
+
     def test_called_em_rescue_restarts_zal_history(self):
         G, _, P, Q = makeLikelihoodFixture(M=31, N=13, K=3)
         G = packGenotypes(G)
@@ -436,6 +547,9 @@ class ConvergenceTest(unittest.TestCase):
 
 ### Require native CUDA kernels for convergence regressions
 class CudaConvergenceTest(unittest.TestCase):
+    def test_roundoff_rejections_preserve_state_and_em_checks(self):
+        checkRoundoff(self, cuda=True)
+
     def test_productive_sqp_keeps_float32_until_final_refinement(self):
         checkAdaptive(self)
 
@@ -481,13 +595,13 @@ class CudaConvergenceTest(unittest.TestCase):
                         res = gpu.likelihoodRun(
                             G, p, q, np.full(Q.shape[0], 2.0 * P.shape[0]), y, run, fixed=fixed
                         )
-                    self.assertEqual(seen[0], ("sqp", K <= 16))
+                    self.assertEqual(seen[0], ("sqp", True))
                     phases = [mixed for kind, mixed in seen if kind == "sqp"]
                     self.assertTrue(any(not mixed for mixed in phases))
                     self.assertFalse(any(phases[phases.index(False) :]))
                     self.assertTrue(all(not mixed for kind, mixed in seen if kind == "em"))
                     self.assertGreaterEqual(len(phases), res["iter"])
-                    self.assertLessEqual(len(phases), res["iter"] + int(K <= 16))
+                    self.assertLessEqual(len(phases), res["iter"] + 1)
                     self.assertLessEqual(res["iter"], run["iter"])
                     self.assertNotEqual(res["status"], "numerical failure")
                     self.assertAlmostEqual(res["like"], kernels.loglike(G, p, q), places=8)

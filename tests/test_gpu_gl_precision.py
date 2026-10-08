@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import assertValid, loadCupy
 
-from fastmixture2 import defaults, gpu, kernels
+from fastmixture2 import defaults, functions, gpu, kernels
 
 _STATS_SOURCE = r"""
 // Probe production statistics without a constrained solve.
@@ -151,6 +151,122 @@ class GlPrecisionCudaTest(unittest.TestCase):
                     np.testing.assert_array_equal(got[3:8], 0)
         gpu._releaseCuda(cp)
 
+    def test_blas_weights_preserve_boundaries_masks_and_signed_curvature(self):
+        cp = loadCupy()
+        for K in (4, 8, 16):
+            with self.subTest(K=K):
+                G, p, q = fixture(K, M=19, N=17)
+                m0, n0, m, n = 3, 5, 11, 9
+                p[3], p[4], p[5] = 1e-5, 1.0 - 1e-5, 0.5
+                G["data"][3], G["data"][4] = [0, 0, 1], [1, 0, 0]
+                G["data"][5] = [0.49, 0.02, 0.49]
+                G["data"][6], G["data"][7] = np.float32(1 / 3), [-0.0, 0.0, 1.0]
+                p[8:10] = 0.5
+                G["data"][8] = [0.3333334, 0.3333332, 0.3333334]
+                G["data"][9] = [0.3333332, 0.3333334, 0.3333332]
+                raw = G["data"].copy()
+                with patch.object(gpu, "_useBlas", return_value=True):
+                    D = gpu._likelihoodResidentBackend(cp, np, G, p, q, mixed=True)
+                W = D["blas"]
+                pt, qt = D["P"][m0 : m0 + m], D["Q"][n0 : n0 + n]
+                s, w = W["s"][: m * n].reshape(m, n), W["w"][: m * n].reshape(m, n)
+                cp.matmul(pt.astype(cp.float32), qt.astype(cp.float32).T, out=s)
+                h32 = s.get().reshape(-1)
+                h64 = (p[m0 : m0 + m] @ q[n0 : n0 + n].T).reshape(-1)
+                L = raw[m0 : m0 + m, n0 : n0 + n].reshape(-1, 3)
+                a, b = derivatives(L, h32, np.float32)
+                guard = (h32 < np.float32(1e-3)) | (h32 > np.float32(1) - np.float32(1e-3))
+                a64, b64 = derivatives(L[guard], h64[guard], np.float64)
+                a[guard], b[guard] = a64, b64
+                skip = np.signbit(L[:, 0]) | ((L[:, 0] == L[:, 1]) & (L[:, 1] == L[:, 2]))
+                a[skip], b[skip] = 0, 0
+                W["weights"](
+                    ((m * n + 255) // 256,),
+                    (256,),
+                    (D["G"], np.int32(m), np.int32(n), np.int32(17),
+                     np.int32(m0), np.int32(n0), s, w, pt, qt),
+                )
+                np.testing.assert_allclose(s.get().reshape(-1), a, rtol=2e-6, atol=2e-7)
+                np.testing.assert_allclose(w.get().reshape(-1), b, rtol=2e-6, atol=2e-7)
+                np.testing.assert_allclose(w.get()[:2], b.reshape(m, n)[:2], rtol=8e-7)
+                self.assertTrue(np.all(w.get()[[2, 5]] < 0))
+                self.assertTrue(np.all(w.get()[6] > 0))
+                np.testing.assert_array_equal(s.get()[3:5], 0)
+                np.testing.assert_array_equal(w.get()[3:5], 0)
+                np.testing.assert_array_equal(G["data"], raw)
+        gpu._releaseCuda(cp)
+
+    def test_blas_maps_refresh_tails_folds_and_fixed_rows_before_native_exact(self):
+        cp = loadCupy()
+        for K, mode, fold in (
+            (4, "joint", False),
+            (8, "joint", True),
+            (16, "joint", False),
+            (8, "fixed", True),
+            (8, "supervised", True),
+        ):
+            with self.subTest(K=K, mode=mode, fold=fold):
+                G, p, q = fixture(K, M=257, N=141)
+                G["data"][:2] = np.float32(1 / 3)
+                G["data"][17::19, 7::11] = [0.49, 0.02, 0.49]
+                G = kernels.foldView(G, 1, 3, 953) if fold else G
+                raw = G["data"].copy()
+                fixed, y = mode == "fixed", None
+                if mode == "supervised":
+                    y = np.zeros(q.shape[0], np.uint8)
+                    y[::11] = np.resize([1, K], y[::11].shape)
+                with patch.object(gpu, "_useBlas", return_value=True):
+                    D = gpu._likelihoodResidentBackend(cp, np, G, p, q, fixed=fixed, mixed=True)
+                with patch.object(gpu, "_useBlas", return_value=False):
+                    F = gpu._likelihoodResidentBackend(cp, np, G, p, q, fixed=fixed, mixed=True)
+                D["blas"]["m"], D["blas"]["n"] = 71, 43
+                self.assertIsNone(D["blas"]["hq"])
+                self.assertIsNone(F["blas"])
+                for d in (D, F):
+                    gpu._prepareSupervision(d, y)
+                po, qo = None if fixed else cp.empty_like(D["P"]), cp.empty_like(D["Q"])
+                pf, qf = None if fixed else cp.empty_like(F["P"]), cp.empty_like(F["Q"])
+                key = "sqp_q" if fixed else "sqp"
+                for mixed in (True, True, False):
+                    p, q = 0.98 * p + 0.01, 0.98 * q + 0.02 / K
+                    p[0], p[1] = 1e-5, 1.0 - 1e-5
+                    for d in (D, F):
+                        d["P"].set(p)
+                        d["Q"].set(q)
+                        gpu._superQ(d, d["Q"])
+                    q0 = D["Q"].get()
+                    if fixed:
+                        D[key](D, D["P"], D["Q"], qo, mixed)
+                        F[key](F, F["P"], F["Q"], qf, mixed)
+                    else:
+                        D[key](D, D["P"], D["Q"], po, qo, mixed)
+                        F[key](F, F["P"], F["Q"], pf, qf, mixed)
+                    a, b = p.copy() if fixed else po.get(), qo.get()
+                    ar, br = p.copy() if fixed else pf.get(), qf.get()
+                    if mixed:
+                        np.testing.assert_allclose(a, ar, atol=2e-5, rtol=2e-4)
+                        np.testing.assert_allclose(b, br, atol=2e-5, rtol=2e-4)
+                    else:
+                        np.testing.assert_array_equal(a, ar)
+                        np.testing.assert_array_equal(b, br)
+                        pr, qr = None if fixed else np.empty_like(p), np.empty_like(q0)
+                        S = functions.sqpState(p, q0, fixed=fixed)
+                        functions.sqpMap(G, p, q0, pr, qr, S, y)
+                        if not fixed:
+                            np.testing.assert_allclose(a, pr, atol=2e-10, rtol=2e-10)
+                        np.testing.assert_allclose(b, qr, atol=2e-10, rtol=2e-10)
+                    assertValid(a, b)
+                    self.assertLessEqual(np.max(np.abs(a - p)), defaults.LIKELIHOOD_TRUST_RADIUS + 2e-12)
+                    self.assertLessEqual(np.max(np.abs(b - q0)), defaults.LIKELIHOOD_TRUST_RADIUS + 2e-12)
+                    if y is not None:
+                        np.testing.assert_array_equal(b[y > 0], q0[y > 0])
+                    if fixed:
+                        np.testing.assert_array_equal(D["P"].get(), p)
+                    L = D["likelihood"](D, D["P"] if fixed else po, qo)
+                    np.testing.assert_allclose(L, kernels.loglikeMissing(G, a, b), atol=1e-7, rtol=2e-13)
+                np.testing.assert_array_equal(G["data"], raw)
+        gpu._releaseCuda(cp)
+
     def test_boundary_fixed_p_fit_preserves_scores_and_final_em_stationarity(self):
         cp = loadCupy()
         G, p, q = fixture(M=73, N=11)
@@ -207,6 +323,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
             (3, True, 0, "joint", True),
             (3, True, 0, "fixed", False),
             (17, False, 0, "joint", False),
+            (17, False, 5, "supervised", False),
             (17, True, 0, "fixed", True),
         ):
             with self.subTest(K=K, stream=stream, off=off, mode=mode, fold=fold):
@@ -270,7 +387,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
                     res = gpu.likelihoodRun(
                         G, p, q, np.full(q.shape[0], 2.0 * p.shape[0]), y, run, fixed=fixed
                     )
-                self.assertEqual(any(phases), not stream and not off and K <= 16)
+                self.assertEqual(any(phases), not stream and not off)
                 self.assertTrue(any(not v for v in phases))
                 self.assertTrue(all(b >= a - 1e-7 for a, b in zip(scores, scores[1:])))
                 self.assertNotEqual(res["status"], "numerical failure")

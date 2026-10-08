@@ -58,10 +58,10 @@ Add `--gpu` to use CUDA with either input format:
 fastmixture2 --bfile cohort --K 5 --threads 8 --gpu --out cohort.gpu
 ```
 
-CPU and CUDA support `2 <= K <= 128` for both input formats in all modes.
+CPU and CUDA support `1 <= K <= 128` for both input formats in all modes.
 CUDA keeps input data on the GPU when they fit and streams in blocks otherwise.
 Small CPU/GPU differences can arise from floating-point arithmetic.
-CUDA SVD starts at 256 samples. Large initialization factors at K <= 8 use
+At K > 1, CUDA SVD starts at 256 samples. Large ALS factors at K <= 8 use
 CUDA ALS with float64 contractions. Smaller or high-K factors retain CPU ALS.
 Resident PLINK CUDA fits use float32 SQP statistics while gains remain material,
 then switch to float64 refinement. There is no fixed float32 iteration cap.
@@ -70,9 +70,10 @@ PLINK cuBLAS uses float32 tile products with float64 accumulation.
 
 Genotype-likelihood fits use Q-first SQP/ZAL on both CPU and CUDA, with exact
 EM/QN rescue and an independent EM check before convergence. Resident CUDA
-fits at K <= 16 start with float32 probabilities, derivatives and statistics,
+fits start with float32 probabilities, derivatives and statistics,
 then switch to float64 refinement. Near frequency bounds, GL probabilities
-and derivatives use float64. Parameters, solves and scores stay in float64.
+and derivatives use float64. cuBLAS tile sums, parameters, solves and scores stay
+in float64.
 CPU and CUDA start directly with SQP. `--iter` limits refinement.
 
 CPU SQP uses tiled BLAS statistics for Q and P at every supported K.
@@ -80,11 +81,13 @@ This applies to PLINK and genotype likelihoods in all modes.
 Tile scratch uses the 512 MiB CPU workspace ceiling. Optional update caches
 remain capped at 64 MiB.
 
-Resident PLINK CUDA uses native kernels at K = 2..3 and tiled cuBLAS for
+Resident PLINK CUDA uses native kernels at K = 1..3 and tiled cuBLAS for
 Q and P at K = 4..16 during float32 refinement, regardless of dataset size.
 Tiles share at most 64 MiB of scratch and keep float32 copies of P and Q.
 Solves and likelihood checks remain in float64. Final refinement and
 streamed fits at K <= 16 use native float64 kernels.
+Resident GL fits use the same cuBLAS maps at K = 5..16 when
+`SNPs × samples × (K - 4)² >= 4,194,304`. Smaller GL workloads retain native kernels.
 Unsupervised resident PLINK fits at K = 10..16 keep the first eight iterations
 fresh, then alternate Q-Hessian reuse during float32 refinement. The cache is
 capped at 64 MiB. Weak cached proposals retry with fresh curvature, and
@@ -175,6 +178,9 @@ fastmixture2 --bfile cohort --K 5 --threads 8 --seed 42 --cv 5 --out cohort.cv
 CV works with either input format in unsupervised mode. By default, each fold
 starts from the full-data fit, so held-out entries have influenced its starting
 point. Use `--exact-cv` to initialize each fold from its training entries.
+
+Use `--K 1` as a pooled-frequency baseline for CV verification. Q is all ones,
+and initialization skips SVD/ALS.
 
 PLINK CV reports one-half binomial deviance. Beagle CV withholds complete
 triplets and reports mean held-out negative log marginal likelihood. The log

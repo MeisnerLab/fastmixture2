@@ -491,97 +491,28 @@ def loadCheckpoint(pth, M, N, K, mode, seed, source=""):
     return P, Q, L, it
 
 
-### Describe the production method settings
-def methodInfo(args, use_gpu, mode, check):
+### Describe the selected analysis
+def methodInfo(args, use_gpu, mode):
     gl = args.beagle is not None
-    fixed = args.projection is not None
     dev = "CUDA" if use_gpu else "CPU"
     inp = "Genotype likelihoods" if gl else "Called genotypes"
-    prog = "Every accepted iteration" if check == 1 else f"Every {check:,} accepted iterations"
-    res = [f"Input: {inp}", f"Mode: {mode.capitalize()}", f"Device: {dev}", f"Progress: {prog}"]
-    if args.supervised is None and not fixed:
-        res += [
-            f"SVD markers: <= {defaults.INITIALIZATION_MARKERS:,}",
-            f"SVD power iterations: {defaults.SVD_POWER_ITERATIONS:,}",
-            "SVD marker selection: deterministic physical-order midpoints",
-        ]
-        if use_gpu:
-            res += [
-                f"SVD workspace: <= {defaults.GPU_SVD_WORKSPACE_BYTES >> 20:,} MiB",
-                f"CUDA SVD samples: >= {defaults.GPU_SVD_MIN_SAMPLES:,}",
-                "CUDA ALS: >= 100,000 sampled markers | K <= 8 | float64 contractions",
-            ]
+    res = [f"Input: {inp}", f"Mode: {mode.capitalize()}", f"Device: {dev}"]
+    if args.resume is not None:
+        res.append("Initialization: checkpoint")
+    elif mode == "unsupervised":
+        if args.K == 1:
+            res.append("Initialization: pooled frequencies | Q = 1")
         else:
-            res.append(f"SVD workspace: <= {defaults.SVD_WORKSPACE_BYTES >> 20:,} MiB")
+            res.append(
+                f"Initialization: SVD/ALS | <= {defaults.INITIALIZATION_MARKERS:,} SNPs | "
+                f"{defaults.SVD_POWER_ITERATIONS:,} power iterations"
+            )
     if gl:
         res += [
-            "Optimizer: genotype marginal likelihood",
-            f"Convergence window: {defaults.LIKELIHOOD_CONVERGENCE_WINDOW:,}",
-            "Convergence check: independent float64 EM",
-            f"Trust radius: {defaults.LIKELIHOOD_TRUST_RADIUS}",
-            f"Backtracking steps: <= {defaults.LIKELIHOOD_BACKTRACK_STEPS:,}",
-            "Likelihood representation: normalized float32",
-            "Uniform likelihood triplets: algebraically neutral",
+            "Objective: genotype marginal likelihood",
+            f"Convergence: {defaults.LIKELIHOOD_CONVERGENCE_WINDOW:,}-iteration window | "
+            "independent float64 EM check",
         ]
-        if use_gpu:
-            res += [
-                "CUDA refinement: Q-first SQP/ZAL | exact EM/QN rescue",
-                "CUDA float32 SQP statistics: adaptive at K <= 16",
-                "CUDA mixed probabilities and derivatives: float32 with float64 boundary checks",
-                "CUDA parameters, solves and likelihood checks: float64",
-                "Streamed, resumed and K > 16 CUDA statistics: float64",
-            ]
-        else:
-            res += ["CPU refinement: Q-first SQP/ZAL | exact EM/QN rescue"]
-    elif use_gpu:
-        prefix = "fixed-P " if fixed else ""
-        res += [
-            f"CUDA float32 {prefix}SQP statistics: adaptive",
-            "Streamed and resumed CUDA statistics: float64",
-        ]
-    if use_gpu:
-        res.append(
-            f"CUDA mixed phase: final {defaults.GPU_SQP_EXACT_POLISH_ITERATIONS:,} budgeted iterations use float64"
-        )
-    else:
-        res.append("CPU SQP statistics: float64")
-    if not gl:
-        res.append("Q constraints: clip to [1e-5, 1 - 1e-5], then normalize each row")
-        if fixed:
-            ambig = "listed allele order trusted" if args.allow_ambiguous else "rejected"
-            res.append(f"Annotated projection A/T and C/G variants: {ambig}")
-    depth = "Fixed-P SQP/ZAL" if fixed else "SQP/ZAL"
-    res += [f"{depth} depth: {defaults.ZAL_DEPTH:,}", "ZAL secant history: float32"]
-    if args.cv is not None:
-        start = (
-            "Independent masked SVD/ALS (leakage-free)"
-            if args.exact_cv
-            else "Full-data P/Q warm start (approximate)"
-        )
-        entry = "Likelihood-entry" if gl else "Genotype-entry"
-        res.append(f"Cross-validation: {entry} masked | {start}")
-    if args.bootstrap is not None:
-        block = (
-            f"{args.bootstrap_block:,} SNPs"
-            if args.bootstrap_block is not None
-            else f"Average {defaults.BOOT_BLOCK_CM:g} cM from BIM"
-        )
-        res += [
-            f"Bootstrap uncertainty: {args.bootstrap:,} moving-block replicates",
-            f"Bootstrap blocks: {block}",
-            (
-                "Bootstrap layout: Ordered Beagle marker stream"
-                if gl
-                else "Bootstrap layout: Chromosome-stratified from BIM"
-            ),
-            f"Bootstrap refit iterations: {args.bootstrap_iter or defaults.BOOT_ITERATIONS:,}",
-            f"Bootstrap refits: {'CUDA' if use_gpu else 'CPU'} weighted SQP/ZAL | EM rescue",
-            "Bootstrap storage: fused multiplicities | online Q variance",
-        ]
-        if args.bootstrap_tole is not None:
-            res.append(
-                f"Bootstrap likelihood tolerance: {args.bootstrap_tole:g} per informative entry"
-            )
     return res
 
 
@@ -610,6 +541,8 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     start = (
         "Full-data P/Q warm start (approximate)"
         if hot
+        else "Training pooled frequencies (leakage-free)"
+        if K == 1
         else "Independent masked SVD/ALS (leakage-free)"
     )
     print(f"\nCross-validation using {n:,} folds.")
@@ -635,6 +568,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
             # Initialize from training entries even when fitting on CUDA
             P, Q = utils.initializeUnsupervised(X, K, rng, strict=False)
         f_run = dict(run)
+        f_run.pop("log", None)
         f_run["quiet"] = True
         f_run["host_fold_nrm"] = not gpu_cv
         fit = functions.hybridRun(X, P, Q, q_nrm, None, f_run)
@@ -658,7 +592,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
         functions.logInfo(
             run,
             f"CV fold {f + 1:,}: {metric.capitalize()} {scores[f]:.5f} | {sec:,.1f} s | "
-            f"Status: {res[-1]['status']}",
+            f"Iterations: {res[-1]['iter']:,} | Status: {res[-1]['status']}",
         )
 
         # Release fold arrays before the next mask
@@ -801,7 +735,7 @@ def _run(args, stack):
             elif val is not None and not (key == "cv_tole" and args.cv is None):
                 rows.append(f"--{opt} {val}")
         _writeSection(log, "Options", rows)
-        _writeSection(log, "Method", methodInfo(args, use_gpu, mode, check))
+        _writeSection(log, "Method", methodInfo(args, use_gpu, mode))
     import numpy as np
 
     from fastmixture2 import functions, kernels, utils
@@ -936,9 +870,10 @@ def _run(args, stack):
             f"Projection initialization: {sec:,.1f} s | P matrix {args.projection} | {meta}"
         )
     else:
-        # Initialize with the selected SVD/ALS profile
+        # Initialize from pooled frequencies or SVD/ALS
         if resumed is None:
-            print("SVD/ALS initialization.", end="", flush=True)
+            label = "Pooled-frequency initialization" if args.K == 1 else "SVD/ALS initialization"
+            print(f"{label}.", end="", flush=True)
             ts = time()
             if use_gpu:
                 from fastmixture2 import gpu
@@ -947,12 +882,12 @@ def _run(args, stack):
             else:
                 P, Q = utils.initializeUnsupervised(G, args.K, rng)
             sec = time() - ts
-            functions.printTiming("SVD/ALS initialization.", sec, replace=True)
-            runtime.append(f"SVD/ALS initialization: {sec:,.1f} s")
+            functions.printTiming(f"{label}.", sec, replace=True)
+            runtime.append(f"{label}: {sec:,.1f} s")
         else:
             P, Q = resumed[:2]
 
-    # Pooled packed frequencies are only needed by SVD/ALS initialization
+    # Release pooled frequencies after initialization
     if not gl:
         G.pop("freq", None)
 
@@ -1072,7 +1007,6 @@ def _run(args, stack):
             if save_p:
                 info += " and SNP/A1/A2 in P"
             rows.append(f"Identifiers: {info}")
-        rows.append(f"Log file: {log_path}")
         _writeSection(log, "Output", rows)
 
     # Reject changes to mapped input during fitting

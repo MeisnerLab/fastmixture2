@@ -518,7 +518,7 @@ def blasWorkspace(
     global _blas32, _blas64, _blas_pool, _blas_parallel
     import numpy as np
 
-    if not 2 <= K <= K_MAX or N <= 0 or M < 0:
+    if not 1 <= K <= K_MAX or N <= 0 or M < 0:
         raise ValueError("Invalid BLAS workspace dimensions")
     cdef:
         int kp = K * (K + 1) // 2
@@ -759,7 +759,7 @@ def updateBlas(
         raise ValueError("Scored updates require unweighted genotype Q statistics")
     if _blas32 == NULL and _blas64 == NULL:
         raise RuntimeError("Create the BLAS workspace before updating statistics")
-    if not 2 <= K <= K_MAX or nt < 1:
+    if not 1 <= K <= K_MAX or nt < 1:
         raise ValueError("Invalid BLAS workspace")
     if (markers is None) != (weights is None):
         raise ValueError("Marker indices and weights must be paired")

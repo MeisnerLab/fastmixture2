@@ -42,15 +42,15 @@ class CliTest(unittest.TestCase):
                 )
                 for mode in modes:
                     for cuda in (False, True):
-                        for K in (1, 2, 128, 129):
+                        for K in (0, 1, 2, 128, 129):
                             args = parser.parse_args(
                                 [src, str(path), "--K", str(K)] + mode + (["--gpu"] if cuda else [])
                             )
                             with self.subTest(src=src, mode=mode, cuda=cuda, K=K):
-                                if K in (1, 129):
+                                if K in (0, 129):
                                     with (
                                         patch.object(app.os.path, "isfile") as read,
-                                        self.assertRaisesRegex(ValueError, "K=2..128"),
+                                        self.assertRaisesRegex(ValueError, "K=1..128"),
                                     ):
                                         app._validateArgs(args)
                                     read.assert_not_called()
@@ -58,11 +58,11 @@ class CliTest(unittest.TestCase):
                                     app._validateArgs(args)
 
     def test_component_count_requires_an_integer(self):
-        for K in (2, np.int32(2), np.int64(128), np.uint64(128)):
+        for K in (1, np.int32(1), 2, np.int32(2), np.int64(128), np.uint64(128)):
             with self.subTest(K=K):
                 self.assertEqual(defaults.validateK(K), int(K))
         for K in (True, np.bool_(True), 2.0, np.float64(128), float("nan"), "3", 0, 129):
-            with self.subTest(K=K), self.assertRaisesRegex(ValueError, "K=2..128"):
+            with self.subTest(K=K), self.assertRaisesRegex(ValueError, "K=1..128"):
                 defaults.validateK(K)
 
     def test_require_cuda_rejects_skipped_tests(self):
@@ -188,73 +188,36 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         self.assertEqual(defaults.BOOT_ITERATIONS, 3)
         self.assertEqual(defaults.BOOT_BLOCK_CM, 10.0)
         gl_args = buildParser().parse_args(["--beagle", "panel.gz", "--K", "3"])
-        gl_cfg = app.methodInfo(
-            gl_args, False, "unsupervised", defaults.LIKELIHOOD_PROGRESS_INTERVAL
-        )
-        self.assertIn("Progress: Every 5 accepted iterations", gl_cfg)
-        self.assertIn("CPU SQP statistics: float64", gl_cfg)
-        gl_cfg = app.methodInfo(gl_args, True, "unsupervised", 5)
-        self.assertIn("CUDA refinement: Q-first SQP/ZAL | exact EM/QN rescue", gl_cfg)
-        self.assertIn("CUDA float32 SQP statistics: adaptive at K <= 16", gl_cfg)
-        self.assertIn(
-            "CUDA mixed probabilities and derivatives: float32 with float64 boundary checks", gl_cfg
-        )
-        self.assertIn("CUDA parameters, solves and likelihood checks: float64", gl_cfg)
-        self.assertIn("CUDA mixed phase: final 2 budgeted iterations use float64", gl_cfg)
-        self.assertIn("Streamed, resumed and K > 16 CUDA statistics: float64", gl_cfg)
+        gl_cfg = app.methodInfo(gl_args, False, "unsupervised")
+        self.assertIn("Objective: genotype marginal likelihood", gl_cfg)
+        self.assertIn("Convergence: 10-iteration window | independent float64 EM check", gl_cfg)
         gpu_args = buildParser().parse_args(["--bfile", "panel", "--K", "3", "--gpu"])
-        gpu_cfg = app.methodInfo(gpu_args, True, "unsupervised", 1)
-        self.assertIn("SVD markers: <= 100,000", gpu_cfg)
-        self.assertIn("SVD power iterations: 5", gpu_cfg)
-        self.assertIn("CUDA SVD samples: >= 256", gpu_cfg)
-        self.assertIn(
-            "CUDA ALS: >= 100,000 sampled markers | K <= 8 | float64 contractions", gpu_cfg
+        gpu_cfg = app.methodInfo(gpu_args, True, "unsupervised")
+        self.assertEqual(
+            gpu_cfg,
+            [
+                "Input: Called genotypes", "Mode: Unsupervised", "Device: CUDA",
+                "Initialization: SVD/ALS | <= 100,000 SNPs | 5 power iterations",
+            ],
         )
-        self.assertIn("SVD marker selection: deterministic physical-order midpoints", gpu_cfg)
-        self.assertIn("CUDA float32 SQP statistics: adaptive", gpu_cfg)
-        self.assertIn("CUDA mixed phase: final 2 budgeted iterations use float64", gpu_cfg)
+        gpu_args.K = 1
+        self.assertIn(
+            "Initialization: pooled frequencies | Q = 1",
+            app.methodInfo(gpu_args, True, "unsupervised"),
+        )
+        gpu_args.resume = "fit.npz"
+        self.assertIn(
+            "Initialization: checkpoint", app.methodInfo(gpu_args, True, "unsupervised")
+        )
         proj_args = buildParser().parse_args(
             ["--bfile", "panel", "--K", "3", "--gpu", "--projection", "reference.P"]
         )
-        proj_cfg = app.methodInfo(proj_args, True, "projection", 1)
-        self.assertIn("CUDA float32 fixed-P SQP statistics: adaptive", proj_cfg)
-        self.assertIn("Annotated projection A/T and C/G variants: rejected", proj_cfg)
-        self.assertIn("Fixed-P SQP/ZAL depth: 3", proj_cfg)
-        proj_args.allow_ambiguous = True
-        proj_cfg = app.methodInfo(proj_args, True, "projection", 1)
-        self.assertIn(
-            "Annotated projection A/T and C/G variants: listed allele order trusted", proj_cfg
-        )
-        cv_args = buildParser().parse_args(["--bfile", "panel", "--K", "3", "--cv", "5"])
-        fast = app.methodInfo(cv_args, False, "unsupervised", 1)
-        self.assertIn(
-            "Cross-validation: Genotype-entry masked | Full-data P/Q warm start (approximate)", fast
-        )
-        exact_args = buildParser().parse_args(
-            ["--bfile", "panel", "--K", "3", "--cv", "5", "--exact-cv"]
-        )
-        exact = app.methodInfo(exact_args, False, "unsupervised", 1)
-        self.assertIn(
-            "Cross-validation: Genotype-entry masked | Independent masked SVD/ALS (leakage-free)",
-            exact,
+        self.assertEqual(
+            app.methodInfo(proj_args, True, "projection"),
+            ["Input: Called genotypes", "Mode: Projection", "Device: CUDA"],
         )
         boot_args = buildParser().parse_args(["--bfile", "panel", "--K", "3", "--bootstrap"])
-        boot = app.methodInfo(boot_args, False, "unsupervised", 1)
         self.assertEqual(boot_args.bootstrap, 200)
-        self.assertIn("Bootstrap uncertainty: 200 moving-block replicates", boot)
-        self.assertIn("Bootstrap blocks: Average 10 cM from BIM", boot)
-        self.assertIn("Bootstrap layout: Chromosome-stratified from BIM", boot)
-        self.assertIn("Bootstrap refit iterations: 3", boot)
-        self.assertIn("Bootstrap refits: CPU weighted SQP/ZAL | EM rescue", boot)
-        self.assertIn(
-            "Bootstrap refits: CUDA weighted SQP/ZAL | EM rescue",
-            app.methodInfo(boot_args, True, "unsupervised", 1),
-        )
-        gl_boot_args = buildParser().parse_args(
-            ["--beagle", "panel.gz", "--K", "3", "--bootstrap", "--bootstrap-block", "10"]
-        )
-        gl_boot = app.methodInfo(gl_boot_args, False, "unsupervised", 5)
-        self.assertIn("Bootstrap layout: Ordered Beagle marker stream", gl_boot)
         self.assertEqual(defaults.svdMarkerChunk(2_504), 4_096)
         self.assertLessEqual(
             defaults.svdMarkerChunk(500_000) * 500_000 * 4, defaults.SVD_WORKSPACE_BYTES
@@ -345,11 +308,15 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                 [log_text.index(section) for section in sections],
                 sorted((log_text.index(section) for section in sections)),
             )
-            self.assertIn("\tProgress: Every accepted iteration\n", log_text)
+            self.assertIn("\tDevice: CPU\n", log_text)
+            self.assertNotIn("\tProgress:", log_text)
             self.assertIn(f"\tSource: {prefix}.bed\n", log_text)
             self.assertIn("\tStorage: Packed 2-bit\n", log_text)
             self.assertIn("\tOptimizer: Bounded SQP/ZAL", log_text)
+            self.assertIn("\tPrecision: Float64 SQP statistics and likelihood checks\n", log_text)
             self.assertIn("\tStatus: Iteration limit\n", log_text)
+            self.assertNotIn("\tOptimizer status:", log_text)
+            self.assertNotIn("\tOptimizer iterations:", log_text)
             self.assertIn("\tFinal log-likelihood: -3,", log_text)
             with np.load(ckpt, allow_pickle=False) as saved:
                 self.assertEqual(int(saved["iteration"]), 1)
@@ -732,7 +699,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             log = Path(f"{projection}.K3.s42.log").read_text()
             self.assertIn("\t--allow-ambiguous\n", log)
             self.assertIn(
-                "\tAnnotated projection A/T and C/G variants: Listed allele order trusted\n", log
+                "variants validated (0 flipped, 1 strand-ambiguous trusted)", log
             )
 
 

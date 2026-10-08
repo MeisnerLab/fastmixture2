@@ -60,6 +60,32 @@ __device__ __forceinline__ void gl_derivatives(
     weight = score * score - T(2) * a / den;
 }
 
+// Form signed FP32 GL weights with exact boundary probabilities.
+extern "C" __global__ void likelihood_weights32(
+        const void *G, int M, int N, int L, int m0, int n0,
+        float *s, float *w, const double *P, const double *Q) {
+    const long long z = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (z >= (long long)M * N) return;
+    const int i = z / N, j = z %% N;
+    const float *gl = (const float *)G + ((long long)(m0 + i) * L + n0 + j) * 3;
+    if (signbit(gl[0]) || gl_flat(gl)) {
+        s[z] = w[z] = 0.0f;
+        return;
+    }
+    if (s[z] < 1e-3f || s[z] > 1.0f - 1e-3f) {
+        double h = 0.0, a, b;
+        for (int k = 0; k < FM_K; ++k) h += P[(long long)i * FM_K + k] * Q[(long long)j * FM_K + k];
+        gl_derivatives(gl, h, a, b);
+        s[z] = float(a);
+        w[z] = float(b);
+    } else {
+        float a, b;
+        gl_derivatives(gl, s[z], a, b);
+        s[z] = a;
+        w[z] = b;
+    }
+}
+
 // Index the packed upper Hessian triangle.
 __device__ __forceinline__ int hess_idx(int row, int col) {
     return row * FM_K - row * (row - 1) / 2 + col - row;
@@ -660,7 +686,9 @@ extern "C" __global__ void accumulate_q_packed(
     }
 }
 
-// Solve accumulated streamed Q statistics.
+__device__ __forceinline__ void trust_proposal(const double *x, double *out);
+
+// Solve accumulated Q statistics.
 extern "C" __global__ void solve_q_statistics(
         int N, const double *Q, const double *basis,
         const double *grad, const double *hess, double *Q_out) {
@@ -680,6 +708,10 @@ extern "C" __global__ void solve_q_statistics(
     solve_q(
         H, g, q, basis, Q_out + (long long)n * FM_K
     );
+#if !%(clip_q)d
+    trust_proposal(q, Q_out + (long long)n * FM_K);
+    project_q(Q_out + (long long)n * FM_K);
+#endif
 }
 
 // Update P from resident packed genotypes.
@@ -812,6 +844,12 @@ extern "C" __global__ void solve_p_statistics(
     }
     solve_p(H, grad + (long long)m * FM_K, P + (long long)m * FM_K,
             out + (long long)m * FM_K);
+#if !%(clip_q)d
+    const double *p = P + (long long)m * FM_K;
+    double *o = out + (long long)m * FM_K;
+    trust_proposal(p, o);
+    for (int k = 0; k < FM_K; ++k) o[k] = fmin(fmax(o[k], 1e-5), 1.0 - 1e-5);
+#endif
 }
 
 // Accumulate SQP likelihood statistics with exact boundary probabilities.
@@ -939,15 +977,6 @@ extern "C" __global__ void accumulate_q_sqp_likelihood(
             hess_out[(long long)n * FM_HESSIAN + k] += sh_stats[FM_STAT_INDEX(FM_K + k)];
         }
     }
-}
-
-// Bound and project streamed Q proposals.
-extern "C" __global__ void trust_q_likelihood(int N, const double *Q, double *out) {
-    const int n = blockIdx.x * blockDim.x + threadIdx.x;
-    if (n >= N) return;
-    double *q = out + (long long)n * FM_K;
-    trust_proposal(Q + (long long)n * FM_K, q);
-    project_q(q);
 }
 
 #endif
@@ -2535,7 +2564,7 @@ def initializeUnsupervised(G, K, rng, strict=True, f=None):
         _releaseCuda(cp)
 
 
-### Select SVD and ALS after validation
+### Initialize from pooled frequencies or SVD/ALS after validation
 def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f):
     M, N = kernels.genotypeShape(G)
 
@@ -2549,20 +2578,18 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f):
 
     gl = kernels.isLikelihood(G)
     tiles = None
-    if gl:
+    if gl and f is None:
         tiles = _svdTiles(cp, np, G, None, K, defaults.GPU_SVD_WORKSPACE_BYTES)
-        if f is None:
-            f = _svdFrequencies(tiles)
-            utils._saveFrequencyCache(G, f)
-        else:
-            f = np.ascontiguousarray(f, dtype=np.float32)
-            tiles["f_host"] = f
+        f = _svdFrequencies(tiles)
+        utils._saveFrequencyCache(G, f)
     elif f is None:
         f = np.empty(M, dtype=np.float32)
         kernels.estimateFreq(G, f, empty=-1.0)
     else:
         f = np.ascontiguousarray(f, dtype=np.float32)
     utils.prepareFrequencies(f, strict)
+    if K == 1:
+        return np.clip(f[:, None].astype(float), 1e-5, 1.0 - 1e-5), np.ones((N, 1))
 
     m = defaults.initializationMarkerCount(M)
     s = utils.initializationMarkers(M, m) if m < M else None
@@ -2611,7 +2638,7 @@ def _tiledRows(M, N, K, fp32=True, limit=None):
 def _tiledWorkspace(D, kern, mixed=True, rows=None):
     cp, K = D["cp"], D["K"]
     limit = defaults.SQP_BLAS_WORKSPACE_BYTES
-    fp32 = not D.get("gl", False)
+    fp32 = mixed or not D.get("gl", False)
     if D.get("mode") == "streamed":
         # Reserve optimizer state before growing streamed workspaces
         free, total = cp.cuda.runtime.memGetInfo()
@@ -2630,12 +2657,12 @@ def _tiledWorkspace(D, kern, mixed=True, rows=None):
         "solve": kern["tile_solve"],
     }
     for sfx, dtype in (("", cp.float64), ("32", cp.float32)):
-        if sfx and (not mixed or D.get("gl", False)):
+        if sfx and not mixed:
             continue
         for key, shape in (("s", r * r), ("w", r * r), ("z", (r, kp)), ("t", r * kp)):
             W[key + sfx] = cp.empty(shape, dtype=dtype)
         W["weights" + sfx], W["outer" + sfx] = (
-            kern["tile_weights" + sfx],
+            kern["likelihood_weights32" if sfx and D.get("gl", False) else "tile_weights" + sfx],
             kern["tile_outer" + sfx],
         )
         if sfx:
@@ -2680,8 +2707,8 @@ def _tiledBackend(
             names.append("update_p_likelihood")
         if not resident:
             names.extend(("accumulate_q_likelihood", "solve_q_likelihood"))
-    elif mixed and resident:
-        names.extend(("tile_weights32", "tile_outer32"))
+    if mixed and resident:
+        names.extend(("likelihood_weights32" if gl else "tile_weights32", "tile_outer32"))
     if "fold" in G:
         names.extend(
             ("mask_likelihood_fold", "count_likelihood_samples", "deviance_fold_likelihood")
@@ -2776,6 +2803,7 @@ def _tiledStats(
     cp, np, W = D["cp"], D["np"], D["tiled"]
     sfx = "32" if mixed else ""
     m, n = p.shape[0], q.shape[0]
+    p0, q0 = p, q
     if mixed:
         pt, qt = W["p32"][:m], W["q32"][:n]
         if copy_p:
@@ -2786,6 +2814,8 @@ def _tiledStats(
     s, w = W["s" + sfx][: m * n].reshape(m, n), W["w" + sfx][: m * n].reshape(m, n)
     cp.matmul(p, q.T, out=s)
     args = (B, np.int32(m), np.int32(n), np.int32(D["L"]), np.int32(m0), np.int32(n0), s, w)
+    if mixed and D.get("gl", False):
+        args += (p0, q0)
     if u is not None:
         args += (u, wts, np.int32(q_side))
     W["weights" + sfx](((m * n + 255) // 256,), (256,), args)
@@ -2827,8 +2857,7 @@ def _tiledQMap(D, p, q, out, mixed=False):
             h.fill(0)
             qt = q[b:e]
             if mixed:
-                qt = W["q32"][: e - b]
-                cp.copyto(qt, q[b:e], casting="unsafe")
+                cp.copyto(W["q32"][: e - b], qt, casting="unsafe")
             parts = []
             for c in range(0, e - b, W["n"]):
                 d = min(c + W["n"], e - b)
@@ -2877,8 +2906,7 @@ def _tiledMap(D, p, q, p_out, q_out, mixed=False):
                 h.fill(0)
                 pt = p[b:e]
                 if mixed:
-                    pt = W["p32"][: e - b]
-                    cp.copyto(pt, p[b:e], casting="unsafe")
+                    cp.copyto(W["p32"][: e - b], pt, casting="unsafe")
                 for i in range(0, D["N"], W["n"]):
                     j = min(i + W["n"], D["N"])
                     _tiledStats(D, B, pt, q_out[i:j], b - m0, i, g, h, False, mixed, copy_p=False)
@@ -2887,17 +2915,24 @@ def _tiledMap(D, p, q, p_out, q_out, mixed=False):
         blas.setMathMode(handle, math)
 
 
+### Select resident cuBLAS where tile overhead is amortized
+def _useBlas(M, N, K, gl=False):
+    if gl:
+        return 5 <= K <= 16 and M * N * (K - 4) ** 2 >= (4 << 20)
+    return 4 <= K <= 16
+
+
 ### Allocate one resident packed-genotype backend
 def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False, reuse=False):
     if Q.shape[1] > 16:
         return _tiledBackend(cp, np, G, P, Q, fixed=fixed, mixed=mixed)
     M, K = P.shape
     N = Q.shape[0]
-    block, stats_mem, like_mem = _kernelConfiguration(K)
+    block, sqp_mem, like_mem = _kernelConfiguration(K)
     names = ["update_q_packed", "packed_loglike"]
     if not fixed:
         names.append("update_p_packed")
-    blas = mixed and K >= 4
+    blas = mixed and _useBlas(M, N, K)
     if mixed and not blas:
         names.append("update_q_packed_fp32")
         if not fixed:
@@ -2919,12 +2954,12 @@ def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False, reuse=False):
         "K": K,
         "L": G["data"].shape[1],
         "block": block,
-        "stats_mem": stats_mem,
+        "sqp_mem": sqp_mem,
         "like_mem": like_mem,
-        "q_map": kern["update_q_packed"],
-        "p_map": kern.get("update_p_packed"),
-        "q_map32": kern.get("update_q_packed_fp32"),
-        "p_map32": kern.get("update_p_packed_fp32"),
+        "q_sqp": kern["update_q_packed"],
+        "p_sqp": kern.get("update_p_packed"),
+        "q_sqp32": kern.get("update_q_packed_fp32"),
+        "p_sqp32": kern.get("update_p_packed_fp32"),
         "like": kern["packed_loglike"],
         "G": cp.asarray(G["data"]),
         "P": cp.asarray(P),
@@ -2945,29 +2980,29 @@ def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False, reuse=False):
     return D
 
 
-### Apply one resident packed Q map
+### Apply one resident Q SQP map
 def _residentQMap(D, p, q, q_out, mixed=False):
     W = D.get("blas")
     if mixed and W is not None:
         _blasMap(D, p, q, q_out, True)
     else:
-        q_map = D["q_map32"] if mixed else D["q_map"]
-        shared = D["stats_mem"] // 2 if mixed else D["stats_mem"]
-        q_map(
+        fn = D["q_sqp32"] if mixed else D["q_sqp"]
+        shared = D["sqp_mem"] // 2 if mixed else D["sqp_mem"]
+        fn(
             (D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, D["V"], q_out), shared_mem=shared
         )
     _superQ(D, q_out)
 
 
-### Apply one resident packed Q/P map
+### Apply one resident Q/P SQP map
 def _residentMap(D, p, q, p_out, q_out, mixed=False):
     _residentQMap(D, p, q, q_out, mixed)
     if mixed and D.get("blas") is not None:
         _blasMap(D, p, q_out, p_out, False, copy_p=False)
         return
-    p_map = D["p_map32"] if mixed else D["p_map"]
-    shared = D["stats_mem"] // 2 if mixed else D["stats_mem"]
-    p_map((D["M"],), (D["block"],), (D["G"], *D["dims"], p, q_out, p_out), shared_mem=shared)
+    fn = D["p_sqp32"] if mixed else D["p_sqp"]
+    shared = D["sqp_mem"] // 2 if mixed else D["sqp_mem"]
+    fn((D["M"],), (D["block"],), (D["G"], *D["dims"], p, q_out, p_out), shared_mem=shared)
 
 
 ### Allocate shared Q/P tiles and parameter mirrors
@@ -2996,7 +3031,7 @@ def _blasWorkspace(D, kern, reuse=False):
         "hq": cp.empty((N, kp), dtype=cp.float32) if reuse and _qCacheBytes(N, K) else None,
         "reuse": False,
         "ready": False,
-        "weights": kern["packed_weights32"],
+        "weights": kern["likelihood_weights32" if D.get("gl", False) else "packed_weights32"],
         "outer": kern["outer32"],
         "solve_q": kern["solve_q_statistics"],
         "solve_p": kern.get("solve_p_statistics"),
@@ -3045,19 +3080,22 @@ def _blasMap(D, p, q, out, q_side, copy_p=True):
                 pt, qt = W["p"][m0 : m0 + pm], W["q"][n0 : n0 + qn]
                 s, w = W["s"][: pm * qn].reshape(pm, qn), W["w"][: pm * qn].reshape(pm, qn)
                 cp.matmul(pt, qt.T, out=s)
+                args = (
+                    D["G"],
+                    np.int32(pm),
+                    np.int32(qn),
+                    np.int32(D["L"]),
+                    np.int32(m0),
+                    np.int32(n0),
+                    s,
+                    w,
+                )
+                if D.get("gl", False):
+                    args += (p[m0 : m0 + pm], q[n0 : n0 + qn])
                 W["weights"](
                     ((pm * qn + 255) // 256,),
                     (256,),
-                    (
-                        D["G"],
-                        np.int32(pm),
-                        np.int32(qn),
-                        D["dims"][2],
-                        np.int32(m0),
-                        np.int32(n0),
-                        s,
-                        w,
-                    ),
+                    args,
                 )
                 x = pt if q_side else qt
                 cp.matmul(s.T if q_side else s, x, out=g)
@@ -3556,10 +3594,11 @@ def _streamedLikelihood(D, p, q):
 ### Allocate one resident likelihood backend
 def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
     if Q.shape[1] > 16:
-        return _tiledBackend(cp, np, G, P, Q, gl=True, fixed=fixed, mixed=False)
+        return _tiledBackend(cp, np, G, P, Q, gl=True, fixed=fixed, mixed=mixed)
     M, K = P.shape
     N = Q.shape[0]
     block, sqp_mem, like_mem = _kernelConfiguration(K)
+    blas = mixed and _useBlas(M, N, K, gl=True)
     names = [
         "update_q_likelihood",
         "count_informative_likelihood_samples",
@@ -3568,10 +3607,14 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
     ]
     if not fixed:
         names.extend(("update_p_likelihood", "sqp_p_likelihood"))
-    if mixed:
+    if mixed and not blas:
         names.append("sqp_q_likelihood_fp32")
         if not fixed:
             names.append("sqp_p_likelihood_fp32")
+    if blas:
+        names.extend(("likelihood_weights32", "outer32", "solve_q_statistics"))
+        if not fixed:
+            names.append("solve_p_statistics")
     if "fold" in G:
         names.extend(
             ("mask_likelihood_fold", "count_likelihood_samples", "deviance_fold_likelihood")
@@ -3586,6 +3629,7 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
         "M": M,
         "N": N,
         "K": K,
+        "L": N,
         "block": block,
         "sqp_mem": sqp_mem,
         "like_mem": like_mem,
@@ -3603,7 +3647,7 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
         "t_compile": t_comp,
         "map_q": _likelihoodResidentQMap,
         "likelihood": _residentLikelihood,
-        "sqp_q": _likelihoodResidentSqpQ,
+        "sqp_q": _residentQMap,
     }
     if not fixed:
         D.update(
@@ -3616,63 +3660,33 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
                 "map_ready": cp.cuda.Event(disable_timing=True),
                 "q_done": cp.cuda.Event(disable_timing=True),
                 "map": _likelihoodResidentMap,
-                "sqp": _likelihoodResidentSqp,
+                "sqp": _residentMap,
             }
         )
     _prepareFold(D, G, kern)
     _maskFoldTile(D, 0, M, D["G"])
+    D["blas"] = _blasWorkspace(D, kern) if blas else None
     cp.cuda.runtime.deviceSynchronize()
     D["t_transfer"] = perf_counter() - ts
     return D
 
 
-### Launch independent P/Q maps on concurrent streams
-def _pairedMap(D, p_fn, q_fn, m, p_args, q_args, p_mem, q_mem):
+### Apply resident likelihood EM updates on independent streams
+def _likelihoodResidentMap(D, p, q, p_out, q_out):
+    args = (D["G"], *D["dims"], p, q)
     cur = D["cp"].cuda.get_current_stream()
     D["map_ready"].record(cur)
     D["q_stream"].wait_event(D["map_ready"])
     with D["q_stream"]:
-        q_fn((D["N"],), (D["block"],), q_args, shared_mem=q_mem)
+        D["q_map"]((D["N"],), (D["block"],), (*args, q_out), shared_mem=D["q_mem"])
         D["q_done"].record(D["q_stream"])
-    p_fn((m,), (D["block"],), p_args, shared_mem=p_mem)
+    D["p_map"]((D["M"],), (D["block"],), (*args, p_out), shared_mem=D["p_mem"])
     cur.wait_event(D["q_done"])
-
-
-### Apply resident likelihood EM updates
-def _likelihoodResidentMap(D, p, q, p_out, q_out):
-    args = (D["G"], *D["dims"], p, q)
-    _pairedMap(
-        D, D["p_map"], D["q_map"], D["M"], (*args, p_out), (*args, q_out), D["p_mem"], D["q_mem"]
-    )
 
 
 ### Apply a resident fixed-P likelihood EM update
 def _likelihoodResidentQMap(D, p, q, q_out):
     D["q_map"]((D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, q_out), shared_mem=D["q_mem"])
-
-
-### Apply resident likelihood SQP updates in Q/P order
-def _likelihoodResidentSqp(D, p, q, p_out, q_out, mixed=False):
-    _likelihoodResidentSqpQ(D, p, q, q_out, mixed)
-    fn = D["p_sqp32"] if mixed else D["p_sqp"]
-    fn(
-        (D["M"],),
-        (D["block"],),
-        (D["G"], *D["dims"], p, q_out, p_out),
-        shared_mem=D["sqp_mem"] // (2 if mixed else 1),
-    )
-
-
-### Apply a resident fixed-P likelihood SQP update
-def _likelihoodResidentSqpQ(D, p, q, q_out, mixed=False):
-    fn = D["q_sqp32"] if mixed else D["q_sqp"]
-    fn(
-        (D["N"],),
-        (D["block"],),
-        (D["G"], *D["dims"], p, q, D["V"], q_out),
-        shared_mem=D["sqp_mem"] // (2 if mixed else 1),
-    )
-    _superQ(D, q_out)
 
 
 ### Allocate one streamed likelihood backend
@@ -3715,7 +3729,6 @@ def _likelihoodStreamedBackend(
         "count_informative_likelihood_samples",
         "accumulate_q_sqp_likelihood",
         "solve_q_statistics",
-        "trust_q_likelihood",
     ]
     if not fixed:
         names.extend(("update_p_likelihood", "sqp_p_likelihood"))
@@ -3745,7 +3758,6 @@ def _likelihoodStreamedBackend(
         "sqp_mem": sqp_mem,
         "q_sqp_acc": kern["accumulate_q_sqp_likelihood"],
         "q_sqp_solve": kern["solve_q_statistics"],
-        "q_trust": kern["trust_q_likelihood"],
         "q_acc": kern["accumulate_q_likelihood"],
         "q_solve": kern["solve_q_likelihood"],
         "like": kern["likelihood_loglike"],
@@ -3828,7 +3840,6 @@ def _likelihoodStreamedSqpQ(D, p, q, q_out, mixed=False):
     n = D["dims"][0]
     grid = ((D["N"] + 127) // 128,)
     D["q_sqp_solve"](grid, (128,), (n, q, D["V"], D["q_stat"], D["H_q"], q_out))
-    D["q_trust"](grid, (128,), (n, q, q_out))
     _superQ(D, q_out)
 
 
@@ -3915,7 +3926,7 @@ def _prepareOptimizer(D, y, fixed):
 
 
 ### Retry streamed allocation with smaller tiles
-def _streamedRetry(cp, np, streamed, G, P, Q, run, gl, fixed, supervision, y=None):
+def _streamedRetry(cp, np, streamed, G, P, Q, run, fixed, supervision, y=None):
     row = int(G["data"][0].nbytes)
     size = defaults.gpuTileBytes(G["data"].nbytes)
     while True:
@@ -3931,7 +3942,7 @@ def _streamedRetry(cp, np, streamed, G, P, Q, run, gl, fixed, supervision, y=Non
         # Release arrays after the failed constructor returns
         _releaseCuda(cp)
         if size <= row:
-            kind = "likelihood" if gl else "packed genotype"
+            kind = "likelihood" if kernels.isLikelihood(G) else "packed genotype"
             raise ValueError(
                 f"CUDA memory is insufficient for one {kind} marker tile and optimizer state"
             )
@@ -3948,12 +3959,13 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
     y_bytes = _supervisionBytes(np, y)
     params = 8 * (P.size + Q.size) + _optimizerBytes(P.shape[0], Q.shape[0], Q.shape[1], fixed)
     n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
-    mixed = (not gl or Q.shape[1] <= 16) and not run.get("off", 0) and run.get("iter", 0) > n_tail
+    mixed = not run.get("off", 0) and run.get("iter", 0) > n_tail
     cache = 0
-    if mixed and not gl and 4 <= Q.shape[1] <= 16:
+    if mixed and _useBlas(P.shape[0], Q.shape[0], Q.shape[1], gl):
         params += 4 * (P.size + Q.size)
         if (
-            not fixed
+            not gl
+            and not fixed
             and y is None
             and "fold" not in G
             and run["iter"] > defaults.GPU_SQP_Q_REUSE_DELAY + n_tail + 2
@@ -3983,30 +3995,20 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
         # Release partial resident allocations before streaming
         _releaseCuda(cp)
         logInfo(run, "CUDA resident allocation exhausted. Using streamed storage")
-    return _streamedRetry(cp, np, stream, G, P, Q, run, gl, fixed, y_bytes, y)
+    return _streamedRetry(cp, np, stream, G, P, Q, run, fixed, y_bytes, y)
 
 
 ### Record one CUDA backend configuration
 def _cudaInfo(cp, D, run):
+    if run.get("log") is None:
+        return
     dev = cp.cuda.Device()
     prop = cp.cuda.runtime.getDeviceProperties(dev.id)
     name = prop.get("name", "CUDA device")
     if isinstance(name, bytes):
         name = name.decode(errors="replace")
-    logInfo(run, f"CUDA backend: {name} | {D['mode']} | block {D['block']:,}")
+    logInfo(run, f"CUDA backend: {name} | {D['mode']}")
     logInfo(run, f"CUDA setup: compile {D['t_compile']:,.2f} s | transfer {D['t_transfer']:,.2f} s")
-    if D.get("tiled") is not None:
-        W = D["tiled"]
-        logInfo(run, f"CUDA SQP: tiled cuBLAS | float64 sums and solve | {W['m']:,} x {W['n']:,}")
-        if W["qn"] > W["n"]:
-            size = (W["g"].nbytes + W["h"].nbytes) / 2**20
-            logInfo(run, f"CUDA Q span: {W['qn']:,} samples | {size:,.1f} MiB")
-    if D.get("blas") is not None:
-        W = D["blas"]
-        side = "Q" if W["solve_p"] is None else "Q/P"
-        logInfo(
-            run, f"CUDA cuBLAS: {side} | float32 products | float64 sums | {W['m']:,} x {W['n']:,}"
-        )
     if D["mode"] == "streamed":
         size = D["chunk"] * (D["N"] * 12 if D.get("gl", False) else D["L"])
         logInfo(run, f"CUDA tiles: {D['chunk']:,} SNPs | {size / 2**20:,.1f} MiB")
@@ -4166,7 +4168,6 @@ def _cudaRun(fn, G, P, Q, q_nrm, y, run, L0, fixed, gl=False):
 
 ### Copy back, checkpoint, and report one completed CUDA fit
 def _finishCuda(D, P, Q, p, q, L, n, conv, status, ts, save, last, fixed, run):
-    cp = D["cp"]
     cv = _foldDeviance(D, p, q) if "fold_deviance" in D else None
     if not fixed:
         p.get(out=P)
@@ -4175,12 +4176,6 @@ def _finishCuda(D, P, Q, p, q, L, n, conv, status, ts, save, last, fixed, run):
         save(P, Q, L, n)
     sec = perf_counter() - ts
     res = finishRun(run, L, n, conv, status, sec)
-    pool = cp.get_default_memory_pool()
-    logInfo(
-        run,
-        f"CUDA memory: {pool.used_bytes() / 2**20:,.1f} MiB active | "
-        f"{pool.total_bytes() / 2**20:,.1f} MiB pooled",
-    )
     if cv is not None:
         res.update(cv_dev=cv[0], cv_count=cv[1])
     return res
@@ -4200,7 +4195,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
     n_it, tole, check = run["iter"], run["tole"], run["check"]
     off = run.get("off", 0)
     n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
-    n_mixed = max(0, n_it - n_tail) if D.get("q_sqp32") is not None and not off else 0
+    n_mixed = max(0, n_it - n_tail) if D["mode"] == "resident" and not off else 0
     nrm = _fitNormalization(D, q_nrm, run, gl=True)
     p, q = D["P"], D["Q"]
     L = D["likelihood"](D, p, q) if L0 is None or "y_idx" in D else float(L0)
@@ -4247,20 +4242,23 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
                 cp, D, p, q, p1, p2, q1, q2, D["Z"], L, False, fixed, tole * nrm
             )
             logInfo(run, f"Iteration {off + it:,}: switching to float64 SQP statistics (no gain)")
-        if not np.isfinite(L1) or L1 < L:
+        if not np.isfinite(L1) or (L1 < L and kernels.scoreImproves(L, L1)):
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
 
-        dL = L1 - L
-        if first:
-            if not fixed:
-                p, p1 = p1, p
-            q, q1 = q1, q
-        else:
-            if not fixed:
-                p, p2 = p2, p
-            q, q2 = q2, q
-        L = L1
+        dL = max(0.0, L1 - L)
+
+        # Keep accepted buffers when only scoring roundoff lowers the objective
+        if L1 >= L:
+            if first:
+                if not fixed:
+                    p, p1 = p1, p
+                q, q1 = q1, q
+            else:
+                if not fixed:
+                    p, p2 = p2, p
+                q, q2 = q2, q
+            L = L1
 
         if mixed:
             # Confirm small gains with exact statistics before convergence
@@ -4349,15 +4347,14 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
 
     quiet = run.get("quiet", False)
     mode = "Q" if fixed else "Q and P"
-    logInfo(run, f"Optimizer: CUDA bounded SQP/ZAL | {mode} | depth {Z['d']:,}")
+    logInfo(run, f"Optimizer: CUDA bounded SQP/ZAL | {mode} | EM/QN rescue")
     logInfo(run, f"Initial log-likelihood: {L:,.1f}")
-    if n_mixed:
-        logInfo(run, "Precision: adaptive float32 SQP statistics with float64 refinement")
-    if W is not None and W["hq"] is not None:
-        logInfo(
-            run,
-            f"Q Hessian: alternate reuse after {defaults.GPU_SQP_Q_REUSE_DELAY} iterations | {W['hq'].nbytes / 2**20:,.2f} MiB",
-        )
+    logInfo(
+        run,
+        "Precision: adaptive float32 SQP statistics with float64 refinement"
+        if n_mixed
+        else "Precision: float64 SQP statistics and likelihood checks",
+    )
     if not quiet:
         print(f"Initial log-like: {L:,.1f}")
         print()
@@ -4399,29 +4396,30 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
         if not kernels.scoreImproves(L1, L):
             # Try exact EM/QN before declaring an SQP stall
             rescued = True
-            logInfo(run, f"Iteration {off + it:,}: testing exact CPU EM/QN fallback")
             L1, first = _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed, tole * nrm)
             if np.isfinite(L1) and L1 >= L:
                 zalRestart(Z)
                 mixed = False
                 n_mixed = it - 1
-                logInfo(run, f"Iteration {off + it:,}: accepted exact CPU EM/QN fallback")
-        if not np.isfinite(L1) or L1 < L:
+                if kernels.scoreImproves(L1, L):
+                    logInfo(run, f"Iteration {off + it:,}: accepted exact CPU EM/QN fallback")
+        if not np.isfinite(L1) or (L1 < L and kernels.scoreImproves(L, L1)):
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
 
-        dL = L1 - L
+        dL = max(0.0, L1 - L)
 
-        # Rotate device buffers after accepting either candidate map
-        if first:
-            if not fixed:
-                p, p1 = p1, p
-            q, q1 = q1, q
-        else:
-            if not fixed:
-                p, p2 = p2, p
-            q, q2 = q2, q
-        L = L1
+        # Keep accepted buffers when only scoring roundoff lowers the objective
+        if L1 >= L:
+            if first:
+                if not fixed:
+                    p, p1 = p1, p
+                q, q1 = q1, q
+            else:
+                if not fixed:
+                    p, p2 = p2, p
+                q, q2 = q2, q
+            L = L1
         exact = 0 if mixed else exact + 1
 
         # Check convergence against the exact EM/QN map
