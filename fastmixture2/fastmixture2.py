@@ -123,10 +123,9 @@ def _removeFile(pth):
 
 ### Reserve a staging path beside the output
 def _stagePath(stack, pth):
-    pth = os.path.abspath(pth)
-    dr = os.path.dirname(pth)
-    os.makedirs(dr, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(pth)}.", suffix=".stage", dir=dr)
+    from fastmixture2.utils import _tempFile
+
+    fd, tmp = _tempFile(pth, ".stage")
     os.close(fd)
     stack.callback(_removeFile, tmp)
     return tmp
@@ -191,8 +190,10 @@ def _cloneOutput(src, dst):
 
 ### Save transaction state atomically
 def _writeTransaction(txn, dat):
+    from fastmixture2.utils import _tempFile
+
     dr = os.path.dirname(txn)
-    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(txn)}.", suffix=".tmp", dir=dr)
+    fd, tmp = _tempFile(txn)
     try:
         with os.fdopen(fd, "w") as out:
             json.dump(dat, out, sort_keys=True, separators=(",", ":"))
@@ -400,10 +401,11 @@ def _writeSection(out, name, rows):
 def saveCheckpoint(pth, P, Q, L, it, mode, seed, source=""):
     import numpy as np
 
+    from fastmixture2.utils import _tempFile
+
     pth = os.path.abspath(pth)
     dr = os.path.dirname(pth)
-    os.makedirs(dr, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(pth)}.", suffix=".tmp", dir=dr)
+    fd, tmp = _tempFile(pth)
     try:
         with os.fdopen(fd, "wb") as out:
             dat = {

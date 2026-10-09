@@ -44,7 +44,7 @@ class ResidentPrecisionCudaTest(unittest.TestCase):
                 D = gpu._likelihoodResidentBackend(cp, np, G, p, q, mixed=True)
             else:
                 D = gpu._residentBackend(cp, np, G, p, q, mixed=True)
-                self.assertEqual(D["blas"] is not None, K >= 4)
+            self.assertEqual(D["blas"] is not None, K >= 4)
             po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
             fn, q_fn = (D["sqp"], D["sqp_q"]) if gl else (D["map"], D["map_q"])
             for mixed in (False, True):
@@ -68,7 +68,7 @@ class ResidentPrecisionCudaTest(unittest.TestCase):
     def test_called_resident_maps_match_cpu_blas(self):
         self._checkMaps(False)
 
-    def test_likelihood_native_maps_match_cpu_blas(self):
+    def test_likelihood_resident_maps_match_cpu_blas(self):
         self._checkMaps(True)
 
 

@@ -3,7 +3,8 @@
 __author__ = "Jonas Meisner"
 
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from helpers import assertValid, loadCupy
@@ -89,6 +90,94 @@ def stats(L, p, q, mixed):
     return np.concatenate((g, H[:, a, b]), axis=1)
 
 
+class GlDispatchTest(unittest.TestCase):
+    def test_small_resident_panels_select_blas_by_k_and_precision(self):
+        cp = SimpleNamespace(
+            asarray=np.asarray,
+            empty=np.empty,
+            empty_like=np.empty_like,
+            float32=np.float32,
+            float64=np.float64,
+            cuda=SimpleNamespace(
+                Stream=MagicMock(),
+                Event=MagicMock(),
+                runtime=SimpleNamespace(deviceSynchronize=lambda: None),
+            ),
+        )
+
+        def compileKernels(_cp, _K, _block, names, **_kwargs):
+            return {name: MagicMock() for name in names}, 0.0
+
+        for M, N in ((1, 1), (23, 11)):
+            G = kernels.likelihoodData(np.full((M, N, 3), 1 / 3, np.float32))
+            for K in range(1, 18):
+                p, q = np.full((M, K), 0.4), np.full((N, K), 1 / K)
+                for mixed in (False, True):
+                    for fixed in (False, True):
+                        with (
+                            self.subTest(M=M, N=N, K=K, mixed=mixed, fixed=fixed),
+                            patch.object(gpu, "_compileKernels", side_effect=compileKernels),
+                            patch.object(gpu, "_tiledBackend", return_value="tiled") as tiled,
+                        ):
+                            D = gpu._likelihoodResidentBackend(
+                                cp, np, G, p, q, mixed=mixed, fixed=fixed
+                            )
+                        if K > 16:
+                            self.assertEqual(D, "tiled")
+                            self.assertEqual(
+                                tiled.call_args.kwargs, {"gl": True, "fixed": fixed, "mixed": mixed}
+                            )
+                            continue
+                        tiled.assert_not_called()
+                        self.assertEqual(D["blas"] is not None, mixed and K >= 4)
+                        self.assertEqual(D["q_sqp32"] is not None, mixed and K <= 3)
+                        self.assertEqual("p_sqp" not in D, fixed)
+                        if not fixed:
+                            self.assertEqual(D["p_sqp32"] is not None, mixed and K <= 3)
+                        if D["blas"] is not None:
+                            self.assertEqual(D["blas"]["solve_p"] is None, fixed)
+                            self.assertIsNone(D["blas"]["hq"])
+
+    def test_small_panel_memory_accounts_for_blas_mirrors(self):
+        M, N = 23, 11
+        G = kernels.likelihoodData(np.full((M, N, 3), 1 / 3, np.float32))
+        total = 16 << 30
+        reserve = max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
+        for K in (1, 3, 4, 5, 16, 17):
+            p, q = np.full((M, K), 0.4), np.full((N, K), 1 / K)
+            for fixed in (False, True):
+                for run in ({"iter": 2}, {"iter": 10}, {"iter": 10, "off": 1}):
+                    mixed = (
+                        not run.get("off")
+                        and run["iter"] > defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
+                    )
+                    size = G["data"].nbytes + 8 * (p.size + q.size)
+                    size += gpu._optimizerBytes(M, N, K, fixed) + 8 * (M + N) + (64 << 20)
+                    if mixed and 4 <= K <= 16:
+                        size += 4 * (p.size + q.size)
+                    for free in (size + reserve, size + reserve - 1):
+                        cp = SimpleNamespace(
+                            cuda=SimpleNamespace(
+                                runtime=SimpleNamespace(memGetInfo=lambda: (free, total))
+                            ),
+                            get_default_memory_pool=lambda: SimpleNamespace(
+                                free_all_blocks=lambda: None
+                            ),
+                        )
+                        with (
+                            self.subTest(K=K, fixed=fixed, run=run, free=free),
+                            patch.object(
+                                gpu, "_likelihoodResidentBackend", return_value="resident"
+                            ) as resident,
+                            patch.object(gpu, "_streamedRetry", return_value="streamed"),
+                            patch.object(gpu, "_prepareOptimizer", side_effect=lambda D, *_args: D),
+                        ):
+                            mode = gpu._selectBackend(cp, np, G, p, q, run, gl=True, fixed=fixed)
+                        self.assertEqual(mode, "resident" if free == size + reserve else "streamed")
+                        if mode == "resident":
+                            self.assertEqual(resident.call_args.kwargs["mixed"], mixed)
+
+
 class GlPrecisionCudaTest(unittest.TestCase):
     def test_native_statistics_preserve_boundaries_and_signed_curvature(self):
         cp = loadCupy()
@@ -153,7 +242,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
 
     def test_blas_weights_preserve_boundaries_masks_and_signed_curvature(self):
         cp = loadCupy()
-        for K in (4, 8, 16):
+        for K in (4, 5, 8, 16):
             with self.subTest(K=K):
                 G, p, q = fixture(K, M=19, N=17)
                 m0, n0, m, n = 3, 5, 11, 9
@@ -165,8 +254,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
                 G["data"][8] = [0.3333334, 0.3333332, 0.3333334]
                 G["data"][9] = [0.3333332, 0.3333334, 0.3333332]
                 raw = G["data"].copy()
-                with patch.object(gpu, "_useBlas", return_value=True):
-                    D = gpu._likelihoodResidentBackend(cp, np, G, p, q, mixed=True)
+                D = gpu._likelihoodResidentBackend(cp, np, G, p, q, mixed=True)
                 W = D["blas"]
                 pt, qt = D["P"][m0 : m0 + m], D["Q"][n0 : n0 + n]
                 s, w = W["s"][: m * n].reshape(m, n), W["w"][: m * n].reshape(m, n)
@@ -183,8 +271,18 @@ class GlPrecisionCudaTest(unittest.TestCase):
                 W["weights"](
                     ((m * n + 255) // 256,),
                     (256,),
-                    (D["G"], np.int32(m), np.int32(n), np.int32(17),
-                     np.int32(m0), np.int32(n0), s, w, pt, qt),
+                    (
+                        D["G"],
+                        np.int32(m),
+                        np.int32(n),
+                        np.int32(17),
+                        np.int32(m0),
+                        np.int32(n0),
+                        s,
+                        w,
+                        pt,
+                        qt,
+                    ),
                 )
                 np.testing.assert_allclose(s.get().reshape(-1), a, rtol=2e-6, atol=2e-7)
                 np.testing.assert_allclose(w.get().reshape(-1), b, rtol=2e-6, atol=2e-7)
@@ -200,6 +298,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
         cp = loadCupy()
         for K, mode, fold in (
             (4, "joint", False),
+            (5, "joint", False),
             (8, "joint", True),
             (16, "joint", False),
             (8, "fixed", True),
@@ -215,10 +314,8 @@ class GlPrecisionCudaTest(unittest.TestCase):
                 if mode == "supervised":
                     y = np.zeros(q.shape[0], np.uint8)
                     y[::11] = np.resize([1, K], y[::11].shape)
-                with patch.object(gpu, "_useBlas", return_value=True):
-                    D = gpu._likelihoodResidentBackend(cp, np, G, p, q, fixed=fixed, mixed=True)
-                with patch.object(gpu, "_useBlas", return_value=False):
-                    F = gpu._likelihoodResidentBackend(cp, np, G, p, q, fixed=fixed, mixed=True)
+                D = gpu._likelihoodResidentBackend(cp, np, G, p, q, fixed=fixed, mixed=True)
+                F = gpu._likelihoodResidentBackend(cp, np, G, p, q, fixed=fixed)
                 D["blas"]["m"], D["blas"]["n"] = 71, 43
                 self.assertIsNone(D["blas"]["hq"])
                 self.assertIsNone(F["blas"])
@@ -237,15 +334,15 @@ class GlPrecisionCudaTest(unittest.TestCase):
                     q0 = D["Q"].get()
                     if fixed:
                         D[key](D, D["P"], D["Q"], qo, mixed)
-                        F[key](F, F["P"], F["Q"], qf, mixed)
+                        F[key](F, F["P"], F["Q"], qf)
                     else:
                         D[key](D, D["P"], D["Q"], po, qo, mixed)
-                        F[key](F, F["P"], F["Q"], pf, qf, mixed)
+                        F[key](F, F["P"], F["Q"], pf, qf)
                     a, b = p.copy() if fixed else po.get(), qo.get()
                     ar, br = p.copy() if fixed else pf.get(), qf.get()
                     if mixed:
-                        np.testing.assert_allclose(a, ar, atol=2e-5, rtol=2e-4)
-                        np.testing.assert_allclose(b, br, atol=2e-5, rtol=2e-4)
+                        np.testing.assert_allclose(a, ar, atol=2e-4, rtol=2e-4)
+                        np.testing.assert_allclose(b, br, atol=2e-4, rtol=2e-4)
                     else:
                         np.testing.assert_array_equal(a, ar)
                         np.testing.assert_array_equal(b, br)
@@ -256,14 +353,20 @@ class GlPrecisionCudaTest(unittest.TestCase):
                             np.testing.assert_allclose(a, pr, atol=2e-10, rtol=2e-10)
                         np.testing.assert_allclose(b, qr, atol=2e-10, rtol=2e-10)
                     assertValid(a, b)
-                    self.assertLessEqual(np.max(np.abs(a - p)), defaults.LIKELIHOOD_TRUST_RADIUS + 2e-12)
-                    self.assertLessEqual(np.max(np.abs(b - q0)), defaults.LIKELIHOOD_TRUST_RADIUS + 2e-12)
+                    self.assertLessEqual(
+                        np.max(np.abs(a - p)), defaults.LIKELIHOOD_TRUST_RADIUS + 2e-12
+                    )
+                    self.assertLessEqual(
+                        np.max(np.abs(b - q0)), defaults.LIKELIHOOD_TRUST_RADIUS + 2e-12
+                    )
                     if y is not None:
                         np.testing.assert_array_equal(b[y > 0], q0[y > 0])
                     if fixed:
                         np.testing.assert_array_equal(D["P"].get(), p)
                     L = D["likelihood"](D, D["P"] if fixed else po, qo)
-                    np.testing.assert_allclose(L, kernels.loglikeMissing(G, a, b), atol=1e-7, rtol=2e-13)
+                    np.testing.assert_allclose(
+                        L, kernels.loglikeMissing(G, a, b), atol=1e-7, rtol=2e-13
+                    )
                 np.testing.assert_array_equal(G["data"], raw)
         gpu._releaseCuda(cp)
 
@@ -322,6 +425,11 @@ class GlPrecisionCudaTest(unittest.TestCase):
             (3, False, 5, "supervised", False),
             (3, True, 0, "joint", True),
             (3, True, 0, "fixed", False),
+            (4, False, 0, "joint", False),
+            (5, False, 0, "joint", False),
+            (5, False, 5, "supervised", False),
+            (5, True, 0, "joint", True),
+            (16, False, 0, "fixed", True),
             (17, False, 0, "joint", False),
             (17, False, 5, "supervised", False),
             (17, True, 0, "fixed", True),

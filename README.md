@@ -81,13 +81,11 @@ This applies to PLINK and genotype likelihoods in all modes.
 Tile scratch uses the 512 MiB CPU workspace ceiling. Optional update caches
 remain capped at 64 MiB.
 
-Resident PLINK CUDA uses native kernels at K = 1..3 and tiled cuBLAS for
-Q and P at K = 4..16 during float32 refinement, regardless of dataset size.
+Resident CUDA uses native kernels at K = 1..3 and tiled cuBLAS for Q and P
+at K = 4..16 during float32 refinement, regardless of input format or dataset size.
 Tiles share at most 64 MiB of scratch and keep float32 copies of P and Q.
 Solves and likelihood checks remain in float64. Final refinement and
 streamed fits at K <= 16 use native float64 kernels.
-Resident GL fits use the same cuBLAS maps at K = 5..16 when
-`SNPs × samples × (K - 4)² >= 4,194,304`. Smaller GL workloads retain native kernels.
 Unsupervised resident PLINK fits at K = 10..16 keep the first eight iterations
 fresh, then alternate Q-Hessian reuse during float32 refinement. The cache is
 capped at 64 MiB. Weak cached proposals retry with fresh curvature, and
@@ -237,6 +235,9 @@ Rows follow input order and columns correspond to components. Use
 `--write-info` for headers and sample or variant IDs, or `--no-freqs` to omit
 P. Projection does not write P. For PLINK, P is the frequency of BIM A1.
 For Beagle, it is the frequency of allele2.
+
+Outputs, checkpoints and caches use standard file permissions controlled by
+your umask.
 
 The log distinguishes convergence, iteration limits, stalled optimization and
 numerical failure. Unsuccessful fits retain the best accepted parameters.

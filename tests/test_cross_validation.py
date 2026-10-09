@@ -10,7 +10,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from scipy.optimize import minimize_scalar
 from helpers import (
     _unpack,
     foldMask,
@@ -22,6 +21,7 @@ from helpers import (
     writeBeagle,
     writePlink,
 )
+from scipy.optimize import minimize_scalar
 
 from fastmixture2 import defaults, functions, gpu, kernels, utils
 from fastmixture2 import fastmixture2 as app

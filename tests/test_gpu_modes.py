@@ -137,7 +137,7 @@ class GpuModesTest(unittest.TestCase):
                             ):
                                 res = functions.hybridRun(G, p, q, nrm, y, run, fixed=fixed)
                             self.assertEqual(backends[0][0], "streamed" if stream else "resident")
-                            if not is_gl and not stream and K == 4:
+                            if not stream and K == 4:
                                 self.assertTrue(backends[0][1])
                             if K == 17:
                                 self.assertTrue(backends[0][2])

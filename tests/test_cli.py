@@ -2,6 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
+import json
 import os
 import subprocess
 import sys
@@ -25,6 +26,76 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check command-line settings and outputs
 class CliTest(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX permissions required")
+    def test_published_files_follow_umask_on_creation_and_replacement(self):
+        code = """
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+from fastmixture2.main import main
+
+root = Path(sys.argv[1])
+mask = int(sys.argv[2], 8)
+os.umask(mask)
+mode = 0o666 & ~mask
+other = 0o600 if mode != 0o600 else 0o644
+saved = {}
+for gl in (False, True):
+    out = root / ("gl" if gl else "called")
+    ckpt = root / ("gl.npz" if gl else "called.npz")
+    src = root / ("panel.gz" if gl else "panel")
+    args = [
+        "--beagle" if gl else "--bfile", str(src), "--K", "1", "--threads", "1",
+        "--iter", "1", "--bootstrap", "2", "--bootstrap-block", "4",
+        "--bootstrap-iter", "1", "--checkpoint", str(ckpt), "--out", str(out),
+    ]
+    files = [Path(f"{out}.K1.s42.{ext}") for ext in ("Q", "P", "Q_se", "log")]
+    files.append(ckpt)
+    if gl:
+        args.append("--save-gl-cache")
+        files += [Path(f"{out}.gl.npy{ext}") for ext in ("", ".json", ".freq.npy")]
+    for i in range(2):
+        if i:
+            for pth in files:
+                pth.chmod(other)
+            if gl:
+                Path(f"{out}.gl.npy.json").unlink()
+        main(args)
+        saved.update({pth.name: stat.S_IMODE(pth.stat().st_mode) for pth in files})
+        assert all(saved[pth.name] == mode for pth in files), saved
+
+from fastmixture2 import fastmixture2 as app
+
+txn = root / "permissions.transaction"
+for i in range(2):
+    if i:
+        txn.chmod(other)
+    app._writeTransaction(str(txn), {})
+    saved[txn.name] = stat.S_IMODE(txn.stat().st_mode)
+    assert saved[txn.name] == mode, saved
+txn.unlink()
+assert not any(pth.name.startswith(".") for pth in root.iterdir())
+print(json.dumps(saved, sort_keys=True))
+"""
+        for mask in (0o022, 0o002, 0o077):
+            with self.subTest(mask=oct(mask)), tempfile.TemporaryDirectory() as dr:
+                root = Path(dr)
+                writePlink(root / "panel", G[:24, :8])
+                _, gl, _, _ = makeLikelihoodFixture(M=24, N=8, K=3)
+                writeBeagle(root / "panel.gz", gl["data"])
+                res = subprocess.run(
+                    [sys.executable, "-c", code, dr, f"{mask:o}"],
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                modes = json.loads(res.stdout.splitlines()[-1])
+                self.assertEqual(len(modes), 14)
+                self.assertEqual(set(modes.values()), {0o666 & ~mask})
+
     def test_component_bounds_are_shared_across_modes_and_backends(self):
         parser = buildParser()
         with tempfile.TemporaryDirectory() as dr:
@@ -196,7 +267,9 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         self.assertEqual(
             gpu_cfg,
             [
-                "Input: Called genotypes", "Mode: Unsupervised", "Device: CUDA",
+                "Input: Called genotypes",
+                "Mode: Unsupervised",
+                "Device: CUDA",
                 "Initialization: SVD/ALS | <= 100,000 SNPs | 5 power iterations",
             ],
         )
@@ -206,9 +279,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             app.methodInfo(gpu_args, True, "unsupervised"),
         )
         gpu_args.resume = "fit.npz"
-        self.assertIn(
-            "Initialization: checkpoint", app.methodInfo(gpu_args, True, "unsupervised")
-        )
+        self.assertIn("Initialization: checkpoint", app.methodInfo(gpu_args, True, "unsupervised"))
         proj_args = buildParser().parse_args(
             ["--bfile", "panel", "--K", "3", "--gpu", "--projection", "reference.P"]
         )
@@ -698,9 +769,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertFalse(Path(f"{projection}.K3.s42.P").exists())
             log = Path(f"{projection}.K3.s42.log").read_text()
             self.assertIn("\t--allow-ambiguous\n", log)
-            self.assertIn(
-                "variants validated (0 flipped, 1 strand-ambiguous trusted)", log
-            )
+            self.assertIn("variants validated (0 flipped, 1 strand-ambiguous trusted)", log)
 
 
 if __name__ == "__main__":

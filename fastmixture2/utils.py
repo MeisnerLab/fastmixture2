@@ -7,6 +7,7 @@ import json
 import os
 import struct
 import tempfile
+import uuid
 import zlib
 from contextlib import suppress
 from os.path import getsize
@@ -24,6 +25,20 @@ from fastmixture2.kernels import (
 
 _BASE_COMPLEMENT = {"A": "T", "T": "A", "C": "G", "G": "C"}
 _KERNEL_DIMENSION_LIMIT = np.iinfo(np.int32).max
+
+
+### Reserve a temporary file with standard permissions beside its target
+def _tempFile(pth, suffix=".tmp"):
+    pth = os.path.abspath(pth)
+    dr = os.path.dirname(pth)
+    os.makedirs(dr, exist_ok=True)
+    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0)
+    while True:
+        tmp = os.path.join(dr, f".{os.path.basename(pth)}.{uuid.uuid4().hex}{suffix}")
+        try:
+            return os.open(tmp, flags, 0o666), tmp
+        except FileExistsError:
+            continue
 
 
 ### Check native and CUDA dimension limits
@@ -325,8 +340,7 @@ def _saveFrequencyCache(G, f):
             return
         if _readFrequencyCache(cache, f.size, key) is not None:
             return
-        dr = os.path.dirname(os.path.abspath(pth))
-        fd, tmp = tempfile.mkstemp(prefix=".fastmixture2-freq-", dir=dr)
+        fd, tmp = _tempFile(pth)
         with os.fdopen(fd, "wb") as out:
             np.save(out, f, allow_pickle=False)
             out.flush()
@@ -352,8 +366,7 @@ def _saveFrequencyCache(G, f):
 ### Atomically save likelihood-cache metadata
 def _writeLikelihoodMeta(cache, key):
     meta = f"{cache}.json"
-    dr = os.path.dirname(os.path.abspath(meta))
-    fd, tmp = tempfile.mkstemp(prefix=".fastmixture2-gl-", dir=dr)
+    fd, tmp = _tempFile(meta)
     try:
         key = {**_likelihoodCacheKey(cache), **key}
         with os.fdopen(fd, "w") as out:
@@ -458,9 +471,7 @@ def _temporaryBeagle(beagle, meta=None):
 
 ### Parse and atomically cache Beagle input in one pass
 def _cacheBeagle(beagle, cache, meta=None):
-    dr = os.path.dirname(os.path.abspath(cache))
-    os.makedirs(dr, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".fastmixture2-gl-", dir=dr)
+    fd, tmp = _tempFile(cache)
     try:
         with os.fdopen(fd, "w+b", buffering=0) as out:
             M, N = _writeBeagleData(beagle, out, meta)
@@ -806,9 +817,7 @@ def _centeredChunk(G, X, f, m, s=None):
 ### Atomically replace one text output after a successful write
 def _atomicText(pth, write, *args, **kwargs):
     pth = os.path.abspath(pth)
-    dr = os.path.dirname(pth)
-    os.makedirs(dr, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(pth)}.", suffix=".tmp", dir=dr)
+    fd, tmp = _tempFile(pth)
     try:
         with os.fdopen(fd, "w", buffering=8 * 1024 * 1024) as out:
             write(out, *args, **kwargs)

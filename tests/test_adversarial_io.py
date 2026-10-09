@@ -10,6 +10,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -32,6 +33,26 @@ def _writeBeagle(pth, M=4, N=3):
 
 ### Check adversarial io
 class AdversarialIoTest(unittest.TestCase):
+    def test_temporary_file_retries_collisions_without_following_symlinks(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            target, src = root / "fit.Q", root / "input"
+            src.write_text("original\n")
+            link = root / ".fit.Q.occupied.tmp"
+            try:
+                link.symlink_to(src)
+            except OSError:
+                self.skipTest("Symlinks unavailable")
+            ids = [SimpleNamespace(hex=name) for name in ("occupied", "fresh")]
+            with patch.object(utils.uuid, "uuid4", side_effect=ids):
+                fd, tmp = utils._tempFile(target)
+            with os.fdopen(fd, "w") as out:
+                out.write("accepted\n")
+            self.assertEqual(Path(tmp), root / ".fit.Q.fresh.tmp")
+            self.assertEqual(Path(tmp).read_text(), "accepted\n")
+            self.assertEqual(src.read_text(), "original\n")
+            self.assertTrue(link.is_symlink())
+
     def test_outputs_and_caches_ignore_obsolete_lock_directories(self):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)

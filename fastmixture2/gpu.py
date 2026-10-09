@@ -942,7 +942,7 @@ extern "C" __global__ void sqp_q_likelihood(
         const double *basis, double *out) {
     sqp_likelihood<double, true>(gl, M, N, P, Q, basis, out);
 }
-#if FM_K <= 16
+#if FM_K <= 3
 extern "C" __global__ void sqp_p_likelihood_fp32(
         const float *gl, int M, int N, const double *P, const double *Q, double *out) {
     sqp_likelihood<float, false>(gl, M, N, P, Q, nullptr, out);
@@ -2915,10 +2915,8 @@ def _tiledMap(D, p, q, p_out, q_out, mixed=False):
         blas.setMathMode(handle, math)
 
 
-### Select resident cuBLAS where tile overhead is amortized
-def _useBlas(M, N, K, gl=False):
-    if gl:
-        return 5 <= K <= 16 and M * N * (K - 4) ** 2 >= (4 << 20)
+### Select resident mixed cuBLAS by component count
+def _useBlas(K):
     return 4 <= K <= 16
 
 
@@ -2932,7 +2930,7 @@ def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False, reuse=False):
     names = ["update_q_packed", "packed_loglike"]
     if not fixed:
         names.append("update_p_packed")
-    blas = mixed and _useBlas(M, N, K)
+    blas = mixed and _useBlas(K)
     if mixed and not blas:
         names.append("update_q_packed_fp32")
         if not fixed:
@@ -3598,7 +3596,7 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
     M, K = P.shape
     N = Q.shape[0]
     block, sqp_mem, like_mem = _kernelConfiguration(K)
-    blas = mixed and _useBlas(M, N, K, gl=True)
+    blas = mixed and _useBlas(K)
     names = [
         "update_q_likelihood",
         "count_informative_likelihood_samples",
@@ -3961,7 +3959,7 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
     n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
     mixed = not run.get("off", 0) and run.get("iter", 0) > n_tail
     cache = 0
-    if mixed and _useBlas(P.shape[0], Q.shape[0], Q.shape[1], gl):
+    if mixed and _useBlas(Q.shape[1]):
         params += 4 * (P.size + Q.size)
         if (
             not gl
