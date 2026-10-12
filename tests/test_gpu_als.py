@@ -55,6 +55,53 @@ class AlsPlanTest(unittest.TestCase):
 
 ### Check measured CUDA ALS against the actual CPU kernels
 class AlsCudaTest(unittest.TestCase):
+    def test_fused_rmse_subtraction_preserves_double_arithmetic(self):
+        cp = loadCupy()
+        try:
+            lim = np.finfo(np.float32)
+            a = np.array(
+                [-lim.max, -1, -lim.tiny, -0.0, 0.0, lim.smallest_subnormal, 1e-5, 0.5, 1, lim.max],
+                dtype=np.float32,
+            )
+            a = np.concatenate((a, np.nextafter(a, np.float32(0))))
+            x = cp.asarray(np.repeat(a, a.size))
+            y = cp.asarray(np.tile(a, a.size))
+            ref = x.astype(cp.float64) - y.astype(cp.float64)
+            out = cp.subtract(x, y, dtype=cp.float64)
+            self.assertEqual(out.dtype, cp.float64)
+            np.testing.assert_array_equal(out.get(), ref.get())
+            np.testing.assert_array_equal(cp.sum(out * out).get(), cp.sum(ref * ref).get())
+        finally:
+            gpu._releaseCuda(cp)
+
+    def test_fused_rmse_preserves_als_factors_and_sweep_count(self):
+        cp = loadCupy()
+        try:
+            subtract = cp.subtract
+
+            def promoted(a, b, *, dtype):
+                self.assertEqual(dtype, cp.float64)
+                return a.astype(dtype) - b.astype(dtype)
+
+            for K, cache in ((3, defaults.ALS_CACHE_BYTES), (5, 8 << 10)):
+                X, W = fixture(K)
+                with (
+                    self.subTest(K=K, cache=cache),
+                    patch.object(defaults, "ALS_CACHE_BYTES", cache),
+                ):
+                    with patch.object(cp, "subtract", side_effect=promoted) as old:
+                        p0, q0 = gpu._alsFit(
+                            cp, np, utils, X, W, 24, 1e-4, np.random.default_rng(41)
+                        )
+                    with patch.object(cp, "subtract", wraps=subtract) as fused:
+                        p, q = gpu._alsFit(cp, np, utils, X, W, 24, 1e-4, np.random.default_rng(41))
+                    self.assertGreater(old.call_count, 0)
+                    self.assertEqual(fused.call_count, old.call_count)
+                    np.testing.assert_array_equal(p, p0)
+                    np.testing.assert_array_equal(q, q0)
+        finally:
+            gpu._releaseCuda(cp)
+
     def test_fp64_contractions_preserve_factors_and_final_constraints(self):
         cp = loadCupy()
         for K in (2, 3, 5, 8):

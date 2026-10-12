@@ -250,6 +250,23 @@ cdef extern from *:
         int, int, f64*, f64*, const u32*, size_t
     ) noexcept nogil
 
+# Cache packed allele sums, observed alleles and missing bits
+cdef u8[256] _PACKED_SUM
+cdef u8[256] _PACKED_ALLELES
+cdef u8[256] _PACKED_MISS
+for _b in range(256):
+    _PACKED_SUM[_b] = 0
+    _PACKED_ALLELES[_b] = 0
+    _PACKED_MISS[_b] = 0
+    for _i in range(4):
+        _c = (_b >> (2 * _i)) & 3
+        if _c == 1:
+            _PACKED_MISS[_b] |= 1 << _i
+        else:
+            _PACKED_SUM[_b] += 2 if _c == 0 else 1 if _c == 2 else 0
+            _PACKED_ALLELES[_b] += 2
+del _b, _i, _c
+
 # Cache decimal scales once for scientific-notation likelihoods
 cdef f64[617] _DECIMAL_SCALE
 for _exp in range(-308, 309):
@@ -368,39 +385,23 @@ cdef inline f32 _packedFrequency(
         const Py_ssize_t N, const f32 empty
     ) noexcept nogil:
     cdef:
-        u8[4] recode = [2, 9, 1, 0]
-        u8 byte, geno
+        u8 byte, geno, bits
         Py_ssize_t i = 0
         uint64_t count = 0
         uint64_t alleles = 0
 
-    # Decode four adjacent samples per packed byte
+    # Sum four adjacent samples with compact byte tables
     while i + 4 <= N:
         byte = row[i >> 2]
-        geno = recode[byte & 3]
-        if geno != 9:
-            count += geno
-            alleles += 2
-        elif missing is not NULL:
-            missing[i] += 1
-        geno = recode[(byte >> 2) & 3]
-        if geno != 9:
-            count += geno
-            alleles += 2
-        elif missing is not NULL:
-            missing[i + 1] += 1
-        geno = recode[(byte >> 4) & 3]
-        if geno != 9:
-            count += geno
-            alleles += 2
-        elif missing is not NULL:
-            missing[i + 2] += 1
-        geno = recode[byte >> 6]
-        if geno != 9:
-            count += geno
-            alleles += 2
-        elif missing is not NULL:
-            missing[i + 3] += 1
+        count += _PACKED_SUM[byte]
+        alleles += _PACKED_ALLELES[byte]
+        if missing is not NULL:
+            bits = _PACKED_MISS[byte]
+            if bits:
+                missing[i] += bits & 1
+                missing[i + 1] += (bits >> 1) & 1
+                missing[i + 2] += (bits >> 2) & 1
+                missing[i + 3] += (bits >> 3) & 1
         i += 4
     while i < N:
         geno = decodePacked(row, i)

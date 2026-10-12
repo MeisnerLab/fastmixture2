@@ -103,8 +103,8 @@ def validateStorage(G, likelihood=None, label="Optimizer"):
         kind = "likelihood" if likelihood else "packed genotype"
         raise ValueError(f"{label} requires {kind} storage")
 
+    X, N = G.get("data"), G.get("samples")
     if gl:
-        X, N = G.get("data"), G.get("samples")
         if (
             not isinstance(X, np.ndarray)
             or X.dtype != np.float32
@@ -120,7 +120,6 @@ def validateStorage(G, likelihood=None, label="Optimizer"):
             )
         M = X.shape[0]
     else:
-        X, N = G.get("data"), G.get("samples")
         if (
             not isinstance(X, np.ndarray)
             or X.dtype != np.uint8
@@ -275,7 +274,7 @@ def _tiledEM(G, P, P1, Q, T, s=None, w=None):
 
 ### Dispatch one full-data EM P update
 def accelP(G, *a):
-    if genotypeShape(G)[1] >= defaults.EM_TILED_MIN_SAMPLES:
+    if G["samples"] >= defaults.EM_TILED_MIN_SAMPLES:
         return _tiledEM(G, *a)
     if isLikelihood(G):
         return _em.accelLikelihood(G["data"], *a, *_mask(G))
@@ -284,7 +283,7 @@ def accelP(G, *a):
 
 ### Dispatch a weighted marker-bootstrap EM update
 def batchW(G, *a):
-    if genotypeShape(G)[1] >= defaults.EM_TILED_MIN_SAMPLES:
+    if G["samples"] >= defaults.EM_TILED_MIN_SAMPLES:
         return _tiledEM(G, *a)
     if isLikelihood(G):
         return _em.batchLikelihoodW(G["data"], *a, *_mask(G))
@@ -293,7 +292,7 @@ def batchW(G, *a):
 
 ### Dispatch one full-data fixed-P Q scan
 def stepQ(G, *a):
-    if genotypeShape(G)[1] >= defaults.EM_TILED_MIN_SAMPLES:
+    if G["samples"] >= defaults.EM_TILED_MIN_SAMPLES:
         return _tiledEM(G, a[0], None, *a[1:])
     if isLikelihood(G):
         return _em.stepQLikelihood(G["data"], *a, *_mask(G))
@@ -302,7 +301,7 @@ def stepQ(G, *a):
 
 ### Dispatch a weighted fixed-P bootstrap Q scan
 def stepBatchW(G, *a):
-    if genotypeShape(G)[1] >= defaults.EM_TILED_MIN_SAMPLES:
+    if G["samples"] >= defaults.EM_TILED_MIN_SAMPLES:
         return _tiledEM(G, a[0], None, *a[1:])
     if isLikelihood(G):
         return _em.stepBatchQLikelihoodW(G["data"], *a, *_mask(G))

@@ -26,8 +26,9 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check command-line settings and outputs
 class CliTest(unittest.TestCase):
-    @unittest.skipUnless(os.name == "posix", "POSIX permissions required")
     def test_published_files_follow_umask_on_creation_and_replacement(self):
+        if os.name != "posix":
+            self.skipTest("POSIX permissions required")
         code = """
 import json
 import os
@@ -351,7 +352,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertTrue(
                 text.startswith(
                     "------------------------------------------------------\n"
-                    "fastmixture2 v2.0.0\nUnsupervised mode\n"
+                    "fastmixture2 v2.0.1\nUnsupervised mode\n"
                     "K=3, seed=42, threads=1, device=CPU\n"
                     "------------------------------------------------------\n"
                 )
@@ -592,14 +593,14 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         def candidate(_G, p0, q0, p1, _p2, q1, _q2, *_args):
             p1[:] = p0
             q1[:] = q0
-            return p1, q1, candidate.L + 1.0
+            return candidate.L + 1.0, True
 
         candidate.L = 0.0
 
         ### Advance the controlled likelihood
         def advancing(*args, **_kwargs):
             out = candidate(*args)
-            candidate.L = out[2]
+            candidate.L = out[0]
             return out
 
         calls = []
@@ -712,7 +713,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             console = StringIO()
             with redirect_stdout(console):
                 app.main(args)
-            self.assertIn("fastmixture2 v2.0.0\nSupervised mode\n", console.getvalue())
+            self.assertIn("fastmixture2 v2.0.1\nSupervised mode\n", console.getvalue())
             q_path = Path(f"{supervised}.K3.s42.Q")
             p_path = Path(f"{supervised}.K3.s42.P")
             self.assertEqual(q_path.read_text().splitlines()[0], "FID\tIID\tPOP1\tPOP2\tPOP3")
@@ -754,7 +755,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             with redirect_stdout(console):
                 app.main(args)
             text = console.getvalue()
-            self.assertIn("fastmixture2 v2.0.0\nProjection mode\n", text)
+            self.assertIn("fastmixture2 v2.0.1\nProjection mode\n", text)
             self.assertIn(
                 "\n\nVariant metadata: variants validated "
                 "(0 flipped, 1 strand-ambiguous trusted).\n\n",

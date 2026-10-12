@@ -336,7 +336,7 @@ def checkRoundoff(test, cuda=False):
                     val, take = candidate(
                         p, q, p1, p2, q1, q2, L, lambda p, q: like(g, p, q)
                     )
-                    return (val, take) if gl else (p1, q1, val)
+                    return val, take
 
                 def cpuEm(g, p, q, p1, p2, q1, q2, t, like, L, *args):
                     return rejected(L, p, q, p1, p2, q1, q2), True
@@ -416,7 +416,7 @@ class ConvergenceTest(unittest.TestCase):
         def stalled(g, p, q, p1, p2, q1, q2, s, z, like, L, *args):
             seen.append((z["n"], z["i"]))
             z["n"], z["i"] = 3, 2
-            return p, q, L - 1.0
+            return L - 1.0, True
 
         with patch.object(functions, "_sqpCandidate", side_effect=stalled):
             res = functions.sqpRun(
@@ -517,7 +517,7 @@ class ConvergenceTest(unittest.TestCase):
                                 p1[:] = P + 0.001
                             q1[:] = Q[:, ::-1]
                             score = 1.0 if calls == 1 else rejected
-                            return (score, True) if gl else (p if fixed else p1, q1, score)
+                            return score, True
 
                         with (
                             patch.object(functions, proposal, side_effect=candidate),

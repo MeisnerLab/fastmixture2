@@ -659,9 +659,7 @@ def _validateArgs(args):
         raise ValueError("Bootstrap refit iterations must be positive")
     if args.bootstrap_tole is not None and not 0.0 <= args.bootstrap_tole < float("inf"):
         raise ValueError("Bootstrap likelihood tolerance must be finite and non-negative")
-    if args.resume is not None and not os.path.isfile(args.resume):
-        raise FileNotFoundError(args.resume)
-    for pth in (args.supervised, args.projection):
+    for pth in (args.resume, args.supervised, args.projection):
         if pth is not None and not os.path.isfile(pth):
             raise FileNotFoundError(pth)
     if args.bfile is not None:
@@ -712,6 +710,7 @@ def _run(args, stack):
     out_dir = os.path.dirname(os.path.abspath(args.out))
     os.makedirs(out_dir, exist_ok=True)
     txn = _transactionPath(q_path)
+
     # Recover outputs previously grouped with this Q
     _recoverOutputs(txn, (q_path, p_path, se_path, log_path))
     ts0 = time()
@@ -767,18 +766,17 @@ def _run(args, stack):
         v_src = {"meta": v_meta}
     else:
         v_src = {"beagle": args.beagle}
-    if kernels.isLikelihood(G):
+    mapped = kernels.isMemoryMapped(G)
+    if gl:
         storage = (
             "memory-mapped float32 likelihood cache"
-            if kernels.isMemoryMapped(G)
+            if mapped
             else "in-memory float32 likelihoods"
         )
         if cached:
             storage += " (reused)"
     else:
-        storage = "packed 2-bit"
-    if kernels.isMemoryMapped(G) and not kernels.isLikelihood(G):
-        storage = f"memory-mapped {storage}"
+        storage = "memory-mapped packed 2-bit" if mapped else "packed 2-bit"
     sec = time() - ts
     loaded = "Loaded Beagle file." if gl else "Loaded PLINK files."
     functions.printTiming(loaded, sec, replace=True)
@@ -890,8 +888,7 @@ def _run(args, stack):
             P, Q = resumed[:2]
 
     # Release pooled frequencies after initialization
-    if not gl:
-        G.pop("freq", None)
+    G.pop("freq", None)
 
     # Reject input changes during parsing or initialization
     if inputKey(args) != src_key:
@@ -989,10 +986,7 @@ def _run(args, stack):
                 f"Cross-validation SD: {cv_res['std']:.5f}",
             ]
         if Q_se is not None:
-            rows += [
-                f"Bootstrap replicates: {args.bootstrap:,}",
-                f"Mean Q standard error: {Q_se.mean():.6f}",
-            ]
+            rows.append(f"Mean Q standard error: {Q_se.mean():.6f}")
         rows += [
             f"Status: {res['status']}",
             f"Iterations: {res['iter']:,}",

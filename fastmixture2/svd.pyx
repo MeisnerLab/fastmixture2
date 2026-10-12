@@ -30,21 +30,23 @@ cdef inline void _fillPackedRow(
     ) noexcept nogil:
     cdef:
         u8[4] recode = [2, 9, 1, 0]
-        u8 byte, code, geno
+        u8 byte, geno
         Py_ssize_t i = 0
-        Py_ssize_t b, bit
-    for b in range((N + 3) >> 2):
-        byte = row[b]
-        bit = 0
-        while bit < 4:
-            code = byte & 3
-            geno = recode[code]
-            out[i] = <f32>geno - center if geno != 9 else 0.0
-            i += 1
-            if i == N:
-                return
-            byte >>= 2
-            bit += 1
+    while i + 4 <= N:
+        byte = row[i >> 2]
+        geno = recode[byte & 3]
+        out[i] = <f32>geno - center if geno != 9 else 0.0
+        geno = recode[(byte >> 2) & 3]
+        out[i + 1] = <f32>geno - center if geno != 9 else 0.0
+        geno = recode[(byte >> 4) & 3]
+        out[i + 2] = <f32>geno - center if geno != 9 else 0.0
+        geno = recode[byte >> 6]
+        out[i + 3] = <f32>geno - center if geno != 9 else 0.0
+        i += 4
+    while i < N:
+        geno = decodePacked(row, i)
+        out[i] = <f32>geno - center if geno != 9 else 0.0
+        i += 1
 
 
 ### Decode and center one fold-masked packed row

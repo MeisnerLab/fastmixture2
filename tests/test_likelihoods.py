@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -101,6 +102,71 @@ class LikelihoodsTest(unittest.TestCase):
                             seed=seed,
                         )
                         np.testing.assert_allclose(po, expected, atol=2e-13, rtol=0)
+
+    def test_likelihood_failed_zal_reuses_the_intact_first_map(self):
+        scan, back = functions.sqpMap, functions._likelihoodBacktrack
+        for K, cached, fixed, supervised, fold in product(
+            (3, 4), (False, True), (False, True), (False, True), (False, True)
+        ):
+            with self.subTest(K=K, cached=cached, fixed=fixed, supervised=supervised, fold=fold):
+                x = np.broadcast_to(np.array([0.25, 0.5, 0.25], np.float32), (137, 53, 3)).copy()
+                G = kernels.likelihoodData(x)
+                if fold:
+                    G = kernels.foldView(G, 1, 3, 1881)
+                P, Q = np.full((137, K), 0.5), np.full((53, K), 1.0 / K)
+                y = None
+                if supervised:
+                    y = np.zeros(Q.shape[0], np.uint8)
+                    y[:7] = np.arange(7) % K + 1
+                    kernels.superQ(Q, y)
+                x.flags.writeable = P.flags.writeable = Q.flags.writeable = False
+                L = kernels.loglike(G, P, Q)
+                pr, qr = None if fixed else np.empty_like(P), np.empty_like(Q)
+                scan(G, P, Q, pr, qr, functions.sqpState(P, Q, 11, 17, fixed=fixed), y)
+
+                def run(old):
+                    S = functions.sqpState(P, Q, 11, 17, fixed=fixed)
+                    S.update(Z=functions.zalState(P[:0] if fixed else P, Q), tol=0.0)
+                    if cached:
+                        S["base"] = None if fixed else np.empty_like(P), np.empty_like(Q)
+                    p1, p2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
+                    q1, q2 = np.empty_like(Q), np.empty_like(Q)
+                    like = MagicMock(wraps=kernels.loglike)
+
+                    def fallback(*a, **kw):
+                        self.assertTrue(kw["ready"])
+                        self.assertEqual(q1.tobytes(), qr.tobytes())
+                        if not fixed:
+                            self.assertEqual(p1.tobytes(), pr.tobytes())
+                        kw["ready"] = not old
+                        return back(*a, **kw)
+
+                    with (
+                        patch.object(functions, "sqpMap", wraps=scan) as maps,
+                        patch.object(functions, "_zalSolve", return_value=None) as solve,
+                        patch.object(functions, "_likelihoodBacktrack", side_effect=fallback) as call,
+                        patch.object(kernels, "blend", wraps=kernels.blend) as blend,
+                    ):
+                        out = functions._likelihoodSqpCandidate(
+                            G, P, Q, p1, p2, q1, q2, S, like, L, y, fixed
+                        )
+                    solve.assert_called_once()
+                    call.assert_called_once()
+                    self.assertEqual(maps.call_count, 2 + int(old and not cached))
+                    n = defaults.LIKELIHOOD_BACKTRACK_STEPS
+                    self.assertEqual(like.call_count, 2 + n)
+                    self.assertEqual(blend.call_count, n * (1 if fixed else 2))
+                    self.assertNotIn("base_src", S)
+                    self.assertFalse(out[1])
+                    self.assertFalse(functions.scoreImproves(out[0], L))
+                    self.assertEqual(out[0], kernels.loglike(G, P if fixed else p2, q2))
+                    return out, (p1, p2, q1, q2)
+
+                a, b = run(False), run(True)
+                self.assertEqual(a[0], b[0])
+                for u, v in zip(a[1], b[1]):
+                    if u is not None:
+                        self.assertEqual(u.tobytes(), v.tobytes())
 
     def test_likelihood_sqp_shards_match_full_map(self):
         _, G, P, Q = makeLikelihoodFixture(M=31, N=19, K=3)
@@ -975,6 +1041,8 @@ class LikelihoodsTest(unittest.TestCase):
             self.assertIn("Unsupervised mode\nK=3, seed=42, threads=1, device=CPU", text)
             self.assertNotIn("\nDevice:", text)
             self.assertNotIn("(1)\tLog-like:", text)
+            log = Path(f"{out}.K3.s42.log").read_text()
+            self.assertIn("\tOptimizer: Bounded SQP/ZAL | Q and P | EM/QN rescue\n", log)
             self.assertFalse(Path(f"{out}.gl.npy").exists())
             self.assertFalse(Path(f"{out}.gl.npy.json").exists())
 
@@ -1036,6 +1104,11 @@ class LikelihoodsTest(unittest.TestCase):
                 with redirect_stdout(console):
                     app.main(args)
                 self.assertIn(f"{name} mode", console.getvalue())
+                log = Path(f"{out}.K3.s42.log").read_text()
+                target = "Q" if name == "Projection" else "Q and P"
+                self.assertIn(
+                    f"\tOptimizer: Bounded SQP/ZAL | {target} | EM/QN rescue\n", log
+                )
                 qth = Path(f"{out}.K3.s42.Q")
                 self.assertEqual(qth.read_text().splitlines()[0], "FID\tIID\tPOP1\tPOP2\tPOP3")
 

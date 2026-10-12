@@ -5,8 +5,9 @@
 
 `fastmixture2` estimates ancestry proportions (`Q`) and ancestral allele
 frequencies (`P`) by maximum likelihood. It reads SNP-major PLINK genotypes
-or ANGSD Beagle genotype likelihoods. Fits start with SVD/ALS and continue
-with safeguarded SQP/ZAL updates on CPU or, with `--gpu`, on NVIDIA CUDA.
+or ANGSD Beagle genotype likelihoods. Unsupervised initialization uses SVD/ALS
+for K > 1. All modes use safeguarded SQP/ZAL updates on CPU or, with `--gpu`,
+on NVIDIA CUDA.
 
 ## Installation
 

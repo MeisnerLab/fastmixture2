@@ -1,4 +1,4 @@
-"""Check bounded centered-tile reuse in CUDA initialization."""
+"""Check bounded centered and packed reuse in CUDA initialization."""
 
 __author__ = "Jonas Meisner"
 
@@ -89,8 +89,20 @@ class SvdCacheTest(unittest.TestCase):
         kernels.estimateFreq(G, f)
         T = gpu._svdTiles(cp, np, G, f, 4, 6 << 10)
         size = 4 * 137 * 53
-        cap = size + sum(T[x].nbytes for x in ("B", "X", "f"))
-        for budget, free, expected in ((cap, 8 << 30, 1), (cap - 1, 8 << 30, 3), (cap, 0, 3)):
+        work = sum(T[x].nbytes for x in ("B", "X", "f"))
+        packed = 137 * (G["data"].shape[1] + 4)
+        cap = size + work
+        reserve = max(defaults.GPU_MEMORY_RESERVE_BYTES, (8 << 30) // 10)
+        cases = (
+            (cap, 8 << 30, "centered"),
+            (cap - 1, 8 << 30, "packed"),
+            (packed + work, 8 << 30, "packed"),
+            (packed + work - 1, 8 << 30, "streamed"),
+            (cap, reserve + packed, "packed"),
+            (cap, reserve + packed - 1, "streamed"),
+            (cap, 0, "streamed"),
+        )
+        for budget, free, expected in cases:
             with (
                 self.subTest(budget=budget, free=free),
                 patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", budget),
@@ -98,10 +110,18 @@ class SvdCacheTest(unittest.TestCase):
                 patch.object(gpu, "_svdRows", wraps=gpu._svdRows) as rows,
             ):
                 gpu._randomSVD(cp, np, T, None, 3, 1, np.random.default_rng(960))
-            raw = sum(len(call.args) < 3 or call.args[2] is None for call in rows.call_args_list)
-            self.assertEqual(raw, expected)
+            states = [call.args[2] if len(call.args) > 2 else None for call in rows.call_args_list]
+            raw = sum(x is None for x in states)
+            cached = [x for x in states if x is not None]
+            self.assertEqual(raw, {"centered": 1, "packed": 0, "streamed": 3}[expected])
+            self.assertEqual(len(cached), 0 if expected == "streamed" else 3)
+            self.assertTrue(all(isinstance(x, tuple) == (expected == "packed") for x in cached))
+            for x in cached:
+                size = sum(v.nbytes for v in x) if isinstance(x, tuple) else x.nbytes
+                self.assertLessEqual(size + work, budget)
+                self.assertLessEqual(size + reserve, free)
 
-    def test_cache_allocation_failure_preserves_streamed_svd(self):
+    def test_centered_cache_failure_preserves_svd(self):
         cp = loadCupy()
         rng = np.random.default_rng(961)
         G = packGenotypes(rng.integers(0, 3, (137, 53), dtype=np.uint8))
@@ -124,6 +144,95 @@ class SvdCacheTest(unittest.TestCase):
         self.assertEqual(len(failed), 1)
         for a, b in zip(out, ref, strict=True):
             np.testing.assert_array_equal(a, b)
+
+    def test_packed_cache_matches_streamed_missing_and_tail_tiles(self):
+        cp = loadCupy()
+        try:
+            rng = np.random.default_rng(963)
+            g = rng.integers(0, 3, (137, 53), dtype=np.uint8)
+            g[::7, ::5] = 9
+            G = packGenotypes(g)
+            f = np.empty(137, dtype=np.float32)
+            kernels.estimateFreq(G, f)
+            T = gpu._svdTiles(cp, np, G, f, 4, 6 << 10)
+            work = sum(T[x].nbytes for x in ("B", "X", "f"))
+            for s in (None, np.arange(1, 137, 2, dtype=np.uint32)):
+                M = 137 if s is None else s.size
+                budget = work + M * (G["data"].shape[1] + 4)
+                with patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", 0):
+                    ref = gpu._randomSVD(cp, np, T, s, 3, 2, np.random.default_rng(964))
+                with (
+                    patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", budget),
+                    patch.object(gpu, "_svdRows", wraps=gpu._svdRows) as rows,
+                ):
+                    out = gpu._randomSVD(cp, np, T, s, 3, 2, np.random.default_rng(964))
+                self.assertTrue(
+                    all(isinstance(call.args[2], tuple) for call in rows.call_args_list)
+                )
+                for a, b in zip(out, ref, strict=True):
+                    np.testing.assert_array_equal(a, b)
+        finally:
+            gpu._releaseCuda(cp)
+
+    def test_packed_cache_allocation_failures_preserve_streamed_svd(self):
+        cp = loadCupy()
+        try:
+            rng = np.random.default_rng(965)
+            G = packGenotypes(rng.integers(0, 3, (137, 53), dtype=np.uint8))
+            f = np.empty(137, dtype=np.float32)
+            kernels.estimateFreq(G, f)
+            T = gpu._svdTiles(cp, np, G, f, 4, 6 << 10)
+            work = sum(T[x].nbytes for x in ("B", "X", "f"))
+            cap = work + 137 * (G["data"].shape[1] + 4)
+            with patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", 0):
+                ref = gpu._randomSVD(cp, np, T, None, 3, 1, np.random.default_rng(966))
+            empty = cp.empty
+            for target in ((137, G["data"].shape[1]), 137):
+                failed = []
+
+                def allocate(shape, *args, **kwargs):
+                    if shape == target:
+                        failed.append(shape)
+                        raise cp.cuda.memory.OutOfMemoryError(1, 0)
+                    return empty(shape, *args, **kwargs)
+
+                with (
+                    self.subTest(target=target),
+                    patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", cap),
+                    patch.object(cp, "empty", side_effect=allocate),
+                    patch.object(gpu, "_svdRows", wraps=gpu._svdRows) as rows,
+                ):
+                    out = gpu._randomSVD(cp, np, T, None, 3, 1, np.random.default_rng(966))
+                self.assertEqual(len(failed), 1)
+                self.assertTrue(all(call.args[2] is None for call in rows.call_args_list))
+                for a, b in zip(out, ref, strict=True):
+                    np.testing.assert_array_equal(a, b)
+        finally:
+            gpu._releaseCuda(cp)
+
+    def test_likelihoods_do_not_use_packed_cache(self):
+        cp = loadCupy()
+        try:
+            rng = np.random.default_rng(967)
+            L = rng.dirichlet([0.4, 0.4, 0.4], (137, 53)).astype(np.float32)
+            L[::7, ::5] = np.float32(1 / 3)
+            G = kernels.likelihoodData(L)
+            f = np.empty(137, dtype=np.float32)
+            kernels.estimateFreq(G, f)
+            T = gpu._svdTiles(cp, np, G, f, 4, 6 << 10)
+            cap = sum(T[x].nbytes for x in ("B", "X", "f")) + 137 * (T["L"] + 4)
+            with patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", 0):
+                ref = gpu._randomSVD(cp, np, T, None, 3, 1, np.random.default_rng(968))
+            with (
+                patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", cap),
+                patch.object(gpu, "_svdRows", wraps=gpu._svdRows) as rows,
+            ):
+                out = gpu._randomSVD(cp, np, T, None, 3, 1, np.random.default_rng(968))
+            self.assertTrue(all(call.args[2] is None for call in rows.call_args_list))
+            for a, b in zip(out, ref, strict=True):
+                np.testing.assert_array_equal(a, b)
+        finally:
+            gpu._releaseCuda(cp)
 
 
 if __name__ == "__main__":

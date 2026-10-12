@@ -1212,13 +1212,20 @@ extern "C" __global__ void tile_solve(
         }
     }
     __syncthreads();
+    if (q_side) {
+        if (k < FM_K) {
+            double b = 0.0;
+            for (int j = 0; j < FM_K; ++j) b += basis[k * FM_K + j] * a[j];
+            tmp[k] = b;
+        }
+        __syncthreads();
+    }
     if (k == 0) {
         reg = 0.0;
         if (q_side) {
             double norm = 0.0, b0 = 0.0;
             for (int i = 0; i < FM_K; ++i) {
-                double b = 0.0;
-                for (int j = 0; j < FM_K; ++j) b += basis[i * FM_K + j] * a[j];
+                const double b = tmp[i];
                 norm += fabs(b);
                 if (i == 0) b0 = b;
             }
@@ -1321,26 +1328,6 @@ extern "C" __global__ void als_project(float *a, int n, int k, int q) {
     if (q) for (int j = 0; j < k; ++j) a[i*k+j] /= s;
 }
 
-// Insert both P/Q secants in one pass through the accepted maps.
-extern "C" __global__ void zal_insert(
-        const double *p, const double *p1, const double *p2, long long jp,
-        const double *q, const double *q1, const double *q2, long long jq,
-        float *up, float *vp, float *uq, float *vq) {
-    for (long long col = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-            col < jp + jq; col += (long long)blockDim.x * gridDim.x) {
-        if (col < jp) {
-            const double x = p1[col];
-            up[col] = (float)(x - p[col]);
-            vp[col] = (float)(p2[col] - x);
-        } else {
-            const long long j = col - jp;
-            const double x = q1[j];
-            uq[j] = (float)(x - q[j]);
-            vq[j] = (float)(q2[j] - x);
-        }
-    }
-}
-
 // Reduce a small row-major result without transferring its partial sums.
 extern "C" __global__ void sum_rows(
         const double *x, int rows, int cols, double *out) {
@@ -1351,22 +1338,33 @@ extern "C" __global__ void sum_rows(
     out[j] = z;
 }
 
-// Accumulate one depth-three ZAL Gram system per block.
+// Store new secants while accumulating the depth-three Gram system.
 template <bool weighted>
 __device__ void zal_products_impl(
-        const float *up, const float *vp, long long jp,
-        const float *uq, const float *vq, long long jq,
-        int depth, int sel, double *out, const unsigned int *w, int K) {
+        float *up, float *vp, long long jp,
+        float *uq, float *vq, long long jq,
+        int depth, int sel, double *out, const unsigned int *w, int K,
+        const double *p, const double *p1, const double *p2,
+        const double *q, const double *q1, const double *q2, int slot) {
     __shared__ double partial[12 * 256];
     double acc[12] = {0.0};
     const long long total = jp + jq;
     for (long long col = blockIdx.x * blockDim.x + threadIdx.x;
             col < total; col += (long long)blockDim.x * gridDim.x) {
         const bool p_side = col < jp;
-        const float *u = p_side ? up : uq;
-        const float *v = p_side ? vp : vq;
+        float *u = p_side ? up : uq;
+        float *v = p_side ? vp : vq;
         const long long width = p_side ? jp : jq;
         const long long j = p_side ? col : col - jp;
+        if (slot >= 0) {
+            const double *a = p_side ? p : q;
+            const double *b = p_side ? p1 : q1;
+            const double *c = p_side ? p2 : q2;
+            const double x = b[j];
+            const long long idx = (long long)slot * width + j;
+            u[idx] = (float)(x - a[j]);
+            v[idx] = (float)(c[j] - x);
+        }
         const double ref = u[(long long)sel * width + j];
         for (int row = 0; row < depth; ++row) {
             const double x = weighted && p_side
@@ -1398,17 +1396,25 @@ __device__ void zal_products_impl(
 }
 
 extern "C" __global__ void zal_products(
-        const float *up, const float *vp, long long jp,
-        const float *uq, const float *vq, long long jq,
-        int depth, int sel, double *out) {
-    zal_products_impl<false>(up, vp, jp, uq, vq, jq, depth, sel, out, nullptr, 0);
+        float *up, float *vp, long long jp,
+        float *uq, float *vq, long long jq,
+        int depth, int sel, double *out,
+        const double *p, const double *p1, const double *p2,
+        const double *q, const double *q1, const double *q2, int slot) {
+    zal_products_impl<false>(
+        up, vp, jp, uq, vq, jq, depth, sel, out, nullptr, 0,
+        p, p1, p2, q, q1, q2, slot);
 }
 
 extern "C" __global__ void zal_products_w(
-        const float *up, const float *vp, long long jp,
-        const float *uq, const float *vq, long long jq,
-        int depth, int sel, double *out, const unsigned int *w, int K) {
-    zal_products_impl<true>(up, vp, jp, uq, vq, jq, depth, sel, out, w, K);
+        float *up, float *vp, long long jp,
+        float *uq, float *vq, long long jq,
+        int depth, int sel, double *out, const unsigned int *w, int K,
+        const double *p, const double *p1, const double *p2,
+        const double *q, const double *q1, const double *q2, int slot) {
+    zal_products_impl<true>(
+        up, vp, jp, uq, vq, jq, depth, sel, out, w, K,
+        p, p1, p2, q, q1, q2, slot);
 }
 
 // Correct and clamp one flattened P proposal.
@@ -1698,23 +1704,22 @@ __device__ __forceinline__ double gl_value(
     return fmax(den, 1e-300);
 }
 
-// Reduce likelihood statistics in their original precision.
-template <typename T>
+// Reduce exact EM statistics in float64.
 __device__ __forceinline__ void gl_reduce(
-        T *shared, const T *val, int count) {
+        double *shared, const double *val, int count) {
 #if FM_K > 16
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int warps = FM_BLOCK / 32;
     for (int k = 0; k < count; ++k) {
-        T v = val[k];
+        double v = val[k];
         for (int d = 16; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffff, v, d);
         if (lane == 0) shared[k * warps + warp] = v;
     }
     __syncthreads();
     if (warp == 0) {
         for (int k = 0; k < count; ++k) {
-            T v = lane < warps ? shared[k * warps + lane] : T(0);
+            double v = lane < warps ? shared[k * warps + lane] : 0.0;
             for (int d = 16; d > 0; d >>= 1) v += __shfl_down_sync(0xffffffff, v, d);
             if (lane == 0) shared[k] = v;
         }
@@ -2081,7 +2086,7 @@ extern "C" __global__ void estimate_likelihood_freq(
 
 
 ### Accumulate the device ZAL Gram system
-def _zalProducts(cp, up, vp, uq, vq, j, w=None, K=0):
+def _zalProducts(cp, up, vp, uq, vq, j, w=None, K=0, new=None):
     n = up.shape[0]
     nt = 256
     total = up.shape[1] + uq.shape[1]
@@ -2102,6 +2107,7 @@ def _zalProducts(cp, up, vp, uq, vq, j, w=None, K=0):
     )
     if w is not None:
         args += (w, cp.int32(K))
+    args += (cp.uint64(0),) * 6 + (cp.int32(-1),) if new is None else (*new, cp.int32(j))
     kern["zal_products" if w is None else "zal_products_w"]((nb,), (nt,), args)
     res = out[-1]
     kern["sum_rows"]((1,), (32,), (out, cp.int32(nb), cp.int32(cols), res))
@@ -2131,25 +2137,6 @@ def _zalCorrect(cp, X, V, a, nrm=False):
 ### Form one resident ZAL proposal
 def _zalExtrapolate(cp, p, q, p1, p2, q1, q2, S, w=None, base=None):
     i = S["i"]
-    nb = min(65_535, (p.size + q.size + 255) // 256)
-    _auxKernels(cp)["zal_insert"](
-        (nb,),
-        (256,),
-        (
-            p,
-            p1,
-            p2,
-            cp.int64(p.size),
-            q,
-            q1,
-            q2,
-            cp.int64(q.size),
-            S["up"][i],
-            S["vp"][i],
-            S["uq"][i],
-            S["vq"][i],
-        ),
-    )
     S["i"] = (i + 1) % S["d"]
     S["n"] = min(S["n"] + 1, S["d"])
 
@@ -2158,7 +2145,9 @@ def _zalExtrapolate(cp, p, q, p1, p2, q1, q2, S, w=None, base=None):
     vp = S["vp"][:n].reshape(n, -1)
     uq = S["uq"][:n].reshape(n, -1)
     vq = S["vq"][:n].reshape(n, -1)
-    A, b = _zalProducts(cp, up, vp, uq, vq, min(i, n - 1), w, q.shape[1])
+    A, b = _zalProducts(
+        cp, up, vp, uq, vq, min(i, n - 1), w, q.shape[1], (p, p1, p2, q, q1, q2)
+    )
     a = _zalSolve(A, b)
     if a is None:
         zalRestart(S)
@@ -2280,7 +2269,6 @@ def _auxKernels(cp):
     if kern is None:
         names = (
             "als_project",
-            "zal_insert",
             "sum_rows",
             "zal_products",
             "zal_products_w",
@@ -2359,15 +2347,18 @@ def _svdRows(T, s=None, A=None):
     M = T["M"] if s is None else s.shape[0]
     for b in range(0, M, T["chunk"]):
         e = min(b + T["chunk"], M)
-        if A is not None:
+        if A is not None and not isinstance(A, tuple):
             yield b, e, A[b:e]
             continue
-        idx = slice(b, e) if s is None else s[b:e]
         m = e - b
-        B = T["B"][:m]
-        f = T["f"][:m]
-        B.set(np.ascontiguousarray(T["G"][idx]))
-        f.set(np.ascontiguousarray(T["f_host"][idx], dtype=np.float32))
+        if isinstance(A, tuple):
+            B, f = A[0][b:e], A[1][b:e]
+        else:
+            idx = slice(b, e) if s is None else s[b:e]
+            B = T["B"][:m]
+            f = T["f"][:m]
+            B.set(np.ascontiguousarray(T["G"][idx]))
+            f.set(np.ascontiguousarray(T["f_host"][idx], dtype=np.float32))
         X = T["X"][:m]
         nt = 256
         cap = 65_535 if T["gl"] else 2_147_483_647
@@ -2466,7 +2457,7 @@ def _alsFit(cp, np, utils, X, W, iter, tole, rng):
         err = cp.zeros((), dtype=cp.float64)
         for lo in range(0, q.shape[0], rows):
             hi = min(lo + rows, q.shape[0])
-            d = q[lo:hi].astype(cp.float64) - q0[lo:hi].astype(cp.float64)
+            d = cp.subtract(q[lo:hi], q0[lo:hi], dtype=cp.float64)
             err += cp.sum(d * d)
         err = np.float32(float(cp.sqrt(err / q.size).get()))
         if err < tole:
@@ -2496,6 +2487,25 @@ def _randomSVD(cp, np, tiles, s, K, power, rng):
         if B is not None:
             for b, e, X in _svdRows(tiles, s):
                 B[b:e] = X
+
+    # Cache selected packed rows when their centered matrix does not fit
+    size = M * (tiles["L"] + 4)
+    if (
+        B is None
+        and not tiles["gl"]
+        and size + work <= defaults.GPU_SVD_WORKSPACE_BYTES
+        and size <= free - reserve
+    ):
+        try:
+            B = (cp.empty((M, tiles["L"]), dtype=cp.uint8), cp.empty(M, dtype=cp.float32))
+        except cp.cuda.memory.OutOfMemoryError:
+            B = None
+        if B is not None:
+            for b in range(0, M, tiles["chunk"]):
+                e = min(b + tiles["chunk"], M)
+                idx = slice(b, e) if s is None else s[b:e]
+                B[0][b:e].set(np.ascontiguousarray(tiles["G"][idx]))
+                B[1][b:e].set(np.ascontiguousarray(tiles["f_host"][idx], dtype=np.float32))
 
     for b, e, X in _svdRows(tiles, s, B):
         cp.matmul(X.T, R[b:e], out=T)
@@ -3541,7 +3551,7 @@ def _backendTiles(D, cache=False):
 ### Apply one streamed packed Q map
 def _streamedQMap(D, p, q, q_out, mixed=False):
     if mixed:
-        raise ValueError("Approximate CUDA SQP currently requires resident mode")
+        raise ValueError("Streamed CUDA SQP requires float64 statistics")
     D["g_q"].fill(0.0)
     D["H_q"].fill(0.0)
 
@@ -3928,7 +3938,6 @@ def _streamedRetry(cp, np, streamed, G, P, Q, run, fixed, supervision, y=None):
     row = int(G["data"][0].nbytes)
     size = defaults.gpuTileBytes(G["data"].nbytes)
     while True:
-        D = None
         try:
             D = streamed(
                 cp, np, G, P, Q, max_bytes=size, fixed=fixed, supervision=supervision, exact=True
@@ -3980,7 +3989,6 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
     res = _likelihoodResidentBackend if gl else _residentBackend
     stream = _likelihoodStreamedBackend if gl else _streamedBackend
     if need + reserve <= free:
-        D = None
         try:
             if gl:
                 D = res(cp, np, G, P, Q, fixed=fixed, mixed=mixed)
@@ -4006,12 +4014,15 @@ def _cudaInfo(cp, D, run):
     if isinstance(name, bytes):
         name = name.decode(errors="replace")
     logInfo(run, f"CUDA backend: {name} | {D['mode']}")
-    logInfo(run, f"CUDA setup: compile {D['t_compile']:,.2f} s | transfer {D['t_transfer']:,.2f} s")
+    logInfo(
+        run,
+        f"CUDA setup: compile {D['t_compile']:,.2f} s | "
+        f"allocation/transfer {D['t_transfer']:,.2f} s",
+    )
     if D["mode"] == "streamed":
         size = D["chunk"] * (D["N"] * 12 if D.get("gl", False) else D["L"])
-        logInfo(run, f"CUDA tiles: {D['chunk']:,} SNPs | {size / 2**20:,.1f} MiB")
         mode = "pinned double-buffer" if D.get("async_tiles", False) else "single-buffer"
-        logInfo(run, f"CUDA streaming: {mode}")
+        logInfo(run, f"CUDA tiles: {D['chunk']:,} SNPs | {size / 2**20:,.1f} MiB | {mode}")
         rows = D.get("cache_rows", 0)
         if rows:
             size = D["G_cache"].nbytes / 2**30
@@ -4208,8 +4219,8 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
 
     ts = perf_counter()
     quiet = run.get("quiet", False)
-    target = "fixed-P " if fixed else ""
-    logInfo(run, f"Optimizer: {target}Q-first SQP/ZAL | exact EM/QN rescue")
+    mode = "Q" if fixed else "Q and P"
+    logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
     logInfo(run, f"Initial log-likelihood: {L:,.1f}")
     logInfo(
         run,
@@ -4220,8 +4231,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
     if not quiet:
         print(f"Initial log-like: {L:,.1f}")
         print()
-        estimate = "Q" if fixed else "Q and P"
-        print(f"Estimating {estimate} from genotype likelihoods.")
+        print(f"Estimating {mode} from genotype likelihoods.")
     lap = perf_counter()
     conv = False
     it = 0
@@ -4345,7 +4355,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
 
     quiet = run.get("quiet", False)
     mode = "Q" if fixed else "Q and P"
-    logInfo(run, f"Optimizer: CUDA bounded SQP/ZAL | {mode} | EM/QN rescue")
+    logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
     logInfo(run, f"Initial log-likelihood: {L:,.1f}")
     logInfo(
         run,
@@ -4493,10 +4503,14 @@ __device__ double boot_sum(double x) {
     const int t = threadIdx.x;
     buf[t] = x;
     __syncthreads();
-    for (int s = 64; s; s >>= 1) {
-        if (t < s) buf[t] += buf[t + s];
-        __syncthreads();
+    if (t < 64) buf[t] += buf[t + 64];
+    __syncthreads();
+    if (t < 32) {
+        x = buf[t] + buf[t + 32];
+        for (int s = 16; s; s >>= 1) x += __shfl_down_sync(0xffffffff, x, s);
+        if (t == 0) buf[0] = x;
     }
+    __syncthreads();
     x = buf[0];
     __syncthreads();
     return x;
@@ -4708,7 +4722,7 @@ def _bootBackend(cp, np, G, P, Q, y, run):
         free = cp.cuda.runtime.memGetInfo()[0]
         cap = min(256 << 20, int(free * 0.25))
     if cap < row:
-        raise ValueError("CUDA bootstrap has insufficient memory for one genotype row")
+        raise ValueError("CUDA bootstrap has insufficient memory for one input row")
     chunk = min(M, cap // row)
     while True:
         try:

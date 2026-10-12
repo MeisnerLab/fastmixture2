@@ -10,7 +10,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import _unpack, makeFixture, packGenotypes, referenceEmMap, writePlink
 
-from fastmixture2 import defaults, em, kernels, svd, utils
+from fastmixture2 import defaults, em, kernels, shared, svd, utils
 from fastmixture2.kernels import isMemoryMapped
 
 M, N, K, G, P, Q, BLOCK = makeFixture()
@@ -18,6 +18,51 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check genotypes
 class GenotypesTest(unittest.TestCase):
+    def test_packed_frequency_tables_cover_all_bytes_and_tails(self):
+        codes = np.array([2, 9, 1, 0], dtype=np.uint8)
+        raw = np.arange(256, dtype=np.uint8)
+        for N in range(1, 9):
+            B = np.tile(raw[:, None], (1, (N + 3) // 4))
+            G = np.empty((256, N), np.uint8)
+            for i in range(N):
+                G[:, i] = codes[(B[:, i >> 2] >> (2 * (i & 3))) & 3]
+            obs = G != 9
+            alleles = 2 * obs.sum(axis=1)
+            counts = np.where(obs, G, 0).sum(axis=1)
+            expected = np.divide(
+                counts, alleles, out=np.full(256, -1.0), where=alleles != 0
+            ).astype(np.float32)
+            nrm = 2.0 * obs.sum(axis=0)
+            f, q = np.empty(256, np.float32), np.empty(N)
+            with self.subTest(samples=N):
+                shared.inspectPackedRows(B, f, q, N, -1.0)
+                np.testing.assert_array_equal(f, expected)
+                np.testing.assert_array_equal(q, nrm)
+                shared.estimateFreqPacked(B, f, N, empty=-1.0)
+                np.testing.assert_array_equal(f, expected)
+
+    def test_packed_svd_decoder_covers_all_bytes_and_sample_tails(self):
+        f = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+        markers = np.arange(255, -1, -1, dtype=np.uint32)
+        for n in (1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15, 16):
+            B = np.tile(np.arange(256, dtype=np.uint8)[:, None], (1, (n + 3) // 4))
+            B.flags.writeable = False
+            G = kernels.packedGenotypes(B, n)
+            for fold in (False, True):
+                data = kernels.foldView(G, 1, 4, 73) if fold else G
+                geno = _unpack(data)
+                ref = geno.astype(np.float32) - 2.0 * f[:, None]
+                ref[geno == 9] = 0.0
+                out = np.full((258, n), np.float32(12_345))
+                mask = kernels._mask(data)
+                with self.subTest(N=n, fold=fold):
+                    svd.plinkChunkPacked(B, out[1:-1], f, n, 0, *mask)
+                    np.testing.assert_array_equal(out[1:-1], ref)
+                    np.testing.assert_array_equal(out[[0, -1]], np.full((2, n), 12_345))
+                    svd.plinkChunkPackedIndexed(B, out[1:-1], markers, f, n, 0, *mask)
+                    np.testing.assert_array_equal(out[1:-1], ref[markers])
+                    np.testing.assert_array_equal(out[[0, -1]], np.full((2, n), 12_345))
+
     def test_specialized_and_generic_em_maps_match_reference(self):
         rng = np.random.default_rng(101)
         M, N = 9, 67

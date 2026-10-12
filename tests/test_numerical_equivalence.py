@@ -4,6 +4,7 @@ __author__ = "Jonas Meisner"
 
 import tracemalloc
 import unittest
+from itertools import product
 from unittest.mock import patch
 
 import numpy as np
@@ -468,28 +469,93 @@ class CudaEquivalenceTest(unittest.TestCase):
                 expected /= expected.sum(axis=1, keepdims=True)
                 np.testing.assert_allclose(qo.get()[:k], expected, atol=1e-15, rtol=0.0)
 
-    def test_fused_zal_secants_and_reduced_gram_match_cpu(self):
+    def test_fused_zal_ring_matches_standalone_products_and_corrections(self):
         cp = self.cp
-        rng = np.random.default_rng(749)
-        for fixed in (False, True):
-            p = rng.uniform(0.1, 0.9, (0 if fixed else 4_103, 5))
-            q = rng.dirichlet(np.ones(5), 71)
-            pd, qd = cp.asarray(p), cp.asarray(q)
-            z = functions.zalState(pd, qd, lib=cp)
-            for i in range(5):
-                a, b = p + rng.normal(0, 0.01, p.shape), p + rng.normal(0, 0.02, p.shape)
-                x, y = q + rng.normal(0, 0.01, q.shape), q + rng.normal(0, 0.02, q.shape)
-                ad, bd, xd, yd = map(cp.asarray, (a, b, x, y))
-                j = z["i"]
-                gpu._zalExtrapolate(cp, pd, qd, ad, bd, xd, yd, z)
-                for key, ref in (("up", a - p), ("vp", b - a), ("uq", x - q), ("vq", y - x)):
-                    np.testing.assert_array_equal(z[key][j].get(), ref.astype(np.float32))
-                n = min(i + 1, 3)
-                u = [z[key][:n].reshape(n, -1) for key in ("up", "vp", "uq", "vq")]
-                ar, br = functions._zalProducts(*(v.get() for v in u), j)
-                ao, bo = gpu._zalProducts(cp, *u, j)
-                np.testing.assert_allclose(ao, ar, atol=1e-11, rtol=1e-12)
-                np.testing.assert_allclose(bo, br, atol=1e-11, rtol=1e-12)
+        keys = ("up", "vp", "uq", "vq")
+        solve = gpu._zalSolve
+
+        def same(a, b):
+            np.testing.assert_array_equal(a, b)
+            self.assertEqual(a.dtype, b.dtype)
+            self.assertEqual(a.tobytes(), b.tobytes())
+
+        for k, depth, fixed, weighted, kind in product(
+            (1, 3, 128), (1, 2, 3), (False, True), (False, True),
+            ("regular", "zero", "singular"),
+        ):
+            with self.subTest(K=k, depth=depth, fixed=fixed, weighted=weighted, kind=kind):
+                rng = np.random.default_rng(749)
+                p = rng.uniform(0.1, 0.9, (0 if fixed else 263, k))
+                q = rng.dirichlet(np.ones(k), 259)
+                w = rng.integers(0, 9, 263, dtype=np.uint32) if weighted else None
+                wd = None if w is None else cp.asarray(w)
+                pd, qd = cp.asarray(p), cp.asarray(q)
+                h = functions.zalState(p, q, depth=depth)
+                z = functions.zalState(pd, qd, depth=depth, lib=cp)
+                for key in keys:
+                    h[key].fill(0)
+                    z[key].fill(0)
+                for _ in range(8):
+                    if kind == "regular":
+                        a, b = (p + rng.normal(0, s, p.shape) for s in (0.003, 0.006))
+                        x, y = (q + rng.normal(0, s, q.shape) for s in (0.001, 0.002))
+                    elif kind == "zero":
+                        a, b, x, y = p.copy(), p.copy(), q.copy(), q.copy()
+                    else:
+                        u = np.where(p > 0.5, -2.0**-16, 2.0**-16)
+                        v = np.where(q > 0.5, -2.0**-16, 2.0**-16)
+                        a, b, x, y = p + u, p + 2 * u, q + v, q + 2 * v
+
+                    # Form the FP32 secants before the fused CUDA call
+                    j, n = h["i"], min(h["n"] + 1, depth)
+                    for key, v in zip(keys, (a - p, b - a, x - q, y - x), strict=True):
+                        h[key][j] = v.astype(np.float32)
+                    h["i"], h["n"] = (j + 1) % depth, n
+                    u = [h[key][:n].reshape(n, -1) for key in keys]
+                    ud = [cp.asarray(v) for v in u]
+                    ar, br = functions._zalProducts(*u, j, w)
+                    A, rhs = gpu._zalProducts(cp, *ud, j, wd, k)
+                    np.testing.assert_allclose(A, ar, atol=1e-11, rtol=1e-12)
+                    np.testing.assert_allclose(rhs, br, atol=1e-11, rtol=1e-12)
+                    ref = solve(A.copy(), rhs.copy())
+                    if kind == "regular":
+                        self.assertIsNotNone(ref)
+
+                    def check(A0, b0):
+                        same(A0, A)
+                        same(b0, rhs)
+                        got = solve(A0, b0)
+                        if ref is None:
+                            self.assertIsNone(got)
+                        else:
+                            same(got, ref)
+                        return got
+
+                    ad, bd, xd, yd = map(cp.asarray, (a, b, x, y))
+                    pr, qr = cp.asarray(a), cp.asarray(x)
+                    base = cp.full_like(pd, -1), cp.full_like(qd, -1)
+                    with patch.object(gpu, "_zalSolve", side_effect=check) as call:
+                        ok = gpu._zalExtrapolate(cp, pd, qd, ad, bd, xd, yd, z, wd, base)
+                    call.assert_called_once()
+                    self.assertEqual(ok, ref is not None)
+                    if ref is None:
+                        functions.zalRestart(h)
+                        for v in base:
+                            np.testing.assert_array_equal(v.get(), -1)
+                    else:
+                        cd = cp.asarray(ref)
+                        gpu._zalCorrect(cp, pr, ud[1], cd)
+                        gpu._zalCorrect(cp, qr, ud[3], cd, nrm=True)
+                        same(base[0].get(), a)
+                        same(base[1].get(), x)
+                    for key in ("d", "i", "n"):
+                        self.assertEqual(z[key], h[key])
+                    for key in keys:
+                        same(z[key].get(), h[key])
+                    for v, r in ((ad, pr), (bd, b), (xd, qr), (yd, y)):
+                        same(v.get(), r.get() if hasattr(r, "get") else r)
+                    same(pd.get(), p)
+                    same(qd.get(), q)
 
     def test_full_device_svd_matches_identity_marker_selection(self):
         cp = self.cp

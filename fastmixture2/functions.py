@@ -127,9 +127,8 @@ def bootWeights(M, h, rng, chrom=None, out=None):
 
 
 ### Safeguard bootstrap refits with the weighted likelihood
-def _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False, state=None):
-    if state is not None:
-        state["status"] = "stalled optimization"
+def _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, S, fixed=False):
+    S["status"] = "stalled optimization"
     if fixed:
         kernels.stepBatchW(G, P, Q, T, u, w)
     else:
@@ -139,8 +138,7 @@ def _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False, sta
         kernels.superQ(Q1, y)
     L1 = kernels.loglikeWeighted(G, P if fixed else P1, Q1, u, w)
     if not np.isfinite(L1):
-        if state is not None:
-            state["status"] = "numerical failure"
+        S["status"] = "numerical failure"
         return L
     if fixed:
         kernels.stepBatchW(G, P, Q1, T, u, w)
@@ -166,8 +164,7 @@ def _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed=False, sta
         if not fixed:
             kernels.acceptRows(P, P1 if first else P2, u)
         np.copyto(Q, Q1 if first else Q2)
-        if state is not None:
-            state["status"] = "accepted"
+        S["status"] = "accepted"
         return L1
     return L
 
@@ -197,7 +194,7 @@ def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, S, Z, L, fixed=False)
             S["status"] = "accepted"
             return L1
     zalRestart(Z)
-    return _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, fixed, state=S)
+    return _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, S, fixed)
 
 
 ### Validate the refit budget and optional mean likelihood tolerance
@@ -270,7 +267,7 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
     counts = {}
 
     print(f"\nBootstrap uncertainty using {B:,} replicates.")
-    print(f"Block length: {h:,} SNPs | Refit iterations: {n_it:,} | Backend: {backend}.")
+    print(f"Block length: {h:,} SNPs | Refit iteration limit: {n_it:,} | Backend: {backend}.")
     if tol is not None:
         print(f"Refit likelihood tolerance: {tol:g} per informative entry.")
     print(f"Bootstrap replicates: 0/{B:,}", end="", flush=True)
@@ -318,11 +315,15 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
         var = lib.asnumpy(var)
     sec = time() - ts
     printTiming("Bootstrap complete.", sec, replace=True)
-    layout = "one ordered marker stream" if chrom is None else f"{len(chrom):,} chromosomes"
+    layout = (
+        "one ordered marker stream"
+        if chrom is None
+        else f"{len(chrom):,} chromosome{'s' if len(chrom) != 1 else ''}"
+    )
     logInfo(
         run,
         f"Bootstrap uncertainty: {sec:,.1f} s | {B:,} replicates | {h:,} SNP blocks | "
-        f"{layout} | {n_it:,} SQP/ZAL refit iterations | {backend}",
+        f"{layout} | up to {n_it:,} SQP/ZAL refit iterations | {backend}",
     )
     term = ", ".join(f"{v:,} {k}" for k, v in counts.items())
     print(f"Bootstrap refit status: {term}.")
@@ -608,10 +609,9 @@ def _zalScore(G, P, P1, P2, Q1, Q2, Z, like, L, ok, tol=0.0):
 
 
 ### Form and score a safeguarded SQP/ZAL proposal
-def _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, fixed, y=None, tol=0.0):
+def _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, y=None, tol=0.0):
     ok = sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y)
-    L1, first = _zalScore(G, P, P1, P2, Q1, Q2, Z, like, L, ok, tol)
-    return P if fixed else (P1 if first else P2), Q1 if first else Q2, L1
+    return _zalScore(G, P, P1, P2, Q1, Q2, Z, like, L, ok, tol)
 
 
 ### Run joint or fixed-P SQP/ZAL optimization
@@ -664,7 +664,7 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     status = "iteration limit"
     for it in range(1, n_it + 1):
         rescued = False
-        A1, B1, L1 = _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, score, L, fixed, y, tole * nrm)
+        L1, first = _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, score, L, y, tole * nrm)
 
         if not scoreImproves(L1, L):
             # Try the scalar EM/QN map before declaring a quadratic stall
@@ -674,8 +674,6 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
             if T is None:
                 T = np.zeros_like(Q)
             L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
-            A1 = P if fixed else (P1 if first else P2)
-            B1 = Q1 if first else Q2
         if not np.isfinite(L1) or (L1 < L and scoreImproves(L, L1)):
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
@@ -684,14 +682,14 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
 
         # Keep accepted buffers when only scoring roundoff lowers the objective
         if L1 >= L:
-            if B1 is Q1:
+            if first:
                 if not fixed:
-                    P, P1 = A1, P
-                Q, Q1 = B1, Q
+                    P, P1 = P1, P
+                Q, Q1 = Q1, Q
             else:
                 if not fixed:
-                    P, P2 = A1, P
-                Q, Q2 = B1, Q
+                    P, P2 = P2, P
+                Q, Q2 = Q2, Q
             L = L1
 
         # Check a small SQP gain against the EM/QN map
@@ -765,10 +763,11 @@ def _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tol=0.0):
 
 
 ### Backtrack likelihood SQP before falling back to EM
-def _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed):
+def _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed, ready=False):
     src = S.pop("base_src", None)
     if (
-        src is not None
+        not ready
+        and src is not None
         and src[0] is G
         and src[1] is P
         and src[2] is Q
@@ -779,7 +778,7 @@ def _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed):
         if not fixed:
             np.copyto(P1, a)
         np.copyto(Q1, b)
-    else:
+    elif not ready:
         sqpMap(G, P, Q, P1, Q1, S, y)
 
     # Require an exact gain above scoring noise
@@ -809,12 +808,14 @@ def _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fixed=F
     L1, first = _zalScore(G, P, P1, P2, Q1, Q2, Z, like, L, ok, S["tol"])
     if scoreImproves(L1, L):
         return L1, first
-    return _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed)
+
+    # A rejected ZAL solve leaves the first map intact
+    return _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed, ready=not ok)
 
 
 ### Run safeguarded SQP/ZAL likelihood optimization
 def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
-    kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed, likelihood=True)
+    M, _, _ = kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed, likelihood=True)
     n_it, tole, check = run["iter"], run["tole"], run["check"]
     off = run.get("off", 0)
     nrm = kernels.stoppingCount(G, q_nrm)
@@ -846,18 +847,15 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         save(P, Q, L, off)
         last = off
 
-    method = "Q-first SQP/ZAL | exact EM/QN rescue"
-    if fixed:
-        method = f"fixed-P {method}"
+    mode = "Q" if fixed else "Q and P"
     quiet = run.get("quiet", False)
-    logInfo(run, f"Optimizer: {method}")
+    logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
     logInfo(run, f"Initial log-likelihood: {L:,.1f}")
     logInfo(run, "Precision: float64 SQP statistics and likelihood checks")
     if not quiet:
         print(f"Initial log-like: {L:,.1f}")
         print()
-        target = "Q" if fixed else "Q and P"
-        print(f"Estimating {target} from genotype likelihoods.")
+        print(f"Estimating {mode} from genotype likelihoods.")
     ts = time()
     lap = ts
     conv = False
@@ -904,7 +902,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                     kernels.stepQ(G, P, Q, T)
                 else:
                     kernels.accelP(G, P, P1, Q, T)
-                kernels.accelQ(Q, Q1, T, genotypeShape(G)[0])
+                kernels.accelQ(Q, Q1, T, M)
                 if y is not None:
                     kernels.superQ(Q1, y)
                 L1 = like(G, P if fixed else P1, Q1)

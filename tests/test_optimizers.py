@@ -218,7 +218,7 @@ class OptimizersTest(unittest.TestCase):
         ### Return one unchanged quadratic proposal
         def stalled(_g, p0, q0, _p1, _p2, q1, _q2, *_args, **_kwargs):
             q1[:] = q0
-            return p0, q1, before
+            return before, True
 
         with patch.object(functions, "_sqpCandidate", side_effect=stalled):
             res = functions.sqpRun(
@@ -247,7 +247,7 @@ class OptimizersTest(unittest.TestCase):
         def stalled(_g, p0, q0, p1, _p2, q1, _q2, *_args, **_kwargs):
             p1[:] = p0
             q1[:] = q0
-            return p1, q1, before
+            return before, True
 
         with patch.object(functions, "_sqpCandidate", side_effect=stalled):
             res = functions.sqpRun(
@@ -285,9 +285,8 @@ class OptimizersTest(unittest.TestCase):
         L = -100.0
         score = MagicMock(side_effect=(np.nextafter(L, np.inf), L + 1.0))
         with patch.object(functions, "sqpZal", return_value=True):
-            a, b, val = functions._sqpCandidate(G, p, q, p1, p2, q1, q2, S, Z, score, L, False)
-        self.assertIs(a, p2)
-        self.assertIs(b, q2)
+            val, first = functions._sqpCandidate(G, p, q, p1, p2, q1, q2, S, Z, score, L)
+        self.assertFalse(first)
         self.assertEqual(val, L + 1.0)
 
     def test_zal_history_uses_memory_bounded_float32_storage(self):

@@ -120,6 +120,7 @@ class GpuModesTest(unittest.TestCase):
                                     np.testing.assert_array_equal(q[y > 0], qr[y > 0])
                                 states.append((it, exact))
 
+                            runtime = []
                             run = {
                                 "iter": 14,
                                 "tole": 0.0,
@@ -128,6 +129,7 @@ class GpuModesTest(unittest.TestCase):
                                 "gpu": True,
                                 "save": save,
                                 "L0": kernels.loglikeMissing(G, p, q),
+                                "log": runtime.append,
                             }
                             with (
                                 patch.object(gpu, "_selectBackend", side_effect=backend),
@@ -136,6 +138,16 @@ class GpuModesTest(unittest.TestCase):
                                 patch.object(defaults, "CHECKPOINT_INTERVAL", 1),
                             ):
                                 res = functions.hybridRun(G, p, q, nrm, y, run, fixed=fixed)
+                            target = "Q" if fixed else "Q and P"
+                            self.assertEqual(
+                                runtime.count(f"Optimizer: bounded SQP/ZAL | {target} | EM/QN rescue"),
+                                1,
+                            )
+                            tiles = [s for s in runtime if s.startswith("CUDA tiles:")]
+                            self.assertEqual(len(tiles), int(stream))
+                            if stream:
+                                self.assertIn("single-buffer", tiles[0])
+                            self.assertFalse(any(s.startswith("CUDA streaming:") for s in runtime))
                             self.assertEqual(backends[0][0], "streamed" if stream else "resident")
                             if not stream and K == 4:
                                 self.assertTrue(backends[0][1])
@@ -252,6 +264,12 @@ class GpuModesTest(unittest.TestCase):
                         text = Path(f"{out}.K4.s42.log").read_text()
                         self.assertIn("\tDevice: CUDA\n", text)
                         self.assertIn("CUDA backend:", text)
+                        target = "Q" if mode == "projection" else "Q and P"
+                        self.assertIn(
+                            f"\tOptimizer: Bounded SQP/ZAL | {target} | EM/QN rescue\n", text
+                        )
+                        self.assertIn("allocation/transfer", text)
+                        self.assertNotIn("Q-first", text)
                         qth, pth = Path(f"{out}.K4.s42.Q"), Path(f"{out}.K4.s42.P")
                         self.assertEqual(
                             qth.read_text().splitlines()[0], "FID\tIID\tPOP1\tPOP2\tPOP3\tPOP4"

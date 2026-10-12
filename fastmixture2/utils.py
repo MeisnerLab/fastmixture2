@@ -389,17 +389,6 @@ def _beagleVariant(line, i):
     return fields[0], fields[2].upper(), fields[1].upper()
 
 
-### Spool one compact Beagle marker row
-def _writeBeagleVariant(out, line, i):
-    row = _beagleVariant(line, i)
-    try:
-        for val in row:
-            val.decode()
-    except UnicodeDecodeError as err:
-        raise ValueError(f"Invalid text encoding on Beagle marker row {i}") from err
-    out.write(b"\t".join(row) + b"\n")
-
-
 ### Write one fixed-size NumPy likelihood-cache header
 def _writeLikelihoodHeader(out, M, N):
     # Reserve header space for the final marker count
@@ -438,7 +427,13 @@ def _writeBeagleData(beagle, out, meta=None):
             if shared.parseLikelihoodLine(X[i], line, support):
                 raise ValueError(f"Invalid Beagle likelihoods on marker row {M + 2}")
             if meta is not None:
-                _writeBeagleVariant(meta, line, M + 2)
+                row = _beagleVariant(line, M + 2)
+                try:
+                    for val in row:
+                        val.decode()
+                except UnicodeDecodeError as err:
+                    raise ValueError(f"Invalid text encoding on Beagle marker row {M + 2}") from err
+                meta.write(b"\t".join(row) + b"\n")
             M += 1
             if M % rows == 0:
                 X.tofile(out)

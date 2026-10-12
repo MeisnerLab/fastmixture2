@@ -147,7 +147,7 @@ def checkFinalRescue(test, cuda=False):
             if not fixed:
                 p2[:] = ps
             q2[:] = qs
-            return p if fixed else p2, q2, Ls
+            return Ls, False
 
         def proposal(cp, d, p, _q, _p1, p2, _q1, q2, *_args):
             if not fixed:

@@ -46,6 +46,67 @@ class CpuScalingTest(unittest.TestCase):
                                     results[0][1], results[1][1], atol=1e-10, rtol=2e-13
                                 )
 
+    def test_fixed_likelihood_em_matches_stable_posterior_weights(self):
+        m, n = 43, 137
+        tiny = np.nextafter(np.float32(0), np.float32(1))
+        edge = np.array(
+            [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0], [1 / 3] * 3,
+             [tiny] * 3, [1, tiny, 0], [tiny, 0, 1], [0, tiny, 1],
+             [tiny, tiny, 0], [tiny, 0, tiny], [0.49, 0.02, 0.49]],
+            dtype=np.float32,
+        )
+        L = edge[np.arange(m * n).reshape(m, n) % len(edge)]
+        L[3], L[:, -1] = np.float32(1 / 3), np.float32(1 / 3)
+        L.flags.writeable = False
+        G = kernels.likelihoodData(L, check=False)
+        ids = np.array([0, 1, *range(3, m, 2)], dtype=np.uint32)
+        weights = np.arange(ids.size, dtype=np.uint32) % 4
+        for k in (3, 17, 128):
+            rng = np.random.default_rng(709 + k)
+            P = rng.uniform(0.05, 0.95, (m, k))
+            P[0], P[1] = 1e-5, 1.0 - 1e-5
+            P[2] = np.where(np.arange(k) % 2, 1e-5, 1.0 - 1e-5)
+            Q = rng.dirichlet(np.ones(k), n)
+            Q[:k] = np.eye(k)
+            p, q, x = P.astype(np.longdouble), Q.astype(np.longdouble), L.astype(np.longdouble)
+            h = np.clip(p @ q.T, np.longdouble(1e-5), np.longdouble(1.0 - 1e-5))
+            z = 1 - h
+            w0, w1, w2 = x[..., 0] * z * z, 2 * x[..., 1] * h * z, x[..., 2] * h * h
+            flat = np.all(x == x[..., :1], axis=2)
+            den = np.where(flat, 1, w0 + w1 + w2)
+            a, b = (w1 + 2 * w2) / (den * h), (2 * w0 + w1) / (den * z)
+            a[flat], b[flat] = 2, 2
+            initial = rng.random(Q.shape) * 0.25
+            P.flags.writeable = Q.flags.writeable = False
+            for masked in (False, True):
+                X = kernels.foldView(G, 1, 3, 1881) if masked else G
+                keep = ~foldMask((m, n), 1, 3, 1881) if masked else np.ones((m, n), bool)
+                aa, bb = np.where(keep, a, 0), np.where(keep, b, 0)
+                for weighted in (False, True):
+                    u, w = (ids, weights) if weighted else (np.arange(m), np.ones(m))
+                    wp = w[:, None] * p[u]
+                    ref = initial + aa[u].T @ wp + bb[u].T @ (w[:, None] - wp)
+                    first = None
+                    for threshold in (10**9, 0):
+                        for rep in range(3):
+                            with self.subTest(K=k, masked=masked, weighted=weighted,
+                                              tiled=threshold == 0, repetition=rep):
+                                T = initial.copy()
+                                with patch.object(defaults, "EM_TILED_MIN_SAMPLES", threshold):
+                                    if weighted:
+                                        kernels.stepBatchW(X, P, Q, T, ids, weights)
+                                    else:
+                                        kernels.stepQ(X, P, Q, T)
+
+                                # The oracle retains precision in complements near the bounds
+                                np.testing.assert_allclose(T, ref, atol=2e-9, rtol=5e-12)
+                                if first is None:
+                                    first = T.copy()
+                                else:
+                                    np.testing.assert_allclose(T, first, atol=1e-10, rtol=2e-13)
+                                np.testing.assert_array_equal(P, p.astype(float))
+                                np.testing.assert_array_equal(Q, q.astype(float))
+
     def test_tiled_em_handles_readonly_storage_and_both_tile_tails(self):
         for kind in ("packed", "likelihood"):
             with self.subTest(kind=kind):
@@ -55,16 +116,22 @@ class CpuScalingTest(unittest.TestCase):
                     data = G["data"]
                     np.save(tmp_path / "data.npy", data)
                     mapped = np.load(tmp_path / "data.npy", mmap_mode="r")
-                    X = {**G, "data": mapped, "mapped": True}
-                    X = kernels.foldView(X, 1, 3, 1881)
-                    results = []
-                    for threshold in (10**9, 0):
-                        p, t = P.copy(), np.zeros_like(Q)
-                        with patch.object(defaults, "EM_TILED_MIN_SAMPLES", threshold):
-                            kernels.accelP(X, P, p, Q, t)
-                        results.append((p, t))
-                    np.testing.assert_allclose(results[0][0], results[1][0], atol=1e-12, rtol=2e-13)
-                    np.testing.assert_allclose(results[0][1], results[1][1], atol=1e-10, rtol=2e-13)
+                    for masked in (False, True):
+                        X = {**G, "data": mapped, "mapped": True}
+                        if masked:
+                            X = kernels.foldView(X, 1, 3, 1881)
+                        results = []
+                        for threshold in (10**9, 0):
+                            p, t = P.copy(), np.zeros_like(Q)
+                            with patch.object(defaults, "EM_TILED_MIN_SAMPLES", threshold):
+                                kernels.accelP(X, P, p, Q, t)
+                            results.append((p, t))
+                        np.testing.assert_allclose(
+                            results[0][0], results[1][0], atol=1e-12, rtol=2e-13
+                        )
+                        np.testing.assert_allclose(
+                            results[0][1], results[1][1], atol=1e-10, rtol=2e-13
+                        )
 
     def test_likelihood_fold_counts_include_flat_entries_only_with_training_support(self):
         M, N, folds, seed = 41, 19, 3, 1881

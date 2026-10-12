@@ -98,6 +98,25 @@ cdef extern from *:
         }
     }
 
+    // Return posterior float64 EM weights at one probability.
+    static inline void fm_gl_ratios(
+            const float *gl, double h, double *a, double *b) {
+        const double u = 1.0 - h;
+        const double l0 = gl[0], l1 = gl[1], l2 = gl[2];
+        const double w1 = 2.0 * l1 * h * u, w2 = l2 * h * h;
+        const double den = l0 * u * u + w1 + w2;
+        if (den < 1e-300) {
+            const double d = (w1 + 2.0 * w2) / 1e-300;
+            a[0] = d / h;
+            b[0] = (2.0 - d) / u;
+            return;
+        }
+        const double inv = 2.0 / den;
+        a[0] = (l1 * u + l2 * h) * inv;
+        b[0] = (l0 * u + l1 * h) * inv;
+    }
+
+
     static inline void fm_gl_q(
             const double *__restrict p, double *__restrict t,
             size_t K, double a, double b, uint32_t w) {
@@ -109,7 +128,7 @@ cdef extern from *:
     }
 
 
-    // Match _likelihoodDosage with nonoverlapping buffers
+    // Accumulate likelihood Q statistics with nonoverlapping buffers
     static inline void fm_gl_q_row(
             const float *__restrict L, const double *__restrict p,
             const double *__restrict Q, double *__restrict t,
@@ -123,11 +142,9 @@ cdef extern from *:
             double h = 0.0;
             for (size_t k = 0; k < K; ++k) h += p[k] * q[k];
             h = fm_em_clamp(h);
-            const double l0 = L[3 * i], l1 = L[3 * i + 1];
-            const double l2 = L[3 * i + 2], u = 1.0 - h;
-            const double w0 = l0 * u * u, w1 = 2.0 * l1 * h * u, w2 = l2 * h * h;
-            const double d = (w1 + 2.0 * w2) / fmax(w0 + w1 + w2, 1e-300);
-            fm_gl_q(p, t + i * K, K, d / h, (2.0 - d) / (1.0 - h), w);
+            double a, b;
+            fm_gl_ratios(L + 3 * i, h, &a, &b);
+            fm_gl_q(p, t + i * K, K, a, b, w);
         }
     }
 
@@ -301,6 +318,7 @@ cdef extern from *:
     FM_DEFINE_Q_WEIGHT(15, _tiled, __restrict)
     FM_DEFINE_Q_WEIGHT(16, _tiled, __restrict)
     """
+    void fm_gl_ratios(const f32*, f64, f64*, f64*) noexcept nogil
     void fm_gl_q_row(const f32*, const f64*, const f64*, f64*, size_t, size_t, u32) noexcept nogil
     void fm_em_partial_generic(
         const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32, size_t
@@ -1377,28 +1395,6 @@ cpdef int stepBatchQPackedW(
     return _stepBatchQPacked(B, P, Q, T, s, &w[0], N, fold >= 0, fold, folds, seed)
 
 
-### Compute posterior dosage from a likelihood triplet
-cdef inline f64 _likelihoodDosage(const f32* gl, const f64 h) noexcept nogil:
-    cdef:
-        f64 l0 = <f64>gl[0]
-        f64 l1 = <f64>gl[1]
-        f64 l2 = <f64>gl[2]
-        f64 u = 1.0 - h
-        f64 w0 = l0 * u * u
-        f64 w1 = 2.0 * l1 * h * u
-        f64 w2 = l2 * h * h
-    return (w1 + 2.0 * w2) / fmax(w0 + w1 + w2, 1e-300)
-
-
-### Compute one pair of informative EM likelihood ratios
-cdef inline void _likelihoodRatios(
-        const f32* gl, f64* a, f64* b, const f64 h
-    ) noexcept nogil:
-    cdef f64 d = _likelihoodDosage(gl, h)
-    a[0] = d / h
-    b[0] = (2.0 - d) / (1.0 - h)
-
-
 ### Accumulate one parameter-neutral likelihood entry
 cdef inline void _innerFlatLikelihood(
         const f64* q, f64* p_a, f64* p_b, f64* q_t,
@@ -1414,7 +1410,7 @@ cdef inline void _innerFlatLikelihood(
         q_t[k] += 2.0 * <f64>w
 
 
-### Accumulate one posterior dosage into P and Q statistics
+### Accumulate posterior weights into P and Q statistics
 cdef inline void _innerLikelihood(
         const f32* gl, const f64* p, const f64* q,
         f64* p_a, f64* p_b, f64* q_t,
@@ -1426,7 +1422,7 @@ cdef inline void _innerLikelihood(
         f64 b = 0.0
         f64 c
         f64 q_k
-    _likelihoodRatios(gl, &a, &b, h)
+    fm_gl_ratios(gl, h, &a, &b)
     c = a - b
     for k in range(K):
         q_k = q[k]
@@ -1447,7 +1443,7 @@ cdef inline void _innerLikelihoodW(
         f64 b = 0.0
         f64 c
         f64 q_k
-    _likelihoodRatios(gl, &a, &b, h)
+    fm_gl_ratios(gl, h, &a, &b)
     c = a - b
     for k in range(K):
         q_k = q[k]
@@ -1629,18 +1625,25 @@ cpdef int stepQLikelihood(
         Py_ssize_t i, j, k, x
         int tid, n_thr
         bint flat
-        f64 h, d, a, b, c
+        f64 h, a, b, c
     n_thr = _emWorkers(N, K, M)
     L = N * K
     q_all = <f64*>calloc(n_thr * L, sizeof(f64))
     tid = 0
     q_thr = NULL
+    a = b = 0.0
     if q_all is NULL:
         _memoryError()
     with nogil, parallel(num_threads=n_thr):
         tid = omp.omp_get_thread_num()
         q_thr = &q_all[tid * L]
+
+        # Privatize coefficients before native writes
+        a = b = 0.0
         for j in prange(M, schedule="static"):
+            if fold < 0:
+                fm_gl_q_row(&G[j, 0, 0], &P[j, 0], &Q[0, 0], q_thr, N, K, 1)
+                continue
             for i in range(N):
                 if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
                     continue
@@ -1650,9 +1653,7 @@ cpdef int stepQLikelihood(
                         q_thr[i * K + k] += 2.0
                     continue
                 h = _clampP(_computeH(&P[j, 0], &Q[i, 0], K))
-                d = _likelihoodDosage(&G[j, i, 0], h)
-                a = d / h
-                b = (2.0 - d) / (1.0 - h)
+                fm_gl_ratios(&G[j, i, 0], h, &a, &b)
                 c = a - b
                 for k in range(K):
                     q_thr[i * K + k] += P[j, k] * c + b
@@ -1681,19 +1682,28 @@ cdef int _stepBatchQLikelihood(
         Py_ssize_t i, j, k, marker, x
         int tid, n_thr
         bint flat
-        f64 h, d, a, b, c
+        f64 h, a, b, c
     n_thr = _emWorkers(N, K, M)
     L = N * K
     q_all = <f64*>calloc(n_thr * L, sizeof(f64))
     tid = 0
     q_thr = NULL
+    a = b = 0.0
     if q_all is NULL:
         _memoryError()
     with nogil, parallel(num_threads=n_thr):
         tid = omp.omp_get_thread_num()
         q_thr = &q_all[tid * L]
+
+        # Privatize coefficients before native writes
+        a = b = 0.0
         for j in prange(M, schedule="static"):
             marker = s[j]
+            if fold < 0:
+                fm_gl_q_row(
+                    &G[marker, 0, 0], &P[marker, 0], &Q[0, 0], q_thr, N, K, w[j]
+                )
+                continue
             for i in range(N):
                 if fold >= 0 and heldOut(marker, i, N, fold, folds, seed):
                     continue
@@ -1703,9 +1713,7 @@ cdef int _stepBatchQLikelihood(
                         q_thr[i * K + k] += 2.0 * <f64>w[j]
                     continue
                 h = _clampP(_computeH(&P[marker, 0], &Q[i, 0], K))
-                d = _likelihoodDosage(&G[marker, i, 0], h)
-                a = d / h
-                b = (2.0 - d) / (1.0 - h)
+                fm_gl_ratios(&G[marker, i, 0], h, &a, &b)
                 c = a - b
                 for k in range(K):
                     q_thr[i * K + k] += <f64>w[j] * (P[marker, k] * c + b)
@@ -1753,14 +1761,14 @@ cdef int _tiledEm(
         f64* p_all
         f64* pa
         f64* pb
-        f64 h, d, sa, sb
+        f64 h, sa, sb
 
     # Align packed decode blocks to BED bytes
     n_blk -= n_blk & 3
     mb = nb = b = e = beg = end = j = marker = z = i = k = x = r = 0
     tid = 0
     w = 1
-    h = d = sa = sb = 0.0
+    h = sa = sb = 0.0
     g = NULL
     g_buf = NULL
     pa = pb = NULL
@@ -1820,9 +1828,7 @@ cdef int _tiledEm(
                                     sa = sb = 2.0
                                 else:
                                     h = _clampP(_computeH(&P[marker, 0], &Q[z + i, 0], K))
-                                    d = _likelihoodDosage(&L[marker, z + i, 0], h)
-                                    sa = d / h
-                                    sb = (2.0 - d) / (1.0 - h)
+                                    fm_gl_ratios(&L[marker, z + i, 0], h, &sa, &sb)
                                 fm_gl_q(&P[marker, 0], &T[z + i, 0], K, sa, sb, w)
                             elif flatLikelihood(
                                     L[marker, z + i, 0], L[marker, z + i, 1],
@@ -1836,11 +1842,16 @@ cdef int _tiledEm(
                                     pa, pb, &T[z + i, 0], w, K, h
                                 )
                         continue
-                    if not masked and (z & 3) == 0:
-                        _unpackPackedRow(&B[marker, z >> 2], g_buf, r)
+                    if not masked:
+                        i = 0
+                        while i < r and ((z + i) & 3):
+                            g_buf[i] = decodePacked(&B[marker, 0], z + i)
+                            i += 1
+                        if i < r:
+                            _unpackPackedRow(&B[marker, (z + i) >> 2], g_buf + i, r - i)
                     else:
                         for i in range(r):
-                            if masked and heldOut(marker, z + i, N, fold, folds, seed):
+                            if heldOut(marker, z + i, N, fold, folds, seed):
                                 g_buf[i] = 9
                             else:
                                 g_buf[i] = decodePacked(&B[marker, 0], z + i)

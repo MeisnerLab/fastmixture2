@@ -260,10 +260,12 @@ class BootstrapTest(unittest.TestCase):
             self.assertTrue(np.all(np.isfinite(se)))
             self.assertTrue(np.all(se >= 0.0))
             self.assertIn("Bootstrap uncertainty using 2 replicates.", console.getvalue())
+            self.assertIn("Refit iteration limit: 3", console.getvalue())
             self.assertIn(f"Saved Q standard errors as {qth}", console.getvalue())
             log = Path(f"{out}.K3.s42.log").read_text()
             self.assertIn("| 2 replicates | 10 SNP blocks |", log)
-            self.assertIn("SNP blocks | 1 chromosomes | 3 SQP/ZAL refit iterations | CPU", log)
+            self.assertIn("SNP blocks | 1 chromosome | up to 3 SQP/ZAL refit iterations | CPU", log)
+            self.assertNotIn("\tBootstrap replicates:", log)
             self.assertIn(f"\tQ standard errors: {qth}\n", log)
 
     def test_weighted_bootstrap_map_matches_materialized_markers(self):
@@ -560,7 +562,7 @@ class BootstrapTest(unittest.TestCase):
                         if rescue:
                             state(None if fixed else args[1], args[2], 4)
                             return -80.0
-                        return args[-2]
+                        return args[-3]
 
                     with (
                         patch.object(functions, "sqpMap", side_effect=sqp_map),
@@ -615,6 +617,7 @@ class BootstrapTest(unittest.TestCase):
             ):
                 with self.subTest(fixed=fixed, scores=scores):
                     p, q = P.copy(), Q.copy()
+                    S = {}
                     p1, p2, q1, q2 = (
                         np.empty_like(P),
                         np.empty_like(P),
@@ -636,19 +639,26 @@ class BootstrapTest(unittest.TestCase):
                             None,
                             int(w.sum()),
                             -100.0,
+                            S,
                             fixed,
                         )
                     np.testing.assert_array_equal(p[1::2], P[1::2])
                     if not np.isfinite(scores[0]) or scores[0] < -100:
                         self.assertEqual(L, -100.0)
+                        self.assertEqual(
+                            S["status"],
+                            "numerical failure" if not np.isfinite(scores[0]) else "stalled optimization",
+                        )
                         np.testing.assert_array_equal(p, P)
                         np.testing.assert_array_equal(q, Q)
                     elif len(scores) == 3:
                         self.assertEqual(L, -80.0)
+                        self.assertEqual(S["status"], "accepted")
                         np.testing.assert_array_equal(q, q2)
                         np.testing.assert_array_equal(p[u], P[u] if fixed else p2[u])
                     else:
                         self.assertEqual(L, -90.0)
+                        self.assertEqual(S["status"], "accepted")
                         np.testing.assert_array_equal(q, q1)
                         np.testing.assert_array_equal(p[u], P[u] if fixed else p1[u])
 
