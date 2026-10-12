@@ -1788,10 +1788,11 @@ cdef int _tiledEm(
             tid = omp.omp_get_thread_num()
             n_thr = omp.omp_get_num_threads()
 
-            # Initialize thread-local pointers before storage dispatch
+            # Initialize thread-local scratch before storage dispatch
             g = NULL
             g_buf = NULL
             pa = pb = NULL
+            sa = sb = 0.0
             if tid == 0:
                 used[0] = n_thr
             beg = N * tid // n_thr
@@ -1846,7 +1847,7 @@ cdef int _tiledEm(
                         i = 0
                         while i < r and ((z + i) & 3):
                             g_buf[i] = decodePacked(&B[marker, 0], z + i)
-                            i += 1
+                            i = i + 1
                         if i < r:
                             _unpackPackedRow(&B[marker, (z + i) >> 2], g_buf + i, r - i)
                     else:
