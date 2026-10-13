@@ -1657,11 +1657,11 @@ __device__ __forceinline__ float gl_dosagef(
     return (w1 + 2.0f * w2) / fmaxf(w0 + w1 + w2, 1e-30f);
 }
 
-// Return neutral or posterior float64 EM weights at one probability.
+// Return posterior float64 EM weights at one probability.
 __device__ __forceinline__ void gl_ratios(
         const float *gl, double h, double &a, double &b) {
-    a = b = 2.0;
-    if (gl_flat(gl)) return;
+    a = b = 0.0;
+    if (signbit(gl[0]) || gl_flat(gl)) return;
     const double u = 1.0 - h;
     const double l0 = (double)gl[0], l1 = (double)gl[1], l2 = (double)gl[2];
     const double w1 = 2.0 * l1 * h * u, w2 = l2 * h * h;
@@ -1677,11 +1677,11 @@ __device__ __forceinline__ void gl_ratios(
     b = (l0 * u + l1 * h) * inv;
 }
 
-// Skip probability products for exactly uniform likelihoods.
+// Form posterior EM weights for one informative triplet.
 __device__ __forceinline__ void gl_weights(
         const float *gl, const double *p, const double *q, double &a, double &b) {
-    a = b = 2.0;
-    if (gl_flat(gl)) return;
+    a = b = 0.0;
+    if (signbit(gl[0]) || gl_flat(gl)) return;
     double h = 0.0;
     #pragma unroll
     for (int k = 0; k < FM_K; ++k) h += p[k] * q[k];
@@ -1753,7 +1753,7 @@ extern "C" __global__ void update_p_likelihood(
     for (int n = threadIdx.x; n < N; n += FM_BLOCK) {
         const double *q = Q + (long long)n * FM_K;
         const float *x_gl = gl + ((long long)m * N + n) * 3;
-        if (signbit(x_gl[0])) continue;
+        if (signbit(x_gl[0]) || gl_flat(x_gl)) continue;
         double a, b;
         gl_weights(x_gl, p, q, a, b);
         #pragma unroll
@@ -1788,7 +1788,7 @@ extern "C" __global__ void update_q_likelihood(
     for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
         const double *p = P + (long long)m * FM_K;
         const float *x_gl = gl + ((long long)m * N + n) * 3;
-        if (signbit(x_gl[0])) continue;
+        if (signbit(x_gl[0]) || gl_flat(x_gl)) continue;
         double a, b;
         gl_weights(x_gl, p, q, a, b);
         const double c = a - b;
@@ -1803,9 +1803,15 @@ extern "C" __global__ void update_q_likelihood(
         double x[FM_K];
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) {
-            raw += sh_gl64[FM_GL_INDEX(k)];
-            x[k] = gl_clamp(q[k] * sh_gl64[FM_GL_INDEX(k)] / (2.0 * M));
-            sum += x[k];
+            x[k] = q[k] * sh_gl64[FM_GL_INDEX(k)];
+            raw += x[k];
+        }
+        if (raw > 0.0) {
+            #pragma unroll
+            for (int k = 0; k < FM_K; ++k) {
+                x[k] = gl_clamp(x[k] / raw);
+                sum += x[k];
+            }
         }
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) {
@@ -1825,7 +1831,7 @@ extern "C" __global__ void accumulate_q_likelihood(
     for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
         const double *p = P + (long long)m * FM_K;
         const float *x_gl = gl + ((long long)m * N + n) * 3;
-        if (signbit(x_gl[0])) continue;
+        if (signbit(x_gl[0]) || gl_flat(x_gl)) continue;
         double a, b;
         gl_weights(x_gl, p, q, a, b);
         #pragma unroll
@@ -1843,8 +1849,7 @@ extern "C" __global__ void accumulate_q_likelihood(
 
 // Solve accumulated streamed likelihood Q statistics.
 extern "C" __global__ void solve_q_likelihood(
-        int M, int N, const double *Q, const double *stat,
-        double *Q_out) {
+        int N, const double *Q, const double *stat, double *Q_out) {
     const int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= N) return;
     double sum = 0.0;
@@ -1853,9 +1858,15 @@ extern "C" __global__ void solve_q_likelihood(
     #pragma unroll
     for (int k = 0; k < FM_K; ++k) {
         const long long z = (long long)n * FM_K + k;
-        raw += stat[z];
-        x[k] = gl_clamp(Q[z] * stat[z] / (2.0 * M));
-        sum += x[k];
+        x[k] = Q[z] * stat[z];
+        raw += x[k];
+    }
+    if (raw > 0.0) {
+        #pragma unroll
+        for (int k = 0; k < FM_K; ++k) {
+            x[k] = gl_clamp(x[k] / raw);
+            sum += x[k];
+        }
     }
     #pragma unroll
     for (int k = 0; k < FM_K; ++k) {
@@ -1908,53 +1919,9 @@ extern "C" __global__ void likelihood_loglike(
     }
 }
 
-// Count training likelihood entries from their lossless fold tags.
+// Count informative training entries.
 extern "C" __global__ void count_likelihood_samples(
-        const float *gl, int M, int N, int last, double *out) {
-    const int n = blockIdx.x;
-    if (n >= N) return;
-    double count = 0.0;
-    double info = 0.0;
-    for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
-        const float *x = gl + ((long long)m * N + n) * 3;
-        if (!signbit(x[0])) {
-            count += 2.0;
-            info += gl_flat(x) ? 0.0 : 1.0;
-        }
-    }
-    for (int d = 16; d > 0; d >>= 1) {
-        count += __shfl_down_sync(0xffffffff, count, d);
-        info += __shfl_down_sync(0xffffffff, info, d);
-    }
-    extern __shared__ double sh_count[];
-    const int lane = threadIdx.x & 31;
-    const int warp = threadIdx.x >> 5;
-    const int warps = FM_BLOCK / 32;
-    if (lane == 0) {
-        sh_count[warp] = count;
-        sh_count[warps + warp] = info;
-    }
-    __syncthreads();
-    if (warp == 0) {
-        count = lane < warps ? sh_count[lane] : 0.0;
-        info = lane < warps ? sh_count[warps + lane] : 0.0;
-        for (int d = 16; d > 0; d >>= 1) {
-            count += __shfl_down_sync(0xffffffff, count, d);
-            info += __shfl_down_sync(0xffffffff, info, d);
-        }
-        if (lane == 0) {
-            // Negative counts mark uninformative training data
-            const double prev = out[n];
-            const double total = fabs(prev) + count;
-            const bool supported = prev > 0.0 || info > 0.0;
-            out[n] = supported ? total : (last ? 0.0 : -total);
-        }
-    }
-}
-
-// Count informative entries independently of the EM normalization counts.
-extern "C" __global__ void count_informative_likelihood_samples(
-        const float *gl, int M, int N, int last, double *out) {
+        const float *gl, int M, int N, double *out) {
     const int n = blockIdx.x;
     if (n >= N) return;
     double count = 0.0;
@@ -1986,6 +1953,7 @@ extern "C" __global__ void deviance_fold_likelihood(
         if (signbit(x[0])) {
             const float l0f = fabsf(x[0]);
             const float l1f = fabsf(x[1]);
+            if (gl_flat_triplet(l0f, l1f, x[2])) continue;
             const double *q = Q + (long long)n * FM_K;
             dev -= log(gl_value(l0f, l1f, x[2], p, q));
             count += 1.0;
@@ -2712,7 +2680,7 @@ def _tiledBackend(
     names = ["tile_weights", "tile_outer", "tile_solve"]
     names.append("likelihood_loglike" if gl else "packed_loglike")
     if gl:
-        names.extend(("update_q_likelihood", "count_informative_likelihood_samples"))
+        names.extend(("update_q_likelihood", "count_likelihood_samples"))
         if not fixed:
             names.append("update_p_likelihood")
         if not resident:
@@ -2721,7 +2689,7 @@ def _tiledBackend(
         names.extend(("likelihood_weights32" if gl else "tile_weights32", "tile_outer32"))
     if "fold" in G:
         names.extend(
-            ("mask_likelihood_fold", "count_likelihood_samples", "deviance_fold_likelihood")
+            ("mask_likelihood_fold", "deviance_fold_likelihood")
             if gl
             else ("mask_packed_fold", "count_packed_samples", "deviance_fold_packed")
         )
@@ -3374,22 +3342,22 @@ def _streamedBackend(
 
 ### Attach likelihood counts and optional CV masking
 def _prepareFold(D, G, kern):
-    if D.get("gl", False):
-        D["informative_count"] = kern["count_informative_likelihood_samples"]
-        D["informative_nrm"] = D["cp"].empty(D["N"], dtype=D["cp"].float64)
+    gl = D.get("gl", False)
+    if gl or "fold" in G:
+        D.update(
+            train_nrm=D["cp"].empty(D["N"], dtype=D["cp"].float64),
+            fold_count=kern["count_likelihood_samples" if gl else "count_packed_samples"],
+        )
     if "fold" not in G:
         return
-    gl = D.get("gl", False)
     D.update(
         fold_mask=kern["mask_likelihood_fold" if gl else "mask_packed_fold"],
         fold=int(G["fold"]),
         folds=int(G["folds"]),
         fold_seed=int(G["fold_seed"]),
-        train_nrm=D["cp"].empty(D["N"], dtype=D["cp"].float64),
         cv_rows=D["cp"].empty(
             (D["M"] if D["mode"] == "resident" else D["chunk"], 2), dtype=D["cp"].float64
         ),
-        fold_count=kern["count_likelihood_samples" if gl else "count_packed_samples"],
         fold_deviance=kern["deviance_fold_likelihood" if gl else "deviance_fold_packed"],
     )
     if not gl:
@@ -3422,19 +3390,18 @@ def _foldTiles(D, tiles):
 
 
 ### Count training entries on the device
-def _foldCounts(D, informative=False):
+def _foldCounts(D):
     np = D["np"]
     gl = D.get("gl", False)
-    out = D["informative_nrm"] if informative else D["train_nrm"]
-    count = D["informative_count"] if informative else D["fold_count"]
+    out, count = D["train_nrm"], D["fold_count"]
     out.fill(0.0)
     if D["mode"] == "resident":
         tiles = ((0, D["M"], D["M"], D["G"]),)
     else:
         tiles = _backendTiles(D, cache=True)
-    for _, e, m, B in tiles:
+    for _, _, m, B in tiles:
         args = (
-            (B, np.int32(m), np.int32(D["N"]), np.int32(e == D["M"]), out)
+            (B, np.int32(m), np.int32(D["N"]), out)
             if gl
             else (B, np.int32(m), np.int32(D["N"]), np.int32(D["L"]), out)
         )
@@ -3443,21 +3410,16 @@ def _foldCounts(D, informative=False):
 
 
 ### Count entries for stopping normalization
-def _fitNormalization(D, q_nrm, run, gl=False):
+def _fitNormalization(D, q_nrm, run):
     cp, np = D["cp"], D["np"]
-    if gl:
-        nrm = _foldCounts(D, informative=True)
-        if "fold" in D and bool(cp.any(nrm == 0.0).get()):
-            raise ValueError(
-                "A CV fold leaves a sample without informative training entries. Reduce --cv"
-            )
-        return float(cp.sum(nrm).get() / 2.0)
-    if "fold_count" not in D or run.get("host_fold_nrm", False):
+    gl = D.get("gl", False)
+    if not gl and ("fold_count" not in D or run.get("host_fold_nrm", False)):
         return float(np.sum(q_nrm) / 2.0)
-    nrm_train = _foldCounts(D)
-    if bool(cp.any(nrm_train == 0.0).get()):
-        raise ValueError("A CV fold leaves a sample without observed genotypes. Reduce --cv")
-    return float(cp.sum(nrm_train).get() / 2.0)
+    nrm = _foldCounts(D)
+    if (not gl or "fold" in D) and bool(cp.any(nrm == 0.0).get()):
+        kind = "informative training entries" if gl else "observed genotypes"
+        raise ValueError(f"A CV fold leaves a sample without {kind}. Reduce --cv")
+    return float(cp.sum(nrm).get() / 2.0)
 
 
 ### Evaluate exact held-out deviance on original device tiles
@@ -3609,7 +3571,7 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
     blas = mixed and _useBlas(K)
     names = [
         "update_q_likelihood",
-        "count_informative_likelihood_samples",
+        "count_likelihood_samples",
         "likelihood_loglike",
         "sqp_q_likelihood",
     ]
@@ -3625,7 +3587,7 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
             names.append("solve_p_statistics")
     if "fold" in G:
         names.extend(
-            ("mask_likelihood_fold", "count_likelihood_samples", "deviance_fold_likelihood")
+            ("mask_likelihood_fold", "deviance_fold_likelihood")
         )
     kern, t_comp = _compileKernels(cp, K, block, names, gl=True, opt=True, aux=True)
     ts = perf_counter()
@@ -3734,7 +3696,7 @@ def _likelihoodStreamedBackend(
         "accumulate_q_likelihood",
         "solve_q_likelihood",
         "likelihood_loglike",
-        "count_informative_likelihood_samples",
+        "count_likelihood_samples",
         "accumulate_q_sqp_likelihood",
         "solve_q_statistics",
     ]
@@ -3742,7 +3704,7 @@ def _likelihoodStreamedBackend(
         names.extend(("update_p_likelihood", "sqp_p_likelihood"))
     if "fold" in G:
         names.extend(
-            ("mask_likelihood_fold", "count_likelihood_samples", "deviance_fold_likelihood")
+            ("mask_likelihood_fold", "deviance_fold_likelihood")
         )
     kern, t_comp = _compileKernels(cp, K, block, names, gl=True, opt=True, aux=True)
     ts = perf_counter()
@@ -3822,7 +3784,7 @@ def _likelihoodStreamedMap(D, p, q, p_out, q_out):
     D["q_solve"](
         ((D["N"] + block - 1) // block,),
         (block,),
-        (D["np"].int32(D["M"]), D["np"].int32(D["N"]), q, D["q_stat"], q_out),
+        (D["np"].int32(D["N"]), q, D["q_stat"], q_out),
     )
 
 
@@ -3980,7 +3942,7 @@ def _selectBackend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
             cache = _qCacheBytes(Q.shape[0], Q.shape[1])
     fold = 0
     if "fold" in G:
-        fold = 8 * Q.shape[0] + 16 * P.shape[0]
+        fold = (0 if gl else 8 * Q.shape[0]) + 16 * P.shape[0]
     nrm_bytes = 8 * Q.shape[0] if gl else 0
     need = G["data"].nbytes + params + y_bytes + fold + nrm_bytes + 8 * P.shape[0] + (64 << 20)
     if need + cache + reserve > free:
@@ -4205,7 +4167,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
     off = run.get("off", 0)
     n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
     n_mixed = max(0, n_it - n_tail) if D["mode"] == "resident" and not off else 0
-    nrm = _fitNormalization(D, q_nrm, run, gl=True)
+    nrm = _fitNormalization(D, q_nrm, run)
     p, q = D["P"], D["Q"]
     L = D["likelihood"](D, p, q) if L0 is None or "y_idx" in D else float(L0)
     p1, p2, q1, q2 = D["p1"], D["p2"], D["q1"], D["q2"]
@@ -4497,6 +4459,17 @@ extern "C" __global__ void boot_weights(
     );
 }
 
+// Identify entries that contribute to bootstrap EM statistics.
+__device__ bool boot_observed(const DATA *G, unsigned int row, int i,
+        int N, int stride) {
+#if GL
+    const float *g = G + ((long long)row * N + i) * 3;
+    return !signbit(g[0]) && !gl_flat(g);
+#else
+    return decode_geno(G + (long long)row * stride, i) != 9;
+#endif
+}
+
 // Reduce one statistic without atomics.
 __device__ double boot_sum(double x) {
     __shared__ double buf[128];
@@ -4516,14 +4489,14 @@ __device__ double boot_sum(double x) {
     return x;
 }
 
-// Decode one entry and retain neutral missing/flat contributions.
+// Score one entry, retaining uniform GL constants.
 __device__ double boot_entry(const DATA *G, unsigned int row, int i,
-        int N, int stride, double h, bool score) {
+        int N, int stride, double h) {
     const double u = 1.0 - h;
 #if GL
     const float *g = G + ((long long)row * N + i) * 3;
-    if (g[0] == g[1] && g[1] == g[2])
-        return log(fmax((double)g[0], 1e-300));
+    if (signbit(g[0])) return 0.0;
+    if (gl_flat(g)) return log(fmax((double)g[0], 1e-300));
     const double a = g[0] * u * u;
     const double b = 2.0 * g[1] * h * u;
     const double c = g[2] * h * h;
@@ -4531,20 +4504,22 @@ __device__ double boot_entry(const DATA *G, unsigned int row, int i,
     return log(den);
 #else
     const int code = (G[(long long)row * stride + (i >> 2)] >> (2 * (i & 3))) & 3;
-    if (code == 1) return score ? 0.0 : 2.0 * h;
+    if (code == 1) return 0.0;
     const double d = code == 0 ? 2.0 : (code == 2 ? 1.0 : 0.0);
-    return score ? d * log(h) + (2.0 - d) * log(u) : d;
+    return d * log(h) + (2.0 - d) * log(u);
 #endif
 }
 
-// Preserve exactly neutral likelihood triplets in EM statistics.
+// Form posterior EM weights for an observed bootstrap entry.
 __device__ void boot_ratios(const DATA *G, unsigned int row, int i,
         int N, int stride, double h, double &a, double &b) {
 #if GL
     const float *g = G + ((long long)row * N + i) * 3;
     gl_ratios(g, h, a, b);
 #else
-    const double d = boot_entry(G, row, i, N, stride, h, false);
+    const double d = decode_geno(G + (long long)row * stride, i);
+    a = b = 0.0;
+    if (d == 9.0) return;
     a = d / h;
     b = (2.0 - d) / (1.0 - h);
 #endif
@@ -4555,14 +4530,24 @@ extern "C" __global__ void boot_p(const DATA *G, const unsigned int *s,
         const unsigned int *w, const double *p, const double *q, double *out,
         int M, int N, int stride, int score) {
     for (int j = blockIdx.x; j < M; j += gridDim.x) {
-        double a[BK] = {}, b[BK] = {}, L = 0.0;
         const double *pj = p + (long long)j * BK;
+        if (w[j] == 0) {
+            if (score) {
+                if (threadIdx.x == 0) out[j] = 0.0;
+            } else {
+                for (int k = threadIdx.x; k < BK; k += 128)
+                    out[(long long)j * BK + k] = pj[k];
+            }
+            continue;
+        }
+        double a[BK] = {}, b[BK] = {}, L = 0.0;
         for (int i = threadIdx.x; i < N; i += 128) {
+            if (!score && !boot_observed(G, s[j], i, N, stride)) continue;
             const double *qi = q + (long long)i * BK;
             double h = 0.0;
             for (int k = 0; k < BK; ++k) h += pj[k] * qi[k];
             h = fmax(1e-5, fmin(h, 1.0 - 1e-5));
-            if (score) L += boot_entry(G, s[j], i, N, stride, h, true);
+            if (score) L += boot_entry(G, s[j], i, N, stride, h);
             else {
                 double x, y;
                 boot_ratios(G, s[j], i, N, stride, h, x, y);
@@ -4578,9 +4563,10 @@ extern "C" __global__ void boot_p(const DATA *G, const unsigned int *s,
         } else {
             for (int k = 0; k < BK; ++k) {
                 const double x = boot_sum(a[k]), y = boot_sum(b[k]);
-                const double z = pj[k] * x / (pj[k] * (x - y) + y);
+                const double den = pj[k] * (x - y) + y;
                 if (threadIdx.x == 0)
-                    out[(long long)j * BK + k] = fmax(1e-5, fmin(z, 1.0 - 1e-5));
+                    out[(long long)j * BK + k] = den > 0.0
+                        ? fmax(1e-5, fmin(pj[k] * x / den, 1.0 - 1e-5)) : pj[k];
             }
         }
     }
@@ -4594,6 +4580,7 @@ extern "C" __global__ void boot_q(const DATA *G, const unsigned int *s,
         const double *qi = q + (long long)i * BK;
         double a[BK] = {};
         for (int j = threadIdx.x; j < M; j += 128) {
+            if (w[j] == 0 || !boot_observed(G, s[j], i, N, stride)) continue;
             const double *pj = p + (long long)j * BK;
             double h = 0.0;
             for (int k = 0; k < BK; ++k) h += pj[k] * qi[k];
@@ -4609,13 +4596,19 @@ extern "C" __global__ void boot_q(const DATA *G, const unsigned int *s,
     }
 }
 
-// Normalize one Q map with the resampled marker count.
+// Normalize one Q map by its weighted informative statistics.
 extern "C" __global__ void boot_solve(const double *q, const double *t,
-        double *out, int N, double den) {
+        double *out, int N) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N;
             i += blockDim.x * gridDim.x) {
         double sum = 0.0;
         const long long z = (long long)i * BK;
+        double den = 0.0;
+        for (int k = 0; k < BK; ++k) den += q[z+k] * t[z+k];
+        if (!(den > 0.0)) {
+            for (int k = 0; k < BK; ++k) out[z+k] = q[z+k];
+            continue;
+        }
         for (int k = 0; k < BK; ++k) {
             const double x = fmax(1e-5, fmin(q[z+k] * t[z+k] / den, 1.0 - 1e-5));
             out[z+k] = x;
@@ -4780,7 +4773,7 @@ def _bootScan(D, p, q, p1=None, q1=None):
     kern["boot_solve"](
         (min(65535, (N + 127) // 128),),
         (128,),
-        (q, D["T"], q1, np.int32(N), np.float64(2 * D["M"])),
+        (q, D["T"], q1, np.int32(N)),
     )
     _superQ(D, q1)
 

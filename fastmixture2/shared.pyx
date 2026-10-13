@@ -979,45 +979,38 @@ cpdef void maskFoldPacked(
         _maskPackedRow(&B[j, 0], j, N, fold, folds, seed)
 
 
-### Count training likelihood entries without materializing a fold
-cdef inline f64 _countLikelihoodSample(
-        const f32* gl, const Py_ssize_t M, const Py_ssize_t N,
-        const Py_ssize_t sample, const Py_ssize_t fold,
-        const Py_ssize_t folds, const uint64_t seed
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t j
-        f64 n = 0.0
-
-    # Stop scanning once informative training data is found
-    for j in range(M):
-        if not heldOut(j, sample, N, fold, folds, seed):
-            if not flatLikelihood(
-                    gl[(j * N + sample) * 3], gl[(j * N + sample) * 3 + 1],
-                    gl[(j * N + sample) * 3 + 2]
-                ):
-                break
-    else:
-        return 0.0
-
-    # Count all unmasked entries, including uniform likelihoods
-    for j in range(M):
-        if not heldOut(j, sample, N, fold, folds, seed):
-            n += 2.0
-    return n
-
-
 ### Count per-sample likelihood observations outside one fold
-cpdef void countLikelihoodFold(
+cpdef int countLikelihoodFold(
         const f32[:, :, ::1] L, f64[::1] q_nrm,
         const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
-    ) noexcept nogil:
+    ) except -1 nogil:
     cdef:
+        f64* count
+        f64* count_all
         Py_ssize_t M = L.shape[0]
         Py_ssize_t N = L.shape[1]
-        Py_ssize_t i
+        Py_ssize_t i, j
+        int n_thr = _sharedWorkers(M, N, sizeof(f64), 1)
+        int tid
+        size_t mem = 0
+    _workspaceSize(&mem, <size_t>n_thr, <size_t>N, sizeof(f64))
+    count_all = <f64*>calloc(1, mem)
+    if count_all is NULL:
+        _memoryError()
+    count = NULL
+    with nogil, parallel(num_threads=n_thr):
+        count = &count_all[omp.omp_get_thread_num() * N]
+        for j in prange(M, schedule="static"):
+            for i in range(N):
+                if not flatLikelihood(L[j, i, 0], L[j, i, 1], L[j, i, 2]):
+                    if not heldOut(j, i, N, fold, folds, seed):
+                        count[i] += 2.0
     for i in prange(N, schedule="static"):
-        q_nrm[i] = _countLikelihoodSample(&L[0, 0, 0], M, N, i, fold, folds, seed)
+        q_nrm[i] = 0.0
+        for tid in range(n_thr):
+            q_nrm[i] += count_all[tid * N + i]
+    free(count_all)
+    return 0
 
 
 ### Count informative entries for stopping
@@ -1072,13 +1065,17 @@ cpdef uint64_t informativeWeightedCount(
 ### Initialize one supervised likelihood-frequency row
 cdef inline void _likelihoodLabelRow(
         const u8* y, const f32* gl, f64* p, f64* total,
-        const Py_ssize_t* count, const Py_ssize_t N,
+        Py_ssize_t* count, const Py_ssize_t N,
         const Py_ssize_t K
     ) noexcept nogil:
     cdef:
         Py_ssize_t i, it, k
-        bint flat
         f64 a, p1, d, u, l0, l1, l2, w0, w1, w2, den
+    for k in range(K):
+        count[k] = 0
+    for i in range(N):
+        if 0 < y[i] <= K and not flatLikelihood(gl[3 * i], gl[3 * i + 1], gl[3 * i + 2]):
+            count[y[i] - 1] += 1
     for k in range(K):
         if count[k] > 0:
             p[k] = 0.3
@@ -1097,12 +1094,13 @@ cdef inline void _likelihoodLabelRow(
             l0 = <f64>gl[3 * i]
             l1 = <f64>gl[3 * i + 1]
             l2 = <f64>gl[3 * i + 2]
-            flat = flatLikelihood(<f32>l0, <f32>l1, <f32>l2)
+            if flatLikelihood(<f32>l0, <f32>l1, <f32>l2):
+                continue
             w0 = l0 * u * u
             w1 = 2.0 * l1 * a * u
             w2 = l2 * a * a
             den = fmax(w0 + w1 + w2, 1e-300)
-            total[k] += 2.0 * a if flat else (w1 + 2.0 * w2) / den
+            total[k] += (w1 + 2.0 * w2) / den
         d = 0.0
         for k in range(K):
             if count[k] > 0:
@@ -1122,38 +1120,36 @@ cpdef int initLikelihoodP(
     ) except -1 nogil:
     cdef:
         Py_ssize_t* count
+        Py_ssize_t* count_all
         f64* total
         f64* total_all
         Py_ssize_t M = L.shape[0]
         Py_ssize_t N = L.shape[1]
         Py_ssize_t K = P.shape[1]
-        Py_ssize_t i, j
-        int n_thr = _sharedWorkers(M, K, sizeof(f64), 1)
+        Py_ssize_t j
+        int n_thr = _sharedWorkers(M, K, sizeof(f64) + sizeof(Py_ssize_t), 1)
         size_t count_mem = 0
         size_t total_mem = 0
-    _workspaceSize(&count_mem, 1, <size_t>K, sizeof(Py_ssize_t))
+    _workspaceSize(&count_mem, <size_t>n_thr, <size_t>K, sizeof(Py_ssize_t))
     _workspaceSize(&total_mem, <size_t>n_thr, <size_t>K, sizeof(f64))
-    count = <Py_ssize_t*>calloc(1, count_mem)
-    if count is NULL:
+    count_all = <Py_ssize_t*>calloc(1, count_mem)
+    if count_all is NULL:
         _memoryError()
-
-    # Count reference groups once for every marker
-    for i in range(N):
-        if 0 < y[i] <= K:
-            count[y[i] - 1] += 1
     total_all = <f64*>calloc(1, total_mem)
     if total_all is NULL:
-        free(count)
+        free(count_all)
         _memoryError()
     total = NULL
+    count = NULL
     with nogil, parallel(num_threads=n_thr):
+        count = &count_all[omp.omp_get_thread_num() * K]
         total = &total_all[omp.omp_get_thread_num() * K]
         for j in prange(M, schedule="guided", chunksize=64):
             _likelihoodLabelRow(
                 &y[0], &L[j, 0, 0], &P[j, 0], total, count, N, K
             )
     free(total_all)
-    free(count)
+    free(count_all)
     return 0
 
 
@@ -1668,11 +1664,13 @@ cdef inline f64 _likelihoodFreqRow(
             info = not flatLikelihood(<f32>l0, <f32>l1, <f32>l2)
             if it == 0:
                 count += info
+            if not info:
+                continue
             w0 = l0 * u * u
             w1 = 2.0 * l1 * p * u
             w2 = l2 * p * p
             den = fmax(w0 + w1 + w2, 1e-300)
-            total += <f64>info * (w1 + 2.0 * w2) / den
+            total += (w1 + 2.0 * w2) / den
         if count == 0:
             return empty
         p1 = _clampP(total / (2.0 * count))
@@ -1767,7 +1765,6 @@ cpdef void likelihoodFold(
         Py_ssize_t N = L.shape[1]
         Py_ssize_t K = Q.shape[1]
         Py_ssize_t i, j
-        bint flat
         f64 h, u, l0, l1, l2, den
         f64 r = 0.0
         f64 count = 0.0
@@ -1778,10 +1775,7 @@ cpdef void likelihoodFold(
             l0 = <f64>L[j, i, 0]
             l1 = <f64>L[j, i, 1]
             l2 = <f64>L[j, i, 2]
-            flat = flatLikelihood(<f32>l0, <f32>l1, <f32>l2)
-            if flat:
-                r -= log(fmax(l0, 1e-300))
-                count += 1.0
+            if flatLikelihood(<f32>l0, <f32>l1, <f32>l2):
                 continue
             h = _clampP(_computeI(&P[j, 0], &Q[i, 0], K))
             u = 1.0 - h

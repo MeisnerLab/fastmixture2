@@ -68,10 +68,15 @@ class GenotypesTest(unittest.TestCase):
         M, N = 9, 67
         G = rng.integers(0, 3, (M, N), dtype=np.uint8)
         G[::3, ::11] = 9
+        G[0], G[:, 0] = 9, 9
         B = packGenotypes(G)
         for K in (*range(2, 17), 17):
             P = rng.uniform(0.1, 0.9, (M, K))
             Q = rng.dirichlet(np.ones(K), N)
+            q0 = Q[0].copy()
+            Q[:, -1] = 0.0
+            Q /= Q.sum(axis=1, keepdims=True)
+            Q[0] = q0
             P_ref, Q_ref = referenceEmMap(G, P, Q)
             for tiled in (False, True):
                 with self.subTest(K=K, tiled=tiled):
@@ -82,14 +87,17 @@ class GenotypesTest(unittest.TestCase):
                         em.tiledPacked(B["data"], P, P1, Q, T, N)
                     else:
                         kernels.accelP(B, P, P1, Q, T)
-                    em.accelQ(Q, Q1, T, M)
+                    em.accelQ(Q, Q1, T)
                     np.testing.assert_allclose(P1, P_ref, atol=2e-13, rtol=2e-13)
                     np.testing.assert_allclose(Q1, Q_ref, atol=2e-13, rtol=2e-13)
+                    np.testing.assert_array_equal(P1[0], P[0])
+                    np.testing.assert_array_equal(P1[:, -1], P[:, -1])
+                    np.testing.assert_array_equal(Q1[0], Q[0])
                     if tiled:
                         em.tiledPacked(B["data"], P, None, Q, T, N)
                     else:
                         kernels.stepQ(B, P, Q, T)
-                    em.accelQ(Q, Q1, T, M)
+                    em.accelQ(Q, Q1, T)
                     np.testing.assert_allclose(Q1, Q_ref, atol=2e-13, rtol=2e-13)
 
     def test_specialized_and_generic_likelihood_match_reference(self):

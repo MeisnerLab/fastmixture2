@@ -18,9 +18,11 @@ from helpers import (
     bootstrapStep,
     cpuSqp,
     cudaAux,
+    foldMask,
     loadCupy,
     makeLikelihoodFixture,
     packGenotypes,
+    referenceEmMap,
     writeBeagle,
 )
 
@@ -144,7 +146,9 @@ class LikelihoodsTest(unittest.TestCase):
                     with (
                         patch.object(functions, "sqpMap", wraps=scan) as maps,
                         patch.object(functions, "_zalSolve", return_value=None) as solve,
-                        patch.object(functions, "_likelihoodBacktrack", side_effect=fallback) as call,
+                        patch.object(
+                            functions, "_likelihoodBacktrack", side_effect=fallback
+                        ) as call,
                         patch.object(kernels, "blend", wraps=kernels.blend) as blend,
                     ):
                         out = functions._likelihoodSqpCandidate(
@@ -419,7 +423,7 @@ class LikelihoodsTest(unittest.TestCase):
 
             P1, Q1, T = np.empty_like(P), np.empty_like(Q), np.zeros_like(Q)
             kernels.accelP(G, P, P1, Q, T)
-            kernels.accelQ(Q, Q1, T, M)
+            kernels.accelQ(Q, Q1, T)
             np.testing.assert_allclose(P1, P, atol=2e-15, rtol=0.0)
             np.testing.assert_allclose(Q1, Q, atol=2e-15, rtol=0.0)
 
@@ -497,15 +501,78 @@ class LikelihoodsTest(unittest.TestCase):
                 if fixed:
                     np.testing.assert_array_equal(p, P)
 
+    def test_likelihood_em_excludes_uniform_pairs_with_fold_and_bootstrap_weights(self):
+        _, G, P, Q = makeLikelihoodFixture(M=13, N=7, K=3)
+        L = G["data"]
+        flat = np.float32(1 / 3)
+        L[0], L[:, :2] = flat, flat
+        L[2, 1, 1] = np.nextafter(flat, np.float32(1))
+        u = np.array([0, 2, 4, 7, 11], np.uint32)
+        w = np.array([4, 3, 1, 2, 2], np.uint32)
+        for fold, weighted, tiled in product((False, True), (False, True), (False, True)):
+            with (
+                self.subTest(fold=fold, weighted=weighted, tiled=tiled),
+                patch.object(defaults, "EM_TILED_MIN_SAMPLES", 0 if tiled else 10**9),
+            ):
+                X = kernels.foldView(G, 1, 4, 1881) if fold else G
+                raw = L.copy()
+                if fold:
+                    raw[foldMask(L.shape[:2], 1, 4, 1881)] = flat
+                s = np.repeat(u, w) if weighted else np.arange(P.shape[0])
+                pr, qr = referenceEmMap(raw[s], P[s], Q)
+                po, qo, t = P.copy(), np.empty_like(Q), np.zeros_like(Q)
+                if weighted:
+                    kernels.batchW(X, P, po, Q, t, u, w)
+                else:
+                    kernels.accelP(X, P, po, Q, t)
+                if not fold:
+                    self.assertTrue(np.all(t[1] > 0))
+                kernels.accelQ(Q, qo, t)
+                np.testing.assert_allclose(po[s], pr, atol=2e-13, rtol=0)
+                np.testing.assert_allclose(qo, qr, atol=2e-13, rtol=0)
+                np.testing.assert_array_equal(po[0], P[0])
+                np.testing.assert_array_equal(qo[0], Q[0])
+                t.fill(0)
+                if weighted:
+                    kernels.stepBatchW(X, P, Q, t, u, w)
+                else:
+                    kernels.stepQ(X, P, Q, t)
+                kernels.accelQ(Q, qo, t)
+                np.testing.assert_allclose(qo, qr, atol=2e-13, rtol=0)
+
+    def test_uniform_markers_do_not_change_em_updates(self):
+        _, G, P, Q = makeLikelihoodFixture(M=11, N=7, K=3)
+        flat = np.full((17, 7, 3), np.float32(1 / 3), np.float32)
+        padded = kernels.likelihoodData(np.concatenate((G["data"], flat)))
+        pp = np.concatenate((P, np.full((17, 3), 0.4)))
+        for fold, tiled in product((False, True), (False, True)):
+            with (
+                self.subTest(fold=fold, tiled=tiled),
+                patch.object(defaults, "EM_TILED_MIN_SAMPLES", 0 if tiled else 10**9),
+            ):
+                out = []
+                for X, p in ((G, P), (padded, pp)):
+                    X = kernels.foldView(X, 1, 4, 1881) if fold else X
+                    po, qo, t = np.empty_like(p), np.empty_like(Q), np.zeros_like(Q)
+                    kernels.accelP(X, p, po, Q, t)
+                    kernels.accelQ(Q, qo, t)
+                    out.append((po, qo))
+                np.testing.assert_allclose(out[0][0], out[1][0][:11], atol=2e-13, rtol=0)
+                np.testing.assert_allclose(out[0][1], out[1][1], atol=2e-13, rtol=0)
+                np.testing.assert_array_equal(out[1][0][11:], pp[11:])
+
     def test_likelihood_supervised_initialization_matches_groupwise_em(self):
         _, G, _, _ = makeLikelihoodFixture(M=17, N=11, K=4)
         y = np.array([1, 2, 3, 1, 0, 2, 3, 1, 0, 2, 3], dtype=np.uint8)
+        G["data"][0] = np.float32(1 / 3)
+        G["data"][1, y == 1] = np.float32(1 / 3)
+        G["data"][1, y == 2] = (0.332, 0.333, 0.335)
         rng = np.random.default_rng(93)
         P = rng.random((17, 4))
         expected = P.copy()
         for j in range(P.shape[0]):
             for k in range(P.shape[1]):
-                group = y == k + 1
+                group = (y == k + 1) & (np.ptp(G["data"][j], axis=1) != 0)
                 if not np.any(group):
                     expected[j, k] = np.clip(expected[j, k], 1e-5, 1.0 - 1e-5)
                     continue
@@ -527,6 +594,7 @@ class LikelihoodsTest(unittest.TestCase):
                 expected[j, k] = p
         kernels.initP(G, P, y)
         np.testing.assert_allclose(P, expected, atol=1e-14)
+        np.testing.assert_array_equal(P[0], expected[0])
 
     def test_likelihood_scalar_qn_preserves_the_accepted_state(self):
         rng = np.random.default_rng(17)
@@ -782,7 +850,7 @@ class LikelihoodsTest(unittest.TestCase):
         total = 10 << 30
         reserve = max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
         base = G["data"].nbytes + 8 * (P.size + Q.size) + 8 * (P.shape[0] + Q.shape[0]) + (64 << 20)
-        free = reserve + base + 16 * P.shape[0] + 8 * Q.shape[0] - 1
+        free = reserve + base + 16 * P.shape[0] - 1
         pool = SimpleNamespace(free_all_blocks=MagicMock())
         cp = SimpleNamespace(
             cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (free, total))),
@@ -912,6 +980,7 @@ class LikelihoodsTest(unittest.TestCase):
         seen = False
         for fold in range(2):
             shared.countLikelihoodFold(L, q_nrm, fold, 2, 1881)
+            self.assertIn(q_nrm[0], (0.0, 2.0))
             seen |= q_nrm[0] == 0.0
         self.assertTrue(seen)
 
@@ -1106,9 +1175,7 @@ class LikelihoodsTest(unittest.TestCase):
                 self.assertIn(f"{name} mode", console.getvalue())
                 log = Path(f"{out}.K3.s42.log").read_text()
                 target = "Q" if name == "Projection" else "Q and P"
-                self.assertIn(
-                    f"\tOptimizer: Bounded SQP/ZAL | {target} | EM/QN rescue\n", log
-                )
+                self.assertIn(f"\tOptimizer: Bounded SQP/ZAL | {target} | EM/QN rescue\n", log)
                 qth = Path(f"{out}.K3.s42.Q")
                 self.assertEqual(qth.read_text().splitlines()[0], "FID\tIID\tPOP1\tPOP2\tPOP3")
 
@@ -1518,7 +1585,8 @@ class LikelihoodsTest(unittest.TestCase):
                     x, nrm = kernels.maskFold(G, fold, 3, 8411)
                     xp, nrmp = kernels.maskFold(G_pad, fold, 3, 8411)
                 self.assertEqual(kernels.stoppingCount(x, nrm), kernels.stoppingCount(xp, nrmp))
-                self.assertTrue(np.all(nrmp > nrm))
+                if fold is not None:
+                    np.testing.assert_array_equal(nrmp, nrm)
 
                 def candidate(data, p, q, p1, p2, q1, q2, state, like, score, *args):
                     np.copyto(p1, p)
@@ -1537,20 +1605,23 @@ class LikelihoodsTest(unittest.TestCase):
 
     def test_cuda_triplets_resident_and_streamed_match_original_when_available(self):
         cp = loadCupy()
-        _, G, P, Q = makeLikelihoodFixture(M=43, N=17)
-        G["data"][0, :4] = [[0.6, 0.4, 1e-20], [0, 0, 1], [1, 0, 0], [1 / 3] * 3]
-        G["data"][1:4] = np.float32(1 / 3)
-        for folded in (False, True):
-            X = kernels.foldView(G, 1, 3, 8443) if folded else G
-            nrm = np.full(17, 86.0)
-            L_ref = kernels.loglike(X, P, Q)
-            n_ref = kernels.stoppingCount(X, nrm)
-            p_ref, t = np.empty_like(P), np.zeros_like(Q)
-            kernels.accelP(X, P, p_ref, Q, t)
-            q_ref = np.empty_like(Q)
-            kernels.accelQ(Q, q_ref, t, 43)
-            for mode in ("resident", "streamed"):
-                with self.subTest(folded=folded, mode=mode):
+        for K, folded, mode in product((3, 17), (False, True), ("resident", "streamed")):
+            with self.subTest(K=K, folded=folded, mode=mode):
+                _, G, P, Q = makeLikelihoodFixture(M=43, N=17, K=K)
+                flat = np.float32(1 / 3)
+                G["data"][0, :4] = [[0.6, 0.4, 1e-20], [0, 0, 1], [1, 0, 0], [flat] * 3]
+                G["data"][1:4], G["data"][:, 4] = flat, flat
+                G["data"][:, 5] = flat
+                G["data"][4, 5, 1] = np.nextafter(flat, np.float32(1))
+                X = kernels.foldView(G, 1, 3, 8443) if folded else G
+                nrm = np.full(17, 86.0)
+                L_ref = kernels.loglike(X, P, Q)
+                n_ref = kernels.stoppingCount(X, nrm)
+                raw = G["data"].copy()
+                if folded:
+                    raw[foldMask(raw.shape[:2], 1, 3, 8443)] = flat
+                p_ref, q_ref = referenceEmMap(raw, P, Q)
+                try:
                     D = (
                         gpu._likelihoodResidentBackend(cp, np, X, P, Q)
                         if mode == "resident"
@@ -1562,15 +1633,25 @@ class LikelihoodsTest(unittest.TestCase):
                     D["map"](D, D["P"], D["Q"], po, qo)
                     np.testing.assert_allclose(cp.asnumpy(po), p_ref, atol=2e-11, rtol=2e-11)
                     np.testing.assert_allclose(cp.asnumpy(qo), q_ref, atol=2e-11, rtol=2e-11)
+                    np.testing.assert_array_equal(cp.asnumpy(po)[1:4], P[1:4])
+                    np.testing.assert_array_equal(cp.asnumpy(qo)[4], Q[4])
+                    D["map_q"](D, D["P"], D["Q"], qo)
+                    np.testing.assert_allclose(cp.asnumpy(qo), q_ref, atol=2e-11, rtol=2e-11)
                     self.assertAlmostEqual(D["likelihood"](D, D["P"], D["Q"]), L_ref, places=9)
-                    self.assertEqual(gpu._fitNormalization(D, nrm, {}, gl=True), n_ref)
+                    np.testing.assert_array_equal(
+                        cp.asnumpy(gpu._foldCounts(D)), 2.0 * (np.ptp(raw, axis=2) != 0).sum(0)
+                    )
                     if folded:
+                        with self.assertRaisesRegex(ValueError, "without informative"):
+                            gpu._fitNormalization(D, nrm, {})
                         dev, n = kernels.devianceFold(G, P, Q, 1, 3, 8443)
                         dev_obs, actual_n = gpu._foldDeviance(D, D["P"], D["Q"])
                         self.assertAlmostEqual(dev_obs, dev, places=9)
                         self.assertEqual(actual_n, n)
-                    del D, po, qo
-                    cp.get_default_memory_pool().free_all_blocks()
+                    else:
+                        self.assertEqual(gpu._fitNormalization(D, nrm, {}), n_ref)
+                finally:
+                    gpu._releaseCuda(cp)
 
 
 if __name__ == "__main__":

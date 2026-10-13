@@ -110,20 +110,34 @@ def assertValid(p, q):
     np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-12)
 
 
-### Compute the dense reference EM map
+### Compute an observed-entry reference EM map
 def referenceEmMap(geno, p, q):
     h = p @ q.T
-    g = geno.astype(np.float64)
-    d = np.where(geno == 9, 2.0 * h, g)
-    a = d / h
-    b = (2.0 - d) / (1.0 - h)
+    if geno.ndim == 3:
+        h = np.clip(h, 1e-5, 1.0 - 1e-5)
+        l0, l1, l2 = geno.astype(np.float64).transpose(2, 0, 1)
+        obs = (l0 != l1) | (l1 != l2)
+        u = 1.0 - h
+        w0, w1, w2 = l0 * u * u, 2.0 * l1 * h * u, l2 * h * h
+        den = np.maximum(w0 + w1 + w2, 1e-300)
+        a = (w1 + 2.0 * w2) / (den * h)
+        b = (2.0 * w0 + w1) / (den * u)
+    else:
+        obs = geno != 9
+        a = geno.astype(np.float64) / h
+        b = (2.0 - geno) / (1.0 - h)
+    a, b = np.where(obs, a, 0.0), np.where(obs, b, 0.0)
     pa = a @ q
     pb = b @ q
-    p1 = p * pa / (p * (pa - pb) + pb)
+    den = p * pa + (1.0 - p) * pb
+    p1 = np.divide(p * pa, den, out=p.copy(), where=den > 0.0)
     p1 = np.clip(p1, 1e-5, 1.0 - 1e-5)
     t = (a - b).T @ p + b.sum(axis=0)[:, None]
-    q1 = np.clip(q * t / (2.0 * p.shape[0]), 1e-5, 1.0 - 1e-5)
-    q1 /= q1.sum(axis=1, keepdims=True)
+    n = 2.0 * obs.sum(axis=0)
+    keep = n > 0.0
+    q1 = q.copy()
+    q1[keep] = np.clip(q[keep] * t[keep] / n[keep, None], 1e-5, 1.0 - 1e-5)
+    q1[keep] /= q1[keep].sum(axis=1, keepdims=True)
     return p1, q1
 
 
@@ -137,7 +151,7 @@ def bootstrapStep(G, P, Q, u, w, fixed=False, y=None):
     Z["w"][u] = w
     L = kernels.loglikeWeighted(G, P, Q, u, w)
     return functions._bootstrapStep(
-        G, P, Q, np.zeros_like(Q), p1, p2, q1, q2, u, w, y, int(w.sum()), S, Z, L, fixed
+        G, P, Q, np.zeros_like(Q), p1, p2, q1, q2, u, w, y, S, Z, L, fixed
     )
 
 

@@ -50,9 +50,20 @@ class CpuScalingTest(unittest.TestCase):
         m, n = 43, 137
         tiny = np.nextafter(np.float32(0), np.float32(1))
         edge = np.array(
-            [[1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0], [1 / 3] * 3,
-             [tiny] * 3, [1, tiny, 0], [tiny, 0, 1], [0, tiny, 1],
-             [tiny, tiny, 0], [tiny, 0, tiny], [0.49, 0.02, 0.49]],
+            [
+                [1, 0, 0],
+                [0, 1, 0],
+                [0, 0, 1],
+                [0, 0, 0],
+                [1 / 3] * 3,
+                [tiny] * 3,
+                [1, tiny, 0],
+                [tiny, 0, 1],
+                [0, tiny, 1],
+                [tiny, tiny, 0],
+                [tiny, 0, tiny],
+                [0.49, 0.02, 0.49],
+            ],
             dtype=np.float32,
         )
         L = edge[np.arange(m * n).reshape(m, n) % len(edge)]
@@ -75,7 +86,7 @@ class CpuScalingTest(unittest.TestCase):
             flat = np.all(x == x[..., :1], axis=2)
             den = np.where(flat, 1, w0 + w1 + w2)
             a, b = (w1 + 2 * w2) / (den * h), (2 * w0 + w1) / (den * z)
-            a[flat], b[flat] = 2, 2
+            a[flat], b[flat] = 0, 0
             initial = rng.random(Q.shape) * 0.25
             P.flags.writeable = Q.flags.writeable = False
             for masked in (False, True):
@@ -89,8 +100,13 @@ class CpuScalingTest(unittest.TestCase):
                     first = None
                     for threshold in (10**9, 0):
                         for rep in range(3):
-                            with self.subTest(K=k, masked=masked, weighted=weighted,
-                                              tiled=threshold == 0, repetition=rep):
+                            with self.subTest(
+                                K=k,
+                                masked=masked,
+                                weighted=weighted,
+                                tiled=threshold == 0,
+                                repetition=rep,
+                            ):
                                 T = initial.copy()
                                 with patch.object(defaults, "EM_TILED_MIN_SAMPLES", threshold):
                                     if weighted:
@@ -133,7 +149,7 @@ class CpuScalingTest(unittest.TestCase):
                             results[0][1], results[1][1], atol=1e-10, rtol=2e-13
                         )
 
-    def test_likelihood_fold_counts_include_flat_entries_only_with_training_support(self):
+    def test_likelihood_fold_counts_exclude_flat_entries(self):
         M, N, folds, seed = 41, 19, 3, 1881
         L = np.full((M, N, 3), np.float32(1 / 3), dtype=np.float32)
         L[0, ::3] = (0.8, 0.1, 0.1)
@@ -141,8 +157,7 @@ class CpuScalingTest(unittest.TestCase):
         informative = np.any(L != np.float32(1 / 3), axis=2)
         for fold in range(folds):
             training = ~foldMask((M, N), fold, folds, seed)
-            expected = 2.0 * training.sum(axis=0)
-            expected[~np.any(informative & training, axis=0)] = 0.0
+            expected = 2.0 * (informative & training).sum(axis=0)
             actual = np.empty(N)
             shared.countLikelihoodFold(L, actual, fold, folds, seed)
             np.testing.assert_array_equal(actual, expected)

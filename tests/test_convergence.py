@@ -18,7 +18,7 @@ def emMap(G, P, Q, y=None, fixed=False):
         kernels.stepQ(G, P, Q, t)
     else:
         kernels.accelP(G, P, p, Q, t)
-    kernels.accelQ(Q, q, t, P.shape[0])
+    kernels.accelQ(Q, q, t)
     if y is not None:
         kernels.superQ(q, y)
     return p, q
@@ -333,18 +333,14 @@ def checkRoundoff(test, cuda=False):
 
                 def cpuStep(g, p, q, p1, p2, q1, q2, *args):
                     like, L = (args[1], args[2]) if gl else (args[2], args[3])
-                    val, take = candidate(
-                        p, q, p1, p2, q1, q2, L, lambda p, q: like(g, p, q)
-                    )
+                    val, take = candidate(p, q, p1, p2, q1, q2, L, lambda p, q: like(g, p, q))
                     return val, take
 
                 def cpuEm(g, p, q, p1, p2, q1, q2, t, like, L, *args):
                     return rejected(L, p, q, p1, p2, q1, q2), True
 
                 def cudaStep(cp, d, p, q, p1, p2, q1, q2, z, L, *args):
-                    return candidate(
-                        p, q, p1, p2, q1, q2, L, lambda p, q: d["likelihood"](d, p, q)
-                    )
+                    return candidate(p, q, p1, p2, q1, q2, L, lambda p, q: d["likelihood"](d, p, q))
 
                 def cudaEm(d, g, host, p, q, p1, p2, q1, q2, L, *args):
                     return rejected(L, p, q, p1, p2, q1, q2), True
@@ -360,8 +356,12 @@ def checkRoundoff(test, cuda=False):
                 )
                 em = "_cpuEmProposal" if cuda else "_emCandidate"
                 run = {
-                    "iter": limit, "tole": 1e-3 / kernels.stoppingCount(X, np.full(13, 62.0)),
-                    "check": 100, "quiet": True, "save": save, "log": log.append,
+                    "iter": limit,
+                    "tole": 1e-3 / kernels.stoppingCount(X, np.full(13, 62.0)),
+                    "check": 100,
+                    "quiet": True,
+                    "save": save,
+                    "log": log.append,
                 }
                 with (
                     patch.object(module, prop, side_effect=cudaStep if cuda else cpuStep),

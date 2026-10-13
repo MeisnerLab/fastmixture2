@@ -734,7 +734,7 @@ class LargeCudaTest(unittest.TestCase):
         G = kernels.foldView(G, 1, 3, 1881)
         pr, qr, t = np.empty_like(P), np.empty_like(Q), np.zeros_like(Q)
         kernels.accelP(G, P, pr, Q, t)
-        kernels.accelQ(Q, qr, t, P.shape[0])
+        kernels.accelQ(Q, qr, t)
         for fixed in (False, True):
             for stream in (False, True):
                 args = {"max_bytes": 19 * G["data"][0].nbytes, "exact": True} if stream else {}

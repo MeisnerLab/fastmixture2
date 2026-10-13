@@ -60,7 +60,6 @@ def finishRun(run, L, n, conv, status, sec):
 
 ### Form two joint or fixed-P full-data EM maps
 def _emMaps(G, P0, Q0, T, P1, P2, Q1, Q2, y=None):
-    M = genotypeShape(G)[0]
     fixed = P1 is None
     scan = kernels.stepQ if fixed else kernels.accelP
 
@@ -70,7 +69,7 @@ def _emMaps(G, P0, Q0, T, P1, P2, Q1, Q2, y=None):
             scan(G, P0, q, T)
         else:
             scan(G, p, po, q, T)
-        kernels.accelQ(q, qo, T, M)
+        kernels.accelQ(q, qo, T)
         if y is not None:
             kernels.superQ(qo, y)
 
@@ -127,13 +126,13 @@ def bootWeights(M, h, rng, chrom=None, out=None):
 
 
 ### Safeguard bootstrap refits with the weighted likelihood
-def _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, S, fixed=False):
+def _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, L, S, fixed=False):
     S["status"] = "stalled optimization"
     if fixed:
         kernels.stepBatchW(G, P, Q, T, u, w)
     else:
         kernels.batchW(G, P, P1, Q, T, u, w)
-    kernels.accelQ(Q, Q1, T, M)
+    kernels.accelQ(Q, Q1, T)
     if y is not None:
         kernels.superQ(Q1, y)
     L1 = kernels.loglikeWeighted(G, P if fixed else P1, Q1, u, w)
@@ -144,7 +143,7 @@ def _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, S, fixed=False):
         kernels.stepBatchW(G, P, Q1, T, u, w)
     else:
         kernels.batchW(G, P1, P2, Q1, T, u, w)
-    kernels.accelQ(Q1, Q2, T, M)
+    kernels.accelQ(Q1, Q2, T)
     if y is not None:
         kernels.superQ(Q2, y)
     L2 = kernels.loglikeWeighted(G, P if fixed else P2, Q2, u, w)
@@ -170,7 +169,7 @@ def _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, S, fixed=False):
 
 
 ### Safeguard weighted SQP/ZAL with base maps and an EM rescue
-def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, S, Z, L, fixed=False):
+def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, S, Z, L, fixed=False):
     sqpMap(G, P, Q, P1, Q1, S, y, u, w)
     L1 = kernels.loglikeWeighted(G, P if fixed else P1, Q1, u, w)
     first = True
@@ -194,7 +193,7 @@ def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, S, Z, L, fixed=False)
             S["status"] = "accepted"
             return L1
     zalRestart(Z)
-    return _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, L, S, fixed)
+    return _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, L, S, fixed)
 
 
 ### Validate the refit budget and optional mean likelihood tolerance
@@ -247,7 +246,7 @@ def bootRun(G, P0, Q0, y, rng, run):
 
     ### Apply one safeguarded CPU refit
     def step(L, u, w):
-        return _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, M, S, Z, L, fixed)
+        return _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, S, Z, L, fixed)
 
     run = dict(run)
     run["boot_count"] = lambda u, w: kernels.stoppingCountWeighted(G, u, w)
@@ -815,7 +814,7 @@ def _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fixed=F
 
 ### Run safeguarded SQP/ZAL likelihood optimization
 def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
-    M, _, _ = kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed, likelihood=True)
+    kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed, likelihood=True)
     n_it, tole, check = run["iter"], run["tole"], run["check"]
     off = run.get("off", 0)
     nrm = kernels.stoppingCount(G, q_nrm)
@@ -902,7 +901,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                     kernels.stepQ(G, P, Q, T)
                 else:
                     kernels.accelP(G, P, P1, Q, T)
-                kernels.accelQ(Q, Q1, T, M)
+                kernels.accelQ(Q, Q1, T)
                 if y is not None:
                     kernels.superQ(Q1, y)
                 L1 = like(G, P if fixed else P1, Q1)

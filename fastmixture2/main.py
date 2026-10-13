@@ -101,7 +101,7 @@ def buildParser():
         metavar="FLOAT",
         type=float,
         default=defaults.OPTIMIZER_TOLERANCE,
-        help="Tolerance in scaled log-likelihood units (1e-9)",
+        help="Tolerance in scaled log-likelihood units (1e-10)",
     )
     parser.add_argument(
         "--gpu",

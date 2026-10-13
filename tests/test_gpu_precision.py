@@ -54,7 +54,7 @@ def posterior(L, h, u, keep):
     a = ((w1 + 2.0 * w2) / den) / h
     b = ((2.0 * w0 + w1) / den) / u
     flat = (x[..., 0] == x[..., 1]) & (x[..., 1] == x[..., 2])
-    a[flat], b[flat] = 2.0, 2.0
+    a[flat], b[flat] = 0.0, 0.0
     a[~keep], b[~keep] = 0.0, 0.0
     ll = np.log(den)
     ll[flat] = np.log(x[..., 0][flat])
@@ -67,9 +67,10 @@ def emReference(P, Q, a, b, y):
     den = P * (sa - sb) + sb
     po = np.clip(np.divide(P * sa, den, out=P.copy(), where=den > 0.0), 1e-5, 1.0 - 1e-5)
     stat = (a - b).T @ P + b.sum(axis=0)[:, None]
-    qo = np.clip(Q * stat / (2.0 * P.shape[0]), 1e-5, 1.0 - 1e-5)
+    total = (Q * stat).sum(axis=1, keepdims=True)
+    qo = np.clip(np.divide(Q * stat, total, out=Q.copy(), where=total > 0), 1e-5, 1.0 - 1e-5)
     qo /= qo.sum(axis=1, keepdims=True)
-    qo[stat.sum(axis=1) <= 0.0] = Q[stat.sum(axis=1) <= 0.0]
+    qo[total[:, 0] <= 0.0] = Q[total[:, 0] <= 0.0]
     if y is not None:
         qo[y > 0] = Q[y > 0]
     return po, qo
@@ -486,7 +487,11 @@ class PrecisionHostTest(unittest.TestCase):
                     self.assertEqual("tile_weights32" in names, enabled)
                     self.assertEqual("tile_outer32" in names, enabled)
                     size = sum(a.nbytes for a in w.values() if isinstance(a, np.ndarray))
-                    limit = defaults.GPU_SQP_WORKSPACE_BYTES if stream else defaults.SQP_BLAS_WORKSPACE_BYTES
+                    limit = (
+                        defaults.GPU_SQP_WORKSPACE_BYTES
+                        if stream
+                        else defaults.SQP_BLAS_WORKSPACE_BYTES
+                    )
                     self.assertLessEqual(size, limit)
                     del d, w
 

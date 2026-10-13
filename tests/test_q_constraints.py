@@ -259,7 +259,7 @@ class QConstraintsTest(unittest.TestCase):
         q1, q2 = np.empty_like(q), np.empty_like(q)
         t = np.zeros_like(q)
         kernels.accelP(geno, p, p1, q, t)
-        kernels.accelQ(q, q1, t, m)
+        kernels.accelQ(q, q1, t)
         np.testing.assert_allclose(p1, p_ref, atol=3e-12, rtol=3e-12)
         np.testing.assert_allclose(q1, q_ref, atol=3e-12, rtol=3e-12)
         self.assertFalse(np.any(t))
@@ -272,7 +272,7 @@ class QConstraintsTest(unittest.TestCase):
         q = np.full((4, 3), 1 / 3)
         q1, q2 = np.zeros_like(q), np.zeros_like(q)
         t = np.zeros_like(q)
-        kernels.accelQ(q, q1, t, 10)
+        kernels.accelQ(q, q1, t)
         np.testing.assert_array_equal(q1, q)
         q1.fill(0.0)
         kernels.extrapolateQ(q, q1, q2)
@@ -294,7 +294,7 @@ class QConstraintsTest(unittest.TestCase):
         for inp in ("--bfile", "--beagle"):
             for device in ([], ["--gpu"]):
                 args = [inp, "panel", "--K", "3", *device]
-                self.assertEqual(buildParser().parse_args(args).tole, 1e-9)
+                self.assertEqual(buildParser().parse_args(args).tole, 1e-10)
                 for value in ("0", "1e-7", "1e-12"):
                     cfg = buildParser().parse_args([*args, "--tole", value])
                     self.assertEqual(cfg.tole, float(value))

@@ -76,6 +76,9 @@ then switch to float64 refinement. Near frequency bounds, GL probabilities
 and derivatives use float64. cuBLAS tile sums, parameters, solves and scores stay
 in float64.
 CPU and CUDA start directly with SQP. `--iter` limits refinement.
+EM skips missing genotypes and exactly uniform likelihood triplets, with
+normalization over informative entries. Nonuniform likelihoods are retained.
+Full likelihood scores retain the constant contribution from uniform triplets.
 
 CPU SQP uses tiled BLAS statistics for Q and P at every supported K.
 This applies to PLINK and genotype likelihoods in all modes.
@@ -98,7 +101,7 @@ scratch. Streamed maps allow up to 128 MiB of compute scratch and 512 MiB of
 Q statistics, with free-VRAM guards. Curvature stays fresh. Larger K still
 increases compute cost, especially for the quadratic solves.
 
-The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-9`.
+The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-10`.
 `--threads` caps CPU computation, including BLAS and GPU host copies.
 The optimizer scales the tolerance by observed genotypes or informative
 likelihood triplets.
@@ -182,7 +185,8 @@ Use `--K 1` as a pooled-frequency baseline for CV verification. Q is all ones,
 and initialization skips SVD/ALS.
 
 PLINK CV reports one-half binomial deviance. Beagle CV withholds complete
-triplets and reports mean held-out negative log marginal likelihood. The log
+triplets and reports mean held-out negative log marginal likelihood over
+nonuniform triplets. Missing genotypes are excluded from PLINK CV. The log
 identifies folds that did not converge. Adjust fold tolerance with `--cv-tole`.
 With `--gpu`, refits run on CUDA. Exact CV initialization remains on CPU.
 

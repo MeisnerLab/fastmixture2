@@ -72,10 +72,11 @@ cdef extern from *:
             double *__restrict t, const uint8_t *G, size_t N,
             double *__restrict pa, double *__restrict pb, uint32_t w, size_t K) {
         for (size_t i = 0; i < N; ++i) {
+            if (G[i] == 9) continue;
             const double *q = Q + i * K;
             double h = 0.0;
             for (size_t k = 0; k < K; ++k) h += p[k] * q[k];
-            const double d = G[i] == 9 ? 2.0 * h : (double)G[i];
+            const double d = (double)G[i];
             const double a = d / h, b = (2.0 - d) / (1.0 - h);
             for (size_t k = 0; k < K; ++k) {
                 pa[k] += q[k] * a;
@@ -89,10 +90,11 @@ cdef extern from *:
             const double *__restrict p, const double *__restrict Q,
             double *__restrict t, const uint8_t *G, size_t N, uint32_t w, size_t K) {
         for (size_t i = 0; i < N; ++i) {
+            if (G[i] == 9) continue;
             const double *q = Q + i * K;
             double h = 0.0;
             for (size_t k = 0; k < K; ++k) h += p[k] * q[k];
-            const double d = G[i] == 9 ? 2.0 * h : (double)G[i];
+            const double d = (double)G[i];
             const double a = d / h, b = (2.0 - d) / (1.0 - h);
             for (size_t k = 0; k < K; ++k) t[i * K + k] += w * (p[k] * (a - b) + b);
         }
@@ -135,7 +137,6 @@ cdef extern from *:
             size_t N, size_t K, uint32_t w) {
         for (size_t i = 0; i < N; ++i) {
             if (L[3 * i] == L[3 * i + 1] && L[3 * i + 1] == L[3 * i + 2]) {
-                for (size_t k = 0; k < K; ++k) t[i * K + k] += 2.0 * w;
                 continue;
             }
             const double *q = Q + i * K;
@@ -154,9 +155,10 @@ cdef extern from *:
             const uint8_t *__restrict G, size_t N, double *__restrict p_a, double *__restrict p_b,\
             uint32_t weight) {                                                                \
         for (size_t i = 0; i < N; ++i) {                                                      \
+            if (G[i] == 9) continue;                                                          \
             const double *q = Q + i * K;                                                      \
             const double h = FM_DOT_##K(p, q);                                                \
-            const double d = G[i] == 9 ? 2.0 * h : (double)G[i];                              \
+            const double d = (double)G[i];                                                    \
             const double a = d / h;                                                           \
             const double b = (2.0 - d) / (1.0 - h);                                           \
             const double c = a - b;                                                           \
@@ -192,9 +194,10 @@ cdef extern from *:
         double p_a[K] = {0.0};                                                \
         double p_b[K] = {0.0};                                                \
         for (size_t i = 0; i < N; ++i) {                                      \
+            if (G[i] == 9) continue;                                          \
             const double *q = Q + i * K;                                      \
             const double h = FM_DOT_##K(p, q);                                \
-            const double d = G[i] == 9 ? 2.0 * h : (double)G[i];              \
+            const double d = (double)G[i];                                    \
             const double a = d / h;                                           \
             const double b = (2.0 - d) / (1.0 - h);                           \
             const double c = a - b;                                           \
@@ -207,7 +210,8 @@ cdef extern from *:
         }                                                                     \
         for (size_t k = 0; k < K; ++k) {                                      \
             const double denom = p[k] * (p_a[k] - p_b[k]) + p_b[k];           \
-            p_out[k] = fm_em_clamp(p_a[k] * p[k] / denom);                    \
+            p_out[k] = denom > 0.0                                            \
+                ? fm_em_clamp(p_a[k] * p[k] / denom) : p[k];                  \
         }                                                                     \
     }                                                                         \
     static inline void fm_em_weight_##K(                                      \
@@ -216,9 +220,10 @@ cdef extern from *:
         double p_a[K] = {0.0};                                                \
         double p_b[K] = {0.0};                                                \
         for (size_t i = 0; i < N; ++i) {                                      \
+            if (G[i] == 9) continue;                                          \
             const double *q = Q + i * K;                                      \
             const double h = FM_DOT_##K(p, q);                                \
-            const double d = G[i] == 9 ? 2.0 * h : (double)G[i];              \
+            const double d = (double)G[i];                                    \
             const double a = d / h;                                           \
             const double b = (2.0 - d) / (1.0 - h);                           \
             const double c = a - b;                                           \
@@ -231,7 +236,8 @@ cdef extern from *:
         }                                                                     \
         for (size_t k = 0; k < K; ++k) {                                      \
             const double denom = p[k] * (p_a[k] - p_b[k]) + p_b[k];           \
-            p_out[k] = fm_em_clamp(p_a[k] * p[k] / denom);                    \
+            p_out[k] = denom > 0.0                                            \
+                ? fm_em_clamp(p_a[k] * p[k] / denom) : p[k];                  \
         }                                                                     \
     }
 
@@ -241,9 +247,10 @@ cdef extern from *:
             const double *QUALIFIER p, const double *QUALIFIER Q, double *QUALIFIER q_acc,    \
             const uint8_t *G, size_t N) {                                                     \
         for (size_t i = 0; i < N; ++i) {                                                      \
+            if (G[i] == 9) continue;                                                          \
             const double *q = Q + i * K;                                                      \
             const double h = FM_DOT_##K(p, q);                                                \
-            const double d = G[i] == 9 ? 2.0 * h : (double)G[i];                              \
+            const double d = (double)G[i];                                                    \
             const double a = d / h;                                                           \
             const double b = (2.0 - d) / (1.0 - h);                                           \
             const double c = a - b;                                                           \
@@ -259,9 +266,10 @@ cdef extern from *:
             const double *QUALIFIER p, const double *QUALIFIER Q, double *QUALIFIER q_acc,    \
             const uint8_t *G, size_t N, uint32_t weight) {                                    \
         for (size_t i = 0; i < N; ++i) {                                                      \
+            if (G[i] == 9) continue;                                                          \
             const double *q = Q + i * K;                                                      \
             const double h = FM_DOT_##K(p, q);                                                \
-            const double d = G[i] == 9 ? 2.0 * h : (double)G[i];                              \
+            const double d = (double)G[i];                                                    \
             const double a = d / h;                                                           \
             const double b = (2.0 - d) / (1.0 - h);                                           \
             const double c = a - b;                                                           \
@@ -821,7 +829,7 @@ cdef inline void _innerJ(
     ) noexcept nogil:
     cdef:
         Py_ssize_t k
-        f64 d = 2.0 * h if g == 9 else <f64>g
+        f64 d = <f64>g
         f64 a = d / h
         f64 b = (2.0 - d) / (1.0 - h)
         f64 c = a - b
@@ -841,7 +849,7 @@ cdef inline void _innerJW(
     ) noexcept nogil:
     cdef:
         Py_ssize_t k
-        f64 d = 2.0 * h if g == 9 else <f64>g
+        f64 d = <f64>g
         f64 a = d / h
         f64 b = (2.0 - d) / (1.0 - h)
         f64 c = a - b
@@ -860,7 +868,7 @@ cdef inline void _innerQ(
     ) noexcept nogil:
     cdef:
         Py_ssize_t k
-        f64 d = 2.0 * h if g == 9 else <f64>g
+        f64 d = <f64>g
         f64 a = d / h
         f64 b = (2.0 - d) / (1.0 - h)
         f64 c = a - b
@@ -875,7 +883,7 @@ cdef inline void _innerQW(
     ) noexcept nogil:
     cdef:
         Py_ssize_t k
-        f64 d = 2.0 * h if g == 9 else <f64>g
+        f64 d = <f64>g
         f64 a = d / h
         f64 b = (2.0 - d) / (1.0 - h)
         f64 c = a - b
@@ -894,29 +902,36 @@ cdef inline void _outerAccelP(
         c = p[k]
         a = p_a[k]
         b = p_b[k]
-        d = a * c / (c * (a - b) + b)
-        p_n[k] = _clampP(d)
+        d = c * (a - b) + b
+        p_n[k] = _clampP(a * c / d) if d > 0.0 else c
         p_a[k] = 0.0
         p_b[k] = 0.0
 
 
 ### Finalize one temporary Q row
 cdef inline void _outerAccelQ(
-        const f64* q, f64* q_n, f64* q_t,
-        const Py_ssize_t K, const f64 c
+        const f64* q, f64* q_n, f64* q_t, const Py_ssize_t K
     ) noexcept nogil:
     cdef:
         Py_ssize_t k
+        f64 total = 0.0
         f64 sumQ = 0.0
-        f64 a, b
+        f64 a, c
     for k in range(K):
-        a = q[k] * q_t[k] * c
-        b = _clampP(a)
-        sumQ += b
-        q_n[k] = b
+        total += q[k] * q_t[k]
+    if total == 0.0:
+        for k in range(K):
+            q_n[k] = q[k]
+            q_t[k] = 0.0
+        return
+    c = 1.0 / total
+    for k in range(K):
+        a = _clampP(q[k] * q_t[k] * c)
+        sumQ += a
+        q_n[k] = a
         q_t[k] = 0.0
     for k in range(K):
-        q_n[k] = q_n[k] / sumQ
+        q_n[k] /= sumQ
 
 
 ### Estimate the full-data quasi-Newton factor
@@ -1026,15 +1041,14 @@ cpdef void jumpP(f64[:, ::1] P, const f64[:, ::1] P1, const f64[:, ::1] P2) noex
 ### Normalize accumulated Q statistics
 cpdef void accelQ(
         const f64[:, ::1] Q, f64[:, ::1] Q1,
-        f64[:, ::1] T, const Py_ssize_t M
+        f64[:, ::1] T
     ) noexcept nogil:
     cdef:
         Py_ssize_t N = Q.shape[0]
         Py_ssize_t K = Q.shape[1]
         Py_ssize_t i
-        f64 c = 1.0 / <f64>(2 * M)
     for i in prange(N, schedule="static"):
-        _outerAccelQ(&Q[i, 0], &Q1[i, 0], &T[i, 0], K, c)
+        _outerAccelQ(&Q[i, 0], &Q1[i, 0], &T[i, 0], K)
 
 
 ### Apply the full-data Q jump
@@ -1157,6 +1171,8 @@ cdef int _accelPacked(
                 _unpackPackedRow(&B[j, 0], g_thr, N)
             if not _specializedEmRow(g_thr, p, &Q[0, 0], &P1[j, 0], q_thr, N, K):
                 for i in range(N):
+                    if g_thr[i] == 9:
+                        continue
                     q = &Q[i, 0]
                     h = _computeH(p, q, K)
                     _innerJ(
@@ -1204,7 +1220,7 @@ cdef int _batchPacked(
         Py_ssize_t M = s.shape[0]
         Py_ssize_t K = Q.shape[1]
         Py_ssize_t L
-        Py_ssize_t i, j, marker, x
+        Py_ssize_t i, j, k, marker, x
         int tid, n_thr
         f64 h
     n_thr = _emWorkers(N, K, M)
@@ -1229,6 +1245,10 @@ cdef int _batchPacked(
         for j in prange(M, schedule="static"):
             marker = s[j]
             p = &P[marker, 0]
+            if w[j] == 0:
+                for k in range(K):
+                    P1[marker, k] = p[k]
+                continue
             if masked:
                 _unpackPackedRowFold(
                     &B[marker, 0], g_thr, marker, N,
@@ -1240,6 +1260,8 @@ cdef int _batchPacked(
                     g_thr, p, &Q[0, 0], &P1[marker, 0], q_thr, w[j], N, K
                 ):
                 for i in range(N):
+                    if g_thr[i] == 9:
+                        continue
                     q = &Q[i, 0]
                     h = _computeH(p, q, K)
                     _innerJW(
@@ -1268,13 +1290,14 @@ cpdef int batchPackedW(
 
 
 ### Form one packed fixed-P Q map
-cdef int _stepQPacked(
+cpdef int stepQPacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
-        const Py_ssize_t N, const bint masked, const Py_ssize_t fold,
-        const Py_ssize_t folds, const uint64_t seed
+        const Py_ssize_t N, Py_ssize_t fold=-1,
+        Py_ssize_t folds=1, uint64_t seed=0
     ) except -1 nogil:
     cdef:
+        bint masked = fold >= 0
         u8* g_thr
         u8* g_all
         f64* q_thr
@@ -1308,6 +1331,8 @@ cdef int _stepQPacked(
                 _unpackPackedRow(&B[j, 0], g_thr, N)
             if not _specializedQRow(g_thr, &P[j, 0], &Q[0, 0], q_thr, N, K):
                 for i in range(N):
+                    if g_thr[i] == 9:
+                        continue
                     h = _computeH(&P[j, 0], &Q[i, 0], K)
                     _innerQ(&P[j, 0], &q_thr[i * K], K, g_thr[i], h)
     for x in prange(L, schedule="static"):
@@ -1318,24 +1343,16 @@ cdef int _stepQPacked(
     return 0
 
 
-### Dispatch one packed fixed-P Q map
-cpdef int stepQPacked(
-        const u8[:, ::1] B, const f64[:, ::1] P,
-        const f64[:, ::1] Q, f64[:, ::1] T,
+### Form one weighted packed fixed-P bootstrap Q map
+cpdef int stepBatchQPackedW(
+        const u8[:, ::1] B, const f64[:, ::1] P, const f64[:, ::1] Q,
+        f64[:, ::1] T, const u32[::1] s, const u32[::1] w,
         const Py_ssize_t N, Py_ssize_t fold=-1,
         Py_ssize_t folds=1, uint64_t seed=0
     ) except -1 nogil:
-    return _stepQPacked(B, P, Q, T, N, fold >= 0, fold, folds, seed)
-
-
-### Form one weighted packed fixed-P bootstrap Q map
-cdef int _stepBatchQPacked(
-        const u8[:, ::1] B, const f64[:, ::1] P, const f64[:, ::1] Q,
-        f64[:, ::1] T, const u32[::1] s, const u32* w,
-        const Py_ssize_t N, const bint masked, const Py_ssize_t fold,
-        const Py_ssize_t folds, const uint64_t seed
-    ) except -1 nogil:
     cdef:
+        bint masked = fold >= 0
+        const u32* wt = &w[0]
         u8* g_thr
         u8* g_all
         f64* q_thr
@@ -1364,6 +1381,8 @@ cdef int _stepBatchQPacked(
         g_thr = &g_all[tid * N]
         for j in prange(M, schedule="static"):
             marker = s[j]
+            if wt[j] == 0:
+                continue
             if masked:
                 _unpackPackedRowFold(
                     &B[marker, 0], g_thr, marker, N,
@@ -1372,42 +1391,19 @@ cdef int _stepBatchQPacked(
             else:
                 _unpackPackedRow(&B[marker, 0], g_thr, N)
             if not _specializedQRowW(
-                    g_thr, &P[marker, 0], &Q[0, 0], q_thr, w[j], N, K
+                    g_thr, &P[marker, 0], &Q[0, 0], q_thr, wt[j], N, K
                 ):
                 for i in range(N):
+                    if g_thr[i] == 9:
+                        continue
                     h = _computeH(&P[marker, 0], &Q[i, 0], K)
-                    _innerQW(&P[marker, 0], &q_thr[i * K], g_thr[i], w[j], K, h)
+                    _innerQW(&P[marker, 0], &q_thr[i * K], g_thr[i], wt[j], K, h)
     for x in prange(L, schedule="static"):
         for tid in range(n_thr):
             t[x] += q_all[tid * L + x]
     free(q_all)
     free(g_all)
     return 0
-
-
-### Form one multiplicity-weighted packed fixed-P bootstrap Q map
-cpdef int stepBatchQPackedW(
-        const u8[:, ::1] B, const f64[:, ::1] P, const f64[:, ::1] Q,
-        f64[:, ::1] T, const u32[::1] s, const u32[::1] w,
-        const Py_ssize_t N, Py_ssize_t fold=-1,
-        Py_ssize_t folds=1, uint64_t seed=0
-    ) except -1 nogil:
-    return _stepBatchQPacked(B, P, Q, T, s, &w[0], N, fold >= 0, fold, folds, seed)
-
-
-### Accumulate one parameter-neutral likelihood entry
-cdef inline void _innerFlatLikelihood(
-        const f64* q, f64* p_a, f64* p_b, f64* q_t,
-        const Py_ssize_t K, const u32 w
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t k
-        f64 a
-    for k in range(K):
-        a = 2.0 * q[k]
-        p_a[k] += a
-        p_b[k] += a
-        q_t[k] += 2.0 * <f64>w
 
 
 ### Accumulate posterior weights into P and Q statistics
@@ -1471,9 +1467,8 @@ cpdef int accelLikelihood(
         Py_ssize_t N = G.shape[1]
         Py_ssize_t K = Q.shape[1]
         Py_ssize_t L
-        Py_ssize_t i, j, k, x
+        Py_ssize_t i, j, x
         int tid, n_thr
-        bint train
         f64 h
     n_thr = _emWorkers(N, K, M)
     L = N * K
@@ -1492,29 +1487,18 @@ cpdef int accelLikelihood(
         q_thr = &q_all[tid * L]
         for j in prange(M, schedule="guided", chunksize=64):
             p = &P[j, 0]
-            train = fold < 0
-
-            # Detect training support inside the existing masked scan
             for i in range(N):
                 if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
                     continue
-                train = True
-                q = &Q[i, 0]
                 if flatLikelihood(G[j, i, 0], G[j, i, 1], G[j, i, 2]):
-                    _innerFlatLikelihood(
-                        q, &p_thr[0], &p_thr[K], &q_thr[i * K], K, 1
-                    )
                     continue
+                q = &Q[i, 0]
                 h = _clampP(_computeH(p, q, K))
                 _innerLikelihood(
                     &G[j, i, 0], p, q, &p_thr[0], &p_thr[K],
                     &q_thr[i * K], K, h
                 )
-            if train:
-                _outerAccelP(p, &P1[j, 0], &p_thr[0], &p_thr[K], K)
-            else:
-                for k in range(K):
-                    P1[j, k] = p[k]
+            _outerAccelP(p, &P1[j, 0], &p_thr[0], &p_thr[K], K)
     for x in prange(L, schedule="static"):
         for tid in range(n_thr):
             t[x] += q_all[tid * L + x]
@@ -1524,13 +1508,15 @@ cpdef int accelLikelihood(
 
 
 ### Form one weighted likelihood-bootstrap EM map
-cdef int _batchLikelihood(
+cpdef int batchLikelihoodW(
         const f32[:, :, ::1] G, const f64[:, ::1] P,
-        f64[:, ::1] P1, const f64[:, ::1] Q,
-        f64[:, ::1] T, const u32[::1] s, const u32* w,
-        const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
+        f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T,
+        const u32[::1] s, const u32[::1] w,
+        Py_ssize_t fold=-1, Py_ssize_t folds=1,
+        uint64_t seed=0
     ) except -1 nogil:
     cdef:
+        const u32* wt = &w[0]
         const f64* p
         const f64* q
         f64* p_thr
@@ -1544,7 +1530,6 @@ cdef int _batchLikelihood(
         Py_ssize_t L
         Py_ssize_t i, j, k, marker, x
         int tid, n_thr
-        bint train
         f64 h
     n_thr = _emWorkers(N, K, M)
     L = N * K
@@ -1564,47 +1549,28 @@ cdef int _batchLikelihood(
         for j in prange(M, schedule="guided", chunksize=64):
             marker = s[j]
             p = &P[marker, 0]
-            train = fold < 0
-
-            # Detect training support inside the existing masked scan
+            if wt[j] == 0:
+                for k in range(K):
+                    P1[marker, k] = p[k]
+                continue
             for i in range(N):
                 if fold >= 0 and heldOut(marker, i, N, fold, folds, seed):
                     continue
-                train = True
-                q = &Q[i, 0]
                 if flatLikelihood(G[marker, i, 0], G[marker, i, 1], G[marker, i, 2]):
-                    _innerFlatLikelihood(
-                        q, &p_thr[0], &p_thr[K], &q_thr[i * K], K,
-                        w[j]
-                    )
                     continue
+                q = &Q[i, 0]
                 h = _clampP(_computeH(p, q, K))
                 _innerLikelihoodW(
                     &G[marker, i, 0], p, q, &p_thr[0], &p_thr[K],
-                    &q_thr[i * K], w[j], K, h
+                    &q_thr[i * K], wt[j], K, h
                 )
-            if train:
-                _outerAccelP(p, &P1[marker, 0], &p_thr[0], &p_thr[K], K)
-            else:
-                for k in range(K):
-                    P1[marker, k] = p[k]
+            _outerAccelP(p, &P1[marker, 0], &p_thr[0], &p_thr[K], K)
     for x in prange(L, schedule="static"):
         for tid in range(n_thr):
             t[x] += q_all[tid * L + x]
     free(p_all)
     free(q_all)
     return 0
-
-
-### Form one multiplicity-weighted likelihood-bootstrap EM map
-cpdef int batchLikelihoodW(
-        const f32[:, :, ::1] G, const f64[:, ::1] P,
-        f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T,
-        const u32[::1] s, const u32[::1] w,
-        Py_ssize_t fold=-1, Py_ssize_t folds=1,
-        uint64_t seed=0
-    ) except -1 nogil:
-    return _batchLikelihood(G, P, P1, Q, T, s, &w[0], fold, folds, seed)
 
 
 ### Form one fixed-P genotype-likelihood Q map
@@ -1624,7 +1590,6 @@ cpdef int stepQLikelihood(
         Py_ssize_t L
         Py_ssize_t i, j, k, x
         int tid, n_thr
-        bint flat
         f64 h, a, b, c
     n_thr = _emWorkers(N, K, M)
     L = N * K
@@ -1647,10 +1612,7 @@ cpdef int stepQLikelihood(
             for i in range(N):
                 if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
                     continue
-                flat = flatLikelihood(G[j, i, 0], G[j, i, 1], G[j, i, 2])
-                if flat:
-                    for k in range(K):
-                        q_thr[i * K + k] += 2.0
+                if flatLikelihood(G[j, i, 0], G[j, i, 1], G[j, i, 2]):
                     continue
                 h = _clampP(_computeH(&P[j, 0], &Q[i, 0], K))
                 fm_gl_ratios(&G[j, i, 0], h, &a, &b)
@@ -1665,13 +1627,14 @@ cpdef int stepQLikelihood(
 
 
 ### Form one weighted fixed-P likelihood-bootstrap Q map
-cdef int _stepBatchQLikelihood(
+cpdef int stepBatchQLikelihoodW(
         const f32[:, :, ::1] G, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
-        const u32[::1] s, const u32* w,
-        const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
+        const u32[::1] s, const u32[::1] w,
+        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
     ) except -1 nogil:
     cdef:
+        const u32* wt = &w[0]
         f64* q_thr
         f64* q_all
         f64* t = &T[0, 0]
@@ -1681,7 +1644,6 @@ cdef int _stepBatchQLikelihood(
         Py_ssize_t L
         Py_ssize_t i, j, k, marker, x
         int tid, n_thr
-        bint flat
         f64 h, a, b, c
     n_thr = _emWorkers(N, K, M)
     L = N * K
@@ -1699,39 +1661,28 @@ cdef int _stepBatchQLikelihood(
         a = b = 0.0
         for j in prange(M, schedule="static"):
             marker = s[j]
+            if wt[j] == 0:
+                continue
             if fold < 0:
                 fm_gl_q_row(
-                    &G[marker, 0, 0], &P[marker, 0], &Q[0, 0], q_thr, N, K, w[j]
+                    &G[marker, 0, 0], &P[marker, 0], &Q[0, 0], q_thr, N, K, wt[j]
                 )
                 continue
             for i in range(N):
                 if fold >= 0 and heldOut(marker, i, N, fold, folds, seed):
                     continue
-                flat = flatLikelihood(G[marker, i, 0], G[marker, i, 1], G[marker, i, 2])
-                if flat:
-                    for k in range(K):
-                        q_thr[i * K + k] += 2.0 * <f64>w[j]
+                if flatLikelihood(G[marker, i, 0], G[marker, i, 1], G[marker, i, 2]):
                     continue
                 h = _clampP(_computeH(&P[marker, 0], &Q[i, 0], K))
                 fm_gl_ratios(&G[marker, i, 0], h, &a, &b)
                 c = a - b
                 for k in range(K):
-                    q_thr[i * K + k] += <f64>w[j] * (P[marker, k] * c + b)
+                    q_thr[i * K + k] += <f64>wt[j] * (P[marker, k] * c + b)
     for x in prange(L, schedule="static"):
         for tid in range(n_thr):
             t[x] += q_all[tid * L + x]
     free(q_all)
     return 0
-
-
-### Form one multiplicity-weighted fixed-P likelihood-bootstrap Q map
-cpdef int stepBatchQLikelihoodW(
-        const f32[:, :, ::1] G, const f64[:, ::1] P,
-        const f64[:, ::1] Q, f64[:, ::1] T,
-        const u32[::1] s, const u32[::1] w,
-        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
-    ) except -1 nogil:
-    return _stepBatchQLikelihood(G, P, Q, T, s, &w[0], fold, folds, seed)
 
 
 ### Accumulate a genotype tile with sample-owned Q reductions
@@ -1809,6 +1760,8 @@ cdef int _tiledEm(
                 for j in range(b, e):
                     marker = j if s is None else s[j]
                     w = weights[j] if weighted else 1
+                    if w == 0:
+                        continue
                     if gl:
                         if fixed and not masked:
                             fm_gl_q_row(
@@ -1821,23 +1774,16 @@ cdef int _tiledEm(
                         for i in range(r):
                             if masked and heldOut(marker, z + i, N, fold, folds, seed):
                                 continue
-                            if fixed:
-                                if flatLikelihood(
-                                        L[marker, z + i, 0], L[marker, z + i, 1],
-                                        L[marker, z + i, 2]
-                                    ):
-                                    sa = sb = 2.0
-                                else:
-                                    h = _clampP(_computeH(&P[marker, 0], &Q[z + i, 0], K))
-                                    fm_gl_ratios(&L[marker, z + i, 0], h, &sa, &sb)
-                                fm_gl_q(&P[marker, 0], &T[z + i, 0], K, sa, sb, w)
-                            elif flatLikelihood(
+                            if flatLikelihood(
                                     L[marker, z + i, 0], L[marker, z + i, 1],
                                     L[marker, z + i, 2]
                                 ):
-                                _innerFlatLikelihood(&Q[z + i, 0], pa, pb, &T[z + i, 0], K, w)
+                                continue
+                            h = _clampP(_computeH(&P[marker, 0], &Q[z + i, 0], K))
+                            if fixed:
+                                fm_gl_ratios(&L[marker, z + i, 0], h, &sa, &sb)
+                                fm_gl_q(&P[marker, 0], &T[z + i, 0], K, sa, sb, w)
                             else:
-                                h = _clampP(_computeH(&P[marker, 0], &Q[z + i, 0], K))
                                 _innerLikelihoodW(
                                     &L[marker, z + i, 0], &P[marker, 0], &Q[z + i, 0],
                                     pa, pb, &T[z + i, 0], w, K, h
@@ -1872,14 +1818,10 @@ cdef int _tiledEm(
                 for k in range(2 * K):
                     for tid in range(1, used[0]):
                         p_all[j * 2 * K + k] += p_all[(tid * c + j) * 2 * K + k]
-                if gl and p_all[j * 2 * K] + p_all[j * 2 * K + K] == 0.0:
-                    for k in range(K):
-                        P1[marker, k] = P[marker, k]
-                else:
-                    _outerAccelP(
-                        &P[marker, 0], &P1[marker, 0],
-                        &p_all[j * 2 * K], &p_all[j * 2 * K + K], K
-                    )
+                _outerAccelP(
+                    &P[marker, 0], &P1[marker, 0],
+                    &p_all[j * 2 * K], &p_all[j * 2 * K + K], K
+                )
     free(g_all)
     free(p_all)
     return 0

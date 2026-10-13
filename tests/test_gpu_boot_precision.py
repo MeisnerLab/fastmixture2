@@ -36,7 +36,7 @@ def weights(L, h):
     den = w0 + w1 + w2
     a, b = (w1 + 2.0 * w2) / den / h, (2.0 * w0 + w1) / den / u
     flat = (x[..., 0] == x[..., 1]) & (x[..., 1] == x[..., 2])
-    a[flat], b[flat] = 2.0, 2.0
+    a[flat], b[flat] = 0.0, 0.0
     return a, b
 
 
@@ -79,7 +79,7 @@ class BootstrapPrecisionCudaTest(unittest.TestCase):
         rng = np.random.default_rng(947)
         M, N = 37, 43
         u = np.array([0, 1, 2, 3, 6, 12, 18, 25, 36], np.uint32)
-        w = np.array([2, 5, 1, 4, 5, 6, 3, 8, 3], np.uint32)
+        w = np.array([2, 5, 0, 4, 5, 6, 3, 8, 3], np.uint32)
         for K in (3, 17):
             P = rng.uniform(0.1, 0.9, (M, K))
             P[0], P[1] = 1e-5, 1.0 - 1e-5
@@ -88,6 +88,7 @@ class BootstrapPrecisionCudaTest(unittest.TestCase):
             L = rng.dirichlet([0.3, 0.2, 0.4], (M, N)).astype(np.float32)
             L[0], L[1] = [0.49, 0.02, 0.49], [0.9, 0.099, 0.001]
             L[3], L[:, -1] = np.float32(1.0 / 3.0), np.float32(1.0 / 3.0)
+            L[u[4], :3] = [0.333, 0.334, 0.333]
             G = kernels.likelihoodData(L)
             for mode in ("joint", "fixed", "supervised"):
                 fixed, y, q = mode == "fixed", None, Q.copy()
@@ -115,10 +116,20 @@ class BootstrapPrecisionCudaTest(unittest.TestCase):
                         h = np.clip(P[u] @ q0.T, 1e-5, 1.0 - 1e-5)
                         a, b = weights(L[u], h)
                         sa, sb = a @ q0, b @ q0
-                        pr = np.clip(P[u] * sa / (P[u] * (sa - sb) + sb), 1e-5, 1 - 1e-5)
+                        den = P[u] * sa + (1.0 - P[u]) * sb
+                        pr = np.clip(
+                            np.divide(P[u] * sa, den, out=P[u].copy(), where=den > 0),
+                            1e-5,
+                            1 - 1e-5,
+                        )
+                        pr[w == 0] = P[u[w == 0]]
                         t = (a - b).T @ (w[:, None] * P[u]) + (w[:, None] * b).sum(0)[:, None]
-                        qr = np.clip(q0 * t / (2.0 * M), 1e-5, 1.0 - 1e-5)
-                        qr /= qr.sum(axis=1, keepdims=True)
+                        obs = np.any(L[u] != L[u, :, :1], axis=2)
+                        n = 2.0 * (w[:, None] * obs).sum(axis=0)
+                        keep = n > 0.0
+                        qr = q0.copy()
+                        qr[keep] = np.clip(q0[keep] * t[keep] / n[keep, None], 1e-5, 1.0 - 1e-5)
+                        qr[keep] /= qr[keep].sum(axis=1, keepdims=True)
                         if y is not None:
                             qr[y > 0] = q0[y > 0]
                         po = None if fixed else D["P1"][: u.size]

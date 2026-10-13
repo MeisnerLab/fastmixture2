@@ -415,7 +415,7 @@ class BootstrapTest(unittest.TestCase):
         seen = []
 
         def step(*args):
-            u, w, Z, L = args[8], args[9], args[13], args[-2]
+            u, w, Z, L = args[8], args[9], args[-3], args[-2]
             seen.append((Z["n"], Z["i"], Z["w"].copy()))
             expected = np.zeros(M, np.uint32)
             expected[u] = w
@@ -582,7 +582,6 @@ class BootstrapTest(unittest.TestCase):
                             u,
                             w,
                             None,
-                            int(w.sum()),
                             {},
                             Z,
                             -100.0,
@@ -626,28 +625,16 @@ class BootstrapTest(unittest.TestCase):
                     )
                     with patch.object(kernels, "loglikeWeighted", side_effect=scores):
                         L = functions._bootstrapEmStep(
-                            G,
-                            p,
-                            q,
-                            np.zeros_like(Q),
-                            p1,
-                            p2,
-                            q1,
-                            q2,
-                            u,
-                            w,
-                            None,
-                            int(w.sum()),
-                            -100.0,
-                            S,
-                            fixed,
+                            G, p, q, np.zeros_like(Q), p1, p2, q1, q2, u, w, None, -100.0, S, fixed
                         )
                     np.testing.assert_array_equal(p[1::2], P[1::2])
                     if not np.isfinite(scores[0]) or scores[0] < -100:
                         self.assertEqual(L, -100.0)
                         self.assertEqual(
                             S["status"],
-                            "numerical failure" if not np.isfinite(scores[0]) else "stalled optimization",
+                            "numerical failure"
+                            if not np.isfinite(scores[0])
+                            else "stalled optimization",
                         )
                         np.testing.assert_array_equal(p, P)
                         np.testing.assert_array_equal(q, Q)
@@ -965,9 +952,11 @@ class CudaBootstrapTest(unittest.TestCase):
             Q = rng.dirichlet(np.ones(K), N)
             geno = rng.binomial(2, P @ Q.T).astype(np.uint8)
             geno[::19, ::23] = 9
+            geno[:, -1] = 9
             u, w = functions.bootWeights(M, 4, rng)
             while u.size < K:
                 u, w = functions.bootWeights(M, 4, rng)
+            geno[u[-1]] = 9
             gl = np.full((M, N, 3), 0.01, np.float32)
             for a in range(3):
                 gl[:, :, a][geno == a] = 0.98
@@ -990,7 +979,7 @@ class CudaBootstrapTest(unittest.TestCase):
                         kernels.stepBatchW(G, P, q0, t, u, w)
                     else:
                         kernels.batchW(G, P, p1, q0, t, u, w)
-                    kernels.accelQ(q0, q1, t, M)
+                    kernels.accelQ(q0, q1, t)
                     if y is not None:
                         kernels.superQ(q1, y)
                     ps, qs = None if fixed else P.copy(), np.empty_like(Q)
