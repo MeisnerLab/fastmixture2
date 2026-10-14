@@ -83,6 +83,9 @@ def buildParser():
         "-s", "--seed", metavar="INT", type=int, default=42, help="Set random seed (42)"
     )
     parser.add_argument(
+        "--random-init", action="store_true", help="Initialize unsupervised Q/P randomly"
+    )
+    parser.add_argument(
         "-o",
         "--out",
         metavar="OUTPUT",

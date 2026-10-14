@@ -53,6 +53,11 @@ Perform sample and variant QC first. For each K, try several seeds and keep
 the converged fit with the highest log-likelihood. Component labels may change
 between runs, so align them before comparing Q or P.
 
+Add `--random-init` to draw Q and P randomly instead of using SVD/ALS or pooled
+frequencies. It uses `--seed` and works with either input format on CPU or CUDA
+in unsupervised mode. With `--exact-cv`, each fold also starts randomly.
+Resuming a checkpoint retains its saved estimates.
+
 Add `--gpu` to use CUDA with either input format:
 
 ```bash

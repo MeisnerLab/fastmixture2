@@ -502,7 +502,9 @@ def methodInfo(args, use_gpu, mode):
     if args.resume is not None:
         res.append("Initialization: checkpoint")
     elif mode == "unsupervised":
-        if args.K == 1:
+        if args.random_init:
+            res.append("Initialization: random Q/P")
+        elif args.K == 1:
             res.append("Initialization: pooled frequencies | Q = 1")
         else:
             res.append(
@@ -543,6 +545,8 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     start = (
         "Full-data P/Q warm start (approximate)"
         if hot
+        else "Independent random Q/P (leakage-free)"
+        if run.get("random_init", False)
         else "Training pooled frequencies (leakage-free)"
         if K == 1
         else "Independent masked SVD/ALS (leakage-free)"
@@ -568,7 +572,10 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
             np.copyto(Q, Q0)
         else:
             # Initialize from training entries even when fitting on CUDA
-            P, Q = utils.initializeUnsupervised(X, K, rng, strict=False)
+            if run.get("random_init", False):
+                P, Q = utils.initializeRandom(X, K, rng)
+            else:
+                P, Q = utils.initializeUnsupervised(X, K, rng, strict=False)
         f_run = dict(run)
         f_run.pop("log", None)
         f_run["quiet"] = True
@@ -628,6 +635,8 @@ def _validateArgs(args):
         raise ValueError("Likelihood tolerances must be finite and non-negative")
     if args.supervised is not None and args.projection is not None:
         raise ValueError("Choose either supervised or projection mode")
+    if args.random_init and (args.supervised is not None or args.projection is not None):
+        raise ValueError("--random-init is available in unsupervised mode")
     if args.allow_ambiguous and args.projection is None:
         raise ValueError("--allow-ambiguous requires --projection")
     save_gl = args.save_gl_cache
@@ -870,12 +879,20 @@ def _run(args, stack):
             f"Projection initialization: {sec:,.1f} s | P matrix {args.projection} | {meta}"
         )
     else:
-        # Initialize from pooled frequencies or SVD/ALS
+        # Initialize the unsupervised factors
         if resumed is None:
-            label = "Pooled-frequency initialization" if args.K == 1 else "SVD/ALS initialization"
+            label = (
+                "Random initialization"
+                if args.random_init
+                else "Pooled-frequency initialization"
+                if args.K == 1
+                else "SVD/ALS initialization"
+            )
             print(f"{label}.", end="", flush=True)
             ts = time()
-            if use_gpu:
+            if args.random_init:
+                P, Q = utils.initializeRandom(G, args.K, rng)
+            elif use_gpu:
                 from fastmixture2 import gpu
 
                 P, Q = gpu.initializeUnsupervised(G, args.K, rng)
@@ -934,6 +951,7 @@ def _run(args, stack):
             cv_run.pop(key, None)
         cv_run["tole"] = args.cv_tole
         cv_run["cv"] = args.cv
+        cv_run["random_init"] = args.random_init
         cv_rng = np.random.default_rng(np.random.SeedSequence([args.seed, 0x4356]))
         P0, Q0 = (None, None) if args.exact_cv else (P, Q)
         cv_res = cvRun(G, P0, Q0, q_nrm, args.K, cv_rng, cv_run)

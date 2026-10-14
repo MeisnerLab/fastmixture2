@@ -652,10 +652,64 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         self.assertFalse(hasattr(args, "genotype_storage"))
         self.assertFalse(args.gpu)
         self.assertFalse(args.exact_cv)
+        self.assertFalse(args.random_init)
+        random_args = parser.parse_args(["--bfile", "panel", "--K", "5", "--random-init"])
+        self.assertTrue(random_args.random_init)
+        self.assertIn(
+            "Initialization: random Q/P", app.methodInfo(random_args, False, "unsupervised")
+        )
         gpu_args = parser.parse_args(["--bfile", "panel", "--K", "5", "--gpu"])
         self.assertTrue(gpu_args.gpu)
         cv_args = parser.parse_args(["--bfile", "panel", "--K", "5", "--cv", "5", "--exact-cv"])
         self.assertTrue(cv_args.exact_cv)
+
+    def test_random_initialization_rejects_fixed_information_modes(self):
+        parser = buildParser()
+        for mode in ("--supervised", "--projection"):
+            args = parser.parse_args(
+                ["--bfile", "panel", "--K", "3", "--random-init", mode, "reference"]
+            )
+            with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "unsupervised mode"):
+                app._validateArgs(args)
+
+    def test_random_initialization_preserves_checkpoint_starts(self):
+        parser, fit = buildParser(), functions.hybridRun
+        for gl in (False, True):
+            with self.subTest(gl=gl), tempfile.TemporaryDirectory() as dr:
+                root = Path(dr)
+                x, data, _, _ = makeLikelihoodFixture(M=24, N=9, K=3)
+                src = root / ("panel.gz" if gl else "panel")
+                if gl:
+                    writeBeagle(src, data["data"])
+                else:
+                    writePlink(src, x)
+                ckpt = root / "fit.npz"
+                args = [
+                    "--beagle" if gl else "--bfile", str(src), "--K", "3",
+                    "--threads", os.environ.get("OMP_NUM_THREADS", "1"),
+                    "--iter", "1", "--random-init", "--out", str(root / "fit"),
+                ]
+                with redirect_stdout(StringIO()):
+                    app.main(parser.parse_args(args + ["--checkpoint", str(ckpt)]))
+                with np.load(ckpt, allow_pickle=False) as dat:
+                    p0, q0 = dat["P"].copy(), dat["Q"].copy()
+
+                ### Verify checkpoint estimates reach the real optimizer unchanged
+                def inspect(data, p, q, nr, y, run, fixed=False):
+                    np.testing.assert_array_equal(p, p0)
+                    np.testing.assert_array_equal(q, q0)
+                    self.assertEqual(run["off"], 1)
+                    return fit(data, p, q, nr, y, run, fixed=fixed)
+
+                with (
+                    patch.object(utils, "initializeRandom", side_effect=AssertionError("Restarted")),
+                    patch.object(functions, "hybridRun", side_effect=inspect),
+                    redirect_stdout(StringIO()),
+                ):
+                    app.main(parser.parse_args(args + ["--resume", str(ckpt)]))
+                log = Path(f"{root / 'fit'}.K3.s42.log").read_text()
+                self.assertIn("Initialization: Checkpoint", log)
+                self.assertNotIn("Random initialization:", log)
 
     def test_cli_rejects_removed_genotype_storage_option(self):
         parser = buildParser()

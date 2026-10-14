@@ -15,6 +15,67 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check initialization
 class InitializationTest(unittest.TestCase):
+    def test_random_initialization_is_seeded_and_bounded_without_scanning_data(self):
+        for kind in ("packed", "likelihood"):
+            g, _, _, _ = makeEmFixture(kind, 131, 129, 3)
+            g["data"].flags.writeable = False
+            x = g["data"].copy()
+            for k in (1, 3, 128):
+                with (
+                    self.subTest(kind=kind, K=k),
+                    patch.object(kernels, "estimateFreq", side_effect=AssertionError("Scanned data")),
+                    patch.object(utils, "randomSVD", side_effect=AssertionError("Ran SVD")),
+                    patch.object(utils, "factorALS", side_effect=AssertionError("Ran ALS")),
+                    patch.object(utils, "factorSubStream", side_effect=AssertionError("Ran ALS")),
+                ):
+                    p, q = utils.initializeRandom(g, k, np.random.default_rng(31))
+                    p1, q1 = utils.initializeRandom(g, k, np.random.default_rng(31))
+                    p2, q2 = utils.initializeRandom(g, k, np.random.default_rng(37))
+                self.assertEqual(p.shape, (131, k))
+                self.assertEqual(q.shape, (129, k))
+                for a in (p, q):
+                    self.assertEqual(a.dtype, np.float64)
+                    self.assertTrue(a.flags.c_contiguous and a.flags.writeable)
+                    self.assertFalse(np.shares_memory(a, g["data"]))
+                self.assertFalse(np.shares_memory(p, q))
+                assertValid(p, q)
+                np.testing.assert_array_equal(p, p1)
+                np.testing.assert_array_equal(q, q1)
+                self.assertFalse(np.array_equal(p, p2))
+                if k == 1:
+                    np.testing.assert_array_equal(q, np.ones((129, 1)))
+                    np.testing.assert_array_equal(q, q2)
+                else:
+                    self.assertFalse(np.array_equal(q, q2))
+                if kind == "likelihood":
+                    self.assertGreaterEqual(q.min(), 1e-5)
+            np.testing.assert_array_equal(g["data"], x)
+
+    def test_random_initialization_handles_endpoint_draws(self):
+        class Random:
+            def random(self, size):
+                return np.resize(np.array([0.0, 1.0, 1e-8]), size)
+
+        for kind in ("packed", "likelihood"):
+            g, _, _, _ = makeEmFixture(kind, 7, 5, 3)
+            for k in (1, 3):
+                with self.subTest(kind=kind, K=k):
+                    p, q = utils.initializeRandom(g, k, Random())
+                    assertValid(p, q)
+                    self.assertEqual(p.min(), 1e-5)
+                    self.assertEqual(p.max(), 1.0 - 1e-5)
+                    if k == 1:
+                        np.testing.assert_array_equal(q, np.ones((5, 1)))
+                    if kind == "likelihood":
+                        self.assertGreaterEqual(q.min(), 1e-5)
+
+    def test_random_initialization_rejects_invalid_components_and_dimensions(self):
+        for kind in ("packed", "likelihood"):
+            for m, n, k in ((7, 5, 0), (131, 129, 129), (2, 7, 3), (7, 2, 3)):
+                g, _, _, rng = makeEmFixture(kind, m, n, 3)
+                with self.subTest(kind=kind, M=m, N=n, K=k), self.assertRaises(ValueError):
+                    utils.initializeRandom(g, k, rng)
+
     def test_initialization_rejects_k_exceeding_data_dimensions(self):
         for kind in ("packed", "likelihood"):
             for m, n in ((2, 7), (7, 2)):

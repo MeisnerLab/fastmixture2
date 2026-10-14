@@ -343,7 +343,10 @@ class CrossValidationTest(unittest.TestCase):
             p[0, 0] = 0.25
             return {"like": 0.0, "iter": 0, "conv": True}
 
-        with patch.object(functions, "hybridRun", side_effect=fit):
+        with (
+            patch.object(functions, "hybridRun", side_effect=fit),
+            patch.object(utils, "initializeRandom", side_effect=AssertionError("Reinitialized fold")),
+        ):
             res = app.cvRun(
                 packGenotypes(geno),
                 p0,
@@ -351,7 +354,14 @@ class CrossValidationTest(unittest.TestCase):
                 None,
                 K,
                 np.random.default_rng(89),
-                {"iter": 2, "tole": 0.0, "check": 10, "cv": 3, "log": runtime.append},
+                {
+                    "iter": 2,
+                    "tole": 0.0,
+                    "check": 10,
+                    "cv": 3,
+                    "random_init": True,
+                    "log": runtime.append,
+                },
             )
         self.assertEqual(len({id(x[0]) for x in seen}), 1)
         self.assertEqual(len({id(x[1]) for x in seen}), 1)
@@ -359,6 +369,44 @@ class CrossValidationTest(unittest.TestCase):
         np.testing.assert_array_equal(q0, Q)
         self.assertIn("CV initialization: Full-data P/Q warm start (approximate)", runtime)
         self.assertTrue(np.isfinite(res["avg"]))
+
+    def test_exact_cv_random_starts_bypass_svd_and_are_independent(self):
+        x, gl = singlePopulation(N=17)
+        for g in (packGenotypes(x), gl):
+            starts = []
+
+            def fit(_X, p, q, _q_nrm, _y, _run):
+                starts.append((p.copy(), q.copy()))
+                return {"conv": True, "status": "converged", "iter": 0}
+
+            with (
+                self.subTest(likelihood=kernels.isLikelihood(g)),
+                patch.object(functions, "hybridRun", side_effect=fit),
+                patch.object(kernels, "devianceFold", return_value=(2.0, 1)),
+                patch.object(utils, "initializeRandom", wraps=utils.initializeRandom) as init,
+                patch.object(
+                    utils, "initializeUnsupervised", side_effect=AssertionError("Ran SVD")
+                ),
+                redirect_stdout(StringIO()),
+            ):
+                for _ in range(2):
+                    res = app.cvRun(
+                        g,
+                        None,
+                        None,
+                        None,
+                        3,
+                        np.random.default_rng(71),
+                        {"cv": 3, "iter": 1, "tole": 0.0, "check": 10, "random_init": True},
+                    )
+                    self.assertTrue(res["conv"])
+                self.assertEqual(init.call_count, 6)
+            for a, b in zip(starts[:3], starts[3:]):
+                np.testing.assert_array_equal(a[0], b[0])
+                np.testing.assert_array_equal(a[1], b[1])
+            for a, b in zip(starts, starts[1:3]):
+                self.assertFalse(np.array_equal(a[0], b[0]))
+                self.assertFalse(np.array_equal(a[1], b[1]))
 
     def test_cv_reports_unsuccessful_fold_termination(self):
         G, _, P, Q = makeLikelihoodFixture(M=23, N=11)

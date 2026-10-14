@@ -17,6 +17,7 @@ from helpers import assertValid, loadCupy, packGenotypes, writeBeagle, writePlin
 
 from fastmixture2 import defaults, functions, gpu, kernels, utils
 from fastmixture2 import fastmixture2 as app
+from fastmixture2.main import buildParser
 
 
 ### Build called and likelihood panels with missing observations
@@ -44,6 +45,88 @@ def supervisedQ(cp, q, y):
 
 
 class GpuModesTest(unittest.TestCase):
+    def test_cli_random_starts_match_on_cpu_and_cuda(self):
+        cp = loadCupy()
+        parser, fit = buildParser(), functions.hybridRun
+        x, gl, _, _ = fixture(4)
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            bed, beagle = root / "panel", root / "panel.beagle.gz"
+            writePlink(bed, x)
+            writeBeagle(beagle, gl["data"])
+            for option, src in (("--bfile", bed), ("--beagle", beagle)):
+                starts = []
+                for cuda in (False, True):
+                    with self.subTest(input=option, cuda=cuda):
+                        out = root / f"{src.name}.{'cuda' if cuda else 'cpu'}"
+                        args = [
+                            option,
+                            str(src),
+                            "--K",
+                            "4",
+                            "--random-init",
+                            "--threads",
+                            os.environ.get("OMP_NUM_THREADS", "1"),
+                            "--iter",
+                            "4",
+                            "--tole",
+                            "0",
+                            "--out",
+                            str(out),
+                        ]
+                        if cuda:
+                            args.append("--gpu")
+                        seen = []
+
+                        def inspect(G, p, q, nr, y, run, fixed=False):
+                            p0, q0 = utils.initializeRandom(G, 4, np.random.default_rng(42))
+                            np.testing.assert_array_equal(p, p0)
+                            np.testing.assert_array_equal(q, q0)
+                            self.assertEqual(p.dtype, np.float64)
+                            self.assertEqual(q.dtype, np.float64)
+                            self.assertEqual(run["gpu"], cuda)
+                            starts.append((p.copy(), q.copy()))
+                            before = kernels.loglikeMissing(G, p, q)
+                            res = fit(G, p, q, nr, y, run, fixed=fixed)
+                            assertValid(p, q)
+                            self.assertTrue(np.isfinite(res["like"]))
+                            self.assertGreaterEqual(res["like"], before - 1e-7)
+                            np.testing.assert_allclose(
+                                res["like"],
+                                kernels.loglikeMissing(G, p, q),
+                                atol=1e-7,
+                                rtol=2e-13,
+                            )
+                            self.assertNotEqual(res["status"], "numerical failure")
+                            seen.append(res)
+                            return res
+
+                        console = StringIO()
+                        with (
+                            patch.object(functions, "hybridRun", side_effect=inspect),
+                            patch.object(
+                                utils,
+                                "initializeUnsupervised",
+                                side_effect=AssertionError("CPU SVD called"),
+                            ),
+                            patch.object(
+                                gpu,
+                                "initializeUnsupervised",
+                                side_effect=AssertionError("CUDA SVD called"),
+                            ),
+                            redirect_stdout(console),
+                        ):
+                            app.main(parser.parse_args(args))
+                        self.assertEqual(len(seen), 1)
+                        text = Path(f"{out}.K4.s42.log").read_text()
+                        self.assertIn("Random initialization.", console.getvalue())
+                        self.assertIn("Random initialization:", text)
+                        self.assertNotIn("SVD/ALS", console.getvalue())
+                        self.assertNotIn("SVD/ALS", text)
+                np.testing.assert_array_equal(starts[0][0], starts[1][0])
+                np.testing.assert_array_equal(starts[0][1], starts[1][1])
+        gpu._releaseCuda(cp)
+
     def test_full_fits_preserve_precision_and_constraints_across_modes(self):
         cp = loadCupy()
         select, sqp, em = gpu._selectBackend, gpu._sqpProposal, gpu._likelihoodProposal

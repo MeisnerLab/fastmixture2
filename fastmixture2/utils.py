@@ -21,6 +21,7 @@ from fastmixture2.kernels import (
     isLikelihood,
     likelihoodData,
     packedGenotypes,
+    validateStorage,
 )
 
 _BASE_COMPLEMENT = {"A": "T", "T": "A", "C": "G", "G": "C"}
@@ -738,6 +739,24 @@ def prepareFrequencies(f, strict):
         raise ValueError("Please perform MAF filtering before running fastmixture2")
     if not strict:
         np.clip(f, 1e-5, 1.0 - 1e-5, out=f)
+
+
+### Initialize constrained random P/Q without scanning the data
+def initializeRandom(G, K, rng):
+    K = defaults.validateK(K)
+    M, N, gl = validateStorage(G)
+    if K > min(M, N):
+        raise ValueError("K exceeds the data matrix dimensions")
+    e = 1e-5
+    P = rng.random(size=(M, K))
+    Q = rng.random(size=(N, K))
+    np.clip(P, e, 1.0 - e, out=P)
+    np.clip(Q, e, 1.0 - e, out=Q)
+    Q /= np.sum(Q, axis=1, keepdims=True)
+    if gl and K > 1:
+        Q *= 1.0 - K * e
+        Q += e
+    return P, Q
 
 
 ### Initialize P/Q from pooled frequencies or SVD/ALS
