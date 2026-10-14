@@ -106,7 +106,7 @@ def buildParser():
     parser.add_argument(
         "--gpu",
         action="store_true",
-        help="Use the optional auto-scaling CuPy/CUDA ancestry backend",
+        help="Use NVIDIA CUDA for ancestry estimation",
     )
     parser.add_argument("--supervised", metavar="FILE", help="Path to population assignment file")
     parser.add_argument(

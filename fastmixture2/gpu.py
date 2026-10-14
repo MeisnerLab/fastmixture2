@@ -3586,9 +3586,7 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
         if not fixed:
             names.append("solve_p_statistics")
     if "fold" in G:
-        names.extend(
-            ("mask_likelihood_fold", "deviance_fold_likelihood")
-        )
+        names.extend(("mask_likelihood_fold", "deviance_fold_likelihood"))
     kern, t_comp = _compileKernels(cp, K, block, names, gl=True, opt=True, aux=True)
     ts = perf_counter()
     D = {
@@ -3703,9 +3701,7 @@ def _likelihoodStreamedBackend(
     if not fixed:
         names.extend(("update_p_likelihood", "sqp_p_likelihood"))
     if "fold" in G:
-        names.extend(
-            ("mask_likelihood_fold", "deviance_fold_likelihood")
-        )
+        names.extend(("mask_likelihood_fold", "deviance_fold_likelihood"))
     kern, t_comp = _compileKernels(cp, K, block, names, gl=True, opt=True, aux=True)
     ts = perf_counter()
     if prefetch is None:

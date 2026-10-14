@@ -494,7 +494,9 @@ class BlasTest(unittest.TestCase):
             # Extreme rows amplify reordered sums in the QP solve
             np.testing.assert_allclose(a, b, atol=1e-6, rtol=0)
         like = [kernels.loglikeMissing(X, p, q) for p, q in maps]
-        tol = defaults.OPTIMIZER_TOLERANCE * np.count_nonzero(G != 9)
+
+        # Sharding accuracy is independent of the stopping tolerance
+        tol = 1e-9 * np.count_nonzero(G != 9)
         self.assertLess(abs(like[0] - like[1]), tol)
 
 

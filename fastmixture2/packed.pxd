@@ -12,7 +12,45 @@ ctypedef float f32
 
 cdef extern from *:
     """
+    #include <stddef.h>
     #include <stdint.h>
+    #include <string.h>
+    #if defined(__AVX2__)
+    #include <immintrin.h>
+    #endif
+
+    static inline ptrdiff_t fm_packed_center(
+            const uint8_t *row, float *out, ptrdiff_t n, float center) {
+        ptrdiff_t i = 0;
+        #if defined(__AVX2__)
+        // Preserve FP32 subtraction and zero signs under fast-math
+        const __m128 t4 = _mm_blend_ps(
+            _mm_sub_ps(_mm_setr_ps(2.0f, 0.0f, 1.0f, 0.0f), _mm_set1_ps(center)),
+            _mm_setzero_ps(), 2);
+        const __m256 t8 = _mm256_insertf128_ps(_mm256_castps128_ps256(t4), t4, 1);
+        const __m256i sh0 = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+        const __m256i sh1 = _mm256_setr_epi32(16, 18, 20, 22, 24, 26, 28, 30);
+        const __m256i mask = _mm256_set1_epi32(3);
+        for (; i + 16 <= n; i += 16) {
+            uint32_t b;
+            memcpy(&b, row + (i >> 2), sizeof(b));
+            const __m256i v = _mm256_set1_epi32(b);
+            const __m256i c0 = _mm256_and_si256(_mm256_srlv_epi32(v, sh0), mask);
+            const __m256i c1 = _mm256_and_si256(_mm256_srlv_epi32(v, sh1), mask);
+            _mm256_storeu_ps(out + i, _mm256_permutevar8x32_ps(t8, c0));
+            _mm256_storeu_ps(out + i + 8, _mm256_permutevar8x32_ps(t8, c1));
+        }
+        if (i + 8 <= n) {
+            uint16_t b;
+            memcpy(&b, row + (i >> 2), sizeof(b));
+            const __m256i c = _mm256_and_si256(
+                _mm256_srlv_epi32(_mm256_set1_epi32(b), sh0), mask);
+            _mm256_storeu_ps(out + i, _mm256_permutevar8x32_ps(t8, c));
+            i += 8;
+        }
+        #endif
+        return i;
+    }
 
     static inline uint64_t fm_fold_reduce(
             uint64_t value, uint64_t folds) {
@@ -25,6 +63,7 @@ cdef extern from *:
 
     """
     uint64_t fm_fold_reduce(uint64_t, uint64_t) noexcept nogil
+    Py_ssize_t fm_packed_center(const u8*, f32*, Py_ssize_t, f32) noexcept nogil
 
 
 ### Decode one PLINK two-bit genotype code

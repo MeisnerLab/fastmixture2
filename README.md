@@ -82,8 +82,10 @@ Full likelihood scores retain the constant contribution from uniform triplets.
 
 CPU SQP uses tiled BLAS statistics for Q and P at every supported K.
 This applies to PLINK and genotype likelihoods in all modes.
-Tile scratch uses the 512 MiB CPU workspace ceiling. Optional update caches
-remain capped at 64 MiB.
+BLAS scratch and P statistics each have a separate 512 MiB cap. Q statistics
+use 4,096-sample shards with a separate 4 GiB cap. Optional update caches
+remain capped at 64 MiB. Input storage, factors and optimizer history are
+additional allocations.
 
 Resident CUDA uses native kernels at K = 1..3 and tiled cuBLAS for Q and P
 at K = 4..16 during float32 refinement, regardless of input format or dataset size.

@@ -8,7 +8,7 @@ __author__ = "Jonas Meisner"
 from cython.parallel import prange
 from libc.math cimport fmaxf, fminf, sqrt
 from libc.stdint cimport uint8_t, uint32_t, uint64_t
-from fastmixture2.packed cimport decodePacked, flatLikelihood, heldOut
+from fastmixture2.packed cimport decodePacked, flatLikelihood, fm_packed_center, heldOut
 
 ctypedef uint8_t u8
 ctypedef uint32_t u32
@@ -31,7 +31,7 @@ cdef inline void _fillPackedRow(
     cdef:
         u8[4] recode = [2, 9, 1, 0]
         u8 byte, geno
-        Py_ssize_t i = 0
+        Py_ssize_t i = fm_packed_center(row, out, N, center)
     while i + 4 <= N:
         byte = row[i >> 2]
         geno = recode[byte & 3]

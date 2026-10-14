@@ -63,6 +63,34 @@ class GenotypesTest(unittest.TestCase):
                     np.testing.assert_array_equal(out[1:-1], ref[markers])
                     np.testing.assert_array_equal(out[[0, -1]], np.full((2, n), 12_345))
 
+    def test_packed_svd_decoder_preserves_simd_tails_unaligned_rows_and_zero_signs(self):
+        f = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+        f[1] = -0.0
+        s = np.arange(255, -1, -1, dtype=np.uint32)
+        for n in (1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129):
+            raw = np.empty(256 * ((n + 3) // 4) + 2, np.uint8)
+            B = raw[1:-1].reshape(256, -1)
+            for j in range(B.shape[1]):
+                B[:, j] = np.arange(256, dtype=np.uint8) ^ np.uint8((173 * j) & 255)
+            B.flags.writeable = False
+            G = kernels.packedGenotypes(B, n)
+            for fold in (False, True):
+                data = kernels.foldView(G, 1, 4, 73) if fold else G
+                geno = _unpack(data)
+                ref = geno.astype(np.float32) - np.float32(2.0) * f[:, None]
+                ref[geno == 9] = 0.0
+                for indexed in (False, True):
+                    with self.subTest(N=n, fold=fold, indexed=indexed):
+                        x = np.full(258 * n + 2, np.float32(12345))
+                        out = x[1:-1].reshape(258, n)
+                        utils._centeredChunk(data, out[1:-1], f, 0, s if indexed else None)
+                        want = ref[s] if indexed else ref
+                        np.testing.assert_array_equal(
+                            out[1:-1].view(np.uint32), want.view(np.uint32)
+                        )
+                        np.testing.assert_array_equal(out[[0, -1]], np.full((2, n), 12345))
+                        np.testing.assert_array_equal(x[[0, -1]], [12345, 12345])
+
     def test_specialized_and_generic_em_maps_match_reference(self):
         rng = np.random.default_rng(101)
         M, N = 9, 67
