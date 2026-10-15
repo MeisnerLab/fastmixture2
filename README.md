@@ -11,29 +11,42 @@ on NVIDIA CUDA.
 
 ## Installation
 
-You need Python 3.10+ and a C compiler with OpenMP support. On macOS,
-install OpenMP with `brew install libomp`.
+Clone the repository:
 
 ```bash
 git clone https://github.com/MeisnerLab/fastmixture2.git
 cd fastmixture2
-python -m pip install .
 ```
 
-To use an NVIDIA GPU, install the CUDA 13 extra instead. You also need a
-compatible driver:
-
-```bash
-python -m pip install '.[gpu-cuda13]'
-```
-
-Conda environments are also available for [CPU](environment-cpu.yml) and
-[GPU](environment-gpu.yml) use:
+Use the [CPU](environment-cpu.yml) or [GPU](environment-gpu.yml)
+Conda environment:
 
 ```bash
 conda env create --file environment-cpu.yml
 conda activate fastmixture2-cpu
 ```
+
+For GPU use, select `environment-gpu.yml` and activate `fastmixture2-gpu`.
+On HPC, create the environment on the compute-node type used for your analyses
+to retain native CPU optimizations.
+
+For pip installation, you need Python 3.11+ and a C compiler with OpenMP.
+On macOS, install OpenMP with `brew install libomp`.
+
+```bash
+python -m pip install .
+```
+
+Alternatively, use [uv](https://docs.astral.sh/uv/):
+
+```bash
+uv venv
+source .venv/bin/activate
+uv pip install .
+```
+
+For NVIDIA CUDA 13, install `'.[gpu-cuda13]'` with pip or uv instead of `.`.
+A compatible NVIDIA driver is required.
 
 ## Quick start
 

@@ -103,7 +103,7 @@ jobs:
         uses: pypa/cibuildwheel@1828c10ab37f080699c7b81cea34097c684a7074 # v4.2.0
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
-          CIBW_BUILD: "cp310-* cp311-* cp312-* cp313-* cp314-*"
+          CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-*"
           CIBW_ENVIRONMENT: FASTMIXTURE2_PORTABLE=1
           CIBW_TEST_COMMAND: python {project}/tests/run_tests.py --threads 2
       - name: Validate wheel contents
