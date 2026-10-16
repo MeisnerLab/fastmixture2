@@ -778,9 +778,7 @@ def _run(args, stack):
     mapped = kernels.isMemoryMapped(G)
     if gl:
         storage = (
-            "memory-mapped float32 likelihood cache"
-            if mapped
-            else "in-memory float32 likelihoods"
+            "memory-mapped float32 likelihood cache" if mapped else "in-memory float32 likelihoods"
         )
         if cached:
             storage += " (reused)"

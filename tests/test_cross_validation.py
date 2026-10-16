@@ -345,7 +345,9 @@ class CrossValidationTest(unittest.TestCase):
 
         with (
             patch.object(functions, "hybridRun", side_effect=fit),
-            patch.object(utils, "initializeRandom", side_effect=AssertionError("Reinitialized fold")),
+            patch.object(
+                utils, "initializeRandom", side_effect=AssertionError("Reinitialized fold")
+            ),
         ):
             res = app.cvRun(
                 packGenotypes(geno),

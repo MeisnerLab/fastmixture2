@@ -268,6 +268,67 @@ class BlasTest(unittest.TestCase):
                             np.testing.assert_allclose(H, h_ref, atol=2e-10, rtol=2e-12)
                             np.testing.assert_allclose(grad, g_ref, atol=2e-11, rtol=2e-12)
 
+    def test_called_statistics_cover_packed_bytes_offsets_and_scored_tails(self):
+        m, samples = 67, 132
+        b = (samples + 3) // 4
+        data = np.empty(m * b + 1, np.uint8)[1:].reshape(m, b)
+        data[:] = np.arange(m * b).reshape(m, b).astype(np.uint8)
+        data[-1] = 0x55
+        data.flags.writeable = False
+        cols = np.arange(samples)
+        codes = (data[:, cols // 4] >> (2 * (cols % 4))) & 3
+        d = np.array([2, 9, 1, 0])[codes].astype(float)
+        rng = np.random.default_rng(849)
+        for k in (1, 3):
+            P = rng.uniform(0.1, 0.9, (m, k))
+            Q = rng.dirichlet(np.ones(k), samples)
+            if k == 1:
+                P[:2, 0] = (5e-11, 1.0 - 5e-11)
+            P.flags.writeable = Q.flags.writeable = False
+            B = functions.simplexBasis(k)
+            sizes = (129,) if k == 1 else (1, 3, 4, 5, 7, 8, 9, 63, 64, 65, 127, 128, 129)
+            for start, n in enumerate(sizes):
+                n0 = start % 4
+                q = Q[n0 : n0 + n]
+                x = d[:, n0 : n0 + n]
+                h = P @ q.T
+                r = np.clip(h, 1e-10, 1.0 - 1e-10)
+                s = np.where(x == 9, 0.0, x / r - (2.0 - x) / (1.0 - r))
+                w = np.where(x == 9, 0.0, x / r**2 + (2.0 - x) / (1.0 - r) ** 2)
+                v = np.where(x > 0, h, 1.0 - h) * np.where(x > 1, h, 1.0 - h)
+                ref = np.log(np.where(x == 9, 1.0, v)).sum()
+                for q_side, score in ((False, False), (True, False), (True, True)):
+                    with self.subTest(K=k, n0=n0, N=n, q_side=q_side, score=score):
+                        a, z = (P, q) if q_side else (q, P)
+                        ref_h = np.einsum("ij,jk,jl->ikl", w.T if q_side else w, a, a)
+                        ref_g = (s.T if q_side else s) @ a
+                        H = np.empty((z.shape[0], k, k))
+                        grad = np.empty_like(z)
+                        pool, work = sqp.blasWorkspace(k, m, n, fixed=q_side, score=score)
+                        with pool.limit(limits=1, user_api="blas"):
+                            ll = sqp.updateBlas(
+                                data,
+                                None,
+                                P,
+                                q,
+                                np.empty_like(z),
+                                H,
+                                grad,
+                                B,
+                                work,
+                                q_side,
+                                False,
+                                samples,
+                                n0=n0,
+                                score=score,
+                            )
+                        np.testing.assert_allclose(H, ref_h, atol=2e-10, rtol=2e-12)
+                        np.testing.assert_allclose(grad, ref_g, atol=2e-10, rtol=2e-12)
+                        if score:
+                            np.testing.assert_allclose(ll, ref, atol=2e-8, rtol=2e-13)
+                        else:
+                            self.assertIsNone(ll)
+
     def test_called_statistics_match_float64_algebra_at_clipped_bounds(self):
         for k in (2, 8):
             G, P, Q, _ = makeEmFixture("packed", 131, 137, k)

@@ -25,6 +25,51 @@ def statistics(G, P, Q, q_side):
 
 
 class StatisticsCudaTest(unittest.TestCase):
+    def test_cast_outer_preserves_rounding_products_offsets_and_tails(self):
+        cp = loadCupy()
+        small = float(np.nextafter(np.float32(0), np.float32(1)))
+        edge = np.array(
+            [
+                -0.0,
+                0.0,
+                small / 2,
+                small,
+                small * 1.5,
+                1e-300,
+                1e-40,
+                0.5,
+                0.5 + 2**-25,
+                0.5 + 3 * 2**-25,
+                1 - 2**-25,
+                1,
+            ]
+        )
+        for k in (17, 32, 64, 128):
+            kern, _ = gpu._compileKernels(cp, k, 128, ("tile_outer32", "tile_cast_outer32"))
+            for n in (1, 3, 139):
+                with self.subTest(K=k, N=n):
+                    rng = np.random.default_rng(166 + k + n)
+                    x = rng.random((n, k))
+                    x.reshape(-1)[::3] = np.resize(edge, x.size // 3 + bool(x.size % 3))
+                    a = cp.empty(x.size + 1, cp.float64)[1:].reshape(x.shape)
+                    a[:] = cp.asarray(x)
+                    ref, out = (
+                        cp.empty_like(a, dtype=cp.float32),
+                        cp.empty_like(a, dtype=cp.float32),
+                    )
+                    zref = cp.empty((n, k * (k + 1) // 2), cp.float32)
+                    z = cp.full_like(zref, cp.nan)
+                    cp.copyto(ref, a, casting="unsafe")
+                    kern["tile_outer32"]((n + 1,), (128,), (np.int32(n), ref, zref))
+                    kern["tile_cast_outer32"]((n + 1,), (128,), (np.int32(n), a, out, z))
+                    np.testing.assert_array_equal(
+                        out.view(cp.uint32).get(), ref.view(cp.uint32).get()
+                    )
+                    np.testing.assert_array_equal(
+                        z.view(cp.uint32).get(), zref.view(cp.uint32).get()
+                    )
+        gpu._releaseCuda(cp)
+
     def test_blas_outer_and_gemm_scratch_are_reused_without_stale_statistics(self):
         cp = loadCupy()
         rng = np.random.default_rng(925)
@@ -80,10 +125,14 @@ class StatisticsCudaTest(unittest.TestCase):
         D = gpu._tiledBackend(cp, np, packGenotypes(G), P, Q)
         W, solve, copy = D["tiled"], gpu._tiledSolve, cp.copyto
         W["m"], W["n"], W["qn"] = 79, 71, 71
+        W["cast_outer"] = MagicMock(wraps=W["cast_outer"])
+        W["outer32"] = MagicMock(wraps=W["outer32"])
         p, q = D["P"], D["Q"]
         for _ in range(2):
             P, Q = p.get(), q.get()
             states, copied = [], []
+            W["cast_outer"].reset_mock()
+            W["outer32"].reset_mock()
             po, qo = cp.empty_like(p), cp.empty_like(q)
 
             def record(D, x, out, q_side, g, h):
@@ -106,11 +155,37 @@ class StatisticsCudaTest(unittest.TestCase):
                     got = np.concatenate([x[a] for x in states if x[0] == side])
                     np.testing.assert_allclose(got, ref, atol=3e-3, rtol=5e-5)
             m, n = (M + W["m"] - 1) // W["m"], (N + W["n"] - 1) // W["n"]
-            self.assertEqual(copied.count(W["p32"].data.ptr), m * n + m)
-            self.assertEqual(copied.count(W["q32"].data.ptr), m * n + n)
+            self.assertEqual(copied.count(W["p32"].data.ptr), m)
+            self.assertEqual(copied.count(W["q32"].data.ptr), n)
+            self.assertEqual(W["cast_outer"].call_count, 2 * m * n)
+            W["outer32"].assert_not_called()
+            refs = []
+            pr, qr = cp.empty_like(p), cp.empty_like(q)
+
+            def separate(grid, block, args, outer=W["outer32"]):
+                rows, x, cast, z = args
+                copy(cast, x, casting="unsafe")
+                outer((int(rows),), block, (rows, cast, z))
+
+            def reference(D, x, out, q_side, g, h):
+                refs.append((q_side, g.get(), h.get()))
+                return solve(D, x, out, q_side, g, h)
+
+            with (
+                patch.dict(W, cast_outer=separate),
+                patch.object(gpu, "_tiledSolve", side_effect=reference),
+            ):
+                D["map"](D, p, q, pr, qr, True)
+            self.assertEqual(len(states), len(refs))
+            for a, b in zip(states, refs):
+                self.assertEqual(a[0], b[0])
+                for x, z in zip(a[1:], b[1:]):
+                    np.testing.assert_array_equal(x.view(np.uint64), z.view(np.uint64))
+            for x, z in ((po, pr), (qo, qr)):
+                np.testing.assert_array_equal(x.view(cp.uint64).get(), z.view(cp.uint64).get())
             assertValid(po.get(), aq)
             p, q = po, qo
-        del D, W, p, q, po, qo
+        del D, W, p, q, po, qo, pr, qr
         gpu._releaseCuda(cp)
 
 

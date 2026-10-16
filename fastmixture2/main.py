@@ -107,9 +107,7 @@ def buildParser():
         help="Tolerance in scaled log-likelihood units (1e-10)",
     )
     parser.add_argument(
-        "--gpu",
-        action="store_true",
-        help="Use NVIDIA CUDA for ancestry estimation",
+        "--gpu", action="store_true", help="Use NVIDIA CUDA for ancestry estimation"
     )
     parser.add_argument("--supervised", metavar="FILE", help="Path to population assignment file")
     parser.add_argument(

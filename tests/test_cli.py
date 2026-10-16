@@ -17,7 +17,7 @@ import numpy as np
 import run_tests
 from helpers import makeFixture, makeLikelihoodFixture, packGenotypes, writeBeagle, writePlink
 
-from fastmixture2 import defaults, functions, kernels, utils
+from fastmixture2 import __version__, defaults, functions, kernels, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import THREAD_ENV, buildParser
 
@@ -352,7 +352,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertTrue(
                 text.startswith(
                     "------------------------------------------------------\n"
-                    "fastmixture2 v2.0.1\nUnsupervised mode\n"
+                    f"fastmixture2 v{__version__}\nUnsupervised mode\n"
                     "K=3, seed=42, threads=1, device=CPU\n"
                     "------------------------------------------------------\n"
                 )
@@ -685,9 +685,17 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                     writePlink(src, x)
                 ckpt = root / "fit.npz"
                 args = [
-                    "--beagle" if gl else "--bfile", str(src), "--K", "3",
-                    "--threads", os.environ.get("OMP_NUM_THREADS", "1"),
-                    "--iter", "1", "--random-init", "--out", str(root / "fit"),
+                    "--beagle" if gl else "--bfile",
+                    str(src),
+                    "--K",
+                    "3",
+                    "--threads",
+                    os.environ.get("OMP_NUM_THREADS", "1"),
+                    "--iter",
+                    "1",
+                    "--random-init",
+                    "--out",
+                    str(root / "fit"),
                 ]
                 with redirect_stdout(StringIO()):
                     app.main(parser.parse_args(args + ["--checkpoint", str(ckpt)]))
@@ -702,7 +710,9 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                     return fit(data, p, q, nr, y, run, fixed=fixed)
 
                 with (
-                    patch.object(utils, "initializeRandom", side_effect=AssertionError("Restarted")),
+                    patch.object(
+                        utils, "initializeRandom", side_effect=AssertionError("Restarted")
+                    ),
                     patch.object(functions, "hybridRun", side_effect=inspect),
                     redirect_stdout(StringIO()),
                 ):
@@ -767,7 +777,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             console = StringIO()
             with redirect_stdout(console):
                 app.main(args)
-            self.assertIn("fastmixture2 v2.0.1\nSupervised mode\n", console.getvalue())
+            self.assertIn(f"fastmixture2 v{__version__}\nSupervised mode\n", console.getvalue())
             q_path = Path(f"{supervised}.K3.s42.Q")
             p_path = Path(f"{supervised}.K3.s42.P")
             self.assertEqual(q_path.read_text().splitlines()[0], "FID\tIID\tPOP1\tPOP2\tPOP3")
@@ -809,7 +819,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             with redirect_stdout(console):
                 app.main(args)
             text = console.getvalue()
-            self.assertIn("fastmixture2 v2.0.1\nProjection mode\n", text)
+            self.assertIn(f"fastmixture2 v{__version__}\nProjection mode\n", text)
             self.assertIn(
                 "\n\nVariant metadata: variants validated "
                 "(0 flipped, 1 strand-ambiguous trusted).\n\n",

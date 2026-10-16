@@ -480,8 +480,7 @@ class CudaEquivalenceTest(unittest.TestCase):
             self.assertEqual(a.tobytes(), b.tobytes())
 
         for k, depth, fixed, weighted, kind in product(
-            (1, 3, 128), (1, 2, 3), (False, True), (False, True),
-            ("regular", "zero", "singular"),
+            (1, 3, 128), (1, 2, 3), (False, True), (False, True), ("regular", "zero", "singular")
         ):
             with self.subTest(K=k, depth=depth, fixed=fixed, weighted=weighted, kind=kind):
                 rng = np.random.default_rng(749)
@@ -502,8 +501,8 @@ class CudaEquivalenceTest(unittest.TestCase):
                     elif kind == "zero":
                         a, b, x, y = p.copy(), p.copy(), q.copy(), q.copy()
                     else:
-                        u = np.where(p > 0.5, -2.0**-16, 2.0**-16)
-                        v = np.where(q > 0.5, -2.0**-16, 2.0**-16)
+                        u = np.where(p > 0.5, -(2.0**-16), 2.0**-16)
+                        v = np.where(q > 0.5, -(2.0**-16), 2.0**-16)
                         a, b, x, y = p + u, p + 2 * u, q + v, q + 2 * v
 
                     # Form the FP32 secants before the fused CUDA call

@@ -40,6 +40,74 @@ cdef extern from *:
     #include <Accelerate/Accelerate.h>
     #endif
 
+    static inline void fm_sqp_decode(
+            const uint8_t *row, ptrdiff_t start, int n,
+            double *d, double *a) {
+        static const double dt[4] = {2.0, 0.0, 1.0, 0.0};
+        static const double at[4] = {0.0, 0.0, 1.0, 2.0};
+        int i = 0;
+        for (; i < n && ((start + i) & 3); ++i) {
+            const uint8_t c = (row[(start + i) >> 2]
+                    >> (((start + i) & 3) << 1)) & 3;
+            d[i] = dt[c];
+            a[i] = at[c];
+        }
+        for (; i + 4 <= n; i += 4) {
+            const uint8_t b = row[(start + i) >> 2];
+            d[i] = dt[b & 3];
+            a[i] = at[b & 3];
+            d[i + 1] = dt[(b >> 2) & 3];
+            a[i + 1] = at[(b >> 2) & 3];
+            d[i + 2] = dt[(b >> 4) & 3];
+            a[i + 2] = at[(b >> 4) & 3];
+            d[i + 3] = dt[b >> 6];
+            a[i + 3] = at[b >> 6];
+        }
+        for (; i < n; ++i) {
+            const uint8_t c = (row[(start + i) >> 2]
+                    >> (((start + i) & 3) << 1)) & 3;
+            d[i] = dt[c];
+            a[i] = at[c];
+        }
+    }
+
+    static inline void fm_sqp_values(
+            const uint8_t *row, ptrdiff_t start, int n,
+            double *t, double *w) {
+        double d[128], a[128];
+        fm_sqp_decode(row, start, n, d, a);
+        #pragma omp simd
+        for (int i = 0; i < n; ++i) {
+            const double h = fmin(fmax(t[i], 1e-10), 1.0 - 1e-10);
+            const double u = 1.0 - h;
+            const double inv = 1.0 / (h * u);
+            const double ih = u * inv, ia = h * inv;
+            const double s1 = d[i] * ih, s0 = a[i] * ia;
+            t[i] = s1 - s0;
+            w[i] = s1 * ih + s0 * ia;
+        }
+    }
+
+    static inline void fm_sqp_values_scored(
+            const uint8_t *row, ptrdiff_t start, int n,
+            double *t, double *w, double *v) {
+        double d[128], a[128];
+        fm_sqp_decode(row, start, n, d, a);
+        #pragma omp simd
+        for (int i = 0; i < n; ++i) {
+            double h = t[i], u = 1.0 - h;
+            v[i] = d[i] + a[i] > 0.0
+                    ? (d[i] > 0.0 ? h : u) * (d[i] > 1.0 ? h : u) : 1.0;
+            h = fmin(fmax(h, 1e-10), 1.0 - 1e-10);
+            u = 1.0 - h;
+            const double inv = 1.0 / (h * u);
+            const double ih = u * inv, ia = h * inv;
+            const double s1 = d[i] * ih, s0 = a[i] * ia;
+            t[i] = s1 - s0;
+            w[i] = s1 * ih + s0 * ia;
+        }
+    }
+
     static inline double fm_sqp_log_products(
             double *x, double *out, size_t rows, size_t cols,
             size_t group) {
@@ -69,6 +137,10 @@ cdef extern from *:
         return extra;
     }
     """
+    void fm_sqp_values(const u8*, Py_ssize_t, int, f64*, f64*) noexcept nogil
+    void fm_sqp_values_scored(
+        const u8*, Py_ssize_t, int, f64*, f64*, f64*
+    ) noexcept nogil
     f64 fm_sqp_log_products(
         f64*, f64*, size_t, size_t, size_t
     ) noexcept nogil
@@ -595,6 +667,10 @@ cdef inline void _tileValues(
         int j, i, idx
         u8 d
         f64 h, u, s1, s0, l0, l1, l2, a, den, z, inv, ih, ia
+    if not gl and fold < 0:
+        for j in range(jm):
+            fm_sqp_values(&G[j0 + j, 0], n0 + i0, ni, t + j * ni, w + j * ni)
+        return
     for j in range(jm):
         for i in range(ni):
             idx = j * ni + i
@@ -669,6 +745,13 @@ cdef inline f64 _tileValuesScored(
         int j, i, idx, row
         u8 d
         f64 h, u, s1, s0, inv, ih, ia
+    if fold < 0:
+        for j in range(jm):
+            idx = j * ni
+            fm_sqp_values_scored(
+                &G[j0 + j, 0], n0 + i0, ni, t + idx, w + idx, v + idx
+            )
+        return fm_sqp_log_products(v, logs, jm, ni, 16)
     for j in range(jm):
         row = j0 + j
         for i in range(ni):

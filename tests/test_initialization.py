@@ -23,7 +23,9 @@ class InitializationTest(unittest.TestCase):
             for k in (1, 3, 128):
                 with (
                     self.subTest(kind=kind, K=k),
-                    patch.object(kernels, "estimateFreq", side_effect=AssertionError("Scanned data")),
+                    patch.object(
+                        kernels, "estimateFreq", side_effect=AssertionError("Scanned data")
+                    ),
                     patch.object(utils, "randomSVD", side_effect=AssertionError("Ran SVD")),
                     patch.object(utils, "factorALS", side_effect=AssertionError("Ran ALS")),
                     patch.object(utils, "factorSubStream", side_effect=AssertionError("Ran ALS")),

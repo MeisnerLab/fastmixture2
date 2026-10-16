@@ -898,8 +898,8 @@ __device__ __forceinline__ void trust_proposal(
 // Apply native SQP maps with mixed statistics and float64 constrained solves.
 template <typename T, bool q_side>
 __device__ void sqp_likelihood(
-        const float *gl, int M, int N, const double *P,
-        const double *Q, const double *basis, double *out) {
+        const float *__restrict__ gl, int M, int N, const double *__restrict__ P,
+        const double *__restrict__ Q, const double *__restrict__ basis, double *__restrict__ out) {
     const int i = blockIdx.x;
     if (i >= (q_side ? N : M)) return;
     T grad[FM_K] = {0};
@@ -934,30 +934,34 @@ __device__ void sqp_likelihood(
 }
 
 extern "C" __global__ void sqp_p_likelihood(
-        const float *gl, int M, int N, const double *P, const double *Q, double *out) {
+        const float *__restrict__ gl, int M, int N, const double *__restrict__ P,
+        const double *__restrict__ Q, double *__restrict__ out) {
     sqp_likelihood<double, false>(gl, M, N, P, Q, nullptr, out);
 }
 extern "C" __global__ void sqp_q_likelihood(
-        const float *gl, int M, int N, const double *P, const double *Q,
-        const double *basis, double *out) {
+        const float *__restrict__ gl, int M, int N, const double *__restrict__ P,
+        const double *__restrict__ Q,
+        const double *__restrict__ basis, double *__restrict__ out) {
     sqp_likelihood<double, true>(gl, M, N, P, Q, basis, out);
 }
 #if FM_K <= 3
 extern "C" __global__ void sqp_p_likelihood_fp32(
-        const float *gl, int M, int N, const double *P, const double *Q, double *out) {
+        const float *__restrict__ gl, int M, int N, const double *__restrict__ P,
+        const double *__restrict__ Q, double *__restrict__ out) {
     sqp_likelihood<float, false>(gl, M, N, P, Q, nullptr, out);
 }
 extern "C" __global__ void sqp_q_likelihood_fp32(
-        const float *gl, int M, int N, const double *P, const double *Q,
-        const double *basis, double *out) {
+        const float *__restrict__ gl, int M, int N, const double *__restrict__ P,
+        const double *__restrict__ Q,
+        const double *__restrict__ basis, double *__restrict__ out) {
     sqp_likelihood<float, true>(gl, M, N, P, Q, basis, out);
 }
 #endif
 
 // Accumulate one tile of SQP Q statistics.
 extern "C" __global__ void accumulate_q_sqp_likelihood(
-        const float *gl, int M, int N, const double *P,
-        const double *Q, double *grad_out, double *hess_out) {
+        const float *__restrict__ gl, int M, int N, const double *__restrict__ P,
+        const double *__restrict__ Q, double *__restrict__ grad_out, double *__restrict__ hess_out) {
     const int n = blockIdx.x;
     if (n >= N) return;
     double grad[FM_K] = {0.0};
@@ -1156,6 +1160,20 @@ extern "C" __global__ void tile_outer(int N, const double *X, double *out) {
 }
 extern "C" __global__ void tile_outer32(int N, const float *X, float *out) {
     tile_outer_impl(N, X, out);
+}
+
+// Round source features before forming their float32 outer products.
+extern "C" __global__ void tile_cast_outer32(
+        int N, const double *X, float *cast, float *out) {
+    const int k = threadIdx.x;
+    if (blockIdx.x >= N) return;
+    __shared__ float x[FM_K];
+    const long long row = (long long)blockIdx.x * FM_K;
+    if (k < FM_K) cast[row + k] = x[k] = __double2float_rn(X[row + k]);
+    __syncthreads();
+    if (k >= FM_K) return;
+    float *z = out + (long long)blockIdx.x * FM_HESSIAN;
+    for (int l = k; l < FM_K; ++l) z[hess_idx(k, l)] = x[k] * x[l];
 }
 
 // Sweep a global tableau cooperatively and cache small-K scaled pivots.
@@ -2113,9 +2131,7 @@ def _zalExtrapolate(cp, p, q, p1, p2, q1, q2, S, w=None, base=None):
     vp = S["vp"][:n].reshape(n, -1)
     uq = S["uq"][:n].reshape(n, -1)
     vq = S["vq"][:n].reshape(n, -1)
-    A, b = _zalProducts(
-        cp, up, vp, uq, vq, min(i, n - 1), w, q.shape[1], (p, p1, p2, q, q1, q2)
-    )
+    A, b = _zalProducts(cp, up, vp, uq, vq, min(i, n - 1), w, q.shape[1], (p, p1, p2, q, q1, q2))
     a = _zalSolve(A, b)
     if a is None:
         zalRestart(S)
@@ -2621,7 +2637,9 @@ def _tiledWorkspace(D, kern, mixed=True, rows=None):
         # Reserve optimizer state before growing streamed workspaces
         free, total = cp.cuda.runtime.memGetInfo()
         reserve = _optimizerBytes(D["M"], D["N"], K, D["fixed"])
-        reserve += D.get("supervision_bytes", 0) + max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
+        reserve += D.get("supervision_bytes", 0) + max(
+            defaults.GPU_MEMORY_RESERVE_BYTES, total // 10
+        )
         space = free - reserve
         limit = min(defaults.GPU_SQP_WORKSPACE_BYTES, max(limit, space))
         if not mixed and space >= defaults.GPU_SQP_WORKSPACE_BYTES + defaults.GPU_SQP_STAT_BYTES:
@@ -2646,6 +2664,7 @@ def _tiledWorkspace(D, kern, mixed=True, rows=None):
         if sfx:
             for key, shape in (("p32", (r, K)), ("q32", (r, K))):
                 W[key] = cp.empty(shape, dtype=dtype)
+            W["cast_outer"] = kern["tile_cast_outer32"]
     qn = r
     if D.get("mode") == "streamed":
         free, _ = cp.cuda.runtime.memGetInfo()
@@ -2686,7 +2705,13 @@ def _tiledBackend(
         if not resident:
             names.extend(("accumulate_q_likelihood", "solve_q_likelihood"))
     if mixed and resident:
-        names.extend(("likelihood_weights32" if gl else "tile_weights32", "tile_outer32"))
+        names.extend(
+            (
+                "likelihood_weights32" if gl else "tile_weights32",
+                "tile_outer32",
+                "tile_cast_outer32",
+            )
+        )
     if "fold" in G:
         names.extend(
             ("mask_likelihood_fold", "deviance_fold_likelihood")
@@ -2775,18 +2800,24 @@ def _tiledBackend(
 
 ### Accumulate tiled gradients and packed Hessians
 def _tiledStats(
-    D, B, p, q, m0, n0, g, h, q_side, mixed, u=None, wts=None, copy_p=True, copy_q=True,
-    outer=True,
+    D, B, p, q, m0, n0, g, h, q_side, mixed, u=None, wts=None, copy_p=True, copy_q=True, outer=True
 ):
     cp, np, W = D["cp"], D["np"], D["tiled"]
     sfx = "32" if mixed else ""
     m, n = p.shape[0], q.shape[0]
     p0, q0 = p, q
+    x = p if q_side else q
+    z = W["z" + sfx][: x.shape[0]]
+    fused = mixed and outer and (copy_p if q_side else copy_q)
     if mixed:
         pt, qt = W["p32"][:m], W["q32"][:n]
-        if copy_p:
+        if fused:
+            W["cast_outer"](
+                (x.shape[0],), (128,), (np.int32(x.shape[0]), x, pt if q_side else qt, z)
+            )
+        if copy_p and not (fused and q_side):
             cp.copyto(pt, p, casting="unsafe")
-        if copy_q:
+        if copy_q and not (fused and not q_side):
             cp.copyto(qt, q, casting="unsafe")
         p, q = pt, qt
     s, w = W["s" + sfx][: m * n].reshape(m, n), W["w" + sfx][: m * n].reshape(m, n)
@@ -2802,8 +2833,7 @@ def _tiledStats(
     t = W["t" + sfx][: r * D["K"]].reshape(r, D["K"])
     cp.matmul(s.T if q_side else s, x, out=t)
     g += t
-    z = W["z" + sfx][: x.shape[0]]
-    if outer:
+    if outer and not fused:
         W["outer" + sfx]((x.shape[0],), (128,), (np.int32(x.shape[0]), x, z))
     t = W["t" + sfx][: h.size].reshape(h.shape)
     cp.matmul(w.T if q_side else w, z, out=t)
@@ -2851,8 +2881,18 @@ def _tiledQMap(D, p, q, out, mixed=False):
                     pt = p[i:j]
                     for n0, qx, gx, hx in parts:
                         _tiledStats(
-                            D, B, pt, qx, i - m0, n0, gx, hx, True, mixed,
-                            copy_q=False, outer=n0 == b,
+                            D,
+                            B,
+                            pt,
+                            qx,
+                            i - m0,
+                            n0,
+                            gx,
+                            hx,
+                            True,
+                            mixed,
+                            copy_q=False,
+                            outer=n0 == b,
                         )
             for n0, qx, gx, hx in parts:
                 n1 = n0 + qx.shape[0]
@@ -2964,9 +3004,7 @@ def _residentQMap(D, p, q, q_out, mixed=False):
     else:
         fn = D["q_sqp32"] if mixed else D["q_sqp"]
         shared = D["sqp_mem"] // 2 if mixed else D["sqp_mem"]
-        fn(
-            (D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, D["V"], q_out), shared_mem=shared
-        )
+        fn((D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, D["V"], q_out), shared_mem=shared)
     _superQ(D, q_out)
 
 
@@ -3068,11 +3106,7 @@ def _blasMap(D, p, q, out, q_side, copy_p=True):
                 )
                 if D.get("gl", False):
                     args += (p[m0 : m0 + pm], q[n0 : n0 + qn])
-                W["weights"](
-                    ((pm * qn + 255) // 256,),
-                    (256,),
-                    args,
-                )
+                W["weights"](((pm * qn + 255) // 256,), (256,), args)
                 x = pt if q_side else qt
                 cp.matmul(s.T if q_side else s, x, out=g)
                 if i == 0:
@@ -3778,9 +3812,7 @@ def _likelihoodStreamedMap(D, p, q, p_out, q_out):
             )
     block = 128
     D["q_solve"](
-        ((D["N"] + block - 1) // block,),
-        (block,),
-        (D["np"].int32(D["N"]), q, D["q_stat"], q_out),
+        ((D["N"] + block - 1) // block,), (block,), (D["np"].int32(D["N"]), q, D["q_stat"], q_out)
     )
 
 
@@ -4766,11 +4798,7 @@ def _bootScan(D, p, q, p1=None, q1=None):
             kern["boot_q"]((min(65535, N),), (128,), (*args, D["T"], *dims))
     if score:
         return float(cp.sum(D["L_row"][: len(D["u"])]).item())
-    kern["boot_solve"](
-        (min(65535, (N + 127) // 128),),
-        (128,),
-        (q, D["T"], q1, np.int32(N)),
-    )
+    kern["boot_solve"]((min(65535, (N + 127) // 128),), (128,), (q, D["T"], q1, np.int32(N)))
     _superQ(D, q1)
 
 

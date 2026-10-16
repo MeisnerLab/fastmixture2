@@ -92,10 +92,7 @@ class GpuModesTest(unittest.TestCase):
                             self.assertTrue(np.isfinite(res["like"]))
                             self.assertGreaterEqual(res["like"], before - 1e-7)
                             np.testing.assert_allclose(
-                                res["like"],
-                                kernels.loglikeMissing(G, p, q),
-                                atol=1e-7,
-                                rtol=2e-13,
+                                res["like"], kernels.loglikeMissing(G, p, q), atol=1e-7, rtol=2e-13
                             )
                             self.assertNotEqual(res["status"], "numerical failure")
                             seen.append(res)
@@ -223,7 +220,9 @@ class GpuModesTest(unittest.TestCase):
                                 res = functions.hybridRun(G, p, q, nrm, y, run, fixed=fixed)
                             target = "Q" if fixed else "Q and P"
                             self.assertEqual(
-                                runtime.count(f"Optimizer: bounded SQP/ZAL | {target} | EM/QN rescue"),
+                                runtime.count(
+                                    f"Optimizer: bounded SQP/ZAL | {target} | EM/QN rescue"
+                                ),
                                 1,
                             )
                             tiles = [s for s in runtime if s.startswith("CUDA tiles:")]

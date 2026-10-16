@@ -1121,14 +1121,14 @@ cpdef void acceptRows(
 
 
 ### Form one packed full-data EM map
-cdef int _accelPacked(
+cpdef int accelPacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
-        f64[:, ::1] T, const Py_ssize_t N, const bint masked,
-        const Py_ssize_t fold, const Py_ssize_t folds,
-        const uint64_t seed
+        f64[:, ::1] T, const Py_ssize_t N,
+        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
     ) except -1 nogil:
     cdef:
+        bint masked = fold >= 0
         u8* g_thr
         u8* g_all
         const f64* p
@@ -1187,16 +1187,6 @@ cdef int _accelPacked(
     free(q_all)
     free(g_all)
     return 0
-
-
-### Dispatch one packed full-data EM map
-cpdef int accelPacked(
-        const u8[:, ::1] B, const f64[:, ::1] P,
-        f64[:, ::1] P1, const f64[:, ::1] Q,
-        f64[:, ::1] T, const Py_ssize_t N,
-        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
-    ) except -1 nogil:
-    return _accelPacked(B, P, P1, Q, T, N, fold >= 0, fold, folds, seed)
 
 
 ### Form one weighted packed marker-bootstrap EM map
@@ -1610,7 +1600,7 @@ cpdef int stepQLikelihood(
                 fm_gl_q_row(&G[j, 0, 0], &P[j, 0], &Q[0, 0], q_thr, N, K, 1)
                 continue
             for i in range(N):
-                if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
+                if heldOut(j, i, N, fold, folds, seed):
                     continue
                 if flatLikelihood(G[j, i, 0], G[j, i, 1], G[j, i, 2]):
                     continue
@@ -1669,7 +1659,7 @@ cpdef int stepBatchQLikelihoodW(
                 )
                 continue
             for i in range(N):
-                if fold >= 0 and heldOut(marker, i, N, fold, folds, seed):
+                if heldOut(marker, i, N, fold, folds, seed):
                     continue
                 if flatLikelihood(G[marker, i, 0], G[marker, i, 1], G[marker, i, 2]):
                     continue

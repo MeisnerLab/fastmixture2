@@ -47,6 +47,7 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
         run: |
           ruff check .
+          ruff format --check .
           for src in fastmixture2/*.pyx
           do
             out="${RUNNER_TEMP}/$(basename "${src%.pyx}").c"

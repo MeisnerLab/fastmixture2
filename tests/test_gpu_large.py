@@ -71,7 +71,15 @@ class LargePlanTest(unittest.TestCase):
             self.assertEqual(advice.call_args_list, [call(2), call(0)])
 
     def test_workspace_is_bounded_independently_of_panel_dimensions(self):
-        names = ("tile_weights", "tile_weights32", "likelihood_weights32", "tile_outer", "tile_outer32", "tile_solve")
+        names = (
+            "tile_weights",
+            "tile_weights32",
+            "likelihood_weights32",
+            "tile_outer",
+            "tile_outer32",
+            "tile_cast_outer32",
+            "tile_solve",
+        )
         for K in (17, 32, 64, 96, 100, 128):
             for gl in (False, True):
                 D = {"cp": np, "M": 1_000_000, "N": 500_000, "K": K, "gl": gl}
@@ -87,10 +95,14 @@ class LargePlanTest(unittest.TestCase):
 
     def test_streamed_q_span_is_bounded_without_allocating_panel_statistics(self):
         def empty(shape, dtype):
-            return SimpleNamespace(shape=shape, nbytes=int(np.prod(shape)) * np.dtype(dtype).itemsize)
+            return SimpleNamespace(
+                shape=shape, nbytes=int(np.prod(shape)) * np.dtype(dtype).itemsize
+            )
 
         cp = SimpleNamespace(
-            empty=empty, float64=np.float64, float32=np.float32,
+            empty=empty,
+            float64=np.float64,
+            float32=np.float32,
             cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (64 << 30, 64 << 30))),
         )
         names = ("tile_weights", "tile_outer", "tile_solve")
@@ -101,8 +113,13 @@ class LargePlanTest(unittest.TestCase):
                     shape = None
                     for N in (500_000, 1_000_000):
                         D = {
-                            "cp": cp, "M": 1_000_000, "N": N, "K": K,
-                            "gl": gl, "mode": "streamed", "fixed": False,
+                            "cp": cp,
+                            "M": 1_000_000,
+                            "N": N,
+                            "K": K,
+                            "gl": gl,
+                            "mode": "streamed",
+                            "fixed": False,
                         }
                         W = gpu._tiledWorkspace(D, dict.fromkeys(names), mixed=False)
                         with self.subTest(K=K, gl=gl, N=N):
@@ -113,7 +130,8 @@ class LargePlanTest(unittest.TestCase):
                             self.assertEqual(W["g"].shape, (W["qn"], K))
                             self.assertEqual(W["h"].shape, (W["qn"], K * (K + 1) // 2))
                             size = sum(
-                                x.nbytes for key, x in W.items()
+                                x.nbytes
+                                for key, x in W.items()
                                 if key not in ("g", "h") and hasattr(x, "nbytes")
                             )
                             self.assertLessEqual(size, defaults.GPU_SQP_WORKSPACE_BYTES)
@@ -154,12 +172,22 @@ class LargePlanTest(unittest.TestCase):
                             return SimpleNamespace(shape=shape, nbytes=size)
 
                         cp = SimpleNamespace(
-                            empty=empty, float64=np.float64, float32=np.float32,
-                            cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (free[0], total))),
+                            empty=empty,
+                            float64=np.float64,
+                            float32=np.float32,
+                            cuda=SimpleNamespace(
+                                runtime=SimpleNamespace(memGetInfo=lambda: (free[0], total))
+                            ),
                         )
                         D = {
-                            "cp": cp, "M": M, "N": N, "K": K, "gl": gl,
-                            "mode": "streamed", "fixed": fixed, "supervision_bytes": supervision,
+                            "cp": cp,
+                            "M": M,
+                            "N": N,
+                            "K": K,
+                            "gl": gl,
+                            "mode": "streamed",
+                            "fixed": fixed,
+                            "supervision_bytes": supervision,
                         }
                         W = gpu._tiledWorkspace(D, dict.fromkeys(names), mixed=False)
                         with self.subTest(gl=gl, fixed=fixed, space=space):
@@ -167,12 +195,16 @@ class LargePlanTest(unittest.TestCase):
                             self.assertEqual(W["qn"], qn)
                             self.assertEqual(W["g"].shape[0], qn)
                             self.assertEqual(W["h"].shape[0], qn)
-                            self.assertGreaterEqual(free[0], work + supervision + reserve - 8 * r * (K + kp))
+                            self.assertGreaterEqual(
+                                free[0], work + supervision + reserve - 8 * r * (K + kp)
+                            )
 
     def test_resident_and_bootstrap_keep_native_statistics_tiles(self):
         def empty(shape, dtype):
             shape = (shape,) if isinstance(shape, int) else tuple(shape)
-            return SimpleNamespace(shape=shape, nbytes=int(np.prod(shape)) * np.dtype(dtype).itemsize)
+            return SimpleNamespace(
+                shape=shape, nbytes=int(np.prod(shape)) * np.dtype(dtype).itemsize
+            )
 
         cp = SimpleNamespace(empty=empty, float64=np.float64, float32=np.float32)
         names = ("tile_weights", "tile_outer", "tile_solve")
@@ -203,7 +235,11 @@ class LargePlanTest(unittest.TestCase):
             for fixed in (False, True):
                 reserve = gpu._optimizerBytes(M, N, K, fixed)
                 reserve += 9 * N + max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
-                for space, r in ((defaults.SQP_BLAS_WORKSPACE_BYTES, native), (cap - 1, padded), (cap, exact)):
+                for space, r in (
+                    (defaults.SQP_BLAS_WORKSPACE_BYTES, native),
+                    (cap - 1, padded),
+                    (cap, exact),
+                ):
                     free = [reserve + space]
 
                     def empty(shape, dtype):
@@ -213,12 +249,21 @@ class LargePlanTest(unittest.TestCase):
                         return SimpleNamespace(shape=shape, nbytes=size)
 
                     cp = SimpleNamespace(
-                        empty=empty, float64=np.float64, float32=np.float32,
-                        cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (free[0], total))),
+                        empty=empty,
+                        float64=np.float64,
+                        float32=np.float32,
+                        cuda=SimpleNamespace(
+                            runtime=SimpleNamespace(memGetInfo=lambda: (free[0], total))
+                        ),
                     )
                     D = {
-                        "cp": cp, "M": M, "N": N, "K": K, "mode": "streamed",
-                        "fixed": fixed, "supervision_bytes": 9 * N,
+                        "cp": cp,
+                        "M": M,
+                        "N": N,
+                        "K": K,
+                        "mode": "streamed",
+                        "fixed": fixed,
+                        "supervision_bytes": 9 * N,
                     }
                     W = gpu._tiledWorkspace(D, dict.fromkeys(names), mixed=False)
                     with self.subTest(K=K, fixed=fixed, space=space):
@@ -226,27 +271,33 @@ class LargePlanTest(unittest.TestCase):
                         self.assertEqual(W["n"], r)
                         self.assertFalse(any(key.endswith("32") for key in W))
                         scratch = sum(
-                            x.nbytes for key, x in W.items()
+                            x.nbytes
+                            for key, x in W.items()
                             if key not in ("g", "h") and hasattr(x, "nbytes")
                         )
-                        limit = min(defaults.GPU_SQP_WORKSPACE_BYTES, max(defaults.SQP_BLAS_WORKSPACE_BYTES, space))
+                        limit = min(
+                            defaults.GPU_SQP_WORKSPACE_BYTES,
+                            max(defaults.SQP_BLAS_WORKSPACE_BYTES, space),
+                        )
                         self.assertLessEqual(scratch, limit)
                         size = min(defaults.GPU_SQP_STAT_BYTES, space - scratch)
                         qn = size // (8 * (K + kp)) // r * r
                         self.assertEqual(W["qn"], qn)
                         self.assertEqual(W["g"].shape, (qn, K))
                         self.assertEqual(W["h"].shape, (qn, kp))
-                        self.assertLessEqual(W["g"].nbytes + W["h"].nbytes, defaults.GPU_SQP_STAT_BYTES)
+                        self.assertLessEqual(
+                            W["g"].nbytes + W["h"].nbytes, defaults.GPU_SQP_STAT_BYTES
+                        )
                         self.assertGreaterEqual(free[0], reserve)
 
     def test_small_streamed_sample_count_preserves_marker_statistics_storage(self):
         cp = SimpleNamespace(
-            empty=np.empty, float64=np.float64, float32=np.float32,
+            empty=np.empty,
+            float64=np.float64,
+            float32=np.float32,
             cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (16 << 30, 16 << 30))),
         )
-        D = {
-            "cp": cp, "M": 151, "N": 7, "K": 128, "mode": "streamed", "fixed": False,
-        }
+        D = {"cp": cp, "M": 151, "N": 7, "K": 128, "mode": "streamed", "fixed": False}
         names = ("tile_weights", "tile_outer", "tile_solve")
         W = gpu._tiledWorkspace(D, dict.fromkeys(names), mixed=False)
         self.assertEqual(W["qn"], D["N"])
@@ -257,9 +308,7 @@ class LargePlanTest(unittest.TestCase):
 
     def test_q_span_restores_math_mode_after_statistics_failure(self):
         blas = SimpleNamespace(
-            getMathMode=lambda _handle: 7,
-            setMathMode=Mock(),
-            CUBLAS_DEFAULT_MATH=0,
+            getMathMode=lambda _handle: 7, setMathMode=Mock(), CUBLAS_DEFAULT_MATH=0
         )
         cp = SimpleNamespace(
             cuda=SimpleNamespace(cublas=blas, device=SimpleNamespace(get_cublas_handle=lambda: 3))
@@ -330,8 +379,15 @@ class LargeCudaTest(unittest.TestCase):
                                 return result
 
                         D = gpu._tiledBackend(
-                            cp, np, G, P, Q, gl=gl, max_bytes=7 * data[0].nbytes,
-                            exact=True, prefetch=prefetch,
+                            cp,
+                            np,
+                            G,
+                            P,
+                            Q,
+                            gl=gl,
+                            max_bytes=7 * data[0].nbytes,
+                            exact=True,
+                            prefetch=prefetch,
                         )
                         if prefetch:
                             self.assertTrue(D.get("async_tiles", False))
@@ -389,8 +445,16 @@ class LargeCudaTest(unittest.TestCase):
                 pr, qr = None if fixed else np.empty_like(P), np.empty_like(Q)
                 functions.sqpMap(G, P, Q, pr, qr, S, y)
                 D = gpu._tiledBackend(
-                    cp, np, G, P, Q, fixed=fixed, max_bytes=1025 * G["data"][0].nbytes,
-                    exact=True, prefetch=False, supervision=gpu._supervisionBytes(np, y),
+                    cp,
+                    np,
+                    G,
+                    P,
+                    Q,
+                    fixed=fixed,
+                    max_bytes=1025 * G["data"][0].nbytes,
+                    exact=True,
+                    prefetch=False,
+                    supervision=gpu._supervisionBytes(np, y),
                 )
                 gpu._prepareSupervision(D, y)
                 W = D["tiled"]
@@ -463,8 +527,16 @@ class LargeCudaTest(unittest.TestCase):
                 functions.sqpMap(G, P, Q, pr, qr, S, y)
                 for prefetch in (False, True):
                     D = gpu._tiledBackend(
-                        cp, np, G, P, Q, gl=gl, fixed=fixed,
-                        max_bytes=19 * G["data"][0].nbytes, exact=True, prefetch=prefetch,
+                        cp,
+                        np,
+                        G,
+                        P,
+                        Q,
+                        gl=gl,
+                        fixed=fixed,
+                        max_bytes=19 * G["data"][0].nbytes,
+                        exact=True,
+                        prefetch=prefetch,
                     )
                     gpu._prepareSupervision(D, y)
                     W = D["tiled"]
@@ -494,7 +566,9 @@ class LargeCudaTest(unittest.TestCase):
                                 D["cache_ready"] = False
                             outer = Mock(wraps=W["outer"])
                             with (
-                                patch.object(gpu, "_backendTiles", wraps=gpu._backendTiles) as tiles,
+                                patch.object(
+                                    gpu, "_backendTiles", wraps=gpu._backendTiles
+                                ) as tiles,
                                 patch.dict(W, {"outer": outer}),
                             ):
                                 with stream:
@@ -510,10 +584,14 @@ class LargeCudaTest(unittest.TestCase):
                             with self.subTest(gl=gl, fixed=fixed, prefetch=prefetch):
                                 self.assertEqual(tiles.call_count, 2 + int(not fixed))
                                 self.assertEqual(outer.call_count, mt * (2 + (0 if fixed else nt)))
-                                self.assertEqual(blas.getMathMode(handle), blas.CUBLAS_TENSOR_OP_MATH)
+                                self.assertEqual(
+                                    blas.getMathMode(handle), blas.CUBLAS_TENSOR_OP_MATH
+                                )
                                 np.testing.assert_array_equal(q.get(), qq)
                                 np.testing.assert_allclose(q.get(), qr, atol=5e-10, rtol=5e-9)
-                                np.testing.assert_allclose(q.get()[y > 0], Q[y > 0], atol=2e-16, rtol=0)
+                                np.testing.assert_allclose(
+                                    q.get()[y > 0], Q[y > 0], atol=2e-16, rtol=0
+                                )
                                 np.testing.assert_array_equal(D["P"].get(), P)
                                 np.testing.assert_array_equal(D["Q"].get(), Q)
                                 np.testing.assert_array_equal(G["data"], data)
@@ -649,7 +727,7 @@ class LargeCudaTest(unittest.TestCase):
                 step, tile = (41, 37) if q_side else (37, 41)
                 for lo in range(0, owner, step):
                     hi = min(lo + step, owner)
-                    g, h = W["g"][:hi - lo], W["h"][:hi - lo]
+                    g, h = W["g"][: hi - lo], W["h"][: hi - lo]
                     g.fill(0)
                     h.fill(0)
                     gr, hr = np.zeros(g.shape), np.zeros(h.shape)
@@ -661,18 +739,24 @@ class LargeCudaTest(unittest.TestCase):
                         p, q = D["P"][m0:m1], D["Q"][n0:n1]
                         pp, qq = P[m0:m1], Q[n0:n1]
                         pm, qm = pp.astype(np.float32), qq.astype(np.float32)
-                        cp.copyto(W["p32"][:p.shape[0]], p, casting="unsafe")
-                        cp.copyto(W["q32"][:q.shape[0]], q, casting="unsafe")
-                        s = W["s32"][:p.shape[0] * q.shape[0]].reshape(p.shape[0], q.shape[0])
-                        cp.matmul(W["p32"][:p.shape[0]], W["q32"][:q.shape[0]].T, out=s)
+                        cp.copyto(W["p32"][: p.shape[0]], p, casting="unsafe")
+                        cp.copyto(W["q32"][: q.shape[0]], q, casting="unsafe")
+                        s = W["s32"][: p.shape[0] * q.shape[0]].reshape(p.shape[0], q.shape[0])
+                        cp.matmul(W["p32"][: p.shape[0]], W["q32"][: q.shape[0]].T, out=s)
                         prob = s.get()
                         ideal = pm.astype(float) @ qm.astype(float).T
                         dot = (K + 2) * eps / (1 - (K + 2) * eps)
                         self.assertTrue(np.all(np.abs(prob - ideal) <= dot * np.abs(ideal)))
-                        guard = (prob < np.float32(1e-3)) | (prob > np.float32(1) - np.float32(1e-3))
-                        prob = np.clip(np.where(guard, pp @ qq.T, prob.astype(float)), 1e-5, 1 - 1e-5)
+                        guard = (prob < np.float32(1e-3)) | (
+                            prob > np.float32(1) - np.float32(1e-3)
+                        )
+                        prob = np.clip(
+                            np.where(guard, pp @ qq.T, prob.astype(float)), 1e-5, 1 - 1e-5
+                        )
                         x = G["data"][m0:m1, n0:n1].astype(float)
-                        mask = np.signbit(x[..., 0]) | ((x[..., 0] == x[..., 1]) & (x[..., 1] == x[..., 2]))
+                        mask = np.signbit(x[..., 0]) | (
+                            (x[..., 0] == x[..., 1]) & (x[..., 1] == x[..., 2])
+                        )
                         x[mask] = 1 / 3
                         u = 1 - prob
                         c = x[..., 0] - 2 * x[..., 1] + x[..., 2]
@@ -688,10 +772,12 @@ class LargeCudaTest(unittest.TestCase):
                         wb = gamma * (sr * sr + 2 * np.abs(c) / den + 2 * coeff / den)
                         wb += (2 * np.abs(sr) + sb) * sb
                         gpu._tiledStats(
-                            D, D["G"], p, q, m0, n0, g, h, q_side, True,
-                            copy_p=False, copy_q=False,
+                            D, D["G"], p, q, m0, n0, g, h, q_side, True, copy_p=False, copy_q=False
                         )
-                        s, w = W["s32"][:sr.size].get().reshape(sr.shape), W["w32"][:sr.size].get().reshape(sr.shape)
+                        s, w = (
+                            W["s32"][: sr.size].get().reshape(sr.shape),
+                            W["w32"][: sr.size].get().reshape(sr.shape),
+                        )
                         with self.subTest(K=K, q_side=q_side, m0=m0, n0=n0):
                             np.testing.assert_array_equal(s[mask], 0)
                             np.testing.assert_array_equal(w[mask], 0)
@@ -700,7 +786,9 @@ class LargeCudaTest(unittest.TestCase):
                             np.testing.assert_allclose(s[guard], sr[guard], rtol=2e-6, atol=1e-6)
                             np.testing.assert_allclose(w[guard], wr[guard], rtol=2e-6, atol=1e-6)
                             if m0 == 0 and n0 == 0:
-                                self.assertTrue(np.all(w[2] < 0) and np.all(w[4] < 0) and np.all(w[5] > 0))
+                                self.assertTrue(
+                                    np.all(w[2] < 0) and np.all(w[4] < 0) and np.all(w[5] > 0)
+                                )
                         f = pm if q_side else qm
                         z = (f[:, a] * f[:, b]).astype(float)
                         s, w, f = s.astype(float), w.astype(float), f.astype(float)

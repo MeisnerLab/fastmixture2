@@ -60,9 +60,9 @@ def values(n):
     x = rng.standard_normal((12, n))
     x[0], x[1], x[2] = 0.0, -0.0, 1.0
     x[3] = np.where(np.arange(n) % 2, -1.0, 1.0)
-    x[4] = np.resize([2.0**53, 1.0, -2.0**53, 1.0], n)
-    x[5] = np.resize([2.0**900, 2.0**-900, -2.0**900, -2.0**-900], n)
-    x[6] = np.where(np.arange(n) < n // 2, 2.0**54, -2.0**54)
+    x[4] = np.resize([2.0**53, 1.0, -(2.0**53), 1.0], n)
+    x[5] = np.resize([2.0**900, 2.0**-900, -(2.0**900), -(2.0**-900)], n)
+    x[6] = np.where(np.arange(n) < n // 2, 2.0**54, -(2.0**54))
     x[7] = rng.integers(-16, 17, n) * 2.0**-40
     x[8] *= np.exp2(rng.integers(-900, 901, n))
     x[9] = np.nextafter(1.0, 2.0)
@@ -91,14 +91,20 @@ class EmReductionCudaTest(unittest.TestCase):
                 v, mod = values(block), probes(cp, K, block)
                 fn = mod.get_function("probe_gl_reduce")
                 for count in (K, 2 * K):
-                    x = np.stack([
-                        np.roll(v[(np.arange(count) + i) % len(v)], i, axis=1)
-                        for i in range(len(v))
-                    ])
+                    x = np.stack(
+                        [
+                            np.roll(v[(np.arange(count) + i) % len(v)], i, axis=1)
+                            for i in range(len(v))
+                        ]
+                    )
                     ref, out = tree(x), cp.empty((len(v), count), cp.float64)
                     with self.subTest(K=K, block=block, count=count):
-                        fn((len(v),), (block,), (cp.asarray(x), out, np.int32(count)),
-                           shared_mem=count * block * 8)
+                        fn(
+                            (len(v),),
+                            (block,),
+                            (cp.asarray(x), out, np.int32(count)),
+                            shared_mem=count * block * 8,
+                        )
                         got = out.get()
                         np.testing.assert_array_equal(got, ref)
                         self.assertEqual(got.tobytes(), ref.tobytes())
