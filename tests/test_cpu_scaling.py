@@ -16,6 +16,93 @@ from fastmixture2 import defaults, functions, kernels, shared, sqp
 
 ### Compare tiled CPU maps across storage layouts
 class CpuScalingTest(unittest.TestCase):
+    def test_full_likelihood_em_matches_extended_precision_posteriors(self):
+        m, n = 43, 137
+        tiny = np.nextafter(np.float32(0), np.float32(1))
+        flat = np.float32(1 / 3)
+        edge = np.array(
+            [
+                [1, 0, 0],
+                [0, 1, 0],
+                [0, 0, 1],
+                [flat] * 3,
+                [tiny] * 3,
+                [1, tiny, 0],
+                [tiny, 0, 1],
+                [0, tiny, 1],
+                [tiny, tiny, 0],
+                [tiny, 0, tiny],
+                [0.49, 0.02, 0.49],
+                [flat, np.nextafter(flat, np.float32(1)), flat],
+            ],
+            dtype=np.float32,
+        )
+        L = edge[np.arange(m * n).reshape(m, n) % len(edge)]
+        L[4] = edge[-1]
+        L[3], L[:, -1] = flat, flat
+        L.flags.writeable = False
+        G = kernels.likelihoodData(L, check=False)
+        ids = np.array([0, 1, 2, 3, 4, *range(5, m, 2)], dtype=np.uint32)
+        weights = np.arange(ids.size, dtype=np.uint32) % 4
+        lo, hi = np.longdouble(1e-5), np.longdouble(1.0 - 1e-5)
+        x = L.astype(np.longdouble)
+        informative = np.any(x != x[..., :1], axis=2)
+        for k in (1, 2, 3, 4, 5, 6, 7, 8, 17, 128):
+            rng = np.random.default_rng(1709 + k)
+            P = rng.uniform(0.05, 0.95, (m, k))
+            P[0], P[1] = float(lo), float(hi)
+            P[2] = np.where(np.arange(k) % 2, float(lo), float(hi))
+            Q = rng.dirichlet(np.ones(k), n)
+            Q[:k] = np.eye(k)
+            p, q = P.astype(np.longdouble), Q.astype(np.longdouble)
+            h = np.clip(p @ q.T, lo, hi)
+            z = 1 - h
+            mass = np.stack((x[..., 0] * z**2, 2 * x[..., 1] * h * z, x[..., 2] * h**2))
+            post = mass / mass.sum(axis=0)
+            a = (post[1] + 2 * post[2]) / h
+            b = (2 * post[0] + post[1]) / z
+            initial = rng.random(Q.shape) * 0.25
+            P.flags.writeable = Q.flags.writeable = False
+            for masked in (False, True):
+                X = kernels.foldView(G, 1, 3, 1881) if masked else G
+                keep = informative.copy()
+                if masked:
+                    keep &= ~foldMask((m, n), 1, 3, 1881)
+                aa, bb = np.where(keep, a, 0), np.where(keep, b, 0)
+                pa, pb = aa @ q, bb @ q
+                den = p * pa + (1 - p) * pb
+                expected = np.divide(p * pa, den, out=p.copy(), where=den > 0)
+                expected = np.clip(expected, lo, hi)
+                for weighted in (False, True):
+                    u, w = (ids, weights) if weighted else (np.arange(m), np.ones(m))
+                    active = u[w > 0]
+                    ref_p = p.copy()
+                    ref_p[active] = expected[active]
+                    wp = w[:, None] * p[u]
+                    ref_t = initial + aa[u].T @ wp + bb[u].T @ (w[:, None] - wp)
+                    for threshold in (10**9, 0):
+                        with self.subTest(
+                            K=k, masked=masked, weighted=weighted, tiled=threshold == 0
+                        ):
+                            P1, T = P.copy(), initial.copy()
+                            with patch.object(defaults, "EM_TILED_MIN_SAMPLES", threshold):
+                                if weighted:
+                                    kernels.batchW(X, P, P1, Q, T, ids, weights)
+                                else:
+                                    kernels.accelP(X, P, P1, Q, T)
+
+                            # Normalize posteriors independently of the kernel's allele ratios
+                            np.testing.assert_allclose(P1, ref_p, atol=3e-12, rtol=3e-12)
+                            np.testing.assert_allclose(T, ref_t, atol=2e-9, rtol=3e-12)
+                            np.testing.assert_array_equal(P1[3], P[3])
+                            np.testing.assert_array_equal(T[-1], initial[-1])
+                            if weighted:
+                                np.testing.assert_array_equal(
+                                    P1[ids[weights == 0]], P[ids[weights == 0]]
+                                )
+                            np.testing.assert_array_equal(P, p.astype(float))
+                            np.testing.assert_array_equal(Q, q.astype(float))
+
     def test_tiled_em_matches_marker_reduction(self):
         for K in (2, 5, 10, 16, 17, 64, 128):
             with self.subTest(K=K):

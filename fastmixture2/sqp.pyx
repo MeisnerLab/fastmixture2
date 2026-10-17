@@ -756,7 +756,7 @@ cdef inline f64 _tileValuesScored(
         row = j0 + j
         for i in range(ni):
             idx = j * ni + i
-            if fold >= 0 and heldOut(m0 + row, n0 + i0 + i, samples, fold, folds, seed):
+            if heldOut(m0 + row, n0 + i0 + i, samples, fold, folds, seed):
                 t[idx] = w[idx] = 0.0
                 v[idx] = 1.0
                 continue

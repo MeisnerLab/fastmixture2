@@ -514,6 +514,7 @@ class GpuSafetyTest(unittest.TestCase):
             "block": 32,
             "q_mem": 64,
             "p_mem": 96,
+            "dims": (np.int32(3),),
             "q_stat": np.empty((3, 2)),
             "q_acc": q_acc,
             "p_map": p_map,

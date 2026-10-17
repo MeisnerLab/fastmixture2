@@ -32,6 +32,27 @@ extern "C" __global__ void probe(
 """
 
 
+### Build CPU-backed CUDA planning stubs
+def fakeCupy():
+    return SimpleNamespace(
+        asarray=np.asarray,
+        empty=np.empty,
+        empty_like=np.empty_like,
+        float32=np.float32,
+        float64=np.float64,
+        cuda=SimpleNamespace(
+            Stream=MagicMock(),
+            Event=MagicMock(),
+            runtime=SimpleNamespace(deviceSynchronize=lambda: None),
+        ),
+    )
+
+
+### Return independent stubs for requested CUDA kernels
+def fakeKernels(_cp, _K, _block, names, **_kw):
+    return {name: MagicMock() for name in names}, 0.0
+
+
 ### Make an informative likelihood panel with neutral entries
 def fixture(K=3, M=137, N=53):
     rng = np.random.default_rng(952)
@@ -92,36 +113,25 @@ def stats(L, p, q, mixed):
 
 class GlDispatchTest(unittest.TestCase):
     def test_small_resident_panels_select_blas_by_k_and_precision(self):
-        cp = SimpleNamespace(
-            asarray=np.asarray,
-            empty=np.empty,
-            empty_like=np.empty_like,
-            float32=np.float32,
-            float64=np.float64,
-            cuda=SimpleNamespace(
-                Stream=MagicMock(),
-                Event=MagicMock(),
-                runtime=SimpleNamespace(deviceSynchronize=lambda: None),
-            ),
-        )
-
-        def compileKernels(_cp, _K, _block, names, **_kwargs):
-            return {name: MagicMock() for name in names}, 0.0
+        cp = fakeCupy()
 
         for M, N in ((1, 1), (23, 11)):
             G = kernels.likelihoodData(np.full((M, N, 3), 1 / 3, np.float32))
+            B = kernels.packedGenotypes(np.zeros((M, (N + 3) // 4), np.uint8), N)
             for K in range(1, 18):
                 p, q = np.full((M, K), 0.4), np.full((N, K), 1 / K)
                 for mixed in (False, True):
                     for fixed in (False, True):
                         with (
                             self.subTest(M=M, N=N, K=K, mixed=mixed, fixed=fixed),
-                            patch.object(gpu, "_compileKernels", side_effect=compileKernels),
+                            patch.object(gpu, "_compileKernels", side_effect=fakeKernels),
                             patch.object(gpu, "_tiledBackend", return_value="tiled") as tiled,
                         ):
                             D = gpu._likelihoodResidentBackend(
                                 cp, np, G, p, q, mixed=mixed, fixed=fixed
                             )
+                            if K <= 16:
+                                C = gpu._residentBackend(cp, np, B, p, q, mixed=mixed, fixed=fixed)
                         if K > 16:
                             self.assertEqual(D, "tiled")
                             self.assertEqual(
@@ -129,6 +139,9 @@ class GlDispatchTest(unittest.TestCase):
                             )
                             continue
                         tiled.assert_not_called()
+                        self.assertEqual("tiled" in D, K >= 8 and not fixed)
+                        self.assertNotIn("tiled", C)
+                        self.assertEqual(C["blas"] is not None, mixed and K >= 4)
                         self.assertEqual(D["blas"] is not None, mixed and K >= 4)
                         self.assertEqual(D["q_sqp32"] is not None, mixed and K <= 3)
                         self.assertEqual("p_sqp" not in D, fixed)
@@ -137,6 +150,8 @@ class GlDispatchTest(unittest.TestCase):
                         if D["blas"] is not None:
                             self.assertEqual(D["blas"]["solve_p"] is None, fixed)
                             self.assertIsNone(D["blas"]["hq"])
+                        if "tiled" in D:
+                            self.assertNotIn("p32", D["tiled"])
 
     def test_small_panel_memory_accounts_for_blas_mirrors(self):
         M, N = 23, 11
@@ -567,3 +582,207 @@ class GlPrecisionCudaTest(unittest.TestCase):
             self.assertTrue(checks)
             self.assertTrue(all(v == (4 if fixed else 5) for v in checks))
         gpu._releaseCuda(cp)
+
+
+class GlTiledPlanTest(unittest.TestCase):
+    def test_mixed_and_exact_workspaces_share_the_existing_budget(self):
+        def empty(shape, dtype):
+            return SimpleNamespace(
+                shape=shape, nbytes=int(np.prod(shape)) * np.dtype(dtype).itemsize
+            )
+
+        cp = SimpleNamespace(
+            empty=empty,
+            empty_like=lambda a, dtype: empty(a.shape, dtype),
+            float32=np.float32,
+            float64=np.float64,
+        )
+        names = (
+            "likelihood_weights32",
+            "outer32",
+            "solve_q_statistics",
+            "solve_p_statistics",
+            "tile_weights",
+            "tile_outer",
+            "tile_solve",
+        )
+        for K in range(8, 17):
+            for M, N in (
+                (1, 1),
+                (23, 11),
+                (32768, 170),
+                (32768, 330),
+                (1000000, 1),
+                (1000000, 317),
+                (1000000, 1024),
+            ):
+                with self.subTest(K=K, M=M, N=N):
+                    D = dict(
+                        cp=cp,
+                        M=M,
+                        N=N,
+                        K=K,
+                        gl=True,
+                        mode="resident",
+                        P=empty((M, K), np.float64),
+                        Q=empty((N, K), np.float64),
+                    )
+                    a = gpu._blasWorkspace(D, dict.fromkeys(names))
+                    b = gpu._tiledWorkspace(D, dict.fromkeys(names), mixed=False)
+                    x = sum(a[k].nbytes for k in ("s", "w", "z", "t", "g64", "h64"))
+                    y = sum(v.nbytes for v in b.values() if hasattr(v, "nbytes"))
+                    extra = 4 * max(a["m"], a["n"]) * (K + K * (K + 1) // 2)
+                    self.assertLessEqual(x + y + extra, defaults.SQP_BLAS_WORKSPACE_BYTES)
+                    self.assertEqual(a["p"].nbytes + a["q"].nbytes, 4 * K * (M + N))
+                    self.assertFalse(any(k.endswith("32") for k in b))
+                    r = gpu._tiledRows(
+                        M, N, K, fp32=False, limit=defaults.SQP_BLAS_WORKSPACE_BYTES // 2
+                    )
+                    self.assertEqual((b["m"], b["n"]), (min(M, r), r))
+
+    def test_wide_panels_keep_the_original_workspace_and_route(self):
+        cp = fakeCupy()
+
+        for N in (1024, 1025, 4096):
+            for K in (8, 16):
+                for fixed in (False, True):
+                    P, Q = np.full((23, K), 0.4), np.full((N, K), 1 / K)
+                    G = kernels.likelihoodData(np.full((23, N, 3), 1 / 3, np.float32))
+                    tile = not fixed and N <= 1024
+                    with (
+                        self.subTest(K=K, N=N, fixed=fixed),
+                        patch.object(gpu, "_compileKernels", side_effect=fakeKernels),
+                        patch.object(gpu, "_blasWorkspace", return_value={}) as rectangular,
+                        patch.object(gpu, "_tiledWorkspace", return_value={}) as cooperative,
+                    ):
+                        D = gpu._likelihoodResidentBackend(cp, np, G, P, Q, fixed=fixed, mixed=True)
+                    self.assertEqual("tiled" in D, tile)
+                    self.assertFalse(rectangular.call_args.kwargs)
+                    self.assertEqual(cooperative.call_count, int(tile))
+                    if tile:
+                        self.assertFalse(cooperative.call_args.kwargs["mixed"])
+
+    def test_compiler_caches_native_and_tiled_families_separately(self):
+        def module(code, **_kw):
+            tiled = "void tile_solve(" in code
+            return SimpleNamespace(get_function=lambda name: (tiled, name))
+
+        for K, gl, opt in (
+            (7, True, True),
+            (8, True, True),
+            (16, True, True),
+            (8, False, False),
+            (17, False, False),
+            (17, True, False),
+        ):
+            for reverse in (False, True):
+                cp = SimpleNamespace(
+                    cuda=SimpleNamespace(Device=lambda: SimpleNamespace(id=0)),
+                    RawModule=MagicMock(side_effect=module),
+                )
+                name = "likelihood_loglike" if gl else "packed_loglike"
+                names = [name] if gl and not opt else [name, "tile_weights", name, "tile_solve"]
+                with self.subTest(K=K, gl=gl, opt=opt, reverse=reverse):
+                    for kernel in reversed(names) if reverse else names:
+                        kern, _ = gpu._compileKernels(
+                            cp, K, gpu._kernelConfiguration(K)[0], [kernel], gl=gl, opt=opt
+                        )
+                        tiled = (not gl or opt) and (K > 16 or kernel.startswith("tile_"))
+                        self.assertEqual(kern[kernel], (tiled, kernel))
+                    self.assertEqual(
+                        cp.RawModule.call_count, 2 if K <= 16 and (not gl or opt) else 1
+                    )
+
+
+class GlTiledCudaTest(unittest.TestCase):
+    def test_exact_p_tiles_preserve_native_q_and_cpu_maps(self):
+        cp = loadCupy()
+        for K in range(8, 17):
+            for mode in ("joint", "supervised", "fold"):
+                with self.subTest(K=K, mode=mode):
+                    G, p, q = fixture(K, M=257, N=141)
+                    G["data"][:2] = np.float32(1 / 3)
+                    G["data"][17::19, 7::11] = [0.49, 0.02, 0.49]
+                    G["data"].flags.writeable = False
+                    raw = G["data"].copy()
+                    G = kernels.foldView(G, 1, 3, 953) if mode == "fold" else G
+                    y = None
+                    if mode == "supervised":
+                        y = np.zeros(q.shape[0], np.uint8)
+                        y[::11] = np.resize([1, K], y[::11].shape)
+                    D = gpu._likelihoodResidentBackend(cp, np, G, p, q, mixed=True)
+                    gpu._prepareSupervision(D, y)
+                    D["tiled"]["m"], D["tiled"]["n"] = 71, 43
+                    po, qo, pn, qn = (
+                        cp.empty_like(D["P"]),
+                        cp.empty_like(D["Q"]),
+                        cp.empty_like(D["P"]),
+                        cp.empty_like(D["Q"]),
+                    )
+                    stream = cp.cuda.Stream(non_blocking=True)
+                    ready = cp.cuda.Event(disable_timing=True)
+                    ready.record()
+                    stream.wait_event(ready)
+                    for _ in range(2):
+                        p, q = 0.98 * p + 0.01, 0.98 * q + 0.02 / K
+                        p[0], p[1] = 1e-5, 1 - 1e-5
+                        with stream:
+                            D["P"].set(p)
+                            D["Q"].set(q)
+                            gpu._superQ(D, D["Q"])
+                            q0 = D["Q"].get()
+                            gpu._residentMap(D, D["P"], D["Q"], po, qo)
+                            D["q_sqp"](
+                                (D["N"],),
+                                (D["block"],),
+                                (D["G"], *D["dims"], D["P"], D["Q"], D["V"], qn),
+                                shared_mem=D["sqp_mem"],
+                            )
+                            gpu._superQ(D, qn)
+                            D["p_sqp"](
+                                (D["M"],),
+                                (D["block"],),
+                                (D["G"], *D["dims"], D["P"], qn, pn),
+                                shared_mem=D["sqp_mem"],
+                            )
+                            a, b = po.get(), qo.get()
+                            np.testing.assert_array_equal(b, qn.get())
+                            np.testing.assert_allclose(a, pn.get(), atol=2e-10, rtol=2e-10)
+                            L = D["likelihood"](D, po, qo)
+                        pr, qr = np.empty_like(p), np.empty_like(q0)
+                        S = functions.sqpState(p, q0)
+                        functions.sqpMap(G, p, q0, pr, qr, S, y)
+                        np.testing.assert_allclose(a, pr, atol=2e-10, rtol=2e-10)
+                        np.testing.assert_allclose(b, qr, atol=2e-10, rtol=2e-10)
+                        np.testing.assert_allclose(
+                            L, kernels.loglike(G, a, b), atol=1e-7, rtol=2e-13
+                        )
+                        assertValid(a, b)
+                        self.assertLessEqual(
+                            float(np.max(np.abs(a - p))), defaults.LIKELIHOOD_TRUST_RADIUS + 2e-12
+                        )
+                        self.assertLessEqual(
+                            float(np.max(np.abs(b - q0))), defaults.LIKELIHOOD_TRUST_RADIUS + 2e-12
+                        )
+                        if y is not None:
+                            np.testing.assert_array_equal(b[y > 0], q0[y > 0])
+                        np.testing.assert_array_equal(G["data"], raw)
+                    del D, po, qo, pn, qn
+                    gpu._releaseCuda(cp)
+
+    def test_fixed_p_never_allocates_or_uses_p_tiles(self):
+        cp = loadCupy()
+        for K in (8, 12, 16):
+            for mixed in (False, True):
+                G, p, q = fixture(K, M=73, N=53)
+                D = gpu._likelihoodResidentBackend(cp, np, G, p, q, fixed=True, mixed=mixed)
+                self.assertNotIn("tiled", D)
+                out = cp.empty_like(D["Q"])
+                with patch.object(
+                    gpu, "_tiledPMap", side_effect=AssertionError("Fixed P used P tiles")
+                ):
+                    D["sqp_q"](D, D["P"], D["Q"], out, mixed)
+                np.testing.assert_array_equal(D["P"].get(), p)
+                assertValid(p, out.get())
+                del D, out
+                gpu._releaseCuda(cp)

@@ -2220,7 +2220,8 @@ def _kernelSource(src, K, block, gl):
 def _compileKernels(cp, K, block, names, gl=False, opt=False, aux=False):
     names = tuple(names)
     dev = cp.cuda.Device().id
-    key = (id(cp), dev, K, block, bool(gl), bool(opt), defaults.LIKELIHOOD_TRUST_RADIUS)
+    tiled = (not gl or opt) and (K > 16 or any(name.startswith("tile_") for name in names))
+    key = (id(cp), dev, K, block, bool(gl), bool(opt), tiled, defaults.LIKELIHOOD_TRUST_RADIUS)
     ts = perf_counter()
     try:
         cached = _CUDA_MODULES.get(key)
@@ -2229,7 +2230,7 @@ def _compileKernels(cp, K, block, names, gl=False, opt=False, aux=False):
             src = _CUDA_SOURCE
             if gl:
                 src = _CUDA_SOURCE + _LIKELIHOOD_CUDA_SOURCE if opt else _LIKELIHOOD_CUDA_SOURCE
-            if K > 16 and (not gl or opt):
+            if tiled:
                 src += _TILED_CUDA_SOURCE
             src = _kernelSource(src, K, block, gl)
 
@@ -2870,11 +2871,7 @@ def _tiledQMap(D, p, q, out, mixed=False):
             for c in range(0, e - b, W["n"]):
                 d = min(c + W["n"], e - b)
                 parts.append((b + c, qt[c:d], g[c:d], h[c:d]))
-            tiles = (
-                ((0, D["M"], D["M"], D["G"]),)
-                if D["mode"] == "resident"
-                else _backendTiles(D, cache=True)
-            )
+            tiles = ((0, D["M"], D["M"], D["G"]),) if D["mode"] == "resident" else _backendTiles(D)
             for m0, m1, _, B in tiles:
                 for i in range(m0, m1, W["m"]):
                     j = min(i + W["m"], m1)
@@ -2902,20 +2899,15 @@ def _tiledQMap(D, p, q, out, mixed=False):
     _superQ(D, out)
 
 
-### Apply one tiled Q/P SQP map
-def _tiledMap(D, p, q, p_out, q_out, mixed=False):
-    _tiledQMap(D, p, q, q_out, mixed)
+### Apply one tiled P SQP map
+def _tiledPMap(D, p, q, out, mixed=False):
     cp, W = D["cp"], D["tiled"]
     blas = cp.cuda.cublas
     handle = cp.cuda.device.get_cublas_handle()
     math = blas.getMathMode(handle)
     try:
         blas.setMathMode(handle, blas.CUBLAS_DEFAULT_MATH)
-        tiles = (
-            ((0, D["M"], D["M"], D["G"]),)
-            if D["mode"] == "resident"
-            else _backendTiles(D, cache=True)
-        )
+        tiles = ((0, D["M"], D["M"], D["G"]),) if D["mode"] == "resident" else _backendTiles(D)
         for m0, m1, _, B in tiles:
             for b in range(m0, m1, W["m"]):
                 e = min(b + W["m"], m1)
@@ -2927,10 +2919,16 @@ def _tiledMap(D, p, q, p_out, q_out, mixed=False):
                     cp.copyto(W["p32"][: e - b], pt, casting="unsafe")
                 for i in range(0, D["N"], W["n"]):
                     j = min(i + W["n"], D["N"])
-                    _tiledStats(D, B, pt, q_out[i:j], b - m0, i, g, h, False, mixed, copy_p=False)
-                _tiledSolve(D, p[b:e], p_out[b:e], False, g, h)
+                    _tiledStats(D, B, pt, q[i:j], b - m0, i, g, h, False, mixed, copy_p=False)
+                _tiledSolve(D, p[b:e], out[b:e], False, g, h)
     finally:
         blas.setMathMode(handle, math)
+
+
+### Apply one tiled Q/P SQP map
+def _tiledMap(D, p, q, p_out, q_out, mixed=False):
+    _tiledQMap(D, p, q, q_out, mixed)
+    _tiledPMap(D, p, q_out, p_out, mixed)
 
 
 ### Select resident mixed cuBLAS by component count
@@ -3013,6 +3011,9 @@ def _residentMap(D, p, q, p_out, q_out, mixed=False):
     _residentQMap(D, p, q, q_out, mixed)
     if mixed and D.get("blas") is not None:
         _blasMap(D, p, q_out, p_out, False, copy_p=False)
+        return
+    if not mixed and "tiled" in D:
+        _tiledPMap(D, p, q_out, p_out)
         return
     fn = D["p_sqp32"] if mixed else D["p_sqp"]
     shared = D["sqp_mem"] // 2 if mixed else D["sqp_mem"]
@@ -3432,7 +3433,7 @@ def _foldCounts(D):
     if D["mode"] == "resident":
         tiles = ((0, D["M"], D["M"], D["G"]),)
     else:
-        tiles = _backendTiles(D, cache=True)
+        tiles = _backendTiles(D)
     for _, _, m, B in tiles:
         args = (
             (B, np.int32(m), np.int32(D["N"]), out)
@@ -3462,11 +3463,7 @@ def _foldDeviance(D, p, q):
     gl = D.get("gl", False)
     val = cp.zeros(2, dtype=cp.float64)
     if gl:
-        tiles = (
-            ((0, D["M"], D["M"], D["G"]),)
-            if D["mode"] == "resident"
-            else _backendTiles(D, cache=True)
-        )
+        tiles = ((0, D["M"], D["M"], D["G"]),) if D["mode"] == "resident" else _backendTiles(D)
     elif D["mode"] == "resident":
         D["G"].set(D["G_raw"])
         tiles = ((0, D["M"], D["M"], D["G"]),)
@@ -3523,11 +3520,11 @@ def _mappedAdvice(X, np, name):
 
 
 ### Yield device tiles for one streamed backend
-def _backendTiles(D, cache=False):
+def _backendTiles(D):
     _mappedAdvice(D.get("G_host"), D.get("np"), "MADV_SEQUENTIAL")
     try:
         if D.get("async_tiles", False):
-            rows = D.get("cache_rows", 0) if cache else 0
+            rows = D.get("cache_rows", 0)
             if rows and D.get("cache_ready", False):
                 for b in range(0, rows, D["chunk"]):
                     e = min(b + D["chunk"], rows)
@@ -3552,7 +3549,7 @@ def _streamedQMap(D, p, q, q_out, mixed=False):
     D["H_q"].fill(0.0)
 
     # Q statistics span all marker tiles and are solved once
-    for b, e, m, B in _backendTiles(D, cache=True):
+    for b, e, m, B in _backendTiles(D):
         D["q_acc"](
             (D["N"],),
             (D["block"],),
@@ -3571,7 +3568,7 @@ def _streamedQMap(D, p, q, q_out, mixed=False):
 ### Apply one streamed packed Q/P map
 def _streamedMap(D, p, q, p_out, q_out, mixed=False):
     _streamedQMap(D, p, q, q_out, mixed)
-    for b, e, m, B in _backendTiles(D, cache=True):
+    for b, e, m, B in _backendTiles(D):
         D["p_map"](
             (m,),
             (D["block"],),
@@ -3583,7 +3580,7 @@ def _streamedMap(D, p, q, p_out, q_out, mixed=False):
 ### Evaluate one streamed data likelihood
 def _streamedLikelihood(D, p, q):
     L = D["cp"].zeros((), dtype=D["cp"].float64)
-    for b, e, m, B in _backendTiles(D, cache=True):
+    for b, e, m, B in _backendTiles(D):
         rows = D["L_row"][:m]
         D["like"](
             (m,),
@@ -3603,6 +3600,9 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
     N = Q.shape[0]
     block, sqp_mem, like_mem = _kernelConfiguration(K)
     blas = mixed and _useBlas(K)
+
+    # Keep exact P updates within one sample tile and the shared scratch cap
+    tile = not fixed and K >= 8 and N <= 1024
     names = [
         "update_q_likelihood",
         "count_likelihood_samples",
@@ -3619,6 +3619,8 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
         names.extend(("likelihood_weights32", "outer32", "solve_q_statistics"))
         if not fixed:
             names.append("solve_p_statistics")
+    if tile:
+        names.extend(("tile_weights", "tile_outer", "tile_solve"))
     if "fold" in G:
         names.extend(("mask_likelihood_fold", "deviance_fold_likelihood"))
     kern, t_comp = _compileKernels(cp, K, block, names, gl=True, opt=True, aux=True)
@@ -3653,21 +3655,21 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
     }
     if not fixed:
         D.update(
-            {
-                "p_mem": 2 * K * block * 8,
-                "p_map": kern["update_p_likelihood"],
-                "p_sqp": kern["sqp_p_likelihood"],
-                "p_sqp32": kern.get("sqp_p_likelihood_fp32"),
-                "q_stream": cp.cuda.Stream(non_blocking=True),
-                "map_ready": cp.cuda.Event(disable_timing=True),
-                "q_done": cp.cuda.Event(disable_timing=True),
-                "map": _likelihoodResidentMap,
-                "sqp": _residentMap,
-            }
+            p_mem=2 * K * block * 8,
+            p_map=kern["update_p_likelihood"],
+            p_sqp=kern["sqp_p_likelihood"],
+            p_sqp32=kern.get("sqp_p_likelihood_fp32"),
+            q_stream=cp.cuda.Stream(non_blocking=True),
+            map_ready=cp.cuda.Event(disable_timing=True),
+            q_done=cp.cuda.Event(disable_timing=True),
+            map=_likelihoodResidentMap,
+            sqp=_residentMap,
         )
     _prepareFold(D, G, kern)
     _maskFoldTile(D, 0, M, D["G"])
     D["blas"] = _blasWorkspace(D, kern) if blas else None
+    if tile:
+        D["tiled"] = _tiledWorkspace(D, kern, mixed=False)
     cp.cuda.runtime.deviceSynchronize()
     D["t_transfer"] = perf_counter() - ts
     return D
@@ -3777,13 +3779,11 @@ def _likelihoodStreamedBackend(
     }
     if not fixed:
         D.update(
-            {
-                "p_mem": 2 * K * block * 8,
-                "p_map": kern["update_p_likelihood"],
-                "map": _likelihoodStreamedMap,
-                "p_sqp": kern["sqp_p_likelihood"],
-                "sqp": _likelihoodStreamedSqp,
-            }
+            p_mem=2 * K * block * 8,
+            p_map=kern["update_p_likelihood"],
+            map=_likelihoodStreamedMap,
+            p_sqp=kern["sqp_p_likelihood"],
+            sqp=_likelihoodStreamedSqp,
         )
     _prepareFold(D, G, kern)
     if prefetch:
@@ -3796,20 +3796,11 @@ def _likelihoodStreamedBackend(
 ### Accumulate and solve one streamed likelihood-EM map
 def _likelihoodStreamedMap(D, p, q, p_out, q_out):
     D["q_stat"].fill(0.0)
-    for b, e, m, B in _backendTiles(D, cache=True):
-        D["q_acc"](
-            (D["N"],),
-            (D["block"],),
-            (B, D["np"].int32(m), D["np"].int32(D["N"]), p[b:e], q, D["q_stat"]),
-            shared_mem=D["q_mem"],
-        )
+    for b, e, m, B in _backendTiles(D):
+        args = (B, D["np"].int32(m), *D["dims"], p[b:e], q)
+        D["q_acc"]((D["N"],), (D["block"],), (*args, D["q_stat"]), shared_mem=D["q_mem"])
         if p_out is not None:
-            D["p_map"](
-                (m,),
-                (D["block"],),
-                (B, D["np"].int32(m), D["np"].int32(D["N"]), p[b:e], q, p_out[b:e]),
-                shared_mem=D["p_mem"],
-            )
+            D["p_map"]((m,), (D["block"],), (*args, p_out[b:e]), shared_mem=D["p_mem"])
     block = 128
     D["q_solve"](
         ((D["N"] + block - 1) // block,), (block,), (D["np"].int32(D["N"]), q, D["q_stat"], q_out)
@@ -3827,7 +3818,7 @@ def _likelihoodStreamedSqpQ(D, p, q, q_out, mixed=False):
         raise ValueError("Streamed likelihood SQP requires float64 statistics")
     D["q_stat"].fill(0.0)
     D["H_q"].fill(0.0)
-    for b, e, m, B in _backendTiles(D, cache=True):
+    for b, e, m, B in _backendTiles(D):
         dims = (D["np"].int32(m), *D["dims"])
         D["q_sqp_acc"](
             (D["N"],),
@@ -3844,7 +3835,7 @@ def _likelihoodStreamedSqpQ(D, p, q, q_out, mixed=False):
 ### Apply streamed likelihood SQP updates in Q/P order
 def _likelihoodStreamedSqp(D, p, q, p_out, q_out, mixed=False):
     _likelihoodStreamedSqpQ(D, p, q, q_out, mixed)
-    for b, e, m, B in _backendTiles(D, cache=True):
+    for b, e, m, B in _backendTiles(D):
         dims = (D["np"].int32(m), *D["dims"])
         D["p_sqp"](
             (m,), (D["block"],), (B, *dims, p[b:e], q_out, p_out[b:e]), shared_mem=D["sqp_mem"]

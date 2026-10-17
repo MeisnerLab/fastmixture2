@@ -108,8 +108,10 @@ additional allocations.
 Resident CUDA uses native kernels at K = 1..3 and tiled cuBLAS for Q and P
 at K = 4..16 during float32 refinement, regardless of input format or dataset size.
 Tiles share at most 64 MiB of scratch and keep float32 copies of P and Q.
-Solves and likelihood checks remain in float64. Final refinement and
-streamed fits at K <= 16 use native float64 kernels.
+Solves and likelihood checks remain in float64. At K <= 16, final refinement
+and streamed fits use native float64 kernels, except resident GL P updates at
+K = 8..16 with up to 1,024 samples. Those share the tiled cuBLAS P routine and
+keep combined scratch within 64 MiB.
 Unsupervised resident PLINK fits at K = 10..16 keep the first eight iterations
 fresh, then alternate Q-Hessian reuse during float32 refinement. The cache is
 capped at 64 MiB. Weak cached proposals retry with fresh curvature, and

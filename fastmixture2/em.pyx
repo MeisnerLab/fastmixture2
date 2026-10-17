@@ -149,6 +149,49 @@ cdef extern from *:
         }
     }
 
+    // Accumulate a full likelihood row with nonoverlapping buffers
+    static inline void fm_gl_em(
+            const float *__restrict L, const double *__restrict p,
+            const double *__restrict Q, double *__restrict t,
+            double *__restrict pa, double *__restrict pb,
+            size_t N, size_t K, uint32_t w) {
+        for (size_t i = 0; i < N; ++i) {
+            if (L[3 * i] == L[3 * i + 1] && L[3 * i + 1] == L[3 * i + 2]) {
+                continue;
+            }
+            const double *q = Q + i * K;
+            double h = 0.0;
+            for (size_t k = 0; k < K; ++k) h += p[k] * q[k];
+            h = fm_em_clamp(h);
+            double a, b;
+            fm_gl_ratios(L + 3 * i, h, &a, &b);
+            const double c = a - b;
+            for (size_t k = 0; k < K; ++k) {
+                pa[k] += q[k] * a;
+                pb[k] += q[k] * b;
+                t[i * K + k] += (double)w * (p[k] * c + b);
+            }
+        }
+    }
+
+    static inline void fm_gl_em_row(
+            const float *L, const double *p, const double *Q, double *t,
+            double *pa, double *pb, size_t N, size_t K, uint32_t w) {
+        #define FM_GL_EM_CASE(K) \
+            case K: fm_gl_em(L, p, Q, t, pa, pb, N, K, w); return;
+        switch (K) {
+            FM_GL_EM_CASE(2)
+            FM_GL_EM_CASE(3)
+            FM_GL_EM_CASE(4)
+            FM_GL_EM_CASE(5)
+            FM_GL_EM_CASE(6)
+            FM_GL_EM_CASE(7)
+            FM_GL_EM_CASE(8)
+            default: fm_gl_em(L, p, Q, t, pa, pb, N, K, w);
+        }
+        #undef FM_GL_EM_CASE
+    }
+
     #define FM_DEFINE_EM_PARTIAL(K)                                                           \
     static inline void fm_em_partial_##K(                                                     \
             const double *__restrict p, const double *__restrict Q, double *__restrict q_acc, \
@@ -328,6 +371,9 @@ cdef extern from *:
     """
     void fm_gl_ratios(const f32*, f64, f64*, f64*) noexcept nogil
     void fm_gl_q_row(const f32*, const f64*, const f64*, f64*, size_t, size_t, u32) noexcept nogil
+    void fm_gl_em_row(
+        const f32*, const f64*, const f64*, f64*, f64*, f64*, size_t, size_t, u32
+    ) noexcept nogil
     void fm_em_partial_generic(
         const f64*, const f64*, f64*, const u8*, size_t, f64*, f64*, u32, size_t
     ) noexcept nogil
@@ -1396,29 +1442,8 @@ cpdef int stepBatchQPackedW(
     return 0
 
 
-### Accumulate posterior weights into P and Q statistics
+### Accumulate posterior weights and scale Q by marker multiplicity
 cdef inline void _innerLikelihood(
-        const f32* gl, const f64* p, const f64* q,
-        f64* p_a, f64* p_b, f64* q_t,
-        const Py_ssize_t K, const f64 h
-    ) noexcept nogil:
-    cdef:
-        Py_ssize_t k
-        f64 a = 0.0
-        f64 b = 0.0
-        f64 c
-        f64 q_k
-    fm_gl_ratios(gl, h, &a, &b)
-    c = a - b
-    for k in range(K):
-        q_k = q[k]
-        p_a[k] += q_k * a
-        p_b[k] += q_k * b
-        q_t[k] += p[k] * c + b
-
-
-### Accumulate one multiplicity-weighted likelihood into P and Q statistics
-cdef inline void _innerLikelihoodW(
         const f32* gl, const f64* p, const f64* q,
         f64* p_a, f64* p_b, f64* q_t, const u32 w,
         const Py_ssize_t K, const f64 h
@@ -1477,17 +1502,23 @@ cpdef int accelLikelihood(
         q_thr = &q_all[tid * L]
         for j in prange(M, schedule="guided", chunksize=64):
             p = &P[j, 0]
-            for i in range(N):
-                if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
-                    continue
-                if flatLikelihood(G[j, i, 0], G[j, i, 1], G[j, i, 2]):
-                    continue
-                q = &Q[i, 0]
-                h = _clampP(_computeH(p, q, K))
-                _innerLikelihood(
-                    &G[j, i, 0], p, q, &p_thr[0], &p_thr[K],
-                    &q_thr[i * K], K, h
+            if fold < 0:
+                fm_gl_em_row(
+                    &G[j, 0, 0], p, &Q[0, 0], q_thr,
+                    &p_thr[0], &p_thr[K], N, K, 1
                 )
+            else:
+                for i in range(N):
+                    if heldOut(j, i, N, fold, folds, seed):
+                        continue
+                    if flatLikelihood(G[j, i, 0], G[j, i, 1], G[j, i, 2]):
+                        continue
+                    q = &Q[i, 0]
+                    h = _clampP(_computeH(p, q, K))
+                    _innerLikelihood(
+                        &G[j, i, 0], p, q, &p_thr[0], &p_thr[K],
+                        &q_thr[i * K], 1, K, h
+                    )
             _outerAccelP(p, &P1[j, 0], &p_thr[0], &p_thr[K], K)
     for x in prange(L, schedule="static"):
         for tid in range(n_thr):
@@ -1543,17 +1574,23 @@ cpdef int batchLikelihoodW(
                 for k in range(K):
                     P1[marker, k] = p[k]
                 continue
-            for i in range(N):
-                if fold >= 0 and heldOut(marker, i, N, fold, folds, seed):
-                    continue
-                if flatLikelihood(G[marker, i, 0], G[marker, i, 1], G[marker, i, 2]):
-                    continue
-                q = &Q[i, 0]
-                h = _clampP(_computeH(p, q, K))
-                _innerLikelihoodW(
-                    &G[marker, i, 0], p, q, &p_thr[0], &p_thr[K],
-                    &q_thr[i * K], wt[j], K, h
+            if fold < 0:
+                fm_gl_em_row(
+                    &G[marker, 0, 0], p, &Q[0, 0], q_thr,
+                    &p_thr[0], &p_thr[K], N, K, wt[j]
                 )
+            else:
+                for i in range(N):
+                    if heldOut(marker, i, N, fold, folds, seed):
+                        continue
+                    if flatLikelihood(G[marker, i, 0], G[marker, i, 1], G[marker, i, 2]):
+                        continue
+                    q = &Q[i, 0]
+                    h = _clampP(_computeH(p, q, K))
+                    _innerLikelihood(
+                        &G[marker, i, 0], p, q, &p_thr[0], &p_thr[K],
+                        &q_thr[i * K], wt[j], K, h
+                    )
             _outerAccelP(p, &P1[marker, 0], &p_thr[0], &p_thr[K], K)
     for x in prange(L, schedule="static"):
         for tid in range(n_thr):
@@ -1774,7 +1811,7 @@ cdef int _tiledEm(
                                 fm_gl_ratios(&L[marker, z + i, 0], h, &sa, &sb)
                                 fm_gl_q(&P[marker, 0], &T[z + i, 0], K, sa, sb, w)
                             else:
-                                _innerLikelihoodW(
+                                _innerLikelihood(
                                     &L[marker, z + i, 0], &P[marker, 0], &Q[z + i, 0],
                                     pa, pb, &T[z + i, 0], w, K, h
                                 )

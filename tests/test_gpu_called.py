@@ -557,7 +557,7 @@ class GpuCalledTest(unittest.TestCase):
             yield 6, 10, 4, tail
 
         with patch.object(gpu, "_asyncDeviceTiles", side_effect=tiles):
-            rows = list(gpu._backendTiles(D, cache=True))
+            rows = list(gpu._backendTiles(D))
         self.assertEqual([x[:3] for x in rows], [(0, 3, 3), (3, 6, 3), (6, 10, 4)])
         np.testing.assert_array_equal(
             np.concatenate([x[3] for x in rows]), np.arange(30).reshape(10, 3)
@@ -572,7 +572,7 @@ class GpuCalledTest(unittest.TestCase):
             yield 0, 3, 3, cache[:3]
 
         with patch.object(gpu, "_asyncDeviceTiles", side_effect=fill):
-            list(gpu._backendTiles(D, cache=True))
+            list(gpu._backendTiles(D))
         self.assertTrue(D["cache_ready"])
 
     def test_gpu_host_copies_respect_the_requested_threads(self):
@@ -663,7 +663,7 @@ class GpuCalledTest(unittest.TestCase):
             yield from ()
 
         with patch.object(gpu, "_asyncDeviceTiles", side_effect=tiles):
-            rows = list(gpu._backendTiles(D, cache=True))
+            rows = list(gpu._backendTiles(D))
         self.assertEqual([x[:3] for x in rows], [(0, 4, 4), (4, 8, 4), (8, 10, 2)])
         np.testing.assert_array_equal(np.concatenate([x[3] for x in rows]), cache)
 
