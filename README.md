@@ -37,7 +37,8 @@ conda activate fastmixture2-cpu
 
 For GPU use, select `environment-gpu.yml` and activate `fastmixture2-gpu`.
 
-PyPI wheels are portable and select SIMD kernels when available:
+PyPI wheels cover Linux (glibc) and macOS 14 or newer, on x86-64 and ARM64.
+They are portable and select SIMD kernels when available:
 
 ```bash
 python -m pip install fastmixture2

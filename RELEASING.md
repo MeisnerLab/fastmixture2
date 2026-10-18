@@ -12,8 +12,9 @@ release. No API token is needed. The GitHub environment allows only `v*` tags.
    The tag must match the package version, for example `v2.0.3`.
 
 The release workflow checks CUDA validation, builds and tests wheels for
-Python 3.11–3.14 on Linux and macOS, and publishes the source archive and wheels
-to PyPI. Linux and macOS wheels cover x86-64 and ARM64.
+Python 3.11–3.14 on Linux (glibc) and macOS 14 or newer, and publishes the source
+archive and wheels to PyPI. Both platforms cover x86-64 and ARM64. Alpine/musl
+wheels are excluded.
 
 After publishing, check a clean environment:
 
