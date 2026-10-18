@@ -1,4 +1,4 @@
-"""Check installed portable SIMD dispatch and actual packed kernels."""
+"""Check installed portable SIMD and EM kernels."""
 
 __author__ = "Jonas Meisner"
 
@@ -29,6 +29,8 @@ def main():
     print(f"Installed package: {package}", flush=True)
     print(f"Packed SIMD: {args.simd}", flush=True)
     names = (
+        "test_bootstrap.BootstrapTest.test_weighted_bootstrap_map_matches_materialized_markers",
+        "test_genotypes.GenotypesTest.test_specialized_and_generic_em_maps_match_reference",
         "test_genotypes.GenotypesTest.test_packed_svd_decoder_covers_all_bytes_and_sample_tails",
         "test_genotypes.GenotypesTest.test_packed_svd_decoder_preserves_simd_tails_unaligned_rows_and_zero_signs",
         "test_cpu_scaling.BlasTest.test_called_statistics_cover_packed_bytes_offsets_and_scored_tails",

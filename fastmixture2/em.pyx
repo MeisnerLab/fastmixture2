@@ -27,6 +27,15 @@ cdef extern from *:
     #include <stddef.h>
     #include <stdint.h>
 
+    // Select vectorized portable EM rows
+    #if defined(FASTMIXTURE2_DISPATCH) && defined(__GLIBC__) && \
+            (defined(__x86_64__) || defined(__i386__)) && \
+            defined(__GNUC__) && __GNUC__ >= 11 && !defined(__clang__)
+    #define FM_EM_TARGET __attribute__((target_clones("arch=x86-64-v3", "avx2", "default")))
+    #else
+    #define FM_EM_TARGET
+    #endif
+
     static inline double fm_em_clamp(double value) {
         return fmax(1e-5, fmin(value, 1.0 - 1e-5));
     }
@@ -193,7 +202,7 @@ cdef extern from *:
     }
 
     #define FM_DEFINE_EM_PARTIAL(K)                                                           \
-    static inline void fm_em_partial_##K(                                                     \
+    static inline FM_EM_TARGET void fm_em_partial_##K(                                        \
             const double *__restrict p, const double *__restrict Q, double *__restrict q_acc, \
             const uint8_t *__restrict G, size_t N, double *__restrict p_a, double *__restrict p_b,\
             uint32_t weight) {                                                                \
@@ -231,7 +240,7 @@ cdef extern from *:
     FM_DEFINE_EM_PARTIAL(16)
 
     #define FM_DEFINE_EM_ROW(K)                                               \
-    static inline void fm_em_row_##K(                                         \
+    static inline FM_EM_TARGET void fm_em_row_##K(                            \
             const double *p, const double *Q, double *p_out,                  \
             double *q_acc, const uint8_t *G, size_t N) {                      \
         double p_a[K] = {0.0};                                                \
@@ -257,7 +266,7 @@ cdef extern from *:
                 ? fm_em_clamp(p_a[k] * p[k] / denom) : p[k];                  \
         }                                                                     \
     }                                                                         \
-    static inline void fm_em_weight_##K(                                      \
+    static inline FM_EM_TARGET void fm_em_weight_##K(                         \
             const double *p, const double *Q, double *p_out,                  \
             double *q_acc, const uint8_t *G, size_t N, uint32_t weight) {     \
         double p_a[K] = {0.0};                                                \
@@ -286,7 +295,7 @@ cdef extern from *:
 
     #define FM_DEFINE_Q_ROW(K, SUFFIX, QUALIFIER)                                             \
     FM_DEFINE_Q_WEIGHT(K, SUFFIX, QUALIFIER)                                                  \
-    static inline void fm_q_row_##K##SUFFIX(                                                  \
+    static inline FM_EM_TARGET void fm_q_row_##K##SUFFIX(                                     \
             const double *QUALIFIER p, const double *QUALIFIER Q, double *QUALIFIER q_acc,    \
             const uint8_t *G, size_t N) {                                                     \
         for (size_t i = 0; i < N; ++i) {                                                      \
@@ -305,7 +314,7 @@ cdef extern from *:
     }
 
     #define FM_DEFINE_Q_WEIGHT(K, SUFFIX, QUALIFIER)                                          \
-    static inline void fm_q_weight_##K##SUFFIX(                                               \
+    static inline FM_EM_TARGET void fm_q_weight_##K##SUFFIX(                                  \
             const double *QUALIFIER p, const double *QUALIFIER Q, double *QUALIFIER q_acc,    \
             const uint8_t *G, size_t N, uint32_t weight) {                                    \
         for (size_t i = 0; i < N; ++i) {                                                      \

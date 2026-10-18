@@ -13,7 +13,7 @@ COMPILE_ARGS = ["-O3", "-ffast-math"]
 BASE_LINK_ARGS = ["-lm"]
 MACROS = []
 
-# Portable builds select explicit SIMD at import
+# Portable builds select SIMD when supported
 if os.environ.get("FASTMIXTURE2_PORTABLE") == "1":
     MACROS.append(("FASTMIXTURE2_DISPATCH", "1"))
 else:
