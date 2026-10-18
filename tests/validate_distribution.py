@@ -29,6 +29,9 @@ _PKG_FILES = {
 }
 _EXTENSIONS = {"em", "shared", "sqp", "svd"}
 _EXT_RE = re.compile(r"fastmixture2/(em|shared|sqp|svd)(?:\.[A-Za-z0-9_-]+)*\.(?:pyd|so)")
+_LIB_RE = re.compile(
+    r"(?:fastmixture2\.libs/lib[^/]+\.so(?:\.\d+)*|fastmixture2/\.dylibs/lib[^/]+\.dylib)"
+)
 _SOURCE_FILES = {"LICENSE", "MANIFEST.in", "README.md", "PKG-INFO", "pyproject.toml", "setup.py"}
 
 
@@ -57,19 +60,24 @@ def _validateMetadata(source, metadata):
 ### Check wheel contents and the public command
 def _validateWheel(path):
     with zipfile.ZipFile(path) as archive:
+        for name in archive.namelist():
+            parts = name.rstrip("/").split("/")
+            if "\\" in name or any(part in ("", ".", "..") for part in parts):
+                raise ValueError(f"Invalid wheel path: {name}")
         files = {name for name in archive.namelist() if not name.endswith("/")}
+        libs = {name for name in files if _LIB_RE.fullmatch(name)}
         package = {name for name in files if name.startswith("fastmixture2/")}
         extensions = {name: _EXT_RE.fullmatch(name) for name in package}
         extensions = {name: match.group(1) for name, match in extensions.items() if match}
         missing = _PKG_FILES - package
-        extra = package - _PKG_FILES - extensions.keys()
+        extra = package - _PKG_FILES - extensions.keys() - libs
         if missing or extra or sorted(extensions.values()) != sorted(_EXTENSIONS):
             raise ValueError(
                 f"Invalid wheel package files, missing: {sorted(missing)}, "
                 f"unexpected: {sorted(extra)}, native extensions: {sorted(extensions.values())}"
             )
 
-        roots = {name.split("/", 1)[0] for name in files}
+        roots = {name.split("/", 1)[0] for name in files - libs}
         info = {name for name in roots if name.endswith(".dist-info")}
         if len(info) != 1 or roots != {"fastmixture2"} | info:
             raise ValueError(f"Unexpected wheel roots: {sorted(roots)}")

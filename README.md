@@ -11,15 +11,33 @@ on NVIDIA CUDA.
 
 ## Installation
 
-Clone the repository:
+Use Python 3.11 or newer. PyPI wheels are portable and select SIMD kernels
+when available:
+
+```bash
+python -m pip install fastmixture2
+```
+
+For best CPU performance, build from source. This uses `-march=native` to
+tune the code to the build machine and can be faster than the portable wheels:
+
+```bash
+python -m pip install --no-cache-dir --no-binary=fastmixture2 fastmixture2
+```
+
+Source builds need a C compiler with OpenMP. On macOS, install OpenMP with
+`brew install libomp`.
+
+To install the current GitHub version:
 
 ```bash
 git clone https://github.com/MeisnerLab/fastmixture2.git
 cd fastmixture2
+python -m pip install .
 ```
 
-Use the [CPU](environment-cpu.yml) or [GPU](environment-gpu.yml)
-Conda environment:
+With Conda, the [CPU](environment-cpu.yml) and [GPU](environment-gpu.yml)
+environments install from the cloned source and retain native CPU tuning:
 
 ```bash
 conda env create --file environment-cpu.yml
@@ -27,35 +45,26 @@ conda activate fastmixture2-cpu
 ```
 
 For GPU use, select `environment-gpu.yml` and activate `fastmixture2-gpu`.
-On HPC, create the environment on the compute-node type used for your analyses
-to retain native CPU optimizations.
+On HPC, build on the compute-node type used for your analyses.
 
-For pip installation, you need Python 3.11+ and a C compiler with OpenMP.
-On macOS, install OpenMP with `brew install libomp`.
+With [uv](https://docs.astral.sh/uv/):
 
 ```bash
-python -m pip install .
+uv venv
+source .venv/bin/activate
+uv pip install fastmixture2
 ```
 
-For a build that runs on other CPUs of the same architecture:
+Use `uv pip install .` from the cloned repository for native CPU tuning.
+To build from source without tying the binaries to the build CPU:
 
 ```bash
 FASTMIXTURE2_PORTABLE=1 python -m pip install .
 ```
 
-Portable x86 builds select AVX2 packed decoding and SQP kernels when available,
-with a baseline fallback for older CPUs. Release wheels use this portable build.
-
-Alternatively, use [uv](https://docs.astral.sh/uv/):
-
-```bash
-uv venv
-source .venv/bin/activate
-uv pip install .
-```
-
-For NVIDIA CUDA 13, install `'.[gpu-cuda13]'` with pip or uv instead of `.`.
-A compatible NVIDIA driver is required.
+For NVIDIA CUDA 13, install `"fastmixture2[gpu-cuda13]"` from PyPI or
+`'.[gpu-cuda13]'` from source with pip or uv. A compatible NVIDIA driver is
+required. Add `--gpu` when running an analysis.
 
 ## Quick start
 
