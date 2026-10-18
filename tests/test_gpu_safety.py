@@ -2,14 +2,16 @@
 
 __author__ = "Jonas Meisner"
 
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 from helpers import cudaAux, loadCupy
 
-from fastmixture2 import defaults, functions, gpu, kernels
+from fastmixture2 import defaults, functions, gpu, kernels, utils
 
 
 ### Build one valid small CUDA optimizer boundary
@@ -37,6 +39,48 @@ def _cupy(free=0, total=16 << 30):
 
 ### Check GPU validation and allocation fallbacks
 class GpuSafetyTest(unittest.TestCase):
+    def test_gpu_final_parameters_share_cpu_output_precision(self):
+        p = np.array([[1e-5, 0.123456789123, 0.5], [0.99999, 0.7, 0.3]])
+        q = np.array([[0.123456789123, 0.4, 0.476543210877], [1e-5, 0.5, 0.49999]])
+        with tempfile.TemporaryDirectory() as dr:
+            for fixed in (False, True):
+                P = p.copy() if fixed else np.full_like(p, np.nan)
+                Q = np.full_like(q, np.nan)
+                dp = SimpleNamespace(get=MagicMock(side_effect=lambda *, out: np.copyto(out, p)))
+                dq = SimpleNamespace(get=MagicMock(side_effect=lambda *, out: np.copyto(out, q)))
+                save = MagicMock()
+                res = gpu._finishCuda(
+                    {},
+                    P,
+                    Q,
+                    dp,
+                    dq,
+                    -123.45678912345678,
+                    3,
+                    True,
+                    "converged",
+                    gpu.perf_counter(),
+                    save,
+                    -1,
+                    fixed,
+                    {"quiet": True},
+                )
+                self.assertEqual(dp.get.call_count, int(not fixed))
+                dq.get.assert_called_once()
+                save.assert_called_once_with(P, Q, res["like"], 3)
+                for name, x, host, writer, n in (
+                    ("P", p, P, utils.saveP, 3),
+                    ("Q", q, Q, utils.saveQ, 2),
+                ):
+                    np.testing.assert_array_equal(host, x)
+                    for info in (False, True):
+                        with self.subTest(fixed=fixed, matrix=name, annotated=info):
+                            rows = [tuple(f"id{i}_{j}" for j in range(n)) for i in range(len(x))]
+                            paths = [Path(dr) / f"{backend}.{name}" for backend in ("cpu", "gpu")]
+                            for path, a in zip(paths, (x, host)):
+                                writer(path, a, rows=iter(rows) if info else None, chunk=1)
+                            self.assertEqual(paths[0].read_bytes(), paths[1].read_bytes())
+
     def test_gpu_aux_cache_tracks_cupy_identity(self):
         ### Build one tagged CuPy compilation surface
         def makeCupy(tag):

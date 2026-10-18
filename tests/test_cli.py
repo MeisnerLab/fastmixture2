@@ -271,7 +271,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                 "Input: Called genotypes",
                 "Mode: Unsupervised",
                 "Device: CUDA",
-                "Initialization: SVD/ALS | <= 100,000 SNPs | 5 power iterations",
+                "Initialization: SVD/ALS | <= 100000 SNPs | 5 power iterations",
             ],
         )
         gpu_args.K = 1
@@ -389,11 +389,16 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertIn("\tStatus: Iteration limit\n", log_text)
             self.assertNotIn("\tOptimizer status:", log_text)
             self.assertNotIn("\tOptimizer iterations:", log_text)
-            self.assertIn("\tFinal log-likelihood: -3,", log_text)
+            self.assertIn("\tFinal log-likelihood: -3", log_text)
+            self.assertIn("\tQ values: 40 samples x 3 components = 120\n", log_text)
+            self.assertIn("\tP values: 80 variants x 3 components = 240\n", log_text)
+            self.assertIn("\tNumeric format: 10 decimal places\n", log_text)
             with np.load(ckpt, allow_pickle=False) as saved:
                 self.assertEqual(int(saved["iteration"]), 1)
                 val = log_text.split("\tFinal log-likelihood: ", 1)[1].splitlines()[0]
-                self.assertEqual(float(val.replace(",", "")), float(saved["likelihood"]))
+                self.assertEqual(float(val), float(saved["likelihood"]))
+                final = text.split("Final log-likelihood: ", 1)[1].splitlines()[0]
+                self.assertAlmostEqual(float(final), float(saved["likelihood"]), places=6)
 
             second = parser.parse_args(
                 [
@@ -561,13 +566,13 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         cols = [len(row.rsplit("(", 1)[0].expandtabs(8)) for row in rows]
         self.assertEqual(cols, [48, 48, 48, 48])
 
-    def test_console_numbers_use_digit_grouping(self):
+    def test_console_numbers_omit_digit_grouping(self):
         console = StringIO()
         with redirect_stdout(console):
             functions.printProgress(1_000, -1_234_567.8, 1_234.5)
-        self.assertIn("(1,000)\tLog-like: -1,234,567.8", console.getvalue())
+        self.assertIn("(1000)\tLog-like: -1234567.800000", console.getvalue())
         self.assertNotIn("dL:", console.getvalue())
-        self.assertIn("(1,234.5s)", console.getvalue())
+        self.assertIn("(1234.5s)", console.getvalue())
 
     def test_console_status_distinguishes_iteration_limit(self):
         console = StringIO()
@@ -579,7 +584,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         self.assertEqual(
             console.getvalue().splitlines(),
             [
-                "Converged!",
+                "Converged.",
                 "Iteration limit reached.",
                 "Optimization stalled. Returning the best accepted estimate.",
                 "Numerical failure. Returning the best accepted estimate.",
@@ -787,6 +792,10 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertTrue(np.all(q >= 0.0))
             np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=2e-6)
             self.assertTrue(p_path.is_file())
+            log = Path(f"{supervised}.K3.s42.log").read_text()
+            self.assertIn("\tQ values: 40 samples x 3 components = 120\n", log)
+            self.assertIn("\tP values: 80 variants x 3 components = 240\n", log)
+            self.assertIn("\tIdentifiers: FID/IID in Q and SNP/A1/A2 in P\n", log)
 
             lines = p_path.read_text().splitlines()
             lines[0] = "SNP\tA1\tA2\tAFR\tEUR\tEAS"
@@ -821,8 +830,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             text = console.getvalue()
             self.assertIn(f"fastmixture2 v{__version__}\nProjection mode\n", text)
             self.assertIn(
-                "\n\nVariant metadata: variants validated "
-                "(0 flipped, 1 strand-ambiguous trusted).\n\n",
+                "\nVariant metadata: variants validated (0 flipped, 1 strand-ambiguous trusted).\n",
                 text,
             )
             q_path = Path(f"{projection}.K3.s42.Q")
@@ -835,6 +843,9 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             log = Path(f"{projection}.K3.s42.log").read_text()
             self.assertIn("\t--allow-ambiguous\n", log)
             self.assertIn("variants validated (0 flipped, 1 strand-ambiguous trusted)", log)
+            self.assertIn("\tQ values: 40 samples x 3 components = 120\n", log)
+            self.assertNotIn("\tP values:", log)
+            self.assertNotIn("\tP matrix:", log)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ from cython.parallel import parallel, prange
 from libc.math cimport fabs, fmax, fmin
 from libc.stddef cimport size_t
 from libc.stdint cimport int64_t, uint8_t, uint32_t, uint64_t, uintptr_t
-from fastmixture2.packed cimport decodePacked, flatLikelihood, heldOut
+from fastmixture2.packed cimport decodePacked, flatLikelihood, fm_simd_init, heldOut
 from fastmixture2.threads cimport fm_blas_init, fm_blas_restore, fm_blas_serial
 
 ctypedef uint8_t u8
@@ -30,6 +30,8 @@ cdef gemm32 _blas32 = NULL
 cdef gemm64 _blas64 = NULL
 cdef object _blas_pool = None
 cdef bint _blas_parallel = True
+
+PACKED_SIMD = bool(fm_simd_init())
 
 cdef extern from *:
     """
@@ -71,9 +73,86 @@ cdef extern from *:
         }
     }
 
+    #if FM_AVX2
+    static inline void fm_sqp_lane(
+            int code, double *t, double *w, double *v, int scored) {
+        const double d = code == 0 ? 2.0 : code == 2 ? 1.0 : 0.0;
+        const double a = code == 3 ? 2.0 : code == 2 ? 1.0 : 0.0;
+        double h = t[0], u = 1.0 - h;
+        if (scored) v[0] = d + a > 0.0
+                ? (d > 0.0 ? h : u) * (d > 1.0 ? h : u) : 1.0;
+        h = fmin(fmax(h, 1e-10), 1.0 - 1e-10);
+        u = 1.0 - h;
+        const double inv = 1.0 / (h * u), ih = u * inv, ia = h * inv;
+        const double s1 = d * ih, s0 = a * ia;
+        t[0] = s1 - s0;
+        w[0] = s1 * ih + s0 * ia;
+    }
+
+    #if !defined(__AVX2__)
+    FM_TARGET_AVX2 __attribute__((always_inline))
+    #endif
+    static inline void fm_sqp_fused(
+            const uint8_t *row, ptrdiff_t start, int n,
+            double *t, double *w, double *v, int scored) {
+        int i = 0;
+        for (; i < n && ((start + i) & 3); ++i)
+            fm_sqp_lane((row[(start + i) >> 2] >> (((start + i) & 3) * 2)) & 3,
+                        t + i, w + i, scored ? v + i : NULL, scored);
+        const __m128 td = _mm_setr_ps(2, 0, 1, 0), ta = _mm_setr_ps(0, 0, 1, 2);
+        const __m128i sh = _mm_setr_epi32(0, 2, 4, 6), mask = _mm_set1_epi32(3);
+        const __m256d one = _mm256_set1_pd(1.0), zero = _mm256_setzero_pd();
+        for (; i + 4 <= n; i += 4) {
+            const __m128i c = _mm_and_si128(
+                _mm_srlv_epi32(_mm_set1_epi32(row[(start + i) >> 2]), sh), mask);
+            const __m256d d = _mm256_cvtps_pd(_mm_permutevar_ps(td, c));
+            const __m256d a = _mm256_cvtps_pd(_mm_permutevar_ps(ta, c));
+            __m256d h = _mm256_loadu_pd(t + i), u = _mm256_sub_pd(one, h);
+            if (scored) {
+                const __m256d x = _mm256_blendv_pd(u, h, _mm256_cmp_pd(d, zero, _CMP_GT_OQ));
+                const __m256d y = _mm256_blendv_pd(u, h, _mm256_cmp_pd(d, one, _CMP_GT_OQ));
+                const __m256d obs = _mm256_cmp_pd(_mm256_add_pd(d, a), zero, _CMP_GT_OQ);
+                _mm256_storeu_pd(v + i, _mm256_blendv_pd(one, _mm256_mul_pd(x, y), obs));
+            }
+            h = _mm256_min_pd(_mm256_max_pd(h, _mm256_set1_pd(1e-10)),
+                             _mm256_set1_pd(1.0 - 1e-10));
+            u = _mm256_sub_pd(one, h);
+            const __m256d inv = _mm256_div_pd(one, _mm256_mul_pd(h, u));
+            const __m256d ih = _mm256_mul_pd(u, inv), ia = _mm256_mul_pd(h, inv);
+            const __m256d s1 = _mm256_mul_pd(d, ih), s0 = _mm256_mul_pd(a, ia);
+            _mm256_storeu_pd(t + i, _mm256_sub_pd(s1, s0));
+            _mm256_storeu_pd(w + i, _mm256_add_pd(_mm256_mul_pd(s1, ih), _mm256_mul_pd(s0, ia)));
+        }
+        for (; i < n; ++i)
+            fm_sqp_lane((row[(start + i) >> 2] >> (((start + i) & 3) * 2)) & 3,
+                        t + i, w + i, scored ? v + i : NULL, scored);
+    }
+
+    #if !defined(__AVX2__)
+    static FM_TARGET_AVX2 void fm_sqp_values_avx2(
+            const uint8_t *row, ptrdiff_t start, int n, double *t, double *w) {
+        fm_sqp_fused(row, start, n, t, w, NULL, 0);
+    }
+
+    static FM_TARGET_AVX2 void fm_sqp_scored_avx2(
+            const uint8_t *row, ptrdiff_t start, int n, double *t, double *w, double *v) {
+        fm_sqp_fused(row, start, n, t, w, v, 1);
+    }
+    #endif
+    #endif
+
     static inline void fm_sqp_values(
             const uint8_t *row, ptrdiff_t start, int n,
             double *t, double *w) {
+        #if defined(__AVX2__)
+        fm_sqp_fused(row, start, n, t, w, NULL, 0);
+        #else
+        #if FM_AVX2
+        if (fm_avx2) {
+            fm_sqp_values_avx2(row, start, n, t, w);
+            return;
+        }
+        #endif
         double d[128], a[128];
         fm_sqp_decode(row, start, n, d, a);
         #pragma omp simd
@@ -86,11 +165,21 @@ cdef extern from *:
             t[i] = s1 - s0;
             w[i] = s1 * ih + s0 * ia;
         }
+        #endif
     }
 
     static inline void fm_sqp_values_scored(
             const uint8_t *row, ptrdiff_t start, int n,
             double *t, double *w, double *v) {
+        #if defined(__AVX2__)
+        fm_sqp_fused(row, start, n, t, w, v, 1);
+        #else
+        #if FM_AVX2
+        if (fm_avx2) {
+            fm_sqp_scored_avx2(row, start, n, t, w, v);
+            return;
+        }
+        #endif
         double d[128], a[128];
         fm_sqp_decode(row, start, n, d, a);
         #pragma omp simd
@@ -106,6 +195,7 @@ cdef extern from *:
             t[i] = s1 - s0;
             w[i] = s1 * ih + s0 * ia;
         }
+        #endif
     }
 
     static inline double fm_sqp_log_products(

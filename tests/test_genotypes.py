@@ -281,6 +281,38 @@ class GenotypesTest(unittest.TestCase):
             actual = np.loadtxt(output)
         np.testing.assert_allclose(actual, P, atol=5e-11, rtol=0.0)
 
+    def test_matrix_writers_use_fixed_precision_and_dimensions(self):
+        q = np.array([[0.123456789123, 0.4, 0.476543210877], [1e-5, 0.5, 0.49999]])
+        p = np.array([[1e-5, 0.123456789123, 0.5], [1.0 - 1e-5, 0.7, 0.3]])
+        se = np.array([[0.0, 1e-12, 0.123456789123], [1e-7, 0.1, 0.2]])
+        with tempfile.TemporaryDirectory() as dr:
+            for ext, x, save, head in (
+                ("Q", q, utils.saveQ, ("FID", "IID")),
+                ("P", p, utils.saveP, ("SNP", "A1", "A2")),
+                ("Q_se", se, utils.saveQ, ("FID", "IID")),
+            ):
+                for info in (False, True):
+                    with self.subTest(matrix=ext, annotated=info):
+                        rows = [tuple(f"{key}{i}" for key in head) for i in range(len(x))]
+                        pth = Path(dr) / f"matrix.{ext}"
+                        save(pth, x, rows=iter(rows) if info else None, chunk=1)
+                        lines = pth.read_text().splitlines()
+                        n = len(head) if info else 0
+                        self.assertEqual(len(lines), len(x) + info)
+                        if info:
+                            self.assertEqual(lines[0].split(), [*head, "POP1", "POP2", "POP3"])
+                            self.assertEqual(
+                                [line.split()[:n] for line in lines[1:]], list(map(list, rows))
+                            )
+                        self.assertTrue(all(len(line.split()) == n + 3 for line in lines[info:]))
+                        actual = np.loadtxt(
+                            pth, skiprows=int(info), usecols=range(n, n + 3), ndmin=2
+                        )
+                        np.testing.assert_allclose(actual, x, atol=5e-11, rtol=0.0)
+                        if ext == "P":
+                            self.assertEqual(lines[int(info)].split()[n], "0.0000100000")
+                            self.assertEqual(lines[int(info) + 1].split()[n], "0.9999900000")
+
     def test_matrix_writers_replace_outputs_atomically(self):
         with tempfile.TemporaryDirectory() as dr:
             pth = Path(dr) / "ancestry.P"

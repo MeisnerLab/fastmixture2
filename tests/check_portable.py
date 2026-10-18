@@ -1,0 +1,44 @@
+"""Check installed portable SIMD dispatch and actual packed kernels."""
+
+__author__ = "Jonas Meisner"
+
+import argparse
+import unittest
+from pathlib import Path
+
+from fastmixture2.main import setThreads
+
+
+### Validate the selected CPU path before loading numerical tests
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--simd", type=int, choices=(0, 1), required=True)
+    args = parser.parse_args()
+    setThreads(1)
+
+    import fastmixture2
+    from fastmixture2 import sqp, svd
+
+    package = Path(fastmixture2.__file__).resolve()
+    if package.is_relative_to(Path(__file__).resolve().parents[1] / "fastmixture2"):
+        raise RuntimeError("Install the built wheel before checking portable dispatch")
+    expected = bool(args.simd)
+    selected = bool(svd.PACKED_SIMD), bool(sqp.PACKED_SIMD)
+    if selected != (expected, expected):
+        raise RuntimeError(f"Expected packed SIMD {args.simd}, got SVD/SQP {selected}")
+    print(f"Installed package: {package}", flush=True)
+    print(f"Packed SIMD: {args.simd}", flush=True)
+    names = (
+        "test_genotypes.GenotypesTest.test_packed_svd_decoder_covers_all_bytes_and_sample_tails",
+        "test_genotypes.GenotypesTest.test_packed_svd_decoder_preserves_simd_tails_unaligned_rows_and_zero_signs",
+        "test_cpu_scaling.BlasTest.test_called_statistics_cover_packed_bytes_offsets_and_scored_tails",
+        "test_cpu_scaling.BlasTest.test_called_statistics_match_float64_algebra_at_clipped_bounds",
+        "test_sqp_scoring.SqpScoringTest.test_scoring_preserves_statistics_and_matches_exact_objective",
+    )
+    suite = unittest.defaultTestLoader.loadTestsFromNames(names)
+    result = unittest.TextTestRunner(verbosity=2, buffer=True).run(suite)
+    raise SystemExit(not result.wasSuccessful() or bool(result.skipped))
+
+
+if __name__ == "__main__":
+    main()

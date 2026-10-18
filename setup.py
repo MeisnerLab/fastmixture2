@@ -11,8 +11,12 @@ from setuptools import Extension, setup
 
 COMPILE_ARGS = ["-O3", "-ffast-math"]
 BASE_LINK_ARGS = ["-lm"]
-# Release builders disable host-specific instructions with this flag
-if os.environ.get("FASTMIXTURE2_PORTABLE") != "1":
+MACROS = []
+
+# Portable builds select explicit SIMD at import
+if os.environ.get("FASTMIXTURE2_PORTABLE") == "1":
+    MACROS.append(("FASTMIXTURE2_DISPATCH", "1"))
+else:
     COMPILE_ARGS.append("-march=native")
 if sys.platform == "darwin":
     # Locate libomp from an explicit prefix, Conda, or Homebrew
@@ -42,6 +46,7 @@ def extension(name):
     return Extension(
         name=f"fastmixture2.{name}",
         sources=[f"fastmixture2/{name}.pyx"],
+        define_macros=MACROS,
         extra_compile_args=COMPILE_ARGS,
         extra_link_args=link,
     )

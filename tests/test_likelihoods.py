@@ -1605,16 +1605,23 @@ class LikelihoodsTest(unittest.TestCase):
 
     def test_cuda_triplets_resident_and_streamed_match_original_when_available(self):
         cp = loadCupy()
-        for K, folded, mode in product((3, 17), (False, True), ("resident", "streamed")):
+        M, N = 43, 137
+        ks = (1, 2, 3, 4, 5, 8, 16, 17, 18, 31, 32, 33, 64, 128)
+        for K, folded, mode in product(ks, (False, True), ("resident", "streamed")):
             with self.subTest(K=K, folded=folded, mode=mode):
-                _, G, P, Q = makeLikelihoodFixture(M=43, N=17, K=K)
+                _, G, P, Q = makeLikelihoodFixture(M=M, N=N, K=K)
+                P[0], P[4] = 1e-5, 1.0 - 1e-5
+                P[5] = np.where(np.arange(K) % 2, 1e-5, 1.0 - 1e-5)
+                Q[:K] = 1e-5
+                Q[np.arange(K), np.arange(K)] = 1.0 - (K - 1) * 1e-5
+                Q /= Q.sum(axis=1, keepdims=True)
                 flat = np.float32(1 / 3)
                 G["data"][0, :4] = [[0.6, 0.4, 1e-20], [0, 0, 1], [1, 0, 0], [flat] * 3]
                 G["data"][1:4], G["data"][:, 4] = flat, flat
                 G["data"][:, 5] = flat
                 G["data"][4, 5, 1] = np.nextafter(flat, np.float32(1))
                 X = kernels.foldView(G, 1, 3, 8443) if folded else G
-                nrm = np.full(17, 86.0)
+                nrm = np.full(N, 2.0 * M)
                 L_ref = kernels.loglike(X, P, Q)
                 n_ref = kernels.stoppingCount(X, nrm)
                 raw = G["data"].copy()
@@ -1626,7 +1633,7 @@ class LikelihoodsTest(unittest.TestCase):
                         gpu._likelihoodResidentBackend(cp, np, X, P, Q)
                         if mode == "resident"
                         else gpu._likelihoodStreamedBackend(
-                            cp, np, X, P, Q, max_bytes=7 * 17 * 12, prefetch=False
+                            cp, np, X, P, Q, max_bytes=7 * G["data"][0].nbytes, prefetch=False
                         )
                     )
                     po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])

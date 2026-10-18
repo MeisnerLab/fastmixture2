@@ -343,6 +343,100 @@ class LargePlanTest(unittest.TestCase):
 
 ### Check actual cuBLAS statistics and cooperative CUDA active sets
 class LargeCudaTest(unittest.TestCase):
+    def test_packed_scores_cover_component_tails_and_bounds(self):
+        cp = loadCupy()
+        rng = np.random.default_rng(901)
+        for K in (17, 18, 31, 32, 33, 64, 127, 128):
+            block = gpu._kernelConfiguration(K)[0]
+            kern, _ = gpu._compileKernels(cp, K, block, ["packed_loglike"])
+            for N in (35, 257):
+                P = rng.uniform(0.1, 0.9, (7, K))
+                P[0], P[1] = 1e-5, 1.0 - 1e-5
+                Q = np.full((N, K), 1e-5)
+                Q[np.arange(N), np.arange(N) % K] = 1.0 - (K - 1) * 1e-5
+                Q /= Q.sum(axis=1, keepdims=True)
+                g = rng.integers(0, 3, (7, N), dtype=np.uint8)
+                g[2] = 9
+                G = packGenotypes(g)
+                out = cp.empty(7, dtype=cp.float64)
+                kern["packed_loglike"](
+                    (7,),
+                    (block,),
+                    (
+                        cp.asarray(G["data"]),
+                        np.int32(7),
+                        np.int32(N),
+                        np.int32(G["data"].shape[1]),
+                        cp.asarray(P),
+                        cp.asarray(Q),
+                        out,
+                    ),
+                    shared_mem=block * 8,
+                )
+                with self.subTest(K=K, N=N):
+                    self.assertEqual(float(out[2].get()), 0.0)
+                    ref = kernels.loglikeMissing(G, P, Q)
+                    self.assertLess(
+                        abs(float(out.sum().get()) - ref), 1e-9 * np.count_nonzero(g != 9)
+                    )
+        gpu._releaseCuda(cp)
+
+    def test_likelihood_scores_cover_component_tails_folds_and_bounds(self):
+        cp = loadCupy()
+        rng = np.random.default_rng(903)
+        names = ["likelihood_loglike", "deviance_fold_likelihood"]
+        for K in (3, 16, 17, 18, 31, 128):
+            block = gpu._kernelConfiguration(K)[0]
+            kern, _ = gpu._compileKernels(cp, K, block, names, gl=True, opt=True)
+            for N in (35, 1031):
+                L = rng.uniform(0.01, 1.0, (7, N, 3))
+                L = (L / L.sum(axis=2, keepdims=True)).astype(np.float32)
+                P = rng.uniform(0.1, 0.9, (7, K))
+                P[1], P[2] = 1e-5, 1.0 - 1e-5
+                Q = np.full((N, K), 1e-5)
+                Q[np.arange(N), np.arange(N) % K] = 1.0 - (K - 1) * 1e-5
+                Q /= Q.sum(axis=1, keepdims=True)
+                L[1], L[2], L[3] = (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), np.float32(1 / 3)
+
+                # Raw scaled triplets exercise the tiny-term log guard.
+                L[4] = np.float32(1e-36)
+                L[5] = np.float32(1 / 3)
+                L[5, :, 2] = np.nextafter(np.float32(1 / 3), np.float32(1.0))
+                mask = np.zeros((7, N), dtype=bool)
+                mask[:, ::7] = True
+                mask[0], mask[6] = False, True
+                tagged = L.copy()
+                for a in (0, 1):
+                    tagged[:, :, a][mask] = -tagged[:, :, a][mask]
+                flat = (L[:, :, 0] == L[:, :, 1]) & (L[:, :, 1] == L[:, :, 2])
+                held = mask & ~flat
+                args = (cp.asarray(tagged), np.int32(7), np.int32(N), cp.asarray(P), cp.asarray(Q))
+                out = cp.empty(7, dtype=cp.float64)
+                dev = cp.empty((7, 2), dtype=cp.float64)
+                kern[names[0]]((7,), (block,), (*args, out), shared_mem=block * 8)
+                kern[names[1]]((7,), (block,), (*args, dev), shared_mem=block * 8)
+                out, dev = out.get(), dev.get()
+
+                # Unit triplets exclude entries from the independent CPU score.
+                train, test = L.copy(), L.copy()
+                train[mask], test[~held] = 1.0, 1.0
+                with self.subTest(K=K, N=N):
+                    self.assertTrue(np.isfinite(out).all() and np.isfinite(dev).all())
+                    self.assertEqual(out[6], 0.0)
+                    self.assertEqual(dev[3, 0], 0.0)
+                    self.assertEqual(dev[4, 0], 0.0)
+                    np.testing.assert_array_equal(dev[:, 1], held.sum(axis=1))
+                    for j in range(7):
+                        a = kernels.loglike(
+                            kernels.likelihoodData(train[j : j + 1], check=False), P[j : j + 1], Q
+                        )
+                        b = -kernels.loglike(
+                            kernels.likelihoodData(test[j : j + 1], check=False), P[j : j + 1], Q
+                        )
+                        self.assertLess(abs(out[j] - a), 1e-9 * max(1, int((~mask[j]).sum())))
+                        self.assertLess(abs(dev[j, 0] - b), 1e-9 * max(1, int(held[j].sum())))
+        gpu._releaseCuda(cp)
+
     def test_mapped_streams_restore_advice_after_scans_and_early_close(self):
         cp = loadCupy()
         seq, normal = getattr(mmap, "MADV_SEQUENTIAL", None), getattr(mmap, "MADV_NORMAL", None)

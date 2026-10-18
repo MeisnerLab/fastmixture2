@@ -8,12 +8,14 @@ __author__ = "Jonas Meisner"
 from cython.parallel import prange
 from libc.math cimport fmaxf, fminf, sqrt
 from libc.stdint cimport uint8_t, uint32_t, uint64_t
-from fastmixture2.packed cimport decodePacked, flatLikelihood, fm_packed_center, heldOut
+from fastmixture2.packed cimport decodePacked, flatLikelihood, fm_packed_center, fm_simd_init, heldOut
 
 ctypedef uint8_t u8
 ctypedef uint32_t u32
 ctypedef float f32
 ctypedef double f64
+
+PACKED_SIMD = bool(fm_simd_init())
 
 cdef const f32 PRO_MIN = 1e-5
 cdef const f32 PRO_MAX = 1.0 - 1e-5

@@ -59,6 +59,14 @@ jobs:
           python tests/validate_distribution.py dist/*
           python -m twine check dist/*
           python -m pip install dist/*.whl
+      - name: Check portable scalar and SIMD paths
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
+        working-directory: ${{ runner.temp }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes qemu-user
+          qemu-x86_64 -cpu Nehalem "$(command -v python)" "${GITHUB_WORKSPACE}/tests/check_portable.py" --simd 0
+          qemu-x86_64 -cpu Haswell,-hle,-rtm "$(command -v python)" "${GITHUB_WORKSPACE}/tests/check_portable.py" --simd 1
       - name: Run regression suite with one and two native threads
         working-directory: ${{ runner.temp }}
         run: |

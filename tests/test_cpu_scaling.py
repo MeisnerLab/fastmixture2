@@ -236,6 +236,30 @@ class CpuScalingTest(unittest.TestCase):
                             results[0][1], results[1][1], atol=1e-10, rtol=2e-13
                         )
 
+    def test_tiled_likelihood_em_preserves_sample_offsets(self):
+        G, P, Q, rng = makeEmFixture("likelihood", 9, 65_553, 3)
+        ids = np.array([8, 0, 5, 2], dtype=np.uint32)
+        weights = np.array([2, 0, 3, 1], dtype=np.uint32)
+        initial = rng.random(Q.shape) * 0.25
+        G["data"].flags.writeable = P.flags.writeable = Q.flags.writeable = False
+        for weighted in (False, True):
+            with self.subTest(weighted=weighted):
+                results = []
+                for threshold in (10**9, 0):
+                    p, t = P.copy(), initial.copy()
+                    with patch.object(defaults, "EM_TILED_MIN_SAMPLES", threshold):
+                        if weighted:
+                            kernels.batchW(G, P, p, Q, t, ids, weights)
+                        else:
+                            kernels.accelP(G, P, p, Q, t)
+                    results.append((p, t))
+                np.testing.assert_allclose(results[0][0], results[1][0], atol=1e-12, rtol=2e-13)
+                np.testing.assert_allclose(results[0][1], results[1][1], atol=1e-10, rtol=2e-13)
+                if weighted:
+                    np.testing.assert_array_equal(
+                        results[1][0][ids[weights == 0]], P[ids[weights == 0]]
+                    )
+
     def test_likelihood_fold_counts_exclude_flat_entries(self):
         M, N, folds, seed = 41, 19, 3, 1881
         L = np.full((M, N, 3), np.float32(1 / 3), dtype=np.float32)

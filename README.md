@@ -37,6 +37,15 @@ On macOS, install OpenMP with `brew install libomp`.
 python -m pip install .
 ```
 
+For a build that runs on other CPUs of the same architecture:
+
+```bash
+FASTMIXTURE2_PORTABLE=1 python -m pip install .
+```
+
+Portable x86 builds select AVX2 packed decoding and SQP kernels when available,
+with a baseline fallback for older CPUs. Release wheels use this portable build.
+
 Alternatively, use [uv](https://docs.astral.sh/uv/):
 
 ```bash
@@ -101,7 +110,7 @@ Full likelihood scores retain the constant contribution from uniform triplets.
 CPU SQP uses tiled BLAS statistics for Q and P at every supported K.
 This applies to PLINK and genotype likelihoods in all modes.
 BLAS scratch and P statistics each have a separate 512 MiB cap. Q statistics
-use 4,096-sample shards with a separate 4 GiB cap. Optional update caches
+use 4096-sample shards with a separate 4 GiB cap. Optional update caches
 remain capped at 64 MiB. Input storage, factors and optimizer history are
 additional allocations.
 
@@ -110,7 +119,7 @@ at K = 4..16 during float32 refinement, regardless of input format or dataset si
 Tiles share at most 64 MiB of scratch and keep float32 copies of P and Q.
 Solves and likelihood checks remain in float64. At K <= 16, final refinement
 and streamed fits use native float64 kernels, except resident GL P updates at
-K = 8..16 with up to 1,024 samples. Those share the tiled cuBLAS P routine and
+K = 8..16 with up to 1024 samples. Those share the tiled cuBLAS P routine and
 keep combined scratch within 64 MiB.
 Unsupervised resident PLINK fits at K = 10..16 keep the first eight iterations
 fresh, then alternate Q-Hessian reuse during float32 refinement. The cache is
@@ -262,6 +271,11 @@ Rows follow input order and columns correspond to components. Use
 `--write-info` for headers and sample or variant IDs, or `--no-freqs` to omit
 P. Projection does not write P. For PLINK, P is the frequency of BIM A1.
 For Beagle, it is the frequency of allele2.
+
+Q and Q_se contain N x K values, and P contains M x K values. Matrices use
+ten decimal places. The log records export counts and full-precision
+likelihoods before output rounding. Console likelihoods use six decimal
+places. Numbers have no thousands separators.
 
 Outputs, checkpoints and caches use standard file permissions controlled by
 your umask.

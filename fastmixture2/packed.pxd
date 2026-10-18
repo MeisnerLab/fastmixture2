@@ -16,13 +16,36 @@ cdef extern from *:
     #include <stdint.h>
     #include <string.h>
     #if defined(__AVX2__)
+    #define FM_AVX2 1
+    #define FM_TARGET_AVX2
+    #define fm_avx2 1
+    #elif defined(FASTMIXTURE2_DISPATCH) && \
+            (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
+    #define FM_AVX2 1
+    #define FM_TARGET_AVX2 __attribute__((target("avx2")))
+    static int fm_avx2 = 0;
+    #else
+    #define FM_AVX2 0
+    #define FM_TARGET_AVX2
+    #define fm_avx2 0
+    #endif
+    #if FM_AVX2
     #include <immintrin.h>
     #endif
 
-    static inline ptrdiff_t fm_packed_center(
+    static inline int fm_simd_init(void) {
+        #if FM_AVX2 && !defined(__AVX2__)
+        __builtin_cpu_init();
+        fm_avx2 = __builtin_cpu_supports("avx2") != 0;
+        #endif
+        return fm_avx2;
+    }
+
+    #if FM_AVX2
+    static inline FM_TARGET_AVX2 ptrdiff_t fm_packed_center_avx2(
             const uint8_t *row, float *out, ptrdiff_t n, float center) {
         ptrdiff_t i = 0;
-        #if defined(__AVX2__)
+
         // Preserve FP32 subtraction and zero signs under fast-math
         const __m128 t4 = _mm_blend_ps(
             _mm_sub_ps(_mm_setr_ps(2.0f, 0.0f, 1.0f, 0.0f), _mm_set1_ps(center)),
@@ -48,8 +71,16 @@ cdef extern from *:
             _mm256_storeu_ps(out + i, _mm256_permutevar8x32_ps(t8, c));
             i += 8;
         }
-        #endif
         return i;
+    }
+    #endif
+
+    static inline ptrdiff_t fm_packed_center(
+            const uint8_t *row, float *out, ptrdiff_t n, float center) {
+        #if FM_AVX2
+        if (fm_avx2) return fm_packed_center_avx2(row, out, n, center);
+        #endif
+        return 0;
     }
 
     static inline uint64_t fm_fold_reduce(
@@ -62,6 +93,7 @@ cdef extern from *:
     }
 
     """
+    int fm_simd_init() noexcept nogil
     uint64_t fm_fold_reduce(uint64_t, uint64_t) noexcept nogil
     Py_ssize_t fm_packed_center(const u8*, f32*, Py_ssize_t, f32) noexcept nogil
 

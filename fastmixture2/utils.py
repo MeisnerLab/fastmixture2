@@ -418,14 +418,14 @@ def _writeBeagleData(beagle, out, meta=None):
         _validateDimensions(1, N)
         rows = max(1, defaults.LIKELIHOOD_PARSE_BLOCK_BYTES // (12 * N))
         X = np.empty((rows, N, 3), dtype=np.float32)
-        support = np.zeros(N, dtype=np.uint8)
+        seen = np.zeros(N, dtype=np.uint8)
         _writeLikelihoodHeader(out, 0, N)
         M = 0
         for line in src:
             if M == _KERNEL_DIMENSION_LIMIT:
                 raise ValueError("Genotype dimensions exceed the signed 32-bit kernel limit")
             i = M % rows
-            if shared.parseLikelihoodLine(X[i], line, support):
+            if shared.parseLikelihoodLine(X[i], line, seen):
                 raise ValueError(f"Invalid Beagle likelihoods on marker row {M + 2}")
             if meta is not None:
                 row = _beagleVariant(line, M + 2)
@@ -440,7 +440,7 @@ def _writeBeagleData(beagle, out, meta=None):
                 X.tofile(out)
         if M == 0:
             raise ValueError("Beagle input contains no markers")
-        if np.min(support) == 0:
+        if np.min(seen) == 0:
             raise ValueError("At least one sample has no informative genotype likelihoods")
         if M % rows:
             X[: M % rows].tofile(out)
@@ -715,7 +715,7 @@ def readProjection(pth, M, K, rows=None, allow_ambiguous=False):
         pops = None
         P = np.loadtxt(pth, dtype=float, ndmin=2)
     if P.shape != (M, K):
-        raise ValueError(f"Projection P matrix must have shape ({M:,}, {K:,})")
+        raise ValueError(f"Projection P matrix must have shape ({M}, {K})")
     lo, hi = float(np.min(P)), float(np.max(P))
     if not (0.0 <= lo and hi <= 1.0):
         raise ValueError("Projection frequencies must lie between zero and one")

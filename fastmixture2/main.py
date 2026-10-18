@@ -173,7 +173,7 @@ def buildParser():
     parser.add_argument("--resume", metavar="FILE", help="Resume from a fastmixture2 checkpoint")
     parser.add_argument("--no-freqs", action="store_true", help="Do not save P-matrix")
     parser.add_argument(
-        "--write-info", action="store_true", help="Add sample and variant identifiers to Q/P"
+        "--write-info", action="store_true", help="Add identifiers to Q, P and Q_se"
     )
     return parser
 

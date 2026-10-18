@@ -128,60 +128,61 @@ class CpuEquivalenceTest(unittest.TestCase):
             p = rng.uniform(0.1, 0.9, (m, k))
             q = rng.dirichlet(np.ones(k), n)
             h = p @ q.T
-            obs = (g != 9) & ~foldMask(g.shape, 1, 4, 73)
-            d = np.where(obs, g, 0)
-            s = np.where(obs, d / h - (2 - d) / (1 - h), 0)
-            w = np.where(obs, d / h**2 + (2 - d) / (1 - h) ** 2, 0)
-            state = functions.sqpState(p, q, m, n)
-            pool, work = state["blas"]
-            hp, gp = state["hp"][:14], state["gp"][:14]
-            hq, gq = state["hq"][:13], state["gq"][:13]
-            po, qo = np.empty_like(p[3:17]), np.empty_like(q[2:15])
-            with self.subTest(K=k), pool.limit(limits=1, user_api="blas"):
-                sqp.updateBlas(
-                    data,
-                    None,
-                    p,
-                    q[2:15],
-                    qo,
-                    hq,
-                    gq,
-                    state["B"],
-                    work,
-                    True,
-                    False,
-                    n,
-                    n0=2,
-                    fold=1,
-                    folds=4,
-                    seed=73,
-                )
-                np.testing.assert_allclose(gq, (s.T @ p)[2:15], atol=2e-13, rtol=2e-13)
-                np.testing.assert_allclose(
-                    hq, np.einsum("mn,mk,ml->nkl", w, p, p)[2:15], atol=2e-13, rtol=2e-13
-                )
-                sqp.updateBlas(
-                    data[3:17],
-                    None,
-                    p[3:17],
-                    q,
-                    po,
-                    hp,
-                    gp,
-                    state["B"],
-                    work,
-                    False,
-                    False,
-                    n,
-                    m0=3,
-                    fold=1,
-                    folds=4,
-                    seed=73,
-                )
-                np.testing.assert_allclose(gp, (s @ q)[3:17], atol=2e-13, rtol=2e-13)
-                np.testing.assert_allclose(
-                    hp, np.einsum("mn,nk,nl->mkl", w, q, q)[3:17], atol=2e-13, rtol=2e-13
-                )
+            for f in (-1, 1):
+                obs = (g != 9) & ~foldMask(g.shape, f, 4, 73)
+                d = np.where(obs, g, 0)
+                s = np.where(obs, d / h - (2 - d) / (1 - h), 0)
+                w = np.where(obs, d / h**2 + (2 - d) / (1 - h) ** 2, 0)
+                state = functions.sqpState(p, q, m, n)
+                pool, work = state["blas"]
+                hp, gp = state["hp"][:14], state["gp"][:14]
+                hq, gq = state["hq"][:13], state["gq"][:13]
+                po, qo = np.empty_like(p[3:17]), np.empty_like(q[2:15])
+                with self.subTest(K=k, fold=f), pool.limit(limits=1, user_api="blas"):
+                    sqp.updateBlas(
+                        data,
+                        None,
+                        p,
+                        q[2:15],
+                        qo,
+                        hq,
+                        gq,
+                        state["B"],
+                        work,
+                        True,
+                        False,
+                        n,
+                        n0=2,
+                        fold=f,
+                        folds=4,
+                        seed=73,
+                    )
+                    np.testing.assert_allclose(gq, (s.T @ p)[2:15], atol=2e-13, rtol=2e-13)
+                    np.testing.assert_allclose(
+                        hq, np.einsum("mn,mk,ml->nkl", w, p, p)[2:15], atol=2e-13, rtol=2e-13
+                    )
+                    sqp.updateBlas(
+                        data[3:17],
+                        None,
+                        p[3:17],
+                        q,
+                        po,
+                        hp,
+                        gp,
+                        state["B"],
+                        work,
+                        False,
+                        False,
+                        n,
+                        m0=3,
+                        fold=f,
+                        folds=4,
+                        seed=73,
+                    )
+                    np.testing.assert_allclose(gp, (s @ q)[3:17], atol=2e-13, rtol=2e-13)
+                    np.testing.assert_allclose(
+                        hp, np.einsum("mn,nk,nl->mkl", w, q, q)[3:17], atol=2e-13, rtol=2e-13
+                    )
 
     def test_likelihood_statistics_match_dense_derivatives(self):
         rng = np.random.default_rng(701)

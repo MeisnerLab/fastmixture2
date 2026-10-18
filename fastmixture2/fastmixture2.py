@@ -508,13 +508,13 @@ def methodInfo(args, use_gpu, mode):
             res.append("Initialization: pooled frequencies | Q = 1")
         else:
             res.append(
-                f"Initialization: SVD/ALS | <= {defaults.INITIALIZATION_MARKERS:,} SNPs | "
-                f"{defaults.SVD_POWER_ITERATIONS:,} power iterations"
+                f"Initialization: SVD/ALS | <= {defaults.INITIALIZATION_MARKERS} SNPs | "
+                f"{defaults.SVD_POWER_ITERATIONS} power iterations"
             )
     if gl:
         res += [
             "Objective: genotype marginal likelihood",
-            f"Convergence: {defaults.LIKELIHOOD_CONVERGENCE_WINDOW:,}-iteration window | "
+            f"Convergence: {defaults.LIKELIHOOD_CONVERGENCE_WINDOW}-iteration window | "
             "independent float64 EM check",
         ]
     return res
@@ -551,7 +551,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
         if K == 1
         else "Independent masked SVD/ALS (leakage-free)"
     )
-    print(f"\nCross-validation using {n:,} folds.")
+    print(f"\nCross-validation using {n} folds.")
     print(f"CV initialization: {start}.")
     functions.logInfo(run, f"CV initialization: {start}")
     gpu_cv = run.get("gpu", False) and q_nrm0 is not None
@@ -559,7 +559,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     Q = np.empty_like(Q0) if hot else None
     for f in range(n):
         lap = time()
-        print(f"Fold {f + 1:,}/{n:,}", end="", flush=True)
+        print(f"Fold {f + 1}/{n}", end="", flush=True)
         if gpu_cv:
             X = kernels.foldView(G, f, n, seed)
             q_nrm = q_nrm0
@@ -597,11 +597,11 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
             raise ValueError("A CV fold contains no held-out entries")
         scores[f] = dev / count
         sec = time() - lap
-        functions.printTiming(f"Fold {f + 1:,}/{n:,}", sec, replace=True)
+        functions.printTiming(f"Fold {f + 1}/{n}", sec, replace=True)
         functions.logInfo(
             run,
-            f"CV fold {f + 1:,}: {metric.capitalize()} {scores[f]:.5f} | {sec:,.1f} s | "
-            f"Iterations: {res[-1]['iter']:,} | Status: {res[-1]['status']}",
+            f"CV fold {f + 1}: {metric.capitalize()} {scores[f]:.5f} | {sec:.1f} s | "
+            f"Iterations: {res[-1]['iter']} | Status: {res[-1]['status']}",
         )
 
         # Release fold arrays before the next mask
@@ -612,7 +612,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     avg, std = np.mean(scores), np.std(scores)
     sec = time() - ts
     print(f"Cross-validation {metric} (SD): {avg:.5f} ({std:.5f})")
-    functions.logInfo(run, f"Cross-validation elapsed: {sec:,.1f} s")
+    functions.logInfo(run, f"Cross-validation elapsed: {sec:.1f} s")
     failed = [row for row in res if not row["conv"]]
     if failed:
         detail = ", ".join(f"{row['fold']} ({row['status']})" for row in failed)
@@ -628,7 +628,7 @@ def _validateArgs(args):
     if args.threads <= 0:
         raise ValueError("Please select at least one thread")
     if args.seed < 0 or args.seed > (1 << 63) - 1:
-        raise ValueError("Please select a seed from 0 through 9,223,372,036,854,775,807")
+        raise ValueError("Please select a seed from 0 through 9223372036854775807")
     if args.iter <= 0:
         raise ValueError("Please select at least one optimizer iteration")
     if not (0.0 <= args.tole < float("inf")) or not (0.0 <= args.cv_tole < float("inf")):
@@ -727,7 +727,7 @@ def _run(args, stack):
     print("------------------------------------------------------")
     print(f"fastmixture2 v{__version__}")
     print(f"{mode.capitalize()} mode")
-    print(f"K={args.K:,}, seed={args.seed:,}, threads={args.threads:,}, device={dev}")
+    print(f"K={args.K}, seed={args.seed}, threads={args.threads}, device={dev}")
     print("------------------------------------------------------\n")
     runtime = []
 
@@ -787,12 +787,12 @@ def _run(args, stack):
     sec = time() - ts
     loaded = "Loaded Beagle file." if gl else "Loaded PLINK files."
     functions.printTiming(loaded, sec, replace=True)
-    print(f"Data size: {N:,} samples, {M:,} SNPs.")
+    print(f"Data size: {N} samples, {M} SNPs.")
     with open(log_tmp, "a") as log:
         _writeSection(
             log,
             "Data",
-            (f"Source: {src}", f"Matrix: {M:,} SNPs x {N:,} samples", f"Storage: {storage}"),
+            (f"Source: {src}", f"Matrix: {M} SNPs x {N} samples", f"Storage: {storage}"),
         )
     if np.min(q_nrm) == 0.0:
         raise ValueError("At least one sample has no observed genotypes")
@@ -809,8 +809,8 @@ def _run(args, stack):
     resumed = pops = y = None
     if args.resume is not None:
         resumed = loadCheckpoint(args.resume, M, N, args.K, mode, args.seed, src_key)
-        print(f"Resumed checkpoint at iteration {resumed[3]:,}.")
-        runtime.append(f"Checkpoint: resumed at iteration {resumed[3]:,}")
+        print(f"Resumed checkpoint at iteration {resumed[3]}.")
+        runtime.append(f"Checkpoint: resumed at iteration {resumed[3]}")
 
     # Initialize the requested analysis mode
     if args.supervised is not None:
@@ -842,7 +842,7 @@ def _run(args, stack):
         meta = "FID/IID validated" if info else "sample order assumed"
         print(f"Sample metadata: {meta}.")
         runtime.append(
-            f"Supervised initialization: {sec:,.1f} s | {fixed:,}/{N:,} fixed samples | {meta}"
+            f"Supervised initialization: {sec:.1f} s | {fixed}/{N} fixed samples | {meta}"
         )
     elif args.projection is not None:
         ts = time()
@@ -868,13 +868,13 @@ def _run(args, stack):
         if flips is None:
             meta = "variant order assumed"
         else:
-            meta = f"variants validated ({flips:,} flipped"
+            meta = f"variants validated ({flips} flipped"
             if n_amb:
-                meta += f", {n_amb:,} strand-ambiguous trusted"
+                meta += f", {n_amb} strand-ambiguous trusted"
             meta += ")"
-        print(f"\nVariant metadata: {meta}.\n")
+        print(f"Variant metadata: {meta}.")
         runtime.append(
-            f"Projection initialization: {sec:,.1f} s | P matrix {args.projection} | {meta}"
+            f"Projection initialization: {sec:.1f} s | P matrix {args.projection} | {meta}"
         )
     else:
         # Initialize the unsupervised factors
@@ -898,7 +898,7 @@ def _run(args, stack):
                 P, Q = utils.initializeUnsupervised(G, args.K, rng)
             sec = time() - ts
             functions.printTiming(f"{label}.", sec, replace=True)
-            runtime.append(f"{label}: {sec:,.1f} s")
+            runtime.append(f"{label}: {sec:.1f} s")
         else:
             P, Q = resumed[:2]
 
@@ -994,9 +994,9 @@ def _run(args, stack):
     # Append final convergence and output details
     with open(log_tmp, "a") as log:
         _writeSection(log, "Runtime", runtime)
-        rows = [f"Final log-likelihood: {res['like']:,.17g}"]
+        rows = [f"Final log-likelihood: {res['like']:.17g}"]
         if args.cv is not None:
-            cv_name = cv_res.get("metric", "error").capitalize()
+            cv_name = cv_res.get("metric", "error")
             rows += [
                 f"Cross-validation {cv_name}: {cv_res['avg']:.5f}",
                 f"Cross-validation SD: {cv_res['std']:.5f}",
@@ -1005,17 +1005,29 @@ def _run(args, stack):
             rows.append(f"Mean Q standard error: {Q_se.mean():.6f}")
         rows += [
             f"Status: {res['status']}",
-            f"Iterations: {res['iter']:,}",
-            f"Elapsed: {t_min:,}m{t_sec}s",
+            f"Iterations: {res['iter']}",
+            f"Elapsed: {t_min}m{t_sec}s",
         ]
         _writeSection(log, "Results", rows)
-        rows = [f"Q matrix: {q_path}"]
+        rows = [
+            f"Q matrix: {q_path}",
+            f"Q values: {N} samples x {args.K} components = {N * args.K}",
+        ]
         if Q_se is not None:
-            rows.append(f"Q standard errors: {se_path}")
+            rows += [
+                f"Q standard errors: {se_path}",
+                f"Q standard-error values: {N} samples x {args.K} components = {Q_se.size}",
+            ]
         if save_p:
-            rows.append(f"P matrix: {p_path}")
+            rows += [
+                f"P matrix: {p_path}",
+                f"P values: {M} variants x {args.K} components = {M * args.K}",
+            ]
+        rows.append("Numeric format: 10 decimal places")
         if args.write_info:
             info = "FID/IID in Q"
+            if Q_se is not None:
+                info += " and Q_se"
             if save_p:
                 info += " and SNP/A1/A2 in P"
             rows.append(f"Identifiers: {info}")
@@ -1026,7 +1038,7 @@ def _run(args, stack):
         raise ValueError("Analysis inputs changed during optimization")
     pairs = [(q_tmp, q_path), (se_tmp, se_path), (p_tmp, p_path), (log_tmp, log_path)]
     _publishOutputs(pairs, (q_path, p_path, se_path, log_path))
-    print(f"\nTotal elapsed time: {t_min:,}m{t_sec}s")
+    print(f"\nTotal elapsed time: {t_min}m{t_sec}s")
     print(f"Saved Q matrix as {q_path}")
     if Q_se is not None:
         print(f"Saved Q standard errors as {se_path}")

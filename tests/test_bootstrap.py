@@ -220,7 +220,7 @@ class BootstrapTest(unittest.TestCase):
         with redirect_stdout(out):
             functions.bootLoop(5, S, np.random.default_rng(216), run, lambda _u, _w: -100.0, step)
         self.assertEqual(step.call_count, 2)
-        self.assertIn("Bootstrap refit status: 2 stalled optimization.", out.getvalue())
+        self.assertIn("Bootstrap refit status: Stalled optimization=2.", out.getvalue())
         self.assertNotIn("converged", out.getvalue())
 
     def test_bootstrap_cli_writes_annotated_standard_errors(self):
@@ -263,10 +263,18 @@ class BootstrapTest(unittest.TestCase):
             self.assertIn("Refit iteration limit: 3", console.getvalue())
             self.assertIn(f"Saved Q standard errors as {qth}", console.getvalue())
             log = Path(f"{out}.K3.s42.log").read_text()
-            self.assertIn("| 2 replicates | 10 SNP blocks |", log)
-            self.assertIn("SNP blocks | 1 chromosome | up to 3 SQP/ZAL refit iterations | CPU", log)
+            self.assertIn("| 2 replicates | blocks of 10 SNPs |", log)
+            self.assertIn("10 SNPs | 1 chromosome | up to 3 SQP/ZAL refit iterations | CPU", log)
             self.assertNotIn("\tBootstrap replicates:", log)
             self.assertIn(f"\tQ standard errors: {qth}\n", log)
+            self.assertEqual(se.shape, (geno.shape[1], 3))
+            self.assertIn(
+                f"\tQ standard-error values: {geno.shape[1]} samples x 3 components = {se.size}\n",
+                log,
+            )
+            self.assertIn("\tIdentifiers: FID/IID in Q and Q_se\n", log)
+            self.assertNotIn("\tP values:", log)
+            self.assertNotIn("\tP matrix:", log)
 
     def test_weighted_bootstrap_map_matches_materialized_markers(self):
         rng = np.random.default_rng(211)

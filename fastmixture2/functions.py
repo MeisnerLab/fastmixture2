@@ -16,12 +16,12 @@ def printTiming(name, sec, replace=False):
     col = len(name.expandtabs(8))
     tabs = "\t" * max(1, 6 - col // 8)
     lead = "\r" if replace else ""
-    print(f"{lead}{name}{tabs}({sec:,.1f}s)", flush=True)
+    print(f"{lead}{name}{tabs}({sec:.1f}s)", flush=True)
 
 
 ### Print optimizer progress
 def printProgress(it, L, sec):
-    printTiming(f"({it:,})\tLog-like: {L:,.1f}", sec)
+    printTiming(f"({it})\tLog-like: {L:.6f}", sec)
 
 
 ### Append a runtime detail to the log
@@ -34,7 +34,7 @@ def logInfo(run, val):
 ### Report optimizer termination
 def printStatus(status):
     if status == "converged":
-        print("Converged!")
+        print("Converged.")
     elif status == "iteration limit":
         print("Iteration limit reached.")
     elif status == "numerical failure":
@@ -45,10 +45,10 @@ def printStatus(status):
 
 ### Log and return the optimizer result
 def finishRun(run, L, n, conv, status, sec):
-    logInfo(run, f"Optimizer elapsed: {sec:,.1f} s")
+    logInfo(run, f"Optimizer elapsed: {sec:.1f} s")
     if not run.get("quiet", False):
         printStatus(status)
-        print(f"Final log-likelihood: {L:,.1f}")
+        print(f"Final log-likelihood: {L:.6f}")
     return {
         "like": L,
         "iter": n,
@@ -265,11 +265,11 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
     chrom = run.get("chrom")
     counts = {}
 
-    print(f"\nBootstrap uncertainty using {B:,} replicates.")
-    print(f"Block length: {h:,} SNPs | Refit iteration limit: {n_it:,} | Backend: {backend}.")
+    print(f"\nBootstrap uncertainty using {B} replicates.")
+    print(f"Block length: {h} SNPs | Refit iteration limit: {n_it} | Backend: {backend}.")
     if tol is not None:
         print(f"Refit likelihood tolerance: {tol:g} per informative entry.")
-    print(f"Bootstrap replicates: 0/{B:,}", end="", flush=True)
+    print(f"Bootstrap replicates: 0/{B}", end="", flush=True)
     ts = time()
     for r in range(1, B + 1):
         u, w = bootWeights(M, h, rng, chrom, w0)
@@ -281,7 +281,7 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
         for i in range(1, n_it + 1):
             L1 = step(L, u, w)
             print(
-                f"\rBootstrap replicate: {r:,}/{B:,} | Refit: {i:,}/{n_it:,} | Log-like: {L1:,.6f}",
+                f"\rBootstrap replicate: {r}/{B} | Refit: {i}/{n_it} | Log-like: {L1:.6f}",
                 end="",
                 flush=True,
             )
@@ -305,7 +305,7 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
         lib.subtract(Q, avg, out=Q2)
         lib.multiply(Q1, Q2, out=Q1)
         lib.add(var, Q1, out=var)
-        print(f"\rBootstrap replicates: {r:,}/{B:,}" + " " * 64, end="", flush=True)
+        print(f"\rBootstrap replicates: {r}/{B}" + " " * 64, end="", flush=True)
 
     var *= 1.0 / (B - 1)
     lib.maximum(var, 0.0, out=var)
@@ -317,14 +317,14 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
     layout = (
         "one ordered marker stream"
         if chrom is None
-        else f"{len(chrom):,} chromosome{'s' if len(chrom) != 1 else ''}"
+        else f"{len(chrom)} chromosome{'s' if len(chrom) != 1 else ''}"
     )
     logInfo(
         run,
-        f"Bootstrap uncertainty: {sec:,.1f} s | {B:,} replicates | {h:,} SNP blocks | "
-        f"{layout} | up to {n_it:,} SQP/ZAL refit iterations | {backend}",
+        f"Bootstrap uncertainty: {sec:.1f} s | {B} replicates | blocks of {h} SNPs | "
+        f"{layout} | up to {n_it} SQP/ZAL refit iterations | {backend}",
     )
-    term = ", ".join(f"{v:,} {k}" for k, v in counts.items())
+    term = ", ".join(f"{k.capitalize()}={v}" for k, v in counts.items())
     print(f"Bootstrap refit status: {term}.")
     logInfo(run, f"Bootstrap refit status: {term}")
     return var
@@ -650,10 +650,10 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     mode = "Q" if fixed else "Q and P"
     quiet = run.get("quiet", False)
     logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
-    logInfo(run, f"Initial log-likelihood: {L:,.1f}")
+    logInfo(run, f"Initial log-likelihood: {L:.17g}")
     logInfo(run, "Precision: float64 SQP statistics and likelihood checks")
     if not quiet:
-        print(f"Initial log-like: {L:,.1f}")
+        print(f"Initial log-like: {L:.6f}")
         print()
         print(f"Estimating {mode} using bounded SQP/ZAL.")
     ts = time()
@@ -679,7 +679,7 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
 
         dL = max(0.0, L1 - L)
 
-        # Keep accepted buffers when only scoring roundoff lowers the objective
+        # Keep accepted buffers on scoring roundoff
         if L1 >= L:
             if first:
                 if not fixed:
@@ -709,7 +709,7 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                 dL += L1 - L
                 L = L1
                 zalRestart(Z)
-                logInfo(run, f"Iteration {off + it:,}: accepted final EM/QN improvement")
+                logInfo(run, f"Iteration {off + it}: accepted final EM/QN improvement")
             elif not np.isfinite(L1):
                 status = "numerical failure"
                 break
@@ -849,10 +849,10 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     mode = "Q" if fixed else "Q and P"
     quiet = run.get("quiet", False)
     logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
-    logInfo(run, f"Initial log-likelihood: {L:,.1f}")
+    logInfo(run, f"Initial log-likelihood: {L:.17g}")
     logInfo(run, "Precision: float64 SQP statistics and likelihood checks")
     if not quiet:
-        print(f"Initial log-like: {L:,.1f}")
+        print(f"Initial log-like: {L:.6f}")
         print()
         print(f"Estimating {mode} from genotype likelihoods.")
     ts = time()
@@ -876,7 +876,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
 
         dL = max(0.0, L1 - L)
 
-        # Keep accepted buffers when only scoring roundoff lowers the objective
+        # Keep accepted buffers on scoring roundoff
         if L1 >= L:
             if first:
                 if not fixed:
@@ -911,7 +911,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                     Q, Q1 = Q1, Q
                     L = L1
                     zalRestart(S["Z"])
-                    logInfo(run, f"Iteration {off + it:,}: accepted final EM improvement")
+                    logInfo(run, f"Iteration {off + it}: accepted final EM improvement")
                 elif not np.isfinite(L1):
                     status = "numerical failure"
                     break

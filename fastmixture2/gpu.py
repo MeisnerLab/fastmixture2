@@ -520,13 +520,13 @@ __device__ __forceinline__ void reduce_stats(
     __syncthreads();
     if (warp == 0) {
         #pragma unroll
-        for (int statistic = 0; statistic < FM_STATS; ++statistic) {
-            T val = lane < warps ? shared[statistic * warps + lane] : T(0);
+        for (int s = 0; s < FM_STATS; ++s) {
+            T val = lane < warps ? shared[s * warps + lane] : T(0);
             #pragma unroll
             for (int d = 16; d > 0; d >>= 1) {
                 val += __shfl_down_sync(0xffffffffu, val, d);
             }
-            if (lane == 0) shared[statistic] = val;
+            if (lane == 0) shared[s] = val;
         }
     }
 #else
@@ -542,9 +542,8 @@ __device__ __forceinline__ void reduce_stats(
     for (int d = FM_BLOCK / 2; d > 0; d >>= 1) {
         if (thread < d) {
             #pragma unroll
-            for (int statistic = 0; statistic < FM_STATS; ++statistic) {
-                shared[statistic * FM_BLOCK + thread] +=
-                    shared[statistic * FM_BLOCK + thread + d];
+            for (int s = 0; s < FM_STATS; ++s) {
+                shared[s * FM_BLOCK + thread] += shared[s * FM_BLOCK + thread + d];
             }
         }
         __syncthreads();
@@ -1000,8 +999,17 @@ extern "C" __global__ void packed_loglike(
         if (geno != 9) {
             const double *q = Q + (long long)n * FM_K;
             double prob = 0.0;
+            int k = 0;
+
+            // Keep four ordered terms in each high-K loop.
             #pragma unroll
-            for (int k = 0; k < FM_K; ++k) prob += p[k] * q[k];
+            for (; k + 4 <= FM_K; k += 4) {
+                prob += p[k] * q[k];
+                prob += p[k + 1] * q[k + 1];
+                prob += p[k + 2] * q[k + 2];
+                prob += p[k + 3] * q[k + 3];
+            }
+            for (; k < FM_K; ++k) prob += p[k] * q[k];
             prob = fmax(fmin(prob, 1.0 - 1e-10), 1e-10);
 
             if (N <= FM_BLOCK) {
@@ -1711,8 +1719,17 @@ __device__ __forceinline__ double gl_value(
         float l0f, float l1f, float l2f, const double *p, const double *q) {
     if (gl_flat_triplet(l0f, l1f, l2f)) return (double)l0f;
     double h = 0.0;
+    int k = 0;
+
+    // Keep four ordered terms in each high-K loop.
     #pragma unroll
-    for (int k = 0; k < FM_K; ++k) h += p[k] * q[k];
+    for (; k + 4 <= FM_K; k += 4) {
+        h += p[k] * q[k];
+        h += p[k + 1] * q[k + 1];
+        h += p[k + 2] * q[k + 2];
+        h += p[k + 3] * q[k + 3];
+    }
+    for (; k < FM_K; ++k) h += p[k] * q[k];
     h = gl_clamp(h);
     const double u = 1.0 - h;
     const double l0 = (double)l0f;
@@ -2383,7 +2400,7 @@ def _eigSVD(cp, X, K=None):
     return cp.ascontiguousarray(U), cp.ascontiguousarray(S), cp.ascontiguousarray(V)
 
 
-### Use CUDA ALS for measured large low-K factors and retain CPU fallbacks
+### Use CUDA ALS for large low-K factors
 def _factorALS(cp, np, utils, X, W, iter, tole, rng):
     if X.shape[0] < defaults.INITIALIZATION_MARKERS or X.shape[1] > 8:
         return utils._factorALS(X, W, iter, tole, rng)
@@ -2533,7 +2550,7 @@ def _projectSVD(cp, np, tiles, S, V):
     return U
 
 
-### Initialize P/Q with measured CPU/CUDA SVD and ALS paths
+### Initialize P/Q with CPU/CUDA SVD and ALS paths
 def initializeUnsupervised(G, K, rng, strict=True, f=None):
     import numpy as np
 
@@ -3161,7 +3178,7 @@ def _deviceTiles(B, G, chunk):
         yield b, e, m, X
 
 
-### Allocate pinned host and double-buffered device tiles when memory permits
+### Allocate pinned host and device tile pairs
 def _prepareAsyncTiles(D):
     cp, np = D["cp"], D["np"]
     B = D["B"]
@@ -3257,7 +3274,7 @@ def _asyncDeviceTiles(D, start=0, fill_cache=False):
         m, slot = e - b, 0
         if D["tile_copied"][slot]:
             D["copy_done"][slot].synchronize()
-        _copyRows(np, D["B_host"][slot][:m], G[b:e], None, n - 1)
+        np.copyto(D["B_host"][slot][:m], G[b:e])
         with D["copy_stream"]:
             if D["tile_used"][slot]:
                 D["copy_stream"].wait_event(D["compute_done"][slot])
@@ -3935,7 +3952,7 @@ def _streamedRetry(cp, np, streamed, G, P, Q, run, fixed, supervision, y=None):
                 f"CUDA memory is insufficient for one {kind} marker tile and optimizer state"
             )
         size = max(row, size // 2)
-        logInfo(run, f"CUDA tile allocation exhausted. Retrying with {size / 2**20:,.1f} MiB")
+        logInfo(run, f"CUDA tile allocation exhausted. Retrying with {size / 2**20:.1f} MiB")
 
 
 ### Select the matching resident or streamed CUDA backend
@@ -3997,17 +4014,16 @@ def _cudaInfo(cp, D, run):
     logInfo(run, f"CUDA backend: {name} | {D['mode']}")
     logInfo(
         run,
-        f"CUDA setup: compile {D['t_compile']:,.2f} s | "
-        f"allocation/transfer {D['t_transfer']:,.2f} s",
+        f"CUDA setup: compile {D['t_compile']:.2f} s | allocation/transfer {D['t_transfer']:.2f} s",
     )
     if D["mode"] == "streamed":
         size = D["chunk"] * (D["N"] * 12 if D.get("gl", False) else D["L"])
         mode = "pinned double-buffer" if D.get("async_tiles", False) else "single-buffer"
-        logInfo(run, f"CUDA tiles: {D['chunk']:,} SNPs | {size / 2**20:,.1f} MiB | {mode}")
+        logInfo(run, f"CUDA tiles: {D['chunk']} SNPs | {size / 2**20:.1f} MiB | {mode}")
         rows = D.get("cache_rows", 0)
         if rows:
             size = D["G_cache"].nbytes / 2**30
-            logInfo(run, f"CUDA tile cache: {rows:,} SNPs | {size:,.2f} GiB")
+            logInfo(run, f"CUDA tile cache: {rows} SNPs | {size:.2f} GiB")
 
 
 ### Form and exactly score one device proposal
@@ -4202,7 +4218,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
     quiet = run.get("quiet", False)
     mode = "Q" if fixed else "Q and P"
     logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
-    logInfo(run, f"Initial log-likelihood: {L:,.1f}")
+    logInfo(run, f"Initial log-likelihood: {L:.17g}")
     logInfo(
         run,
         "Precision: adaptive float32 SQP statistics with float64 refinement"
@@ -4210,7 +4226,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
         else "Precision: float64 SQP statistics and likelihood checks",
     )
     if not quiet:
-        print(f"Initial log-like: {L:,.1f}")
+        print(f"Initial log-like: {L:.6f}")
         print()
         print(f"Estimating {mode} from genotype likelihoods.")
     lap = perf_counter()
@@ -4230,14 +4246,14 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
             L1, first = _sqpProposal(
                 cp, D, p, q, p1, p2, q1, q2, D["Z"], L, False, fixed, tole * nrm
             )
-            logInfo(run, f"Iteration {off + it:,}: switching to float64 SQP statistics (no gain)")
+            logInfo(run, f"Iteration {off + it}: switching to float64 SQP statistics (no gain)")
         if not np.isfinite(L1) or (L1 < L and kernels.scoreImproves(L, L1)):
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
 
         dL = max(0.0, L1 - L)
 
-        # Keep accepted buffers when only scoring roundoff lowers the objective
+        # Keep accepted buffers on scoring roundoff
         if L1 >= L:
             if first:
                 if not fixed:
@@ -4256,7 +4272,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
                 n_mixed = it
                 zalRestart(D["Z"])
                 logInfo(
-                    run, f"Iteration {off + it:,}: switching to float64 SQP statistics (small gain)"
+                    run, f"Iteration {off + it}: switching to float64 SQP statistics (small gain)"
                 )
         else:
             # Confirm a quiet window with an independent float64 EM map
@@ -4277,7 +4293,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
                         q, q1 = q1, q
                         L = L1
                         zalRestart(D["Z"])
-                        logInfo(run, f"Iteration {off + it:,}: accepted final EM improvement")
+                        logInfo(run, f"Iteration {off + it}: accepted final EM improvement")
                     elif not np.isfinite(L1):
                         status = "numerical failure"
                         break
@@ -4337,7 +4353,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
     quiet = run.get("quiet", False)
     mode = "Q" if fixed else "Q and P"
     logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
-    logInfo(run, f"Initial log-likelihood: {L:,.1f}")
+    logInfo(run, f"Initial log-likelihood: {L:.17g}")
     logInfo(
         run,
         "Precision: adaptive float32 SQP statistics with float64 refinement"
@@ -4345,7 +4361,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
         else "Precision: float64 SQP statistics and likelihood checks",
     )
     if not quiet:
-        print(f"Initial log-like: {L:,.1f}")
+        print(f"Initial log-like: {L:.6f}")
         print()
         print(f"Estimating {mode} using bounded SQP/ZAL on CUDA.")
     ts = perf_counter()
@@ -4380,7 +4396,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
             mixed = False
             n_mixed = it - 1
 
-            logInfo(run, f"Iteration {off + it:,}: switching to float64 SQP statistics (no gain)")
+            logInfo(run, f"Iteration {off + it}: switching to float64 SQP statistics (no gain)")
 
         if not kernels.scoreImproves(L1, L):
             # Try exact EM/QN before declaring an SQP stall
@@ -4391,14 +4407,14 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
                 mixed = False
                 n_mixed = it - 1
                 if kernels.scoreImproves(L1, L):
-                    logInfo(run, f"Iteration {off + it:,}: accepted exact CPU EM/QN fallback")
+                    logInfo(run, f"Iteration {off + it}: accepted exact CPU EM/QN fallback")
         if not np.isfinite(L1) or (L1 < L and kernels.scoreImproves(L, L1)):
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
 
         dL = max(0.0, L1 - L)
 
-        # Keep accepted buffers when only scoring roundoff lowers the objective
+        # Keep accepted buffers on scoring roundoff
         if L1 >= L:
             if first:
                 if not fixed:
@@ -4426,7 +4442,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
                 dL += L1 - L
                 L = L1
                 zalRestart(Z)
-                logInfo(run, f"Iteration {off + it:,}: accepted final EM/QN improvement")
+                logInfo(run, f"Iteration {off + it}: accepted final EM/QN improvement")
             elif not np.isfinite(L1):
                 status = "numerical failure"
                 break
@@ -4448,7 +4464,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
             if below:
                 n_mixed = it
                 zalRestart(Z)
-                logInfo(run, f"Iteration {n:,}: switching to float64 SQP statistics (small gain)")
+                logInfo(run, f"Iteration {n}: switching to float64 SQP statistics (small gain)")
             continue
         if below and exact >= n_exact:
             conv = True
@@ -4545,9 +4561,10 @@ __device__ void boot_ratios(const DATA *G, unsigned int row, int i,
 }
 
 // Form compact P maps or weighted row likelihoods.
-extern "C" __global__ void boot_p(const DATA *G, const unsigned int *s,
+template <bool score>
+__device__ void boot_p_impl(const DATA *G, const unsigned int *s,
         const unsigned int *w, const double *p, const double *q, double *out,
-        int M, int N, int stride, int score) {
+        int M, int N, int stride) {
     for (int j = blockIdx.x; j < M; j += gridDim.x) {
         const double *pj = p + (long long)j * BK;
         if (w[j] == 0) {
@@ -4589,6 +4606,18 @@ extern "C" __global__ void boot_p(const DATA *G, const unsigned int *s,
             }
         }
     }
+}
+
+extern "C" __global__ void boot_p(const DATA *G, const unsigned int *s,
+        const unsigned int *w, const double *p, const double *q, double *out,
+        int M, int N, int stride) {
+    boot_p_impl<false>(G, s, w, p, q, out, M, N, stride);
+}
+
+extern "C" __global__ void boot_score(const DATA *G, const unsigned int *s,
+        const unsigned int *w, const double *p, const double *q, double *out,
+        int M, int N, int stride) {
+    boot_p_impl<true>(G, s, w, p, q, out, M, N, stride);
 }
 
 // Accumulate weighted Q statistics across streamed marker tiles.
@@ -4671,7 +4700,8 @@ def _bootBackend(cp, np, G, P, Q, y, run):
     mod = _CUDA_MODULES[key][1]
     D = {"cp": cp, "np": np, "M": M, "N": N, "K": K, "gl": gl, "fixed": fixed}
     D["kern"] = {
-        n: mod.get_function(n) for n in ("boot_p", "boot_q", "boot_solve", "boot_products")
+        n: mod.get_function(n)
+        for n in ("boot_p", "boot_score", "boot_q", "boot_solve", "boot_products")
     }
     _auxKernels(cp)
     D["P"] = cp.empty_like(P)
@@ -4784,11 +4814,13 @@ def _bootScan(D, p, q, p1=None, q1=None):
         dims = (np.int32(e - b), np.int32(N), D["stride"])
         if score or p1 is not None:
             out = D["L_row"][b:e] if score else p1[b:e]
-            kern["boot_p"]((min(65535, e - b),), (128,), (*args, out, *dims, np.int32(score)))
+            kern["boot_score" if score else "boot_p"](
+                (min(65535, e - b),), (128,), (*args, out, *dims)
+            )
         if not score:
             kern["boot_q"]((min(65535, N),), (128,), (*args, D["T"], *dims))
     if score:
-        return float(cp.sum(D["L_row"][: len(D["u"])]).item())
+        return cp.sum(D["L_row"][: len(D["u"])]).item()
     kern["boot_solve"]((min(65535, (N + 127) // 128),), (128,), (q, D["T"], q1, np.int32(N)))
     _superQ(D, q1)
 

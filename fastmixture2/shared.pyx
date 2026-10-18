@@ -89,10 +89,10 @@ cdef extern from *:
 
     #define FM_DEFINE_H_ROW(K)                                             \
     static inline void fm_h_row_##K(                                       \
-            const double *q_matrix, const double *p,                       \
-            double *h, size_t samples) {                                   \
-        for (size_t i = 0; i < samples; ++i) {                             \
-            const double *q = q_matrix + i * K;                            \
+            const double *Q, const double *p,                              \
+            double *h, size_t N) {                                         \
+        for (size_t i = 0; i < N; ++i) {                                   \
+            const double *q = Q + i * K;                                   \
             h[i] = FM_H_DOT_##K(p, q);                                     \
         }                                                                  \
     }
