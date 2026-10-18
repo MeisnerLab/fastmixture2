@@ -67,7 +67,9 @@ jobs:
           sudo apt-get install --yes qemu-user
           qemu-x86_64 -cpu Nehalem "$(command -v python)" "${GITHUB_WORKSPACE}/tests/check_portable.py" --simd 0
           qemu-x86_64 -cpu Haswell,-hle,-rtm "$(command -v python)" "${GITHUB_WORKSPACE}/tests/check_portable.py" --simd 1
-          qemu-x86_64 -cpu Haswell,-hle,-rtm,-fma "$(command -v python)" "${GITHUB_WORKSPACE}/tests/check_portable.py" --simd 1
+
+          # Use non-FMA BLAS kernels for the synthetic AVX2 CPU
+          OPENBLAS_CORETYPE=Sandybridge qemu-x86_64 -cpu Haswell,-hle,-rtm,-fma "$(command -v python)" "${GITHUB_WORKSPACE}/tests/check_portable.py" --simd 1
       - name: Run regression suite with one and two native threads
         working-directory: ${{ runner.temp }}
         run: |
