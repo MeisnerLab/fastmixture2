@@ -4,6 +4,7 @@ __author__ = "Jonas Meisner"
 
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -102,6 +103,113 @@ class GpuSafetyTest(unittest.TestCase):
         X = np.ones((8, 3), dtype=np.float32)
         with self.assertRaisesRegex(ValueError, "rank deficient"):
             gpu._eigSVD(np, X, 2)
+
+    def test_gpu_svd_tiles_bound_marker_storage(self):
+        M, N, K = 7, 257, 3
+        G = _state(M, N, K)[0]
+        L = kernels.likelihoodData(np.full((M, N, 3), 1.0 / 3.0, dtype=np.float32))
+        kern = {
+            n: None
+            for n in ("decode_centered_packed", "center_likelihood", "estimate_likelihood_freq")
+        }
+        for X in (G, L):
+            gl = kernels.isLikelihood(X)
+            width = (16 if gl else 4) * N
+            for rows in (3, 11):
+                with (
+                    self.subTest(gl=gl, rows=rows),
+                    patch.object(gpu, "_compileKernels", return_value=(kern, 0.0)),
+                ):
+                    T = gpu._svdTiles(np, np, X, None, K, rows * width)
+                n = min(M, rows)
+                self.assertEqual(T["chunk"], n)
+                self.assertEqual(T["B"].shape[0], n)
+                self.assertEqual(T["X"].shape, (n, N))
+                self.assertEqual(T["f"].shape, (n,))
+
+    def test_gpu_svd_tiles_are_released_before_als(self):
+        M, N, K = 8, 5, 3
+        G, P, Q, _ = _state(M, N, K)
+        L = kernels.likelihoodData(np.full((M, N, 3), 1.0 / 3.0, dtype=np.float32))
+        for X in (G, L):
+            for m in (4, M):
+                refs = []
+
+                def tiles(*_args):
+                    a = np.empty((3, N), dtype=np.float32)
+                    refs.append(weakref.ref(a))
+                    return {"X": a}
+
+                def svd(*_args):
+                    self.assertIsNotNone(refs[0]())
+                    return np.ones((m, K - 1)), np.ones(K - 1), np.ones((N, K - 1))
+
+                def project(*_args):
+                    self.assertIsNotNone(refs[0]())
+                    return np.ones((M, K - 1))
+
+                def als(*_args, **_kwargs):
+                    self.assertIsNone(refs[0]())
+                    return P, Q
+
+                with (
+                    self.subTest(gl=kernels.isLikelihood(X), markers=m),
+                    patch.object(defaults, "GPU_SVD_MIN_SAMPLES", 1),
+                    patch.object(defaults, "INITIALIZATION_MARKERS", m),
+                    patch.object(gpu, "_svdTiles", new=tiles),
+                    patch.object(gpu, "_randomSVD", new=svd),
+                    patch.object(gpu, "_projectSVD", new=project),
+                    patch.object(utils, "factorALS", new=als),
+                    patch.object(utils, "factorSub", new=als),
+                ):
+                    p, q = gpu._initializeUnsupervised(
+                        np, np, utils, X, K, np.random.default_rng(1), True, np.full(M, 0.5)
+                    )
+                self.assertIs(p, P)
+                self.assertIs(q, Q)
+
+    def test_gpu_svd_releases_cached_workspace_before_final_factor(self):
+        M, N, K, chunk = 8, 5, 2, 3
+        refs = []
+
+        def track(a):
+            refs.append(weakref.ref(a))
+            return a
+
+        cp, _, _ = _cupy(free=8 << 30)
+        cp.float32, cp.uint8 = np.float32, np.uint8
+        cp.asarray = cp.asnumpy = np.asarray
+        cp.zeros = lambda *a, **kw: track(np.zeros(*a, **kw))
+        cp.empty = lambda *a, **kw: track(np.empty(*a, **kw))
+        cp.empty_like = lambda *a, **kw: track(np.empty_like(*a, **kw))
+        cp.matmul = np.matmul
+        src = np.ones((M, N), dtype=np.float32)
+        T = {"M": M, "N": N, "L": 2, "gl": False, "chunk": chunk}
+        T.update(B=np.empty((chunk, 2), dtype=np.uint8), X=src[:chunk], f=np.empty(chunk))
+
+        def rows(_T, _s, cache=None):
+            x = src if cache is None else cache
+            for b in range(0, M, chunk):
+                e = min(b + chunk, M)
+                yield b, e, x[b:e]
+
+        def svd(_cp, x, k=None):
+            if k is not None:
+                self.assertEqual(len(refs), 3)
+                self.assertTrue(all(r() is None for r in refs))
+            n = x.shape[1] if k is None else k
+            s = np.ones(n) if k is not None else [SimpleNamespace(get=lambda: 1.0)] * n
+            return np.ones((x.shape[0], n)), s, np.eye(x.shape[1], n)
+
+        for power in (0, 1):
+            refs.clear()
+            with (
+                self.subTest(power=power),
+                patch.object(gpu, "_svdRows", new=rows),
+                patch.object(gpu, "_eigSVD", new=svd),
+            ):
+                U, S, V = gpu._randomSVD(cp, np, T, None, K, power, np.random.default_rng(1))
+            self.assertEqual((U.shape, S.shape, V.shape), ((M, K), (K,), (N, K)))
 
     def test_gpu_svd_rejects_fold_before_loading_cupy(self):
         G, _, _, _ = _state()

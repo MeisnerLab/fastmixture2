@@ -861,6 +861,7 @@ def _run(args, stack):
             P1, Q = resumed[:2]
             if P1 is not None and not np.allclose(P1, P0, atol=1e-12, rtol=0.0):
                 raise ValueError("Checkpoint frequencies do not match --projection")
+            del P1
             P = P0
         del P0
         sec = time() - ts
@@ -929,6 +930,7 @@ def _run(args, stack):
 
         # CUDA scores resumed estimates after their single host-to-device transfer
         run["off"] = resumed[3]
+    del resumed
     ckpt = args.checkpoint or args.resume
     if ckpt is not None:
         ### Persist the latest accepted optimizer state

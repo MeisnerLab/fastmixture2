@@ -955,6 +955,7 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None):
         H.fill(0.0)
         if S[-1] > a:
             a = 0.5 * (S[-1] + a)
+    del H, Ht
 
     # Extract the requested singular vectors
     for w in range(W):
@@ -964,7 +965,9 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None):
         Aw = A[m : m + n]
         _centeredChunk(G, Xw, f, m, s)
         np.dot(Xw, Q, out=Aw)
+    del X, Xw, Aw
     U, S, V = eigSVD(A, K)
+    del A
     V = np.ascontiguousarray(np.dot(Q, V))
     return U, S, V
 

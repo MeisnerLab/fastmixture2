@@ -1228,11 +1228,12 @@ cpdef int initPPacked(
     return 0
 
 
-### Evaluate packed calls with bounded worker buffers
-cdef f64 _calledLoglike(
-        const u8[:, ::1] G, const f64[:, ::1] P, const f64[:, ::1] Q,
-        const Py_ssize_t N, const bint missing,
-        const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
+### Evaluate the exact packed likelihood with bounded worker buffers
+cpdef f64 loglikePacked(
+        const u8[:, ::1] B, const f64[:, ::1] P,
+        const f64[:, ::1] Q, const Py_ssize_t N,
+        bint missing=False, Py_ssize_t fold=-1,
+        Py_ssize_t folds=1, uint64_t seed=0
     ) except? -1 nogil:
     cdef:
         f64* h = NULL
@@ -1241,7 +1242,7 @@ cdef f64 _calledLoglike(
         f64* h_all
         f64* log_h_all
         f64* log_c_all
-        Py_ssize_t M = G.shape[0]
+        Py_ssize_t M = B.shape[0]
         Py_ssize_t K = Q.shape[1]
         Py_ssize_t blk = min(N, LIKELIHOOD_SAMPLE_BLOCK)
         Py_ssize_t j
@@ -1266,7 +1267,7 @@ cdef f64 _calledLoglike(
         for j in prange(M, schedule="guided"):
             if fold >= 0:
                 r += _packedLoglikeFoldBlocked(
-                    &G[j, 0], &Q[0, 0], &P[j, 0], h, log_h,
+                    &B[j, 0], &Q[0, 0], &P[j, 0], h, log_h,
                     log_c, j, N, K, blk, vec, fold, folds, seed
                 )
             elif N <= blk:
@@ -1275,34 +1276,24 @@ cdef f64 _calledLoglike(
                 if vec:
                     if missing:
                         r += _packedVectorM(
-                            &G[j, 0], h, log_h, log_c, N
+                            &B[j, 0], h, log_h, log_c, N
                         )
                     else:
                         r += _packedVectorL(
-                            &G[j, 0], h, log_h, log_c, N
+                            &B[j, 0], h, log_h, log_c, N
                         )
                 else:
-                    r += _packedLikelihood(&G[j, 0], h, N, missing)
+                    r += _packedLikelihood(&B[j, 0], h, N, missing)
                 continue
             else:
                 r += _packedLoglikeBlocked(
-                    &G[j, 0], &Q[0, 0], &P[j, 0], h, log_h,
+                    &B[j, 0], &Q[0, 0], &P[j, 0], h, log_h,
                     log_c, N, K, blk, vec, missing
                 )
     free(h_all)
     free(log_h_all)
     free(log_c_all)
     return r
-
-
-### Evaluate the exact packed log-likelihood
-cpdef f64 loglikePacked(
-        const u8[:, ::1] B, const f64[:, ::1] P,
-        const f64[:, ::1] Q, const Py_ssize_t N,
-        bint missing=False, Py_ssize_t fold=-1,
-        Py_ssize_t folds=1, uint64_t seed=0
-    ) except? -1 nogil:
-    return _calledLoglike(B, P, Q, N, missing, fold, folds, seed)
 
 
 ### Evaluate one packed held-out fold

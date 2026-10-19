@@ -3,6 +3,7 @@
 __author__ = "Jonas Meisner"
 
 import unittest
+import weakref
 from unittest.mock import patch
 
 import numpy as np
@@ -149,6 +150,43 @@ class InitializationTest(unittest.TestCase):
         self.assertEqual(p.shape, (M, K))
         self.assertEqual(q.shape, (N, K))
         assertValid(p, q)
+
+    def test_svd_releases_scratch_before_final_factorization(self):
+        center, factor, empty = utils._centeredChunk, utils.eigSVD, np.empty_like
+        for kind in ("packed", "likelihood"):
+            for power in (0, 1):
+                g, _, _, _ = makeEmFixture(kind, 61, 43, 3)
+                f = np.empty(61, dtype=np.float32)
+                kernels.estimateFreq(g, f)
+                refs = {}
+
+                def alloc(a, *args, **kwargs):
+                    out = empty(a, *args, **kwargs)
+                    refs["Ht"] = weakref.ref(out)
+                    return out
+
+                def decode(g, x, *args):
+                    refs["X"] = weakref.ref(x.base)
+                    return center(g, x, *args)
+
+                def eig(c, k=None):
+                    if k is None:
+                        refs["H"] = weakref.ref(c)
+                    else:
+                        self.assertEqual(set(refs), {"H", "Ht", "X"})
+                        self.assertTrue(all(ref() is None for ref in refs.values()))
+                    return factor(c, k)
+
+                with (
+                    self.subTest(kind=kind, power=power),
+                    patch.object(np, "empty_like", new=alloc),
+                    patch.object(utils, "_centeredChunk", new=decode),
+                    patch.object(utils, "eigSVD", new=eig),
+                ):
+                    u, s, v = utils.randomSVD(g, f, 2, 61, 17, power, np.random.default_rng(37))
+                self.assertEqual(u.shape, (61, 2))
+                self.assertEqual(s.shape, (2,))
+                self.assertEqual(v.shape, (43, 2))
 
     def test_streamed_subsample_projection_matches_materialized_als(self):
         packed = packGenotypes(G)

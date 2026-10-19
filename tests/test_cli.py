@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import weakref
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -450,7 +451,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertIn(f"\t--projection {ref}\n", opts)
 
     def test_cpu_mode_checkpoints_resume_without_reinitialization(self):
-        parser, fit = buildParser(), functions.hybridRun
+        parser, fit, load = buildParser(), functions.hybridRun, app.loadCheckpoint
         for gl in (False, True):
             with tempfile.TemporaryDirectory() as dr:
                 root = Path(dr)
@@ -485,11 +486,20 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                         fixed = mode == "projection"
                         ckpt = root / f"{mode}.npz"
                         option = [f"--{mode}", str(pth if fixed else yth)]
-                        saved, results = None, []
+                        saved, results, refs = None, [], []
+
+                        def read(*a):
+                            res = load(*a)
+                            if fixed and res[0] is not None:
+                                refs.append(weakref.ref(res[0]))
+                            return res
 
                         ### Run the real optimizer and inspect the resumed accepted state
                         def inspect(data, p, q, nr, lab, run, fixed=False):
                             if saved is not None:
+                                if fixed:
+                                    self.assertEqual(len(refs), 1)
+                                    self.assertIsNone(refs[0]())
                                 np.testing.assert_array_equal(p, p0 if fixed else saved[0])
                                 np.testing.assert_array_equal(q, saved[1])
                                 self.assertEqual(run["off"], 1)
@@ -532,7 +542,11 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                                     dat["Q"].copy(),
                                     float(dat["likelihood"]),
                                 )
+                                legacy = {name: dat[name] for name in dat.files} if fixed else None
+                            if fixed:
+                                np.savez(ckpt, **legacy, P=p0)
                             with (
+                                patch.object(app, "loadCheckpoint", side_effect=read),
                                 patch.object(
                                     kernels, "initP", side_effect=AssertionError("P reinitialized")
                                 ),

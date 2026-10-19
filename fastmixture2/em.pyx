@@ -1244,15 +1244,17 @@ cpdef int accelPacked(
     return 0
 
 
-### Form one weighted packed marker-bootstrap EM map
-cdef int _batchPacked(
+### Form one multiplicity-weighted packed marker-bootstrap EM map
+cpdef int batchPackedW(
         const u8[:, ::1] B, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
-        f64[:, ::1] T, const u32[::1] s, const u32* w,
-        const Py_ssize_t N, const bint masked, const Py_ssize_t fold,
-        const Py_ssize_t folds, const uint64_t seed
+        f64[:, ::1] T, const u32[::1] s, const u32[::1] w,
+        const Py_ssize_t N, Py_ssize_t fold=-1,
+        Py_ssize_t folds=1, uint64_t seed=0
     ) except -1 nogil:
     cdef:
+        bint masked = fold >= 0
+        const u32* wt = &w[0]
         u8* g_thr
         u8* g_all
         const f64* p
@@ -1290,7 +1292,7 @@ cdef int _batchPacked(
         for j in prange(M, schedule="static"):
             marker = s[j]
             p = &P[marker, 0]
-            if w[j] == 0:
+            if wt[j] == 0:
                 for k in range(K):
                     P1[marker, k] = p[k]
                 continue
@@ -1302,7 +1304,7 @@ cdef int _batchPacked(
             else:
                 _unpackPackedRow(&B[marker, 0], g_thr, N)
             if not _specializedEmRowW(
-                    g_thr, p, &Q[0, 0], &P1[marker, 0], q_thr, w[j], N, K
+                    g_thr, p, &Q[0, 0], &P1[marker, 0], q_thr, wt[j], N, K
                 ):
                 for i in range(N):
                     if g_thr[i] == 9:
@@ -1311,7 +1313,7 @@ cdef int _batchPacked(
                     h = _computeH(p, q, K)
                     _innerJW(
                         p, q, &p_thr[0], &p_thr[K], &q_thr[i * K],
-                        g_thr[i], w[j], K, h
+                        g_thr[i], wt[j], K, h
                     )
                 _outerAccelP(p, &P1[marker, 0], &p_thr[0], &p_thr[K], K)
     for x in prange(L, schedule="static"):
@@ -1321,17 +1323,6 @@ cdef int _batchPacked(
     free(q_all)
     free(g_all)
     return 0
-
-
-### Form one multiplicity-weighted packed marker-bootstrap EM map
-cpdef int batchPackedW(
-        const u8[:, ::1] B, const f64[:, ::1] P, f64[:, ::1] P1,
-        const f64[:, ::1] Q, f64[:, ::1] T,
-        const u32[::1] s, const u32[::1] w,
-        const Py_ssize_t N, Py_ssize_t fold=-1,
-        Py_ssize_t folds=1, uint64_t seed=0
-    ) except -1 nogil:
-    return _batchPacked(B, P, P1, Q, T, s, &w[0], N, fold >= 0, fold, folds, seed)
 
 
 ### Form one packed fixed-P Q map

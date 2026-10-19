@@ -2302,7 +2302,7 @@ def _svdTiles(cp, np, G, f, K, max_bytes):
     X = G["data"]
     M, N = X.shape[:2] if gl else (X.shape[0], G["samples"])
     width = 16 * N if gl else 4 * N
-    chunk = max(1, min(defaults.SVD_CHUNK_MARKERS, max_bytes // width))
+    chunk = max(1, min(M, defaults.SVD_CHUNK_MARKERS, max_bytes // width))
     block, _, _ = _kernelConfiguration(K)
     names = ("center_likelihood", "estimate_likelihood_freq") if gl else ("decode_centered_packed",)
     kern, _ = _compileKernels(cp, K, block, names, gl=gl)
@@ -2533,6 +2533,7 @@ def _randomSVD(cp, np, tiles, s, K, power, rng):
 
     for b, e, X in _svdRows(tiles, s, B):
         cp.matmul(X, V, out=R[b:e])
+    del A, T, B, X
     U, S, R0 = _eigSVD(cp, R, K)
     V = V @ R0
     return cp.asnumpy(U), cp.asnumpy(S), cp.asnumpy(V)
@@ -2608,8 +2609,9 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f):
     if tiles is None:
         tiles = _svdTiles(cp, np, G, f, K, defaults.GPU_SVD_WORKSPACE_BYTES)
     U, S, V = _randomSVD(cp, np, tiles, s, K - 1, defaults.SVD_POWER_ITERATIONS, rng)
+    U1 = _projectSVD(cp, np, tiles, S, V) if m < M else None
+    del tiles
     if m < M:
-        U1 = _projectSVD(cp, np, tiles, S, V)
         U1[s] = U
         P, Q = utils.factorSub(
             U,
