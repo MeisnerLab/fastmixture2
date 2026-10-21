@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-from helpers import assertValid, loadCupy, packGenotypes, writePlink
+from helpers import assertValid, loadCupy, packGenotypes, sharedAls, writePlink
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, utils
 from fastmixture2 import fastmixture2 as app
@@ -479,6 +479,7 @@ class SubsetCudaTest(unittest.TestCase):
                     patch.object(defaults, "INITIALIZATION_MARKERS", m),
                     patch.object(defaults, "ALS_MAX_ITERATIONS", it),
                     patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+                    patch.object(utils, "factorALS", side_effect=sharedAls()) as als,
                 ):
                     p0, q0 = gpu.initializeUnsupervised(sub, K, r0)
                     gpu.sqpRun(sub, p0, q0, np.full(N, 2.0 * m), None, run.copy())
@@ -489,6 +490,7 @@ class SubsetCudaTest(unittest.TestCase):
                     del ps
                     del tiles
                     p, q = gpu.initializeUnsupervised(G, K, r1, run=run)
+                    self.assertEqual(als.call_count, 2)
                     np.testing.assert_allclose(p, p0, atol=2e-6, rtol=0)
                     np.testing.assert_allclose(q, q0, atol=2e-6, rtol=0)
                     self.assertEqual(r0.bit_generator.state, r1.bit_generator.state)

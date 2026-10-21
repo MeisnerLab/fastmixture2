@@ -8,13 +8,34 @@ from itertools import product
 from unittest.mock import patch
 
 import numpy as np
-from helpers import cpuSqp, foldMask, loadCupy, makeFixture, packGenotypes
+from helpers import assertSvd, cpuSqp, foldMask, loadCupy, makeFixture, packGenotypes
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp, utils
 
 
 ### Check native arithmetic and bounded initialization
 class CpuEquivalenceTest(unittest.TestCase):
+    def test_svd_checks_allow_equivalent_bases_and_reject_corruption(self):
+        rng = np.random.default_rng(710)
+        u, _ = np.linalg.qr(rng.normal(size=(29, 3)))
+        v, _ = np.linalg.qr(rng.normal(size=(23, 3)))
+        u, v = u.astype(np.float32), v.astype(np.float32)
+        s = np.array([7, 3, 3], dtype=np.float32)
+        ref = u, s, v
+        sign = np.diag([-1, 1, -1]).astype(np.float32)
+        rotate = np.array([[1, 0, 0], [0, 0.6, -0.8], [0, 0.8, 0.6]], dtype=np.float32)
+        for r in (sign, rotate):
+            assertSvd((u @ r, s, v @ r), ref)
+        for a, b, c in (
+            (u @ sign, s, v),
+            (u, s + 0.01, v),
+            (u + 0.01, s, v),
+            (u, s, v + 0.01),
+            (2 * u, s, 0.5 * v),
+        ):
+            with self.subTest(spectrum=b), self.assertRaises(AssertionError):
+                assertSvd((a, b, c), ref)
+
     def test_called_scores_match_extended_precision_across_groups_and_tiles(self):
         rng = np.random.default_rng(711)
         for k in (3, 17):

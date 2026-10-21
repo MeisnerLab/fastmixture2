@@ -15,8 +15,6 @@ dist/
 /benchmarks/
 /docs/
 /releases/
-/SCALING_REVIEW.md
-/RELEASING.md
 /output/
 /tmp/
 
@@ -42,13 +40,6 @@ venv/
 
 # Generated Cython source
 /fastmixture2/*.c
-
-# LaTeX build products
-*.aux
-*.fdb_latexmk
-*.fls
-*.out
-*.synctex.gz
 
 # Local agent configuration
 /.agents/

@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
-from helpers import assertValid, loadCupy, makeEmFixture
+from helpers import assertValid, loadCupy, makeEmFixture, sharedAls
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, utils
 
@@ -63,6 +63,7 @@ def checkPipeline(test, device, N, M=139, mapped=False, streamed=False):
             patch.object(defaults, "ALS_MAX_ITERATIONS", 3),
             patch.object(defaults, "SVD_WORKSPACE_BYTES", limit),
             patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", limit),
+            patch.object(utils, "factorALS", side_effect=sharedAls()) as factor_run,
             patch.object(utils, "_subsetData", side_effect=data) as copy,
             patch.object(gpu, "_selectBackend", side_effect=backend),
         ):
@@ -79,6 +80,7 @@ def checkPipeline(test, device, N, M=139, mapped=False, streamed=False):
             np.testing.assert_array_equal(q0, before)
             p0[s] = ps
             p, q = init(G, K, r1, run=run)
+            test.assertEqual(factor_run.call_count, 2)
             test.assertEqual(copy.call_count, 1)
             test.assertEqual(run["init"]["markers"], m)
             test.assertEqual(run["init"]["iter"], 2)
@@ -270,6 +272,17 @@ class SubsetModesTest(unittest.TestCase):
     def test_intermediate_and_mapped_panels_follow_the_shared_pipeline(self):
         for M, mapped in ((51, False), (99, False), (73, True)):
             checkPipeline(self, False, 53, M=M, mapped=mapped)
+
+    def test_pipeline_tolerates_float32_centering_roundoff(self):
+        center = utils._centeredChunk
+
+        def decode(G, X, f, b, s=None):
+            center(G, X, f, b, s)
+            if kernels.isLikelihood(G) and s is not None:
+                np.nextafter(X, np.float32(np.inf), out=X)
+
+        with patch.object(utils, "_centeredChunk", side_effect=decode):
+            checkPipeline(self, False, 53, M=73, mapped=True)
 
     def test_full_small_panels_refine_once(self):
         checkFull(self, False, 53)

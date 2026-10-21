@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
-from helpers import assertValid, packGenotypes, writePlink
+from helpers import assertValid, packGenotypes, sharedAls, writePlink
 
 from fastmixture2 import defaults, functions, kernels, shared, svd, utils
 from fastmixture2 import fastmixture2 as app
@@ -297,6 +297,7 @@ class SubsetKernelTest(unittest.TestCase):
                 patch.object(defaults, "INITIALIZATION_MARKERS", m),
                 patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
                 patch.object(defaults, "ALS_MAX_ITERATIONS", it),
+                patch.object(utils, "factorALS", side_effect=sharedAls()) as als,
                 patch.object(shared, "countPackedRows", wraps=shared.countPackedRows),
             ):
                 p0, q0 = utils.initializeUnsupervised(sub, K, r0)
@@ -314,6 +315,7 @@ class SubsetKernelTest(unittest.TestCase):
                 del ps
                 with patch.object(functions, "sqpRun", side_effect=refine) as stage:
                     p, q = utils.initializeUnsupervised(G, K, r1, run=run)
+                self.assertEqual(als.call_count, 2)
                 self.assertEqual(stage.call_count, 1)
                 save.assert_not_called()
                 self.assertEqual(run["init"]["markers"], m)

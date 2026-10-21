@@ -8,7 +8,7 @@ import unittest
 
 import numpy as np
 
-from fastmixture2 import functions, gpu, kernels, sqp
+from fastmixture2 import functions, gpu, kernels, sqp, utils
 from fastmixture2.kernels import isFoldMasked, packedGenotypes
 
 
@@ -108,6 +108,32 @@ def assertValid(p, q):
     assert np.all((p >= 1e-5) & (p <= 1.0 - 1e-5))
     assert np.all((q >= 0.0) & (q <= 1.0))
     np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
+
+
+### Compare SVD spectra, subspaces and reconstruction without fixing vector signs
+def assertSvd(a, b, atol=2e-6, rtol=2e-6):
+    u, s, v = a
+    u0, s0, v0 = b
+    np.testing.assert_allclose(s, s0, atol=atol, rtol=rtol)
+    for x, y in ((u, u0), (v, v0)):
+        np.testing.assert_allclose(x @ x.T, y @ y.T, atol=atol, rtol=rtol)
+    np.testing.assert_allclose((u * s) @ v.T, (u0 * s0) @ v0.T, atol=atol, rtol=rtol)
+
+
+### Check independent FP32 SVDs before sharing inputs to real ALS maps
+def sharedAls():
+    als, factors = utils.factorALS, []
+
+    def factor(U, S, V, *args, **kw):
+        if factors:
+            np.testing.assert_allclose(
+                (U * S) @ V.T, (factors[0] * factors[1]) @ factors[2].T, atol=2e-6, rtol=2e-6
+            )
+        else:
+            factors.extend((U.copy(), S.copy(), V.copy()))
+        return als(*factors, *args, **kw)
+
+    return factor
 
 
 ### Compute an observed-entry reference EM map

@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from helpers import loadCupy, packGenotypes, writeBeagle
+from helpers import assertSvd, loadCupy, packGenotypes, writeBeagle
 
 from fastmixture2 import defaults, gpu, kernels, utils
 
@@ -77,8 +77,7 @@ class SvdCacheTest(unittest.TestCase):
                 with patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", 0):
                     ref = gpu._randomSVD(cp, np, T, s, 3, 2, np.random.default_rng(958))
                 out = gpu._randomSVD(cp, np, T, s, 3, 2, np.random.default_rng(958))
-                for a, b in zip(out, ref, strict=True):
-                    np.testing.assert_allclose(a, b, atol=2e-6, rtol=2e-6)
+                assertSvd(out, ref)
 
     def test_cache_obeys_workspace_and_device_reserve(self):
         cp = loadCupy()
