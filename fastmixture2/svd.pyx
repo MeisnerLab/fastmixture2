@@ -8,7 +8,9 @@ __author__ = "Jonas Meisner"
 from cython.parallel import prange
 from libc.math cimport fmaxf, fminf, sqrt
 from libc.stdint cimport uint8_t, uint32_t, uint64_t
-from fastmixture2.packed cimport decodePacked, flatLikelihood, fm_packed_center, fm_simd_init, heldOut
+from fastmixture2.packed cimport (
+    decodePacked, flatLikelihood, fm_packed_center, fm_packed_center64, fm_simd_init, heldOut
+)
 
 ctypedef uint8_t u8
 ctypedef uint32_t u32
@@ -166,6 +168,20 @@ cpdef void plinkChunkPacked(
             )
         else:
             _fillPackedRow(&B[marker, 0], &X[j, 0], N, center)
+
+
+### Widen centered genotypes directly into a float64 tile
+cpdef void plinkChunkPacked64(
+        const u8[:, ::1] B, f64[:, ::1] X,
+        const f32[::1] f, const Py_ssize_t N, const Py_ssize_t m
+    ) noexcept nogil:
+    cdef:
+        Py_ssize_t j, marker
+        f32 center
+    for j in prange(X.shape[0], schedule="static"):
+        marker = m + j
+        center = 2.0 * f[marker]
+        fm_packed_center64(&B[marker, 0], &X[j, 0], N, center)
 
 
 ### Load one indexed centered packed tile

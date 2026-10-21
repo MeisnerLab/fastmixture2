@@ -759,16 +759,16 @@ def initializeRandom(G, K, rng):
     return P, Q
 
 
-### Initialize P/Q from pooled frequencies or SVD/ALS
-def initializeUnsupervised(
-    G, K, rng, strict=True, marker_count=None, power_iterations=None, als=None
-):
+### Initialize P/Q from pooled frequencies or SVD/ALS and subset refinement
+def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=None):
     from fastmixture2 import kernels
 
     K = defaults.validateK(K)
-    M, N, _ = kernels.validateStorage(G)
+    M, N, gl = kernels.validateStorage(G)
     if K > min(M, N):
         raise ValueError("K exceeds the data matrix dimensions")
+    if run is not None:
+        run.pop("init", None)
     f = np.empty(M, dtype=np.float32)
     kernels.estimateFreq(G, f, empty=-1.0)
     _saveFrequencyCache(G, f)
@@ -776,32 +776,132 @@ def initializeUnsupervised(
     if K == 1:
         return np.clip(f[:, None].astype(float), 1e-5, 1.0 - 1e-5), np.ones((N, 1))
 
-    B = defaults.initializationMarkerCount(M) if marker_count is None else min(M, int(marker_count))
-    if B <= 0:
-        raise ValueError("Initialization marker count must be positive")
-    power = defaults.SVD_POWER_ITERATIONS if power_iterations is None else int(power_iterations)
-    if power < 0:
-        raise ValueError("SVD power iterations must be non-negative")
-    s = initializationMarkers(M, B) if B < M else None
+    refine = _subsetMarkers(G, run)
+    m = defaults.initializationMarkerCount(M)
+    s = initializationMarkers(M, m) if m < M else None
     c = defaults.svdMarkerChunk(N)
-    U, S, V = randomSVD(G, f, K - 1, B, c, power, rng, s)
-    if B < M:
-        P, Q = factorSubStream(
-            G, U, S, V, f, s, c, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng, als=als
+    U, S, V = randomSVD(G, f, K - 1, m, c, defaults.SVD_POWER_ITERATIONS, rng, s)
+    if s is not None and not refine:
+        return factorSubStream(
+            G, U, S, V, f, s, c, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng
         )
-    else:
-        P, Q = factorALS(
-            U,
-            S,
-            V,
-            f,
-            defaults.ALS_MAX_ITERATIONS,
-            defaults.ALS_TOLERANCE,
-            rng,
-            gl=isLikelihood(G),
-            als=als,
-        )
+    P, Q = factorALS(
+        U,
+        S,
+        V,
+        f[s] if s is not None else f,
+        defaults.ALS_MAX_ITERATIONS,
+        defaults.ALS_TOLERANCE,
+        rng,
+        gl=gl,
+    )
+    del U, S, V
+    if refine:
+        if fit is None:
+            from fastmixture2 import functions
+
+            fit = functions.likelihoodRun if gl else functions.sqpRun
+        _refineSubset(G, P, Q, s, run, fit, limit)
+        P0 = P
+        P = _projectP(G, f, Q)
+        P[s] = P0
     return P, Q
+
+
+### Gather selected rows within the copy budget
+def _subsetData(G, s, limit):
+    X = G["data"]
+    shape = (len(s), *X.shape[1:])
+    row = X[0].nbytes
+    mapped = len(s) * row > limit
+    if mapped:
+        r = max(1, min(defaults.SVD_CHUNK_MARKERS, limit // row))
+        with tempfile.TemporaryFile(prefix=".fastmixture2-init-", buffering=0) as out:
+            for b in range(0, len(s), r):
+                X[s[b : b + r]].tofile(out)
+            X = np.memmap(out, mode="r", dtype=X.dtype, shape=shape)
+    else:
+        X = X[s]
+    if isLikelihood(G):
+        return likelihoodData(X, mapped=mapped, check=False)
+    return packedGenotypes(X, G["samples"], mapped=mapped)
+
+
+### Refine subset P/Q with isolated fit settings
+def _refineSubset(G, P, Q, s, run, fit, limit=None):
+    from fastmixture2.functions import logInfo
+
+    N, m = Q.shape[0], len(s)
+    limit = defaults.SVD_WORKSPACE_BYTES if limit is None else limit
+    X = _subsetData(G, s, limit)
+    nrm = np.full(N, 2.0 * m)
+    if not isLikelihood(G):
+        shared.countPackedRows(X["data"], nrm, N)
+        if np.min(nrm) == 0:
+            return
+    opt = {} if run is None else run
+    sub = {
+        "iter": opt.get("iter", 1000),
+        "tole": opt.get("tole", defaults.OPTIMIZER_TOLERANCE),
+        "check": 1,
+        "quiet": True,
+    }
+    res = fit(X, P, Q, nrm, None, sub)
+    del X
+    if run is not None:
+        run["init"] = {**res, "markers": m}
+        logInfo(
+            run,
+            f"Subset refinement: {m} SNPs | {res['iter']} SQP iterations | "
+            f"{res['elapsed']:.1f} s | {res['status']}",
+        )
+
+
+### Select a proper subset without leaking held-out genotypes
+def _subsetMarkers(G, run):
+    M, _ = genotypeShape(G)
+    m = defaults.initializationMarkerCount(M)
+    opt = {} if run is None else run
+    if isFoldMasked(G) or m == M or opt.get("iter", 1000) <= 0:
+        return 0
+
+    return m
+
+
+### Fit full-marker frequencies at fixed ancestry proportions
+def _projectP(G, f, Q):
+    M, N = genotypeShape(G)
+    A = np.ascontiguousarray(_projectCoef(Q).T)
+    gl = isLikelihood(G)
+    r = max(
+        1, min(defaults.SVD_CHUNK_MARKERS, defaults.SVD_WORKSPACE_BYTES // ((12 if gl else 8) * N))
+    )
+    X = np.empty((r, N), dtype=np.float64)
+    T = np.empty((r, N), dtype=np.float32) if gl else None
+    P = np.empty((M, Q.shape[1]), dtype=np.float64)
+    for b in range(0, M, r):
+        e = min(b + r, M)
+        x = X[: e - b]
+        if gl:
+            _centeredChunk(G, T[: e - b], f, b)
+            np.copyto(x, T[: e - b])
+        else:
+            svd.plinkChunkPacked64(G["data"], x, f, N, b)
+        np.matmul(x, A, out=P[b:e])
+        P[b:e] *= 0.5
+        P[b:e] += f[b:e, None]
+        np.clip(P[b:e], 1e-5, 1.0 - 1e-5, out=P[b:e])
+    return P
+
+
+### Solve fixed-Q projection coefficients with a QR fallback
+def _projectCoef(Q):
+    Q = np.asarray(Q, dtype=np.float64)
+    C = _alsNormal(Q.T @ Q, Q.T)
+    if C is None:
+        U, R = np.linalg.qr(Q, mode="reduced")
+        C = np.linalg.lstsq(R, U.T, rcond=defaults.ALS_RCOND)[0]
+    return C
 
 
 ### Select one deterministic midpoint marker per genome-wide stratum
@@ -1095,47 +1195,47 @@ def _factorALS(X, W, iter, tole, rng):
 
 
 ### Factor one randomized SVD into ancestry parameters
-def factorALS(U, S, V, f, iter, tole, rng, gl=False, als=None):
+def factorALS(U, S, V, f, iter, tole, rng, gl=False):
     X, W = _alsFactors(U, S, V, f)
-    P, Q = (_factorALS if als is None else als)(X, W, iter, tole, rng)
+    P, Q = _factorALS(X, W, iter, tole, rng)
     return _finishALS(P, Q, gl)
 
 
 ### Fit the SVD subset before one order-preserving full ALS sweep
-def factorSub(U_sub, U_all, S, V, f, s, iter, tole, rng, gl=False, als=None):
-    X, W = _alsFactors(U_sub, S, V, f[s])
-    P0, Q = (_factorALS if als is None else als)(X, W, iter, tole, rng)
+def factorSub(U0, U, S, V, f, s, iter, tole, rng, gl=False):
+    X, W = _alsFactors(U0, S, V, f[s])
+    P0, Q = _factorALS(X, W, iter, tole, rng)
     del X, P0
 
-    X = (U_all, 0.5 * S.astype(np.float64), f)
+    X = (U, 0.5 * S.astype(np.float64), f)
     P = _alsStep(Q, X, W, svd.projectP)
     Q = _alsStep(P, W, X, svd.projectQ)
     return _finishALS(P, Q, gl)
 
 
 ### Stream the full-marker SVD projection into one final ALS sweep
-def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng, als=None):
+def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng):
     gl = isLikelihood(G)
     M, N = genotypeShape(G)
     r = U.shape[1]
     X0, W = _alsFactors(U, S, V, f[s])
-    P0, Q = (_factorALS if als is None else als)(X0, W, iter, tole, rng)
+    P0, Q = _factorALS(X0, W, iter, tole, rng)
     del X0, P0
 
     A = _alsRegression(Q, W).T
     Z = np.ascontiguousarray(V * (1.0 / S))
-    S64 = 0.5 * S.astype(np.float64)
-    X_buf = np.empty((min(chunk, M), N), dtype=np.float32)
-    U_buf = np.empty((min(chunk, M), r), dtype=np.float32)
+    D = 0.5 * S.astype(np.float64)
+    T = np.empty((min(chunk, M), N), dtype=np.float32)
+    H = np.empty((min(chunk, M), r), dtype=np.float32)
 
     # Regenerate augmented tiles for the QR fallback
     def projected(b, e):
-        X, U1 = X_buf[: e - b], U_buf[: e - b]
+        X, U1 = T[: e - b], H[: e - b]
         _centeredChunk(G, X, f, b)
         np.dot(X, Z, out=U1)
         lo, hi = np.searchsorted(s, (b, e), side="left")
         U1[s[lo:hi] - b] = U[lo:hi]
-        return _alsBlock((U1, S64, f[b:e]), 0, e - b)
+        return _alsBlock((U1, D, f[b:e]), 0, e - b)
 
     P = np.empty((M, Q.shape[1]), dtype=np.float32)
     PP = np.zeros((Q.shape[1], Q.shape[1]), dtype=np.float64)

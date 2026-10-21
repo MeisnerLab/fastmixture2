@@ -22,15 +22,14 @@ class SvdCacheTest(unittest.TestCase):
             L = rng.dirichlet([0.4, 0.4, 0.4], (31, 257)).astype(np.float32)
             G = kernels.likelihoodData(L)
             f = np.linspace(0.2, 0.8, 31, dtype=np.float32)
-            for cached in (False, True):
-                X = {**G, "freq": f} if cached else G
+            for readonly in (False, True):
+                f.setflags(write=not readonly)
+                X = {**G, "freq": f}
                 with (
-                    self.subTest(cached=cached),
+                    self.subTest(readonly=readonly),
                     patch.object(gpu, "_svdTiles", side_effect=AssertionError("SVD allocated")),
                 ):
-                    p, q = gpu.initializeUnsupervised(
-                        X, 1, np.random.default_rng(956), f=None if cached else f
-                    )
+                    p, q = gpu.initializeUnsupervised(X, 1, np.random.default_rng(956))
                 np.testing.assert_array_equal(p[:, 0], f.astype(float))
                 np.testing.assert_array_equal(q, np.ones((257, 1)))
         finally:

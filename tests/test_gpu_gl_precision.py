@@ -149,6 +149,8 @@ class GlDispatchTest(unittest.TestCase):
                             self.assertEqual(D["p_sqp32"] is not None, mixed and K <= 3)
                         if D["blas"] is not None:
                             self.assertEqual(D["blas"]["solve_p"] is None, fixed)
+                            self.assertEqual(D["blas"]["solve"] is not None, K >= 8)
+                            self.assertEqual(C["blas"]["solve"] is not None, K >= 8)
                             self.assertIsNone(D["blas"]["hq"])
                         if "tiled" in D:
                             self.assertNotIn("p32", D["tiled"])
@@ -477,6 +479,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
                         prefetch=False,
                         exact=True,
                         fixed=fixed,
+                        mixed=not off,
                     )
                     return gpu._prepareOptimizer(d, y, fixed)
 
@@ -510,7 +513,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
                     res = gpu.likelihoodRun(
                         G, p, q, np.full(q.shape[0], 2.0 * p.shape[0]), y, run, fixed=fixed
                     )
-                self.assertEqual(any(phases), not stream and not off)
+                self.assertEqual(any(phases), not off)
                 self.assertTrue(any(not v for v in phases))
                 self.assertTrue(all(b >= a - 1e-7 for a, b in zip(scores, scores[1:])))
                 self.assertNotEqual(res["status"], "numerical failure")
@@ -548,17 +551,37 @@ class GlPrecisionCudaTest(unittest.TestCase):
     def test_small_gain_requires_an_exact_window_and_independent_em(self):
         cp = loadCupy()
         select, proposal = gpu._selectBackend, gpu._sqpProposal
-        for fixed in (False, True):
-            G, p, q = fixture()
+        for K, fixed, stream in (
+            (K, fixed, stream)
+            for K in (3, 5, 17)
+            for fixed in (False, True)
+            for stream in (False, True)
+        ):
+            G, p, q = fixture(K)
             phases, checks = [], []
 
             def backend(*args, **kwargs):
-                d = select(*args, **kwargs)
+                if stream:
+                    d = gpu._likelihoodStreamedBackend(
+                        cp,
+                        np,
+                        G,
+                        p,
+                        q,
+                        max_bytes=11 * G["data"][0].nbytes,
+                        prefetch=False,
+                        exact=True,
+                        fixed=fixed,
+                        mixed=True,
+                    )
+                    d = gpu._prepareOptimizer(d, None, fixed)
+                else:
+                    d = select(*args, **kwargs)
                 key = "map_q" if fixed else "map"
                 em = d[key]
 
                 def check(*args, **kwargs):
-                    if len(phases) == 11:
+                    if len(phases) == 1 + defaults.LIKELIHOOD_CONVERGENCE_WINDOW:
                         checks.append(len(args))
                     return em(*args, **kwargs)
 

@@ -805,6 +805,13 @@ def _run(args, stack):
     else:
         boot_h, b_chr = utils.bootBlock(args.bfile, M, args.bootstrap_block)
 
+    run = {
+        "iter": args.iter,
+        "tole": args.tole,
+        "check": check,
+        "gpu": use_gpu,
+        "log": runtime.append,
+    }
     print("\nInitialization:")
     resumed = pops = y = None
     if args.resume is not None:
@@ -894,10 +901,12 @@ def _run(args, stack):
             elif use_gpu:
                 from fastmixture2 import gpu
 
-                P, Q = gpu.initializeUnsupervised(G, args.K, rng)
+                P, Q = gpu.initializeUnsupervised(G, args.K, rng, run=run)
             else:
-                P, Q = utils.initializeUnsupervised(G, args.K, rng)
+                P, Q = utils.initializeUnsupervised(G, args.K, rng, run=run)
             sec = time() - ts
+            if "init" in run:
+                label = "SVD/ALS and subset refinement"
             functions.printTiming(f"{label}.", sec, replace=True)
             runtime.append(f"{label}: {sec:.1f} s")
         else:
@@ -910,14 +919,6 @@ def _run(args, stack):
     if inputKey(args) != src_key:
         raise ValueError("Analysis inputs changed while reading")
 
-    # Build the optimizer settings
-    run = {
-        "iter": args.iter,
-        "tole": args.tole,
-        "check": check,
-        "gpu": use_gpu,
-        "log": runtime.append,
-    }
     if resumed is not None:
         if not use_gpu:
             like = functions._loglike(G, q_nrm)

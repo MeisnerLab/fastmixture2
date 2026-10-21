@@ -440,7 +440,7 @@ class PrecisionHostTest(unittest.TestCase):
                 gpu._residentBackend(None, np, None, p, q, mixed=mixed)
             self.assertEqual(build.call_args.kwargs["mixed"], mixed)
 
-    def test_exact_and_streamed_workspaces_omit_float32_storage(self):
+    def test_called_workspaces_allocate_float32_only_when_enabled(self):
         cp = SimpleNamespace(
             empty=np.empty,
             empty_like=np.empty_like,
@@ -480,12 +480,11 @@ class PrecisionHostTest(unittest.TestCase):
                             prefetch=False,
                             **({"max_bytes": 7 * g["data"][0].nbytes} if stream else {}),
                         )
-                    enabled = mixed and not stream
                     w = d["tiled"]
-                    self.assertEqual("p32" in w, enabled)
-                    self.assertEqual("q32" in w, enabled)
-                    self.assertEqual("tile_weights32" in names, enabled)
-                    self.assertEqual("tile_outer32" in names, enabled)
+                    self.assertEqual("p32" in w, mixed)
+                    self.assertEqual("q32" in w, mixed)
+                    self.assertEqual("tile_weights32" in names, mixed)
+                    self.assertEqual("tile_outer32" in names, mixed)
                     size = sum(a.nbytes for a in w.values() if isinstance(a, np.ndarray))
                     limit = (
                         defaults.GPU_SQP_WORKSPACE_BYTES

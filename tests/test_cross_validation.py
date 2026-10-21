@@ -301,24 +301,17 @@ class CrossValidationTest(unittest.TestCase):
 
         a = kernels.foldView(g, fold, folds, seed)
         b = kernels.foldView(kernels.likelihoodData(changed, check=False), fold, folds, seed)
-        with patch.object(defaults, "ALS_MAX_ITERATIONS", 5):
-            for m in (None, 23):
-                with self.subTest(markers=m):
+        with (
+            patch.object(defaults, "ALS_MAX_ITERATIONS", 5),
+            patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+        ):
+            for m in (73, 23):
+                with self.subTest(markers=m), patch.object(defaults, "INITIALIZATION_MARKERS", m):
                     p_a, q_a = utils.initializeUnsupervised(
-                        a,
-                        3,
-                        np.random.default_rng(312),
-                        strict=False,
-                        marker_count=m,
-                        power_iterations=1,
+                        a, 3, np.random.default_rng(312), strict=False
                     )
                     p_b, q_b = utils.initializeUnsupervised(
-                        b,
-                        3,
-                        np.random.default_rng(312),
-                        strict=False,
-                        marker_count=m,
-                        power_iterations=1,
+                        b, 3, np.random.default_rng(312), strict=False
                     )
                     self.assertEqual(p_a.shape, (73, 3))
                     self.assertEqual(q_a.shape, (31, 3))

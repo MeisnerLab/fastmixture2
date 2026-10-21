@@ -115,15 +115,12 @@ class InitializationTest(unittest.TestCase):
         packed = packGenotypes(geno)
         with self.assertRaises(ValueError):
             utils.initializeUnsupervised(packed, K, np.random.default_rng(31))
-        with patch.object(defaults, "ALS_MAX_ITERATIONS", 5):
-            p, q = utils.initializeUnsupervised(
-                packed,
-                K,
-                np.random.default_rng(31),
-                strict=False,
-                marker_count=80,
-                power_iterations=1,
-            )
+        with (
+            patch.object(defaults, "ALS_MAX_ITERATIONS", 5),
+            patch.object(defaults, "INITIALIZATION_MARKERS", 80),
+            patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+        ):
+            p, q = utils.initializeUnsupervised(packed, K, np.random.default_rng(31), strict=False)
         assertValid(p, q)
 
     def test_initialization_markers_are_stratified_and_unique(self):
@@ -143,10 +140,12 @@ class InitializationTest(unittest.TestCase):
         )
 
     def test_subsampled_initialization_returns_genome_wide_parameters(self):
-        with patch.object(defaults, "ALS_MAX_ITERATIONS", 5):
-            p, q = utils.initializeUnsupervised(
-                packGenotypes(G), K, np.random.default_rng(31), marker_count=80, power_iterations=1
-            )
+        with (
+            patch.object(defaults, "ALS_MAX_ITERATIONS", 5),
+            patch.object(defaults, "INITIALIZATION_MARKERS", 80),
+            patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+        ):
+            p, q = utils.initializeUnsupervised(packGenotypes(G), K, np.random.default_rng(31))
         self.assertEqual(p.shape, (M, K))
         self.assertEqual(q.shape, (N, K))
         assertValid(p, q)

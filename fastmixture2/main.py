@@ -97,7 +97,7 @@ def buildParser():
         metavar="INT",
         type=int,
         default=1000,
-        help="Maximum number of final-optimizer iterations (1000)",
+        help="Maximum optimizer iterations per stage (1000)",
     )
     parser.add_argument(
         "--tole",

@@ -63,6 +63,7 @@ class GpuCalledTest(unittest.TestCase):
                     self.assertEqual(D["p_sqp"] is None, fixed)
                     if D["blas"] is not None:
                         self.assertEqual(D["blas"]["solve_p"] is None, fixed)
+                        self.assertEqual(D["blas"]["solve"] is not None, K >= 8)
 
     def test_gpu_blas_workspace_is_bounded(self):
         for M, N, K in ((20_000, 330, 4), (500_000, 3406, 10), (1_000_000, 500_000, 16)):
@@ -922,13 +923,16 @@ class CudaCalledTest(unittest.TestCase):
                 po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
                 pf, qf = cp.empty_like(po), cp.empty_like(qo)
                 states = []
-                solve = W["solve_q"]
+                solve, tile = W["solve_q"], W["solve"]
 
                 def record(grid, block, args):
-                    states.append((args[3].copy(), args[4].copy()))
-                    solve(grid, block, args)
+                    tiled = len(args) == 8
+                    i = 4 if tiled else 3
+                    states.append((args[i].copy(), args[i + 1].copy()))
+                    (tile if tiled else solve)(grid, block, args)
 
                 W["solve_q"] = V["solve_q"] = record
+                W["solve"] = V["solve"] = record if tile is not None else None
                 W["reuse"] = True
                 gpu._blasMap(D, D["P"], D["Q"], qo, True)
                 h = W["hq"].copy()

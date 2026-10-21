@@ -2,13 +2,13 @@
 
 [![Tests](https://github.com/MeisnerLab/fastmixture2/actions/workflows/ci.yml/badge.svg)](https://github.com/MeisnerLab/fastmixture2/actions/workflows/ci.yml)
 [![PyPI](https://img.shields.io/pypi/v/fastmixture2.svg)](https://pypi.org/project/fastmixture2/)
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://github.com/MeisnerLab/fastmixture2/blob/main/LICENSE)
 
 `fastmixture2` estimates ancestry proportions (`Q`) and ancestral allele
 frequencies (`P`) by maximum likelihood. It reads SNP-major PLINK genotypes
 or ANGSD Beagle genotype likelihoods. Unsupervised initialization uses SVD/ALS
-for K > 1. All modes use safeguarded SQP/ZAL updates on CPU or, with `--gpu`,
-on NVIDIA CUDA.
+for K > 1, with subset likelihood refinement for large panels.
+All modes use safeguarded SQP/ZAL updates on CPU or, with `--gpu`, on NVIDIA CUDA.
 
 ## Installation
 
@@ -28,7 +28,8 @@ Source builds need a C compiler with OpenMP. On macOS, install OpenMP with
 `brew install libomp`. On HPC, build on the compute-node type used for your
 analyses.
 
-With Conda, the [CPU](environment-cpu.yml) and [GPU](environment-gpu.yml)
+With Conda, the [CPU](https://github.com/MeisnerLab/fastmixture2/blob/main/environment-cpu.yml)
+and [GPU](https://github.com/MeisnerLab/fastmixture2/blob/main/environment-gpu.yml)
 environments retain native CPU tuning. Run from the cloned repository:
 
 ```bash
@@ -39,7 +40,7 @@ conda activate fastmixture2-cpu
 For GPU use, select `environment-gpu.yml` and activate `fastmixture2-gpu`.
 
 PyPI wheels cover Linux (glibc) and macOS 14 or newer, on x86-64 and ARM64.
-They are portable and select SIMD kernels when available:
+They use AVX2 on supported x86-64 CPUs and NEON on ARM64, including Apple Silicon:
 
 ```bash
 python -m pip install fastmixture2
@@ -102,20 +103,39 @@ fastmixture2 --bfile cohort --K 5 --threads 8 --gpu --out cohort.gpu
 CPU and CUDA support `1 <= K <= 128` for both input formats in all modes.
 CUDA keeps input data on the GPU when they fit and streams in blocks otherwise.
 Small CPU/GPU differences can arise from floating-point arithmetic.
-At K > 1, CUDA SVD starts at 256 samples. Large ALS factors at K <= 8 use
-CUDA ALS with float64 contractions. Smaller or high-K factors retain CPU ALS.
-Resident PLINK CUDA fits use float32 SQP statistics while gains remain material,
-then switch to float64 refinement. There is no fixed float32 iteration cap.
+
+At K > 1, unsupervised initialization uses 10 SVD power iterations on all SNPs
+up to 50,000, or a genome-wide 50,000-SNP subset otherwise. Larger panels refine
+subset Q/P with SQP/ZAL, then fit full-marker P by least squares at fixed Q and
+retain the refined subset rows. This applies to both input formats, including
+missing genotypes.
+Panels up to 50,000 SNPs proceed directly from SVD/ALS to full-data refinement,
+without a duplicate subset fit or projection. For PLINK, subset refinement is
+skipped if any sample has no observed subset genotypes. Exact CV folds and
+`--iter 0` retain SVD/ALS without subset likelihood refinement.
+
+Subsets exceeding 512 MiB on CPU or 256 MiB on CUDA are built in bounded blocks
+into a temporary memory-mapped file. CUDA streams the subset when it does not
+fit in VRAM. Temporary files use `TMPDIR`, which can point to disk-backed scratch
+storage.
+
+CUDA SVD starts at 256 samples. Both devices use CPU ALS with float64
+contractions. Fixed-Q P projection uses float64 products on CPU and float32
+products on CUDA.
+
+Resident and streamed PLINK CUDA fits use float32 SQP statistics while gains
+remain material, then switch to float64 refinement. There is no fixed float32
+iteration cap. Tile products use float32, with float64 sums across tiles.
 Parameters, constrained solves and likelihood checks stay in float64.
-PLINK cuBLAS uses float32 tile products with float64 accumulation.
 
 Genotype-likelihood fits use Q-first SQP/ZAL on both CPU and CUDA, with exact
-EM/QN rescue and an independent EM check before convergence. Resident CUDA
-fits start with float32 probabilities, derivatives and statistics,
+EM/QN rescue and an independent EM check before convergence. CUDA fits start
+with float32 probabilities, derivatives and statistics in either storage mode,
 then switch to float64 refinement. Near frequency bounds, GL probabilities
 and derivatives use float64. cuBLAS tile sums, parameters, solves and scores stay
 in float64.
-CPU and CUDA start directly with SQP. `--iter` limits refinement.
+CPU and CUDA start directly with SQP and use ZAL history depth 3.
+`--iter` and `--tole` apply to each SQP/ZAL stage.
 EM skips missing genotypes and exactly uniform likelihood triplets, with
 normalization over informative entries. Nonuniform likelihoods are retained.
 Full likelihood scores retain the constant contribution from uniform triplets.
@@ -127,13 +147,16 @@ use 4096-sample shards with a separate 4 GiB cap. Optional update caches
 remain capped at 64 MiB. Input storage, factors and optimizer history are
 additional allocations.
 
-Resident CUDA uses native kernels at K = 1..3 and tiled cuBLAS for Q and P
-at K = 4..16 during float32 refinement, regardless of input format or dataset size.
-Tiles share at most 64 MiB of scratch and keep float32 copies of P and Q.
-Solves and likelihood checks remain in float64. At K <= 16, final refinement
-and streamed fits use native float64 kernels, except resident GL P updates at
-K = 8..16 with up to 1024 samples. Those share the tiled cuBLAS P routine and
-keep combined scratch within 64 MiB.
+At K <= 16, CUDA fits use native kernels at K = 1..3
+and tiled cuBLAS at K = 4..16 during float32 refinement. Resident tiles share
+64 MiB of scratch and keep float32 copies of P and Q. At K = 8..16,
+resident mixed fits reuse frequency scratch for cooperative float64 solves.
+Tiles that cannot hold the solve tables use the native solve. Streamed fits keep
+float32 copies within tiles and reuse their float64 Q-statistics buffers, with
+up to 128 MiB of compute scratch.
+Final refinement uses native float64 kernels, except
+resident GL P updates at K = 8..16 with up to 1024 samples. Those share the tiled
+cuBLAS P routine and keep combined scratch within 64 MiB.
 Unsupervised resident PLINK fits at K = 10..16 keep the first eight iterations
 fresh, then alternate Q-Hessian reuse during float32 refinement. The cache is
 capped at 64 MiB. Weak cached proposals retry with fresh curvature, and
@@ -142,8 +165,8 @@ float64 refinement always uses fresh curvature.
 At K > 16, CUDA uses tiled cuBLAS statistics and a cooperative active-set
 solver for both input formats. Resident and bootstrap maps share 64 MiB of
 scratch. Streamed maps allow up to 128 MiB of compute scratch and 512 MiB of
-Q statistics, with free-VRAM guards. Curvature stays fresh. Larger K still
-increases compute cost, especially for the quadratic solves.
+Q statistics, with free-VRAM guards. Streamed tiles adapt to the panel width,
+with at most 8192 rows within the same memory caps. Curvature stays fresh.
 
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-10`.
 `--threads` caps CPU computation, including BLAS and GPU host copies.
@@ -303,4 +326,4 @@ fastmixture2 does not create filesystem locks or require private lock directorie
 ## Authors and license
 
 Lisa Thunegard and Jonas Meisner. Developed at **MeisnerLab** and distributed
-under the [GNU General Public License v3.0](LICENSE).
+under the [GNU General Public License v3.0](https://github.com/MeisnerLab/fastmixture2/blob/main/LICENSE).

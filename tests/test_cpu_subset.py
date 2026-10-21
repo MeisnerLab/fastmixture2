@@ -1,0 +1,329 @@
+"""Check bounded CPU subset refinement and fixed-Q projection."""
+
+__author__ = "Jonas Meisner"
+
+import os
+import tempfile
+import unittest
+import weakref
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import numpy as np
+from helpers import assertValid, packGenotypes, writePlink
+
+from fastmixture2 import defaults, functions, kernels, shared, svd, utils
+from fastmixture2 import fastmixture2 as app
+from fastmixture2.main import buildParser
+
+
+### Check native decoding, least squares and bounded projection tiles
+class ProjectionTest(unittest.TestCase):
+    def test_projection_matches_dense_least_squares_and_allele_flips(self):
+        rng = np.random.default_rng(791)
+        M, N = 139, 53
+        g = rng.integers(0, 3, (M, N), dtype=np.uint8)
+        G = packGenotypes(g)
+        G["data"].setflags(write=False)
+        f = (g.mean(axis=1) * 0.5).astype(np.float32)
+        f.setflags(write=False)
+        decode = svd.plinkChunkPacked64
+        for K, singular in ((2, False), (5, False), (5, True), (16, False)):
+            q = rng.dirichlet(np.full(K, 0.7), N)
+            if singular:
+                q[:, -1] = q[:, -2]
+                q /= q.sum(axis=1, keepdims=True)
+            q.setflags(write=False)
+            before = q.copy()
+            x = g.astype(float) - 2.0 * f[:, None]
+            ref = np.clip(
+                f[:, None] + 0.5 * x @ np.linalg.pinv(q, rcond=defaults.ALS_RCOND).T,
+                1e-5,
+                1.0 - 1e-5,
+            )
+            for qr in (False, True):
+                seen = []
+
+                def center(B, tile, freq, samples, b):
+                    self.assertLessEqual(tile.shape[0], 13)
+                    self.assertEqual(tile.dtype, np.float64)
+                    self.assertEqual(samples, N)
+                    seen.append((b, tile.shape[0]))
+                    return decode(B, tile, freq, samples, b)
+
+                normal = utils._alsNormal
+                with (
+                    self.subTest(K=K, singular=singular, qr=qr),
+                    patch.object(defaults, "SVD_CHUNK_MARKERS", M),
+                    patch.object(defaults, "SVD_WORKSPACE_BYTES", 13 * 8 * N),
+                    patch.object(svd, "plinkChunkPacked64", side_effect=center),
+                    patch.object(
+                        utils, "_alsNormal", side_effect=(lambda *_: None) if qr else normal
+                    ),
+                    patch.object(np.linalg, "qr", wraps=np.linalg.qr) as fallback,
+                ):
+                    p = utils._projectP(G, f, q)
+                    self.assertEqual(fallback.call_count, int(qr or singular))
+                    self.assertEqual(seen[-1], (130, 9))
+                    p1 = utils._projectP(packGenotypes(2 - g), 1.0 - f, q)
+                self.assertEqual(p.dtype, np.float64)
+                np.testing.assert_allclose(p, ref, atol=3e-6, rtol=0)
+                np.testing.assert_allclose(p1, 1.0 - p, atol=3e-6, rtol=0)
+                np.testing.assert_array_equal(q, before)
+                assertValid(p, q)
+
+
+### Check subset eligibility and preservation of existing initialization profiles
+class SubsetPlanTest(unittest.TestCase):
+    def test_retained_factors_and_scratch_have_bounded_lifetimes(self):
+        M, N, K, m = 67, 43, 3, 20
+        G = packGenotypes(np.ones((M, N), dtype=np.uint8))
+        refs, want = {}, {}
+
+        def svd(*args):
+            out = (np.ones((m, K - 1)), np.ones(K - 1), np.ones((N, K - 1)))
+            refs.update((name, weakref.ref(a)) for name, a in zip(("U", "S", "V"), out))
+            return out
+
+        def factor(*args, **kw):
+            p, q = np.full((m, K), 0.4), np.full((N, K), 1.0 / K)
+            refs["P"] = weakref.ref(p)
+            return p, q
+
+        def fit(X, P, Q, nrm, y, run):
+            self.assertTrue(all(refs[name]() is None for name in ("U", "S", "V")))
+            refs["X"] = weakref.ref(X["data"])
+            P[:] = np.linspace(0.1, 0.9, m * K).reshape(m, K)
+            Q[:] = [0.0, 0.25, 0.75]
+            want["P"], want["Q"] = P.copy(), Q.copy()
+            return {"iter": 1, "elapsed": 0.0, "status": "iteration limit"}
+
+        def project(X, f, Q):
+            self.assertEqual(set(refs), {"U", "S", "V", "P", "X"})
+            self.assertTrue(all(refs[name]() is None for name in ("U", "S", "V", "X")))
+            self.assertIsNotNone(refs["P"]())
+            np.testing.assert_array_equal(Q, want["Q"])
+            return np.full((M, K), 0.6)
+
+        with (
+            patch.object(defaults, "INITIALIZATION_MARKERS", m),
+            patch.object(utils, "randomSVD", new=svd),
+            patch.object(utils, "factorALS", new=factor),
+            patch.object(functions, "sqpRun", new=fit),
+            patch.object(utils, "_projectP", new=project),
+        ):
+            p, q = utils.initializeUnsupervised(G, K, np.random.default_rng(1))
+        s = utils.initializationMarkers(M, m)
+        keep = np.ones(M, dtype=bool)
+        keep[s] = False
+        np.testing.assert_array_equal(p[s], want["P"])
+        np.testing.assert_array_equal(p[keep], np.full((M - m, K), 0.6))
+        np.testing.assert_array_equal(q, want["Q"])
+        self.assertIsNone(refs["P"]())
+        assertValid(p, q)
+
+    def test_selection_uses_every_proper_subset_without_scanning(self):
+        N, m = 21, 20
+        for kind in ("called", "missing", "likelihood"):
+            g = (np.arange(43 * N).reshape(43, N) % 3).astype(np.uint8)
+            if kind == "missing":
+                g[0, 0] = 9
+            G = (
+                packGenotypes(g)
+                if kind != "likelihood"
+                else kernels.likelihoodData(np.full((43, N, 3), 1 / 3, dtype=np.float32))
+            )
+            with (
+                self.subTest(kind=kind),
+                patch.object(defaults, "INITIALIZATION_MARKERS", m),
+                patch.object(shared, "countPackedRows", side_effect=AssertionError("Full scan")),
+            ):
+                self.assertEqual(utils._subsetMarkers(G, None), m)
+                self.assertEqual(utils._subsetMarkers(G, {"iter": 0}), 0)
+                self.assertEqual(utils._subsetMarkers(kernels.foldView(G, 0, 3, 19), None), 0)
+                for rows in (m - 1, m, m + 1, 2 * m - 1, 2 * m):
+                    small = {**G, "data": G["data"][:rows]}
+                    self.assertEqual(utils._subsetMarkers(small, None), m if rows > m else 0)
+
+    def test_default_boundary_is_fifty_thousand_markers(self):
+        for M in (49_999, 50_000, 50_001, 99_999, 100_000):
+            G = kernels.packedGenotypes(np.full((M, 1), 255, dtype=np.uint8), 1)
+            with self.subTest(M=M):
+                self.assertEqual(utils._subsetMarkers(G, None), 50_000 if M > 50_000 else 0)
+
+    def test_masked_folds_and_zero_iterations_keep_svd_als(self):
+        M, N, K = 67, 43, 3
+        g = (np.arange(M * N).reshape(M, N) % 3).astype(np.uint8)
+        called = packGenotypes(g)
+        fold = kernels.foldView(called, 0, 3, 19)
+        p, q = np.full((M, K), 0.4), np.full((N, K), 1.0 / K)
+
+        cases = (("fold", fold), ("zero iterations", called))
+        for mode, G in cases:
+            seen = []
+
+            def svd(X, f, rank, B, chunk, powers, rng, s):
+                seen.append((B, powers))
+                return np.ones((B, rank)), np.ones(rank), np.ones((N, rank))
+
+            def freq(X, out, empty):
+                out.fill(0.5)
+
+            run = {"iter": 0 if mode == "zero iterations" else 3, "init": {"stale": True}}
+            with (
+                self.subTest(mode=mode),
+                patch.object(defaults, "INITIALIZATION_MARKERS", 30),
+                patch.object(defaults, "SVD_POWER_ITERATIONS", 7),
+                patch.object(kernels, "estimateFreq", side_effect=freq),
+                patch.object(utils, "randomSVD", side_effect=svd),
+                patch.object(utils, "factorSubStream", return_value=(p, q)) as factor,
+                patch.object(functions, "sqpRun", side_effect=AssertionError("Refined fallback")),
+            ):
+                P, Q = utils.initializeUnsupervised(
+                    G, K, np.random.default_rng(1), strict=False, run=run
+                )
+                self.assertEqual(seen, [(30, 7)])
+                self.assertNotIn("als", factor.call_args.kwargs)
+                self.assertNotIn("init", run)
+            assertValid(P, Q)
+
+    def test_single_component_skips_svd_and_refinement(self):
+        G = packGenotypes(np.ones((67, 43), dtype=np.uint8))
+        with (
+            patch.object(utils, "randomSVD", side_effect=AssertionError("Ran SVD")),
+            patch.object(utils, "_subsetMarkers", side_effect=AssertionError("Selected subset")),
+        ):
+            p, q = utils.initializeUnsupervised(G, 1, np.random.default_rng(1))
+            np.testing.assert_array_equal(p, np.full((67, 1), 0.5))
+            np.testing.assert_array_equal(q, np.ones((43, 1)))
+
+
+### Compare the public initializer with native SQP and an explicit seeded pipeline
+class SubsetKernelTest(unittest.TestCase):
+    def test_cli_keeps_subset_logs_and_checkpoints_separate(self):
+        rng = np.random.default_rng(794)
+        M, N, K, m = 139, 53, 6, 67
+        g = rng.integers(0, 3, (M, N), dtype=np.uint8)
+        sqp, seen = functions.sqpRun, []
+
+        def fit(G, P, Q, nrm, y, run, L0=None, fixed=False):
+            res = sqp(G, P, Q, nrm, y, run, L0=L0, fixed=fixed)
+            seen.append((P.shape[0], run.copy(), res))
+            return res
+
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            prefix, output, ckpt = root / "panel", root / "fit", root / "fit.npz"
+            writePlink(prefix, g)
+            args = ["--bfile", str(prefix), "--K", str(K), "--iter", "3", "--tole", "0"]
+            args += ["--threads", os.environ.get("OMP_NUM_THREADS", "1")]
+            args += ["--checkpoint", str(ckpt), "--out", str(output)]
+            args = buildParser().parse_args(args)
+            console = StringIO()
+            with (
+                patch.object(defaults, "INITIALIZATION_MARKERS", m),
+                patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+                patch.object(defaults, "ALS_MAX_ITERATIONS", 3),
+                patch.object(functions, "sqpRun", side_effect=fit),
+                patch.object(app, "saveCheckpoint", wraps=app.saveCheckpoint) as save,
+                patch.object(shared, "countPackedRows", wraps=shared.countPackedRows),
+                redirect_stdout(console),
+            ):
+                app.main(args)
+            self.assertEqual([x[0] for x in seen], [m, M])
+            for key in ("save", "off", "log"):
+                self.assertNotIn(key, seen[0][1])
+            self.assertIn("save", seen[1][1])
+            self.assertGreater(save.call_count, 0)
+            for call in save.call_args_list:
+                self.assertEqual(call.args[1].shape, (M, K))
+                self.assertEqual(call.args[2].shape, (N, K))
+                self.assertLessEqual(call.args[4], 3)
+            p, q, like, it = app.loadCheckpoint(
+                ckpt, M, N, K, "unsupervised", 42, source=app.inputKey(args)
+            )
+            self.assertEqual(it, 3)
+            self.assertEqual(it, seen[1][2]["iter"])
+            assertValid(p, q)
+            np.testing.assert_allclose(
+                like, kernels.loglikeMissing(packGenotypes(g), p, q), atol=1e-7, rtol=2e-13
+            )
+            text = Path(f"{output}.K{K}.s42.log").read_text()
+            self.assertEqual(text.count("Subset refinement:"), 1)
+            self.assertIn(f"Subset refinement: {m} SNPs |", text)
+            self.assertEqual(text.count("power iterations"), 1)
+            self.assertEqual(text.count("Optimizer: Bounded SQP/ZAL"), 1)
+            self.assertEqual(text.count("Optimizer elapsed:"), 1)
+            self.assertEqual(console.getvalue().count("Initial log-like:"), 1)
+
+    def test_initializer_matches_seeded_pipeline_and_isolates_run_settings(self):
+        fit = functions.sqpRun
+        cases = [(K, 103, 53, 50, 3) for K in (2, 5, 9, 16)]
+        cases.append((128, 263, 137, 131, 1))
+        for K, M, N, m, it in cases:
+            rng = np.random.default_rng(792)
+            g = rng.integers(0, 3, (M, N), dtype=np.uint8)
+            G = packGenotypes(g)
+            f = (g.mean(axis=1) * 0.5).astype(np.float32)
+            G["freq"] = f
+            s = utils.initializationMarkers(M, m)
+            sub = packGenotypes(g[s])
+            sub["freq"] = f[s].copy()
+            r0, r1 = np.random.default_rng(793), np.random.default_rng(793)
+            messages = []
+            save = Mock(side_effect=AssertionError("Saved subset checkpoint"))
+            run = {
+                "iter": it,
+                "tole": 7e-10,
+                "check": 9,
+                "off": 100,
+                "L0": 1e99,
+                "save": save,
+                "log": messages.append,
+                "init": {"stale": True},
+            }
+
+            def refine(X, P, Q, nrm, y, opts):
+                self.assertEqual(opts, {"iter": it, "tole": 7e-10, "check": 1, "quiet": True})
+                self.assertIsNone(y)
+                np.testing.assert_array_equal(X["data"], sub["data"])
+                np.testing.assert_array_equal(nrm, np.full(N, 2.0 * m))
+                return fit(X, P, Q, nrm, y, opts)
+
+            with (
+                self.subTest(K=K),
+                patch.object(defaults, "INITIALIZATION_MARKERS", m),
+                patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+                patch.object(defaults, "ALS_MAX_ITERATIONS", it),
+                patch.object(shared, "countPackedRows", wraps=shared.countPackedRows),
+            ):
+                p0, q0 = utils.initializeUnsupervised(sub, K, r0)
+                fit(
+                    sub,
+                    p0,
+                    q0,
+                    np.full(N, 2.0 * m),
+                    None,
+                    {"iter": it, "tole": 7e-10, "check": 1, "quiet": True},
+                )
+                ps = p0
+                p0 = utils._projectP(G, f, q0)
+                p0[s] = ps
+                del ps
+                with patch.object(functions, "sqpRun", side_effect=refine) as stage:
+                    p, q = utils.initializeUnsupervised(G, K, r1, run=run)
+                self.assertEqual(stage.call_count, 1)
+                save.assert_not_called()
+                self.assertEqual(run["init"]["markers"], m)
+                self.assertEqual(run["init"]["iter"], it)
+                self.assertEqual(len(messages), 1)
+                self.assertIn(f"{m} SNPs | {it} SQP iterations", messages[0])
+                self.assertEqual(r0.bit_generator.state, r1.bit_generator.state)
+                np.testing.assert_allclose(p, p0, atol=2e-6, rtol=0)
+                np.testing.assert_allclose(q, q0, atol=2e-6, rtol=0)
+                self.assertEqual(p.dtype, np.float64)
+                self.assertEqual(q.dtype, np.float64)
+                assertValid(p, q)
+                self.assertTrue(np.isfinite(kernels.loglikeMissing(G, p, q)))

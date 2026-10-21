@@ -226,15 +226,15 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
     def test_production_settings_are_centralized(self):
         m_ref = {
             40_000: 40_000,
-            60_000: 60_000,
-            100_000: 100_000,
-            400_000: 100_000,
-            1_000_000: 100_000,
+            60_000: 50_000,
+            100_000: 50_000,
+            400_000: 50_000,
+            1_000_000: 50_000,
         }
         for M, expected in m_ref.items():
             self.assertEqual(defaults.initializationMarkerCount(M), expected)
-        self.assertEqual(defaults.INITIALIZATION_MARKERS, 100_000)
-        self.assertEqual(defaults.SVD_POWER_ITERATIONS, 5)
+        self.assertEqual(defaults.INITIALIZATION_MARKERS, 50_000)
+        self.assertEqual(defaults.SVD_POWER_ITERATIONS, 10)
         self.assertEqual(defaults.GPU_SVD_MIN_SAMPLES, 256)
         self.assertEqual(defaults.GPU_SQP_EXACT_POLISH_ITERATIONS, 2)
         self.assertEqual(defaults.K_MAX, 128)
@@ -272,7 +272,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                 "Input: Called genotypes",
                 "Mode: Unsupervised",
                 "Device: CUDA",
-                "Initialization: SVD/ALS | <= 100000 SNPs | 5 power iterations",
+                "Initialization: SVD/ALS | <= 50000 SNPs | 10 power iterations",
             ],
         )
         gpu_args.K = 1
@@ -755,13 +755,6 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         args = buildParser().parse_args(["--bfile", "panel", "--K", "5", "--allow-ambiguous"])
         with self.assertRaisesRegex(ValueError, "requires --projection"):
             app._validateArgs(args)
-
-    def test_initialization_rejects_invalid_explicit_profile_settings(self):
-        geno = packGenotypes(G)
-        with self.assertRaises(ValueError):
-            utils.initializeUnsupervised(geno, K, np.random.default_rng(31), marker_count=0)
-        with self.assertRaises(ValueError):
-            utils.initializeUnsupervised(geno, K, np.random.default_rng(31), power_iterations=-1)
 
     def test_supervised_and_projection_cli_modes(self):
         geno = G[:80, :40]

@@ -21,9 +21,8 @@ from fastmixture2.main import buildParser
 
 
 ### Build called and likelihood panels with missing observations
-def fixture(K):
+def fixture(K, M=79, N=47):
     rng = np.random.default_rng(928)
-    M, N = 79, 47
     p, q = rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N)
     p[0], p[1] = 1e-5, 1.0 - 1e-5
     x = rng.binomial(2, p @ q.T).astype(np.uint8)
@@ -127,8 +126,8 @@ class GpuModesTest(unittest.TestCase):
     def test_full_fits_preserve_precision_and_constraints_across_modes(self):
         cp = loadCupy()
         select, sqp, em = gpu._selectBackend, gpu._sqpProposal, gpu._likelihoodProposal
-        for K in (4, 17):
-            x, gl, p0, q0 = fixture(K)
+        for K, M, N in ((4, 79, 47), (8, 257, 263), (16, 769, 773), (17, 79, 47)):
+            x, gl, p0, q0 = fixture(K, M, N)
             for G in (packGenotypes(x), gl):
                 is_gl = kernels.isLikelihood(G)
                 raw = G["data"].copy()
@@ -168,6 +167,7 @@ class GpuModesTest(unittest.TestCase):
                                         prefetch=False,
                                         exact=True,
                                         fixed=fixed,
+                                        mixed=True,
                                         supervision=gpu._supervisionBytes(np, y),
                                     )
                                     d = gpu._prepareOptimizer(d, y, fixed)
@@ -231,8 +231,10 @@ class GpuModesTest(unittest.TestCase):
                                 self.assertIn("single-buffer", tiles[0])
                             self.assertFalse(any(s.startswith("CUDA streaming:") for s in runtime))
                             self.assertEqual(backends[0][0], "streamed" if stream else "resident")
-                            if not stream and K == 4:
+                            if not stream and K <= 16:
                                 self.assertTrue(backends[0][1])
+                            if stream and K >= 4:
+                                self.assertTrue(backends[0][2])
                             if K == 17:
                                 self.assertTrue(backends[0][2])
                             self.assertEqual(states[0][0], 0)
@@ -247,7 +249,7 @@ class GpuModesTest(unittest.TestCase):
                             self.assertLessEqual(res["iter"], run["iter"])
                             self.assertNotEqual(res["status"], "numerical failure")
                             self.assertTrue(any(not x for x in phases))
-                            self.assertEqual(any(phases), not stream)
+                            self.assertTrue(any(phases))
                             np.testing.assert_array_equal(G["data"], raw)
         gpu._releaseCuda(cp)
 

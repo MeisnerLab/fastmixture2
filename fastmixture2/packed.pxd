@@ -32,13 +32,19 @@ cdef extern from *:
     #if FM_AVX2
     #include <immintrin.h>
     #endif
+    #if defined(__aarch64__) || defined(__arm64__)
+    #define FM_NEON 1
+    #include <arm_neon.h>
+    #else
+    #define FM_NEON 0
+    #endif
 
     static inline int fm_simd_init(void) {
         #if FM_AVX2 && !defined(__AVX2__)
         __builtin_cpu_init();
         fm_avx2 = __builtin_cpu_supports("avx2") != 0;
         #endif
-        return fm_avx2;
+        return fm_avx2 || FM_NEON;
     }
 
     #if FM_AVX2
@@ -75,12 +81,122 @@ cdef extern from *:
     }
     #endif
 
+    #if FM_NEON
+    static inline ptrdiff_t fm_packed_center_neon(
+            const uint8_t *row, float *out, ptrdiff_t n, float center) {
+        ptrdiff_t i = 0;
+        const float32x4_t d = {2.0f, 0.0f, 1.0f, 0.0f};
+        const int32x4_t sh = {0, -2, -4, -6};
+
+        // Preserve FP32 subtraction and zero signs under fast-math
+        const uint8x16_t t = vreinterpretq_u8_f32(vsetq_lane_f32(
+            0.0f, vsubq_f32(d, vdupq_n_f32(center)), 1));
+        for (; i + 4 <= n; i += 4) {
+            const uint32x4_t c = vandq_u32(
+                vshlq_u32(vdupq_n_u32(row[i >> 2]), sh), vdupq_n_u32(3));
+            const uint32x4_t ix = vorrq_u32(
+                vmulq_n_u32(c, 0x04040404), vdupq_n_u32(0x03020100));
+            vst1q_f32(out + i, vreinterpretq_f32_u8(
+                vqtbl1q_u8(t, vreinterpretq_u8_u32(ix))));
+        }
+        return i;
+    }
+    #endif
+
     static inline ptrdiff_t fm_packed_center(
             const uint8_t *row, float *out, ptrdiff_t n, float center) {
         #if FM_AVX2
         if (fm_avx2) return fm_packed_center_avx2(row, out, n, center);
+        #elif FM_NEON
+        return fm_packed_center_neon(row, out, n, center);
         #endif
         return 0;
+    }
+
+    #if FM_AVX2
+    static inline FM_TARGET_AVX2 ptrdiff_t fm_packed_center64_avx2(
+            const uint8_t *row, double *out, ptrdiff_t n, float center) {
+        ptrdiff_t i = 0;
+
+        // Widen the same FP32 lookup used by SVD
+        const __m128 t4 = _mm_blend_ps(
+            _mm_sub_ps(_mm_setr_ps(2.0f, 0.0f, 1.0f, 0.0f), _mm_set1_ps(center)),
+            _mm_setzero_ps(), 2);
+        const __m256 t8 = _mm256_insertf128_ps(_mm256_castps128_ps256(t4), t4, 1);
+        const __m256i sh0 = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+        const __m256i sh1 = _mm256_setr_epi32(16, 18, 20, 22, 24, 26, 28, 30);
+        const __m256i mask = _mm256_set1_epi32(3);
+        for (; i + 16 <= n; i += 16) {
+            uint32_t b;
+            memcpy(&b, row + (i >> 2), sizeof(b));
+            const __m256i v = _mm256_set1_epi32(b);
+            const __m256 a = _mm256_permutevar8x32_ps(t8,
+                _mm256_and_si256(_mm256_srlv_epi32(v, sh0), mask));
+            const __m256 c = _mm256_permutevar8x32_ps(t8,
+                _mm256_and_si256(_mm256_srlv_epi32(v, sh1), mask));
+            _mm256_storeu_pd(out + i, _mm256_cvtps_pd(_mm256_castps256_ps128(a)));
+            _mm256_storeu_pd(out + i + 4, _mm256_cvtps_pd(_mm256_extractf128_ps(a, 1)));
+            _mm256_storeu_pd(out + i + 8, _mm256_cvtps_pd(_mm256_castps256_ps128(c)));
+            _mm256_storeu_pd(out + i + 12, _mm256_cvtps_pd(_mm256_extractf128_ps(c, 1)));
+        }
+        if (i + 8 <= n) {
+            uint16_t b;
+            memcpy(&b, row + (i >> 2), sizeof(b));
+            const __m256 a = _mm256_permutevar8x32_ps(t8, _mm256_and_si256(
+                _mm256_srlv_epi32(_mm256_set1_epi32(b), sh0), mask));
+            _mm256_storeu_pd(out + i, _mm256_cvtps_pd(_mm256_castps256_ps128(a)));
+            _mm256_storeu_pd(out + i + 4, _mm256_cvtps_pd(_mm256_extractf128_ps(a, 1)));
+            i += 8;
+        }
+        return i;
+    }
+    #endif
+
+    #if FM_NEON
+    static inline ptrdiff_t fm_packed_center64_neon(
+            const uint8_t *row, double *out, ptrdiff_t n, float center) {
+        ptrdiff_t i = 0;
+        const float32x4_t d = {2.0f, 0.0f, 1.0f, 0.0f};
+        const int32x4_t sh = {0, -2, -4, -6};
+        const uint8x16_t t = vreinterpretq_u8_f32(vsetq_lane_f32(
+            0.0f, vsubq_f32(d, vdupq_n_f32(center)), 1));
+        for (; i + 4 <= n; i += 4) {
+            const uint32x4_t c = vandq_u32(
+                vshlq_u32(vdupq_n_u32(row[i >> 2]), sh), vdupq_n_u32(3));
+            const uint32x4_t ix = vorrq_u32(
+                vmulq_n_u32(c, 0x04040404), vdupq_n_u32(0x03020100));
+            const float32x4_t a = vreinterpretq_f32_u8(
+                vqtbl1q_u8(t, vreinterpretq_u8_u32(ix)));
+            vst1q_f64(out + i, vcvt_f64_f32(vget_low_f32(a)));
+            vst1q_f64(out + i + 2, vcvt_f64_f32(vget_high_f32(a)));
+        }
+        return i;
+    }
+    #endif
+
+    static inline void fm_packed_center64(
+            const uint8_t *row, double *out, ptrdiff_t n, float center) {
+        ptrdiff_t i = 0;
+        #if FM_AVX2
+        if (fm_avx2) i = fm_packed_center64_avx2(row, out, n, center);
+        #elif FM_NEON
+        i = fm_packed_center64_neon(row, out, n, center);
+        #endif
+        if (i < n) {
+            // Round the scalar lookup in FP32 before widening
+            volatile float zero = 0.0f;
+            const float t[4] = {2.0f - center, 0.0f, 1.0f - center, zero - center};
+            const double d[4] = {t[0], t[1], t[2], t[3]};
+            for (; i + 4 <= n; i += 4) {
+                const uint8_t b = row[i >> 2];
+                out[i] = d[b & 3];
+                out[i + 1] = d[(b >> 2) & 3];
+                out[i + 2] = d[(b >> 4) & 3];
+                out[i + 3] = d[b >> 6];
+            }
+            for (; i < n; ++i)
+                out[i] = d[(row[i >> 2] >> ((i & 3) << 1)) & 3];
+        }
     }
 
     static inline uint64_t fm_fold_reduce(
@@ -96,6 +212,7 @@ cdef extern from *:
     int fm_simd_init() noexcept nogil
     uint64_t fm_fold_reduce(uint64_t, uint64_t) noexcept nogil
     Py_ssize_t fm_packed_center(const u8*, f32*, Py_ssize_t, f32) noexcept nogil
+    void fm_packed_center64(const u8*, double*, Py_ssize_t, f32) noexcept nogil
 
 
 ### Decode one PLINK two-bit genotype code

@@ -9,13 +9,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fastmixture2"
 dynamic = ["version"]
-description = "Fast and scalable memory-aware maximum-likelihood ancestry estimation"
+description = "Biobank-scale ancestry estimation in unrelated individuals"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "GPL-3.0-only"
 license-files = ["LICENSE"]
 authors = [
-    { name = "Jonas Meisner", email = "meisnerucph@gmail.com" }
+    { name = "J. Meisner", email = "meisnerucph@gmail.com" },
+    { name = "L. Thunegard", email = "lisathunegard@icloud.com" },
 ]
 dependencies = [
     "numpy>=2.0",

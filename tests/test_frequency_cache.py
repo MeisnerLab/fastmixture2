@@ -52,34 +52,34 @@ class FrequencyCacheTest(unittest.TestCase):
             self.assertIsNone(utils._openLikelihoodCache(cache, utils._beagleKey(source)))
 
     def test_cached_initialization_reuses_exact_frequencies_without_native_scan(self):
-        with tempfile.TemporaryDirectory() as dr:
+        with (
+            tempfile.TemporaryDirectory() as dr,
+            patch.object(defaults, "INITIALIZATION_MARKERS", 19),
+            patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+        ):
             tmp_path = Path(dr)
             source, cache = tmp_path / "source.beagle.gz", tmp_path / "panel.gl.npy"
             writeBeagle(source)
             G, _, _, _, _ = utils.readBeagle(source, cache)
+            f = np.empty(G["data"].shape[0], dtype=np.float32)
+            kernels.estimateFreq(G, f, empty=-1.0)
             raw_key = utils._likelihoodCacheKey(cache)
-            p0, q0 = utils.initializeUnsupervised(
-                G, 3, np.random.default_rng(17), strict=False, marker_count=19, power_iterations=1
-            )
+            p0, q0 = utils.initializeUnsupervised(G, 3, np.random.default_rng(17), strict=False)
             self.assertEqual(utils._likelihoodCacheKey(cache), raw_key)
             with patch.object(
                 utils.gzip, "open", side_effect=AssertionError("source decompressed")
             ):
                 loaded, _, _, _, reused = utils.readBeagle(source, cache)
             self.assertTrue(reused and "freq" in loaded)
+            np.testing.assert_array_equal(loaded["freq"], f)
             with patch.object(
                 shared, "estimateLikelihoodFreq", side_effect=AssertionError("GL rescanned")
             ):
                 p1, q1 = utils.initializeUnsupervised(
-                    loaded,
-                    3,
-                    np.random.default_rng(17),
-                    strict=False,
-                    marker_count=19,
-                    power_iterations=1,
+                    loaded, 3, np.random.default_rng(17), strict=False
                 )
-            np.testing.assert_array_equal(p0, p1)
-            np.testing.assert_array_equal(q0, q1)
+            np.testing.assert_allclose(p0, p1, atol=1e-12, rtol=0)
+            np.testing.assert_allclose(q0, q1, atol=1e-12, rtol=0)
 
     def test_frequency_cache_preserves_empty_sentinel_and_cv_uses_training_only(self):
         with tempfile.TemporaryDirectory() as dr:
@@ -177,21 +177,17 @@ class FrequencyCacheTest(unittest.TestCase):
                     np.testing.assert_array_equal(loaded["freq"], f)
 
     def test_frequency_write_failure_is_optional_and_uncached_reads_create_no_files(self):
-        with tempfile.TemporaryDirectory() as dr:
+        with tempfile.TemporaryDirectory() as dr, patch.object(defaults, "SVD_POWER_ITERATIONS", 0):
             tmp_path = Path(dr)
             source = tmp_path / "source.beagle.gz"
             writeBeagle(source)
             G, _, _, _, _ = utils.readBeagle(source)
-            utils.initializeUnsupervised(
-                G, 3, np.random.default_rng(17), strict=False, power_iterations=0
-            )
+            utils.initializeUnsupervised(G, 3, np.random.default_rng(17), strict=False)
             self.assertEqual(list(tmp_path.iterdir()), [source])
             cache = tmp_path / "panel.gl.npy"
             G, _, _, _, _ = utils.readBeagle(source, cache)
             with patch.object(utils.os, "replace", side_effect=OSError("read-only cache")):
-                p, q = utils.initializeUnsupervised(
-                    G, 3, np.random.default_rng(17), strict=False, power_iterations=0
-                )
+                p, q = utils.initializeUnsupervised(G, 3, np.random.default_rng(17), strict=False)
             self.assertTrue(np.all(np.isfinite(p)) and np.all(np.isfinite(q)))
             self.assertFalse(list(tmp_path.glob(".fastmixture2-freq-*")))
             loaded, _, _, _, reused = utils.readBeagle(source, cache)

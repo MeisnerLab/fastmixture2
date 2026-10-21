@@ -163,7 +163,15 @@ class GpuSafetyTest(unittest.TestCase):
                     patch.object(utils, "factorSub", new=als),
                 ):
                     p, q = gpu._initializeUnsupervised(
-                        np, np, utils, X, K, np.random.default_rng(1), True, np.full(M, 0.5)
+                        np,
+                        np,
+                        utils,
+                        X,
+                        K,
+                        np.random.default_rng(1),
+                        True,
+                        np.full(M, 0.5),
+                        run={"iter": 0},
                     )
                 self.assertIs(p, P)
                 self.assertIs(q, Q)
@@ -667,10 +675,10 @@ class GpuSafetyTest(unittest.TestCase):
             "q_mem": 64,
             "p_mem": 96,
             "dims": (np.int32(3),),
-            "q_stat": np.empty((3, 2)),
-            "q_acc": q_acc,
-            "p_map": p_map,
-            "q_solve": q_solve,
+            "g_q": np.empty((3, 2)),
+            "q_em": q_acc,
+            "p_em": p_map,
+            "q_em_solve": q_solve,
         }
         p, q = np.empty((5, 2)), np.empty((3, 2))
         p_out, q_out = np.empty_like(p), np.empty_like(q)
@@ -714,14 +722,16 @@ class GpuSafetyTest(unittest.TestCase):
                 "N": 3,
                 "block": 32,
                 "sqp_mem": 64,
+                "stats_mem": 64,
                 "G": object(),
                 "dims": (np.int32(3),) if stream else (np.int32(5), np.int32(3)),
                 "V": object(),
                 "p_sqp": updateP,
+                "p_map": updateP,
                 "q_sqp": updateQ,
-                "q_sqp_acc": lambda *_args, **_kwargs: calls.append("acc"),
-                "q_sqp_solve": updateQ,
-                "q_stat": np.empty_like(q),
+                "q_acc": lambda *_args, **_kwargs: calls.append("acc"),
+                "q_solve": updateQ,
+                "g_q": np.empty_like(q),
                 "H_q": np.empty((3, 3)),
             }
             with (
@@ -729,7 +739,7 @@ class GpuSafetyTest(unittest.TestCase):
                 patch.object(gpu, "_backendTiles", side_effect=lambda *_args, **_kw: iter(tiles)),
             ):
                 if stream:
-                    gpu._likelihoodStreamedSqp(D, p, q, po, qo)
+                    gpu._streamedMap(D, p, q, po, qo)
                 else:
                     gpu._residentMap(D, p, q, po, qo)
             ref = ["acc", "acc", "q", "super", "p", "p"] if stream else ["q", "super", "p"]

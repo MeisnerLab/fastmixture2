@@ -5,12 +5,13 @@ __author__ = "Jonas Meisner"
 import tempfile
 import unittest
 from pathlib import Path
+from platform import machine
 from unittest.mock import patch
 
 import numpy as np
 from helpers import _unpack, makeFixture, packGenotypes, referenceEmMap, writePlink
 
-from fastmixture2 import defaults, em, kernels, shared, svd, utils
+from fastmixture2 import defaults, em, kernels, shared, sqp, svd, utils
 from fastmixture2.kernels import isMemoryMapped
 
 M, N, K, G, P, Q, BLOCK = makeFixture()
@@ -18,6 +19,11 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check genotypes
 class GenotypesTest(unittest.TestCase):
+    def test_packed_simd_is_selected_on_arm64(self):
+        if machine().lower() in ("arm64", "aarch64"):
+            self.assertTrue(svd.PACKED_SIMD)
+            self.assertTrue(sqp.PACKED_SIMD)
+
     def test_packed_frequency_tables_cover_all_bytes_and_tails(self):
         codes = np.array([2, 9, 1, 0], dtype=np.uint8)
         raw = np.arange(256, dtype=np.uint8)
@@ -90,6 +96,43 @@ class GenotypesTest(unittest.TestCase):
                         )
                         np.testing.assert_array_equal(out[[0, -1]], np.full((2, n), 12345))
                         np.testing.assert_array_equal(x[[0, -1]], [12345, 12345])
+
+    def test_packed_float64_decoder_matches_float32_bits_and_tile_offsets(self):
+        f = np.linspace(0.0, 1.0, 256, dtype=np.float32)
+        f[:10] = [
+            0.0,
+            -0.0,
+            np.nextafter(np.float32(0), np.float32(1)),
+            1e-5,
+            np.nextafter(np.float32(1e-5), np.float32(1)),
+            0.5,
+            np.nextafter(np.float32(0.5), np.float32(0)),
+            1.0 - 1e-5,
+            np.nextafter(np.float32(1), np.float32(0)),
+            1.0,
+        ]
+        f.setflags(write=False)
+        for n in (1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129):
+            raw = np.empty(256 * ((n + 3) // 4) + 2, np.uint8)
+            B = raw[1:-1].reshape(256, -1)
+            for j in range(B.shape[1]):
+                B[:, j] = np.arange(256, dtype=np.uint8) ^ np.uint8((173 * j) & 255)
+            B.setflags(write=False)
+            geno = _unpack(kernels.packedGenotypes(B, n))
+            for b in (0, 1, 7, 255):
+                r = 256 - b
+                x = np.full((r + 2) * n + 2, 12345.0)
+                out = x[1:-1].reshape(r + 2, n)
+                ref = np.empty((r, n), dtype=np.float32)
+                with self.subTest(N=n, offset=b):
+                    svd.plinkChunkPacked(B, ref, f, n, b)
+                    svd.plinkChunkPacked64(B, out[1:-1], f, n, b)
+                    np.testing.assert_array_equal(
+                        out[1:-1].view(np.uint64), ref.astype(np.float64).view(np.uint64)
+                    )
+                    np.testing.assert_array_equal(out[1:-1].view(np.uint64)[geno[b:] == 9], 0)
+                    np.testing.assert_array_equal(out[[0, -1]], np.full((2, n), 12345))
+                    np.testing.assert_array_equal(x[[0, -1]], [12345, 12345])
 
     def test_specialized_and_generic_em_maps_match_reference(self):
         rng = np.random.default_rng(101)

@@ -73,7 +73,7 @@ cdef extern from *:
         }
     }
 
-    #if FM_AVX2
+    #if FM_AVX2 || FM_NEON
     static inline void fm_sqp_lane(
             int code, double *t, double *w, double *v, int scored) {
         const double d = code == 0 ? 2.0 : code == 2 ? 1.0 : 0.0;
@@ -89,7 +89,36 @@ cdef extern from *:
         w[0] = s1 * ih + s0 * ia;
     }
 
-    #if !defined(__AVX2__)
+    #if FM_NEON
+    static inline void fm_sqp_neon_pair(
+            int code, double *t, double *w, double *v, int scored) {
+        static const double tab[16][4] = {
+            {2, 2, 0, 0}, {0, 2, 0, 0}, {1, 2, 1, 0}, {0, 2, 2, 0},
+            {2, 0, 0, 0}, {0, 0, 0, 0}, {1, 0, 1, 0}, {0, 0, 2, 0},
+            {2, 1, 0, 1}, {0, 1, 0, 1}, {1, 1, 1, 1}, {0, 1, 2, 1},
+            {2, 0, 0, 2}, {0, 0, 0, 2}, {1, 0, 1, 2}, {0, 0, 2, 2}
+        };
+        const float64x2_t one = vdupq_n_f64(1.0), zero = vdupq_n_f64(0.0);
+        const float64x2_t d = vld1q_f64(tab[code]), a = vld1q_f64(tab[code] + 2);
+        float64x2_t h = vld1q_f64(t), u = vsubq_f64(one, h);
+        if (scored) {
+            const float64x2_t x = vbslq_f64(vcgtq_f64(d, zero), h, u);
+            const float64x2_t y = vbslq_f64(vcgtq_f64(d, one), h, u);
+            const uint64x2_t obs = vcgtq_f64(vaddq_f64(d, a), zero);
+            vst1q_f64(v, vbslq_f64(obs, vmulq_f64(x, y), one));
+        }
+        h = vminnmq_f64(vmaxnmq_f64(h, vdupq_n_f64(1e-10)),
+                       vdupq_n_f64(1.0 - 1e-10));
+        u = vsubq_f64(one, h);
+        const float64x2_t inv = vdivq_f64(one, vmulq_f64(h, u));
+        const float64x2_t ih = vmulq_f64(u, inv), ia = vmulq_f64(h, inv);
+        const float64x2_t s1 = vmulq_f64(d, ih), s0 = vmulq_f64(a, ia);
+        vst1q_f64(t, vsubq_f64(s1, s0));
+        vst1q_f64(w, vaddq_f64(vmulq_f64(s1, ih), vmulq_f64(s0, ia)));
+    }
+    #endif
+
+    #if FM_AVX2 && !defined(__AVX2__)
     FM_TARGET_AVX2 __attribute__((always_inline))
     #endif
     static inline void fm_sqp_fused(
@@ -99,10 +128,13 @@ cdef extern from *:
         for (; i < n && ((start + i) & 3); ++i)
             fm_sqp_lane((row[(start + i) >> 2] >> (((start + i) & 3) * 2)) & 3,
                         t + i, w + i, scored ? v + i : NULL, scored);
+        #if FM_AVX2
         const __m128 td = _mm_setr_ps(2, 0, 1, 0), ta = _mm_setr_ps(0, 0, 1, 2);
         const __m128i sh = _mm_setr_epi32(0, 2, 4, 6), mask = _mm_set1_epi32(3);
         const __m256d one = _mm256_set1_pd(1.0), zero = _mm256_setzero_pd();
+        #endif
         for (; i + 4 <= n; i += 4) {
+            #if FM_AVX2
             const __m128i c = _mm_and_si128(
                 _mm_srlv_epi32(_mm_set1_epi32(row[(start + i) >> 2]), sh), mask);
             const __m256d d = _mm256_cvtps_pd(_mm_permutevar_ps(td, c));
@@ -122,13 +154,19 @@ cdef extern from *:
             const __m256d s1 = _mm256_mul_pd(d, ih), s0 = _mm256_mul_pd(a, ia);
             _mm256_storeu_pd(t + i, _mm256_sub_pd(s1, s0));
             _mm256_storeu_pd(w + i, _mm256_add_pd(_mm256_mul_pd(s1, ih), _mm256_mul_pd(s0, ia)));
+            #else
+            const uint8_t b = row[(start + i) >> 2];
+            fm_sqp_neon_pair(b & 15, t + i, w + i, scored ? v + i : NULL, scored);
+            fm_sqp_neon_pair(b >> 4, t + i + 2, w + i + 2,
+                             scored ? v + i + 2 : NULL, scored);
+            #endif
         }
         for (; i < n; ++i)
             fm_sqp_lane((row[(start + i) >> 2] >> (((start + i) & 3) * 2)) & 3,
                         t + i, w + i, scored ? v + i : NULL, scored);
     }
 
-    #if !defined(__AVX2__)
+    #if FM_AVX2 && !defined(__AVX2__)
     static FM_TARGET_AVX2 void fm_sqp_values_avx2(
             const uint8_t *row, ptrdiff_t start, int n, double *t, double *w) {
         fm_sqp_fused(row, start, n, t, w, NULL, 0);
@@ -144,7 +182,7 @@ cdef extern from *:
     static inline void fm_sqp_values(
             const uint8_t *row, ptrdiff_t start, int n,
             double *t, double *w) {
-        #if defined(__AVX2__)
+        #if defined(__AVX2__) || FM_NEON
         fm_sqp_fused(row, start, n, t, w, NULL, 0);
         #else
         #if FM_AVX2
@@ -171,7 +209,7 @@ cdef extern from *:
     static inline void fm_sqp_values_scored(
             const uint8_t *row, ptrdiff_t start, int n,
             double *t, double *w, double *v) {
-        #if defined(__AVX2__)
+        #if defined(__AVX2__) || FM_NEON
         fm_sqp_fused(row, start, n, t, w, v, 1);
         #else
         #if FM_AVX2

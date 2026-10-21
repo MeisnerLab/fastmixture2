@@ -548,12 +548,13 @@ class LargeCudaTest(unittest.TestCase):
                     max_bytes=1025 * G["data"][0].nbytes,
                     exact=True,
                     prefetch=False,
+                    mixed=False,
                     supervision=gpu._supervisionBytes(np, y),
                 )
                 gpu._prepareSupervision(D, y)
                 W = D["tiled"]
                 m, n = W["m"], W["n"]
-                self.assertEqual(n, {64: 1024, 100: 512}[K])
+                self.assertEqual(n, {64: 1031, 100: 515}[K])
                 self.assertEqual(W["qn"], D["N"])
                 self.assertFalse(any(key.endswith("32") for key in W))
                 r = gpu._tiledRows(D["M"], D["N"], K, True, defaults.GPU_SQP_WORKSPACE_BYTES)

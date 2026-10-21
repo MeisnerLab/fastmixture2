@@ -107,7 +107,7 @@ def assertValid(p, q):
     assert np.all(np.isfinite(q))
     assert np.all((p >= 1e-5) & (p <= 1.0 - 1e-5))
     assert np.all((q >= 0.0) & (q <= 1.0))
-    np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-12)
+    np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
 
 
 ### Compute an observed-entry reference EM map
