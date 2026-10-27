@@ -252,7 +252,7 @@ class GpuCalledTest(unittest.TestCase):
                     patch.object(gpu, "_selectBackend", return_value=D),
                     patch.object(gpu, "_cudaInfo"),
                     patch.object(gpu, "_sqpProposal", side_effect=proposal),
-                    patch.object(gpu, "_cpuEmProposal", return_value=(np.nan, True)),
+                    patch.object(gpu, "_emProposal", return_value=(np.nan, True)),
                     patch.object(gpu, "_finishCuda") as finish,
                 ):
                     gpu._sqpRun(
@@ -831,6 +831,33 @@ class GpuCalledTest(unittest.TestCase):
 
 ### Compare called-genotype CUDA and CPU results
 class CudaCalledTest(unittest.TestCase):
+    def test_cuda_grouped_scores_allow_stationary_called_convergence(self):
+        loadCupy()
+        m, n, k = 7, 4099, 5
+        G = packGenotypes(np.ones((m, n), dtype=np.uint8))
+        P, Q = np.full((m, k), 0.5), np.full((n, k), 1.0 / k)
+        ref = m * n * np.log(0.25)
+        for fixed in (False, True):
+            p, q, likes = P.copy(), Q.copy(), []
+            run = {
+                "iter": 5,
+                "tole": 1e-9,
+                "check": 100,
+                "quiet": True,
+                "save": lambda _p, _q, L, _it: likes.append(L),
+            }
+            with self.subTest(fixed=fixed):
+                res = gpu.sqpRun(G, p, q, np.full(n, 2.0 * m), None, run, fixed=fixed)
+                self.assertTrue(res["conv"])
+                self.assertEqual(res["status"], "converged")
+                self.assertLess(res["iter"], run["iter"])
+                self.assertTrue(np.isfinite(res["like"]))
+                self.assertFalse(kernels.scoreImproves(res["like"], likes[0]))
+                np.testing.assert_allclose(res["like"], ref, atol=1e-8, rtol=3e-14)
+                np.testing.assert_allclose(p, P, atol=2e-12, rtol=0.0)
+                np.testing.assert_allclose(q, Q, atol=2e-12, rtol=0.0)
+                assertValid(p, q)
+
     def test_cuda_checkpoints_preserve_accepted_parameters_on_resume(self):
         loadCupy()
         called, gl, P, Q = makeLikelihoodFixture(M=31, N=13, K=3)

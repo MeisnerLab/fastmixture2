@@ -118,7 +118,7 @@ class GpuSafetyTest(unittest.TestCase):
             for rows in (3, 11):
                 with (
                     self.subTest(gl=gl, rows=rows),
-                    patch.object(gpu, "_compileKernels", return_value=(kern, 0.0)),
+                    patch.object(gpu, "_auxKernels", return_value=kern),
                 ):
                     T = gpu._svdTiles(np, np, X, None, K, rows * width)
                 n = min(M, rows)
@@ -409,7 +409,7 @@ class GpuSafetyTest(unittest.TestCase):
             ):
                 D = gpu._tiledBackend(cp, np, G, P, Q, gl=True, fixed=fixed)
             self.assertNotIn("batch_map", D)
-            self.assertIs(D["map_q"], gpu._likelihoodResidentQMap)
+            self.assertIs(D["map_q"], gpu._residentEmQMap)
             if fixed:
                 cuda.Stream.assert_not_called()
                 cuda.Event.assert_not_called()
@@ -520,7 +520,7 @@ class GpuSafetyTest(unittest.TestCase):
         D = gpu._likelihoodResidentBackend(cp, np, G, P, Q)
         p1, q1 = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
 
-        gpu._likelihoodResidentMap(D, D["P"], D["Q"], p1, q1)
+        gpu._residentEmMap(D, D["P"], D["Q"], p1, q1)
         np.testing.assert_allclose(cp.asnumpy(p1), P, atol=2e-15, rtol=0.0)
         np.testing.assert_allclose(cp.asnumpy(q1), Q, atol=2e-15, rtol=0.0)
         gpu._residentMap(D, D["P"], D["Q"], p1, q1)
@@ -555,7 +555,7 @@ class GpuSafetyTest(unittest.TestCase):
             cp, np, G, P, Q, max_bytes=3 * G["data"][0].nbytes, exact=True
         )
         p1, q1 = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
-        gpu._likelihoodStreamedMap(D, D["P"], D["Q"], p1, q1)
+        gpu._streamedEmMap(D, D["P"], D["Q"], p1, q1)
         np.testing.assert_allclose(cp.asnumpy(p1), P, atol=2e-15, rtol=0.0)
         np.testing.assert_allclose(cp.asnumpy(q1), Q, atol=2e-15, rtol=0.0)
         cp.get_default_memory_pool().free_all_blocks()
@@ -683,14 +683,14 @@ class GpuSafetyTest(unittest.TestCase):
         p, q = np.empty((5, 2)), np.empty((3, 2))
         p_out, q_out = np.empty_like(p), np.empty_like(q)
         with patch.object(gpu, "_backendTiles", return_value=iter(tiles)):
-            gpu._likelihoodStreamedMap(D, p, q, p_out, q_out)
+            gpu._streamedEmMap(D, p, q, p_out, q_out)
         self.assertEqual(
             calls, [("q", 2, 64), ("p", 2, 96), ("q", 3, 64), ("p", 3, 96), ("solve",)]
         )
 
         calls.clear()
         with patch.object(gpu, "_backendTiles", return_value=iter(tiles)):
-            gpu._likelihoodStreamedQMap(D, p, q, q_out)
+            gpu._streamedEmQMap(D, p, q, q_out)
         self.assertEqual(calls, [("q", 2, 64), ("q", 3, 64), ("solve",)])
 
     def test_gpu_likelihood_sqp_finishes_q_before_updating_p(self):
@@ -759,7 +759,7 @@ class GpuSafetyTest(unittest.TestCase):
         D = {"cp": np, "sqp": step, "likelihood": lambda *_args: 10.0}
         with (
             patch.object(gpu, "_auxKernels", new=cudaAux),
-            patch.object(gpu, "_likelihoodProposal", return_value=(11.0, False)) as fallback,
+            patch.object(gpu, "_gpuEmProposal", return_value=(11.0, False)) as fallback,
         ):
             out = gpu._likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, 10.0, False, 0.0)
         self.assertEqual(out, (11.0, False))
@@ -796,7 +796,7 @@ class GpuSafetyTest(unittest.TestCase):
             "likelihood": lambda *_args: next(scores),
         }
         with patch.object(gpu, "_qn"):
-            out = gpu._likelihoodProposal(D, p, q, p1, p2, q1, q2, 10.0, False)
+            out = gpu._gpuEmProposal(D, p, q, p1, p2, q1, q2, 10.0, False)
         self.assertEqual(out, (11.0, False))
 
     def test_gpu_cpu_em_fallback_zeros_statistics(self):

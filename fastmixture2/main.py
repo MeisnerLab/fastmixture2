@@ -56,7 +56,11 @@ def buildParser():
     parser.add_argument("--version", action="version", version=f"fastmixture2 v{__version__}")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument(
-        "-b", "--bfile", metavar="PLINK", help="Prefix for PLINK files (.bed, .bim, .fam)"
+        "-b",
+        "--bfile",
+        metavar="PLINK",
+        nargs="+",
+        help="Ordered PLINK prefixes (.bed, .bim, .fam)",
     )
     inputs.add_argument(
         "--beagle", metavar="FILE", help="Genotype likelihoods in gzipped ANGSD Beagle format"
@@ -84,6 +88,13 @@ def buildParser():
     )
     parser.add_argument(
         "--random-init", action="store_true", help="Initialize unsupervised Q/P randomly"
+    )
+    parser.add_argument(
+        "--restarts",
+        metavar="INT",
+        type=int,
+        default=0,
+        help="Additional unsupervised Q-permutation restarts (0)",
     )
     parser.add_argument(
         "-o",

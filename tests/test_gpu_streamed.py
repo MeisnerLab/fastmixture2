@@ -74,7 +74,7 @@ class StreamedPlanTest(unittest.TestCase):
             "tile_outer32",
             "tile_cast_outer32",
         )
-        for K in (4, 16):
+        for K in (4, 5, 10, 16):
             g, h = np.empty((137, K)), np.empty((137, K * (K + 1) // 2))
             D = {
                 "cp": cp,
@@ -86,12 +86,27 @@ class StreamedPlanTest(unittest.TestCase):
                 "g_q": g,
                 "H_q": h,
             }
-            W = gpu._tiledWorkspace(D, dict.fromkeys(names), mixed=True, rows=17)
+            kern = dict.fromkeys(names)
+            full = gpu._tiledWorkspace(D, kern, mixed=True, rows=17)
+            for key in ("tile_weights", "tile_outer"):
+                kern.pop(key)
+            W = gpu._tiledWorkspace(D, kern, mixed=True, rows=17, fp64=False)
             self.assertIs(W["g"], g)
             self.assertIs(W["h"], h)
             self.assertEqual(W["qn"], 137)
             self.assertEqual(W["q32"].shape, (17, K))
             self.assertEqual(W["p32"].shape, (17, K))
+            self.assertEqual((W["m"], W["n"]), (full["m"], full["n"]))
+            self.assertEqual(W["tab"].dtype, np.float64)
+            self.assertEqual(W["g"].dtype, np.float64)
+            self.assertEqual(W["h"].dtype, np.float64)
+            self.assertEqual(set(full) - set(W), {"s", "w", "z", "t", "weights", "outer"})
+            size = [
+                sum(v.nbytes for k, v in w.items() if k not in ("g", "h") and hasattr(v, "nbytes"))
+                for w in (full, W)
+            ]
+            self.assertLess(size[1], size[0])
+            self.assertEqual(size[0] - size[1], 16 * (17 * 17 + 17 * K * (K + 1) // 2))
 
     def test_mixed_high_k_workspaces_remain_bounded(self):
         def empty(shape, dtype):
@@ -301,8 +316,11 @@ class StreamedCudaTest(unittest.TestCase):
                     y = None if fixed else np.zeros(N, dtype=np.uint8)
                     if y is not None:
                         y[:2] = [1, min(K, 2)]
-                        expected = Q.copy()
-                        (kernels.superQ if gl else kernels.initQ)(expected, y)
+
+                        # Match the device's ordered row sum
+                        expected = np.full((2, K), 1e-5)
+                        expected[np.arange(2), y[:2] - 1] = 1.0 - 1e-5
+                        expected /= np.cumsum(expected, axis=1)[:, -1:]
                     with (
                         self.subTest(K=K, gl=gl, fixed=fixed),
                         patch.object(gpu, "_tiledRows", return_value=17),
@@ -325,6 +343,13 @@ class StreamedCudaTest(unittest.TestCase):
                         )
                     D.pop("G_cache", None)
                     D["cache_rows"] = 0
+                    if not gl and gpu._useBlas(K):
+                        W = D["tiled"]
+                        self.assertFalse(any(key in W for key in ("s", "w", "z", "t")))
+                        self.assertEqual(W["tab"].dtype, cp.float64)
+                        self.assertIs(W["g"], D["g_q"])
+                        self.assertIs(W["h"], D["H_q"])
+                        del W
                     gpu._prepareSupervision(D, y)
                     p0 = D["P"].copy()
                     po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
@@ -338,7 +363,7 @@ class StreamedCudaTest(unittest.TestCase):
                         p, q = cp.asnumpy(po), cp.asnumpy(qo)
                         assertValid(p, q)
                         if y is not None:
-                            np.testing.assert_allclose(q[:2], expected[:2], atol=5e-15, rtol=0)
+                            np.testing.assert_allclose(q[:2], expected, atol=5e-15, rtol=0)
                         self.assertTrue(np.isfinite(D["likelihood"](D, po, qo)))
                         np.testing.assert_array_equal(cp.asnumpy(D["P"]), cp.asnumpy(p0))
                     self.assertEqual(G["data"].tobytes(), before)

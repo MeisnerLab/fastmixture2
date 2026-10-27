@@ -109,7 +109,10 @@ jobs:
           CIBW_SKIP: "*-musllinux_*"
           CIBW_ENVIRONMENT: FASTMIXTURE2_PORTABLE=1
           CIBW_ENVIRONMENT_MACOS: FASTMIXTURE2_PORTABLE=1 MACOSX_DEPLOYMENT_TARGET=14.0
-          CIBW_TEST_COMMAND: python {project}/tests/run_tests.py --threads 2
+          CIBW_TEST_COMMAND: >-
+            python {project}/tests/check_portable.py --simd 1 &&
+            python {project}/tests/run_tests.py --threads 1 &&
+            python {project}/tests/run_tests.py --threads 2
       - name: Validate wheel contents
         run: python tests/validate_distribution.py wheelhouse/*.whl
       - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5

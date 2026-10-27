@@ -10,17 +10,20 @@ import tempfile
 import uuid
 import zlib
 from contextlib import suppress
+from itertools import zip_longest
 from os.path import getsize
 
 import numpy as np
 
-from fastmixture2 import defaults, shared, svd
+from fastmixture2 import defaults, plink, shared, svd
 from fastmixture2.kernels import (
     genotypeShape,
     isFoldMasked,
     isLikelihood,
     likelihoodData,
+    nativeData,
     packedGenotypes,
+    packedRows,
     validateStorage,
 )
 
@@ -64,42 +67,73 @@ def _plinkRowCount(pth, fields, name):
     return n
 
 
-### Read and validate one SNP-major PLINK dataset
+### Verify identical sample IDs and order without retaining FAM tables
+def _sameSamples(a, b):
+    with open(a) as ref, open(b) as src:
+        for i, (x, y) in enumerate(zip_longest(ref, src), start=1):
+            if x is None or y is None:
+                raise ValueError(f"PLINK sample counts differ in {b}")
+            x, y = x.split(), y.split()
+            if len(y) != 6:
+                raise ValueError(f"Invalid FAM row {i} in {b}")
+            if x[:2] != y[:2]:
+                raise ValueError(f"PLINK sample IDs or order differ in {b} at row {i}")
+
+
+### Read ordered packed inputs without merging chromosome payloads
 def readPlink(bfile):
-    N = _plinkRowCount(f"{bfile}.fam", 6, "FAM")
+    pfx = plink.prefixes(bfile)
+    fam = f"{pfx[0]}.fam"
+    N = _plinkRowCount(fam, 6, "FAM")
     if N == 0:
         raise ValueError("PLINK .fam file contains no samples")
     L = (N + 3) // 4
-
-    bed = f"{bfile}.bed"
-    with open(bed, "rb") as src:
-        if src.read(3) != b"\x6c\x1b\x01":
-            raise ValueError("Invalid SNP-major PLINK .bed file")
-    n_byte = getsize(bed) - 3
-    if n_byte % L != 0:
-        raise ValueError("PLINK .bed size does not match the .fam sample count")
-    M = n_byte // L
-    if M == 0:
-        raise ValueError("PLINK .bed file contains no markers")
-    _validateDimensions(M, N)
-    m_bim = _plinkRowCount(f"{bfile}.bim", 6, "BIM")
-    if m_bim != M:
-        raise ValueError("PLINK .bim marker count does not match the .bed file")
-
-    mapped = n_byte >= defaults.MEMMAP_THRESHOLD_BYTES
-    if mapped:
-        B = np.memmap(bed, mode="r", dtype=np.uint8, offset=3, shape=(M, L), order="C")
-    else:
+    parts, seen, M = [], set(), 0
+    for i, name in enumerate(pfx):
+        if i:
+            _sameSamples(fam, f"{name}.fam")
+        bed = f"{name}.bed"
         with open(bed, "rb") as src:
-            src.seek(3)
-            B = np.fromfile(src, dtype=np.uint8).reshape(M, L)
-
+            if src.read(3) != b"\x6c\x1b\x01":
+                raise ValueError("Invalid SNP-major PLINK .bed file")
+        size = getsize(bed) - 3
+        if size % L != 0:
+            raise ValueError("PLINK .bed size does not match the .fam sample count")
+        m = size // L
+        if m == 0:
+            raise ValueError("PLINK .bed file contains no markers")
+        M += m
+        _validateDimensions(M, N)
+        if _plinkRowCount(f"{name}.bim", 6, "BIM") != m:
+            raise ValueError("PLINK .bim marker count does not match the .bed file")
+        if len(pfx) > 1:
+            st = os.stat(bed)
+            key = st.st_dev, st.st_ino
+            if key in seen:
+                raise ValueError("PLINK BED inputs must be distinct files")
+            seen.add(key)
+        mapped = len(pfx) > 1 or size >= defaults.MEMMAP_THRESHOLD_BYTES
+        if mapped:
+            B = np.memmap(bed, mode="r", dtype=np.uint8, offset=3, shape=(m, L), order="C")
+        else:
+            with open(bed, "rb") as src:
+                src.seek(3)
+                B = np.fromfile(src, dtype=np.uint8).reshape(m, L)
+        parts.append(B)
+    B = parts[0] if len(parts) == 1 else plink.PackedFiles(parts)
+    G = packedGenotypes(B, N, mapped=mapped)
     q_nrm = np.empty(N)
     f = np.empty(M, dtype=np.float32)
-    shared.inspectPackedRows(B, f, q_nrm, N, -1.0)
-    G = packedGenotypes(B, N, mapped=mapped)
+    shared.inspectPackedRows(nativeData(G), f, q_nrm, N, -1.0, rows=packedRows(G))
     G["freq"] = f
     return G, q_nrm, M, N
+
+
+### Stream concatenated BIM metadata in the supplied file order
+def _bimLines(bfile):
+    for pfx in plink.prefixes(bfile):
+        with open(f"{pfx}.bim", buffering=1024 * 1024) as src:
+            yield from src
 
 
 ### Select a marker block and physical chromosome segments
@@ -119,45 +153,43 @@ def bootBlock(bfile, M, block=None):
     count = 0
     span = 0.0
     n_int = 0
-    with open(f"{bfile}.bim") as src:
-        for i, line in enumerate(src, start=1):
-            row = line.split()
-            if not row:
-                raise ValueError(f"Invalid BIM row {i}")
-            curr = row[0]
-            if curr != key:
-                if curr in seen:
-                    raise ValueError("PLINK .bim chromosomes are not contiguous")
-                if key is not None:
-                    chrom.append((start, count))
-                    if block is None and prev > first:
-                        span += prev - first
-                        n_int += count - start - 1
-                seen.add(curr)
-                key, start = curr, count
-            if block is None and len(row) < 3:
-                raise ValueError("PLINK .bim lacks genetic-map positions. Use --bootstrap-block")
-            if block is None:
-                try:
-                    cm = float(row[2])
-                except ValueError as err:
+    for i, line in enumerate(_bimLines(bfile), start=1):
+        row = line.split()
+        if not row:
+            raise ValueError(f"Invalid BIM row {i}")
+        curr = row[0]
+        if curr != key:
+            if curr in seen:
+                raise ValueError("PLINK .bim chromosomes are not contiguous")
+            if key is not None:
+                chrom.append((start, count))
+                if block is None and prev > first:
+                    span += prev - first
+                    n_int += count - start - 1
+            seen.add(curr)
+            key, start = curr, count
+        if block is None and len(row) < 3:
+            raise ValueError("PLINK .bim lacks genetic-map positions. Use --bootstrap-block")
+        if block is None:
+            try:
+                cm = float(row[2])
+            except ValueError as err:
+                raise ValueError(
+                    "PLINK .bim has invalid genetic-map positions. Use --bootstrap-block"
+                ) from err
+            if not np.isfinite(cm):
+                raise ValueError(
+                    "PLINK .bim has invalid genetic-map positions. Use --bootstrap-block"
+                )
+            if count == start:
+                first = prev = cm
+            else:
+                if cm < prev:
                     raise ValueError(
-                        "PLINK .bim has invalid genetic-map positions. Use --bootstrap-block"
-                    ) from err
-                if not np.isfinite(cm):
-                    raise ValueError(
-                        "PLINK .bim has invalid genetic-map positions. Use --bootstrap-block"
+                        "PLINK .bim genetic positions are not sorted. Use --bootstrap-block"
                     )
-                if count == start:
-                    first = prev = cm
-                else:
-                    if cm < prev:
-                        raise ValueError(
-                            "PLINK .bim genetic positions are not sorted. Use --bootstrap-block"
-                        )
-                    prev = cm
-            count += 1
-
+                prev = cm
+        count += 1
     if key is not None:
         chrom.append((start, count))
         if block is None and prev > first:
@@ -542,7 +574,7 @@ def sampleRows(bfile=None, beagle=None):
     if (bfile is None) == (beagle is None):
         raise ValueError("Sample metadata require exactly one genotype source")
     if bfile is not None:
-        pth = f"{bfile}.fam"
+        pth = f"{plink.prefixes(bfile)[0]}.fam"
         with open(pth, "r", buffering=1024 * 1024) as src:
             for i, line in enumerate(src, start=1):
                 fields = line.split()
@@ -562,13 +594,11 @@ def variantRows(bfile=None, beagle=None, meta=None):
     if sum(src is not None for src in (bfile, beagle, meta)) != 1:
         raise ValueError("Variant metadata require exactly one genotype source")
     if bfile is not None:
-        pth = f"{bfile}.bim"
-        with open(pth, "r", buffering=1024 * 1024) as src:
-            for i, line in enumerate(src, start=1):
-                fields = line.split()
-                if len(fields) < 6:
-                    raise ValueError(f"Invalid BIM row {i}")
-                yield fields[1], fields[4].upper(), fields[5].upper()
+        for i, line in enumerate(_bimLines(bfile), start=1):
+            fields = line.split()
+            if len(fields) < 6:
+                raise ValueError(f"Invalid BIM row {i}")
+            yield fields[1], fields[4].upper(), fields[5].upper()
         return
 
     if meta is not None:
@@ -845,6 +875,7 @@ def _refineSubset(G, P, Q, s, run, fit, limit=None):
         "tole": opt.get("tole", defaults.OPTIMIZER_TOLERANCE),
         "check": 1,
         "quiet": True,
+        "gpu": opt.get("gpu", False),
     }
     res = fit(X, P, Q, nrm, None, sub)
     del X
@@ -855,6 +886,7 @@ def _refineSubset(G, P, Q, s, run, fit, limit=None):
             f"Subset refinement: {m} SNPs | {res['iter']} SQP iterations | "
             f"{res['elapsed']:.1f} s | {res['status']}",
         )
+    return res
 
 
 ### Select a proper subset without leaking held-out genotypes
@@ -879,6 +911,7 @@ def _projectP(G, f, Q):
     X = np.empty((r, N), dtype=np.float64)
     T = np.empty((r, N), dtype=np.float32) if gl else None
     P = np.empty((M, Q.shape[1]), dtype=np.float64)
+    B, rows = nativeData(G), packedRows(G)
     for b in range(0, M, r):
         e = min(b + r, M)
         x = X[: e - b]
@@ -886,7 +919,7 @@ def _projectP(G, f, Q):
             _centeredChunk(G, T[: e - b], f, b)
             np.copyto(x, T[: e - b])
         else:
-            svd.plinkChunkPacked64(G["data"], x, f, N, b)
+            svd.plinkChunkPacked64(B, x, f, N, b, rows=rows)
         np.matmul(x, A, out=P[b:e])
         P[b:e] *= 0.5
         P[b:e] += f[b:e, None]
@@ -923,9 +956,13 @@ def _centeredChunk(G, X, f, m, s=None):
             svd.likelihoodChunkIndexed(G["data"], X, s, f, m, fold, folds, seed)
         return
     if s is not None:
-        svd.plinkChunkPackedIndexed(G["data"], X, s, f, G["samples"], m, fold, folds, seed)
+        svd.plinkChunkPackedIndexed(
+            nativeData(G), X, s, f, G["samples"], m, fold, folds, seed, rows=packedRows(G)
+        )
         return
-    svd.plinkChunkPacked(G["data"], X, f, G["samples"], m, fold, folds, seed)
+    svd.plinkChunkPacked(
+        nativeData(G), X, f, G["samples"], m, fold, folds, seed, rows=packedRows(G)
+    )
 
 
 ### Atomically replace one text output after a successful write
@@ -1022,14 +1059,24 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None):
     L = defaults.svdWidth(M, N, K)
     H = np.zeros((N, L), dtype=np.float32)
     Ht = np.empty_like(H)
-    X = np.empty((min(chunk, M), N), dtype=np.float32)
+
+    # Retain centered rows only within the existing SVD budget
+    r = M if 4 * (M * N + L * (M + 3 * N)) <= defaults.SVD_WORKSPACE_BYTES else min(chunk, M)
+    try:
+        X = np.empty((r, N), dtype=np.float32)
+    except MemoryError:
+        if r <= chunk:
+            raise
+        r = min(chunk, M)
+        X = np.empty((r, N), dtype=np.float32)
+    cached = r == M
     A = rng.standard_normal(size=(M, L), dtype=np.float32)
 
     # Prime the randomized range finder
     for w in range(W):
         m = w * chunk
         n = min(chunk, M - m)
-        Xw = X[:n]
+        Xw = X[m : m + n] if cached else X[:n]
         Aw = A[m : m + n]
         _centeredChunk(G, Xw, f, m, s)
         np.dot(Xw.T, Aw, out=Ht)
@@ -1042,9 +1089,10 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None):
         for w in range(W):
             m = w * chunk
             n = min(chunk, M - m)
-            Xw = X[:n]
+            Xw = X[m : m + n] if cached else X[:n]
             Aw = A[m : m + n]
-            _centeredChunk(G, Xw, f, m, s)
+            if not cached:
+                _centeredChunk(G, Xw, f, m, s)
             np.dot(Xw, Q, out=Aw)
             np.dot(Xw.T, Aw, out=Ht)
             H += Ht
@@ -1061,9 +1109,10 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None):
     for w in range(W):
         m = w * chunk
         n = min(chunk, M - m)
-        Xw = X[:n]
+        Xw = X[m : m + n] if cached else X[:n]
         Aw = A[m : m + n]
-        _centeredChunk(G, Xw, f, m, s)
+        if not cached:
+            _centeredChunk(G, Xw, f, m, s)
         np.dot(Xw, Q, out=Aw)
     del X, Xw, Aw
     U, S, V = eigSVD(A, K)

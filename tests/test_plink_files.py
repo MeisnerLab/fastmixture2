@@ -1,0 +1,493 @@
+"""Compare ordered chromosome inputs with the identical merged panel."""
+
+__author__ = "Jonas Meisner"
+
+import gc
+import json
+import tempfile
+import unittest
+import weakref
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from helpers import assertValid, loadCupy, writePlink
+
+from fastmixture2 import defaults, functions, gpu, kernels, plink, utils
+from fastmixture2 import fastmixture2 as app
+from fastmixture2.main import buildParser
+
+
+### Write identical merged and partitioned rows with global marker metadata
+def panel(root, M=139, N=53):
+    rng = np.random.default_rng(2901)
+    g = rng.integers(0, 3, (M, N), dtype=np.uint8)
+    g[::7, ::9] = 9
+    cuts = (0, 1, M // 2, M)
+    paths, rows = [], []
+    for i, (b, e) in enumerate(zip(cuts[:-1], cuts[1:], strict=True), start=1):
+        p = root / f"chr{i}"
+        bim = "".join(f"{i} rs{j} {(j - b) * 0.2} {j + 1} A C\n" for j in range(b, e))
+        writePlink(p, g[b:e], bim=bim)
+        paths.append(p)
+        rows.append(bim)
+    merged = root / "merged"
+    writePlink(merged, g, bim="".join(rows))
+    return merged, paths, g
+
+
+### Check bounded reads, source validation and metadata ordering
+class PlinkFilesTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.merged, self.paths, self.g = panel(self.root)
+
+    def test_mapping_preserves_bytes_order_addresses_and_ownership(self):
+        a, an, M, N = utils.readPlink(self.merged)
+        b, bn, m, n = utils.readPlink(self.paths)
+        X = b["data"]
+        self.assertIsInstance(X, plink.PackedFiles)
+        self.assertTrue(kernels.isMemoryMapped(b))
+        self.assertEqual((M, N), (m, n))
+        self.assertEqual(X.rows.nbytes, M * np.dtype(np.uintp).itemsize)
+        self.assertFalse(X.rows.flags.writeable)
+        np.testing.assert_array_equal(an, bn)
+        np.testing.assert_array_equal(a["freq"], b["freq"])
+        for start, part in zip(X.offsets[:-1], X.parts, strict=True):
+            self.assertIsInstance(part, np.memmap)
+            self.assertFalse(part.flags.writeable)
+            self.assertTrue(np.shares_memory(X[start : start + len(part)], part))
+            expected = part.ctypes.data + np.arange(len(part), dtype=np.uintp) * part.shape[1]
+            np.testing.assert_array_equal(X.rows[start : start + len(part)], expected)
+        for key in (slice(None), slice(0, 3), slice(65, 73), slice(138, 139), slice(9, 9), -1):
+            np.testing.assert_array_equal(X[key], a["data"][key])
+        idx = np.array([138, 0, 69, 1, 68, 69], np.uint32)
+        np.testing.assert_array_equal(X[idx], a["data"][idx])
+        for u in (idx, np.sort(idx)):
+            buf = np.empty((len(u), X.shape[1]), np.uint8)
+            self.assertIs(X.take(u, out=buf), buf)
+            np.testing.assert_array_equal(buf, a["data"][u])
+        ref = weakref.ref(X.parts[0])
+        view = kernels.foldView(b, 1, 3, 71)
+        del X, b
+        gc.collect()
+        self.assertIsNotNone(ref())
+        self.assertTrue(np.isfinite(kernels.loglike(view, np.full((M, 1), 0.5), np.ones((N, 1)))))
+
+    def test_access_never_gathers_outside_the_requested_window(self):
+        G, _, _, _ = utils.readPlink(self.paths)
+        X = G["data"]
+        merged = utils.readPlink(self.merged)[0]["data"]
+        idx = np.array([0, 1, 69, 138], np.uint32)
+        expected = X[idx]
+        allocate = np.empty
+        sizes = []
+
+        def bounded(shape, *args, **kw):
+            if isinstance(shape, tuple) and len(shape) == 2:
+                self.assertLessEqual(shape[0], 17)
+                sizes.append(shape[0])
+            return allocate(shape, *args, **kw)
+
+        with patch.object(np, "empty", side_effect=bounded):
+            for b in range(0, len(self.g), 17):
+                np.testing.assert_array_equal(X[b : b + 17], merged[b : b + 17])
+            np.testing.assert_array_equal(X[idx], expected)
+        self.assertTrue(sizes)
+        with self.assertRaises(IndexError):
+            X[np.array([139], np.uint32)]
+        with self.assertRaises(IndexError):
+            X[np.array([np.iinfo(np.uint64).max], np.uint64)]
+        with self.assertRaises(IndexError):
+            X[np.array([1.5])]
+        with self.assertRaises(ValueError):
+            X[::2]
+        for parts in ((), (np.empty((0, 2), np.uint8),), (np.empty((2, 2)),)):
+            with self.assertRaises(ValueError):
+                plink.PackedFiles(parts)
+
+    def test_sample_counts_order_duplicates_and_partition_sizes_are_checked(self):
+        fam = self.paths[1].with_suffix(".fam")
+        original = fam.read_text()
+        rows = original.splitlines(True)
+        for content in (
+            "".join(rows[::-1]),
+            "".join(rows[:-1]),
+            original.replace("I0", "OTHER", 1),
+        ):
+            fam.write_text(content)
+            with self.assertRaisesRegex(ValueError, "sample"):
+                utils.readPlink(self.paths)
+        fam.write_text(original)
+        with self.assertRaisesRegex(ValueError, "unique"):
+            utils.readPlink([self.paths[0], self.paths[0]])
+        alias = self.root / "alias"
+        for ext in ("bed", "bim", "fam"):
+            alias.with_suffix(f".{ext}").symlink_to(self.paths[0].with_suffix(f".{ext}"))
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            utils.readPlink([self.paths[0], alias])
+        bim = self.paths[2].with_suffix(".bim")
+        original = bim.read_text()
+        bim.write_text(original + "3 extra 0 999 A C\n")
+        with self.assertRaisesRegex(ValueError, "marker count"):
+            utils.readPlink(self.paths)
+        self.assertEqual(plink.prefixes(self.merged), plink.prefixes([self.merged]))
+
+    def test_metadata_checkpoint_keys_and_output_aliases_cover_every_file(self):
+        self.assertEqual(
+            list(utils.sampleRows(bfile=self.paths)), list(utils.sampleRows(bfile=self.merged))
+        )
+        self.assertEqual(
+            list(utils.variantRows(bfile=self.paths)), list(utils.variantRows(bfile=self.merged))
+        )
+        self.assertEqual(utils.bootBlock(self.paths, 139), utils.bootBlock(self.merged, 139))
+        args = buildParser().parse_args(["--bfile", *map(str, self.paths), "-k", "3"])
+        key = app.inputKey(args)
+        self.assertEqual(len(json.loads(key)), 9)
+        args.bfile = list(reversed(args.bfile))
+        self.assertNotEqual(app.inputKey(args), key)
+        args.bfile.reverse()
+        with self.assertRaisesRegex(ValueError, "aliases BIM input"):
+            app._validatePaths(args, self.paths[-1].with_suffix(".bim"), "p", "se", "log", None)
+        args.bfile = str(self.merged)
+        single = app.inputKey(args)
+        args.bfile = [args.bfile]
+        self.assertEqual(app.inputKey(args), single)
+
+    def test_native_statistics_em_scores_masks_and_svd_match_merged_rows(self):
+        A, an, M, N = utils.readPlink(self.merged)
+        B, bn, _, _ = utils.readPlink(self.paths)
+        p, q = utils.initializeRandom(A, 5, np.random.default_rng(2902))
+        u = np.array([0, 1, 68, 69, 70, 138], np.uint32)
+        w = np.array([2, 0, 3, 1, 2, 1], np.uint32)
+        for fold in (False, True):
+            a, b = (kernels.foldView(x, 1, 3, 71) for x in (A, B)) if fold else (A, B)
+            np.testing.assert_allclose(
+                kernels.loglike(a, p, q), kernels.loglike(b, p, q), atol=1e-10, rtol=0
+            )
+            np.testing.assert_allclose(
+                kernels.loglikeWeighted(a, p, q, u, w),
+                kernels.loglikeWeighted(b, p, q, u, w),
+                atol=1e-10,
+                rtol=0,
+            )
+            self.assertEqual(
+                kernels.stoppingCountWeighted(a, u, w), kernels.stoppingCountWeighted(b, u, w)
+            )
+            np.testing.assert_allclose(
+                kernels.devianceFold(a, p, q, 2, 3, 71),
+                kernels.devianceFold(b, p, q, 2, 3, 71),
+                atol=1e-10,
+                rtol=0,
+            )
+            for tiled in (False, True):
+                for weighted in (False, True):
+                    out = []
+                    for x in (a, b):
+                        pp, t = p.copy(), np.zeros_like(q)
+                        with patch.object(defaults, "EM_TILED_MIN_SAMPLES", 0 if tiled else 10**9):
+                            if weighted:
+                                kernels.batchW(x, p, pp, q, t, u, w)
+                            else:
+                                kernels.accelP(x, p, pp, q, t)
+                        out.append((pp, t))
+                    for x, y in zip(*out, strict=True):
+                        np.testing.assert_allclose(x, y, atol=2e-12, rtol=2e-12)
+            for score in (False, True):
+                out = []
+                for x in (a, b):
+                    pp, qq = np.empty_like(p), np.empty_like(q)
+                    S = functions.sqpState(p, q, m_chunk=29, n_chunk=13, score=score)
+                    ll = functions.sqpMap(x, p, q, pp, qq, S, score=score)
+                    out.append((pp, qq, ll))
+                for x, y in zip(out[0][:2], out[1][:2], strict=True):
+                    np.testing.assert_allclose(x, y, atol=2e-12, rtol=2e-12)
+                self.assertEqual(out[0][2], out[1][2])
+            for s in (None, u):
+                size = M if s is None else len(s)
+                out = []
+                for x in (a, b):
+                    tile = np.empty((size, N), np.float32)
+                    utils._centeredChunk(x, tile, A["freq"], 0, s)
+                    out.append(tile)
+                np.testing.assert_array_equal(*out)
+        for a, b in ((A, B), (kernels.maskFold(A, 1, 3, 71)[0], kernels.maskFold(B, 1, 3, 71)[0])):
+            f0, f1 = np.empty(M, np.float32), np.empty(M, np.float32)
+            kernels.estimateFreq(a, f0)
+            kernels.estimateFreq(b, f1)
+            np.testing.assert_array_equal(f0, f1)
+        for x, y in (
+            (an, bn),
+            (kernels.maskFold(A, 1, 3, 71)[1], kernels.maskFold(B, 1, 3, 71)[1]),
+        ):
+            np.testing.assert_array_equal(x, y)
+        y = (np.arange(N, dtype=np.uint8) % 6).clip(max=5)
+        out = []
+        for x in (A, B):
+            pp = np.zeros_like(p)
+            kernels.initP(x, pp, y)
+            out.append(pp)
+        np.testing.assert_array_equal(*out)
+
+    def test_initialization_cv_bootstrap_and_all_cpu_modes_match(self):
+        A, an, M, N = utils.readPlink(self.merged)
+        B, bn, _, _ = utils.readPlink(self.paths)
+        with (
+            patch.object(defaults, "INITIALIZATION_MARKERS", 50),
+            patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+            patch.object(defaults, "ALS_MAX_ITERATIONS", 3),
+        ):
+            out = [
+                utils.initializeUnsupervised(
+                    x, 3, np.random.default_rng(2903), run={"iter": 2, "tole": 0}
+                )
+                for x in (A, B)
+            ]
+        for x, y in zip(*out, strict=True):
+            np.testing.assert_allclose(x, y, atol=3e-6, rtol=0)
+        p, q = out[0]
+        for mode in ("joint", "supervised", "projection"):
+            y = np.zeros(N, np.uint8) if mode == "supervised" else None
+            if y is not None:
+                y[:3] = [1, 2, 3]
+            out = []
+            for x, nrm in ((A, an), (B, bn)):
+                pp, qq = p.copy(), q.copy()
+                if y is not None:
+                    kernels.superQ(qq, y)
+                functions.hybridRun(
+                    x,
+                    pp,
+                    qq,
+                    nrm,
+                    y,
+                    {
+                        "iter": 3,
+                        "tole": 0,
+                        "check": 1,
+                        "quiet": True,
+                        "fixed": mode == "projection",
+                    },
+                )
+                assertValid(pp, qq)
+                out.append((pp, qq))
+            for x, z in zip(*out, strict=True):
+                np.testing.assert_allclose(x, z, atol=2e-11, rtol=0)
+        out = []
+        chrom = utils.bootBlock(self.paths, M, 7)[1]
+        for x in (A, B):
+            out.append(
+                functions.bootRun(
+                    x,
+                    p,
+                    q,
+                    None,
+                    np.random.default_rng(2904),
+                    {"boot": 3, "block": 7, "chrom": chrom, "boot_iter": 2},
+                )
+            )
+        np.testing.assert_allclose(*out, atol=2e-11, rtol=0)
+
+    def test_cli_writes_global_metadata_and_binds_all_checkpoint_inputs(self):
+        out = self.root / "fit"
+        args = buildParser().parse_args(
+            [
+                "--bfile",
+                *map(str, self.paths),
+                "-k",
+                "3",
+                "--iter",
+                "2",
+                "--random-init",
+                "--write-info",
+                "--checkpoint",
+                str(self.root / "saved.ckpt"),
+                "--out",
+                str(out),
+            ]
+        )
+        with redirect_stdout(StringIO()):
+            app.main(args)
+        stem = f"{out}.K3.s42"
+        p = Path(stem + ".P").read_text().splitlines()
+        self.assertEqual(len(p), 140)
+        self.assertEqual([line.split()[0] for line in p[1:]], [f"rs{i}" for i in range(139)])
+        text = Path(stem + ".log").read_text()
+        self.assertIn("(3 files)", text)
+        self.assertIn("Memory-mapped packed 2-bit", text)
+        with np.load(self.root / "saved.ckpt", allow_pickle=False) as saved:
+            self.assertEqual(str(saved["source"]), app.inputKey(args))
+        args.resume = args.checkpoint
+        args.out = str(self.root / "resumed")
+        with redirect_stdout(StringIO()):
+            app.main(args)
+        with np.load(self.root / "saved.ckpt", allow_pickle=False) as saved:
+            self.assertEqual(int(saved["iteration"]), 4)
+        args.bfile.reverse()
+        with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "input"):
+            app.main(args)
+
+    def test_cv_matches_with_warm_and_independent_svd_starts(self):
+        A, an, _, _ = utils.readPlink(self.merged)
+        B, bn, _, _ = utils.readPlink(self.paths)
+        p, q = utils.initializeRandom(A, 3, np.random.default_rng(2907))
+        with (
+            patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+            patch.object(defaults, "ALS_MAX_ITERATIONS", 3),
+            redirect_stdout(StringIO()),
+        ):
+            for hot in (False, True):
+                out = [
+                    app.cvRun(
+                        x,
+                        p if hot else None,
+                        q if hot else None,
+                        nrm,
+                        3,
+                        np.random.default_rng(2908),
+                        {"cv": 3, "iter": 2, "tole": 0, "check": 1, "quiet": True},
+                    )
+                    for x, nrm in ((A, an), (B, bn))
+                ]
+                for key in ("avg", "std"):
+                    np.testing.assert_allclose(out[0][key], out[1][key], atol=2e-12, rtol=0)
+                self.assertEqual(out[0]["folds"], out[1]["folds"])
+
+    def test_tiled_em_covers_sample_shards_and_fixed_q_updates(self):
+        merged, paths, _ = panel(self.root, M=13, N=4103)
+        A, _, _, _ = utils.readPlink(merged)
+        B, _, _, _ = utils.readPlink(paths)
+        p, q = utils.initializeRandom(A, 3, np.random.default_rng(2909))
+        with patch.object(defaults, "EM_TILED_MIN_SAMPLES", 0):
+            for fixed in (False, True):
+                out = []
+                for x in (A, B):
+                    pp, t = p.copy(), np.zeros_like(q)
+                    if fixed:
+                        kernels.stepQ(x, p, q, t)
+                    else:
+                        kernels.accelP(x, p, pp, q, t)
+                    out.append((pp, t))
+                for a, b in zip(*out, strict=True):
+                    np.testing.assert_allclose(a, b, atol=2e-12, rtol=2e-12)
+
+
+### Exercise real resident and streamed CUDA kernels on identical input rows
+class PlinkFilesCudaTest(unittest.TestCase):
+    def test_resident_streamed_and_bootstrap_paths_match_merged(self):
+        cp = loadCupy()
+        try:
+            with tempfile.TemporaryDirectory() as dr:
+                merged, paths, _ = panel(Path(dr), N=269)
+                A, an, _, N = utils.readPlink(merged)
+                B, bn, _, _ = utils.readPlink(paths)
+                select = gpu._selectBackend
+                for k in (3, 5, 17):
+                    p, q = utils.initializeRandom(A, k, np.random.default_rng(2905))
+                    for streamed in (False, True):
+
+                        def backend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
+                            if not streamed:
+                                return select(cp, np, G, P, Q, run, gl=gl, fixed=fixed, y=y)
+                            D = gpu._streamedBackend(
+                                cp,
+                                np,
+                                G,
+                                P,
+                                Q,
+                                max_bytes=17 * G["data"].shape[1],
+                                exact=True,
+                                prefetch=True,
+                                fixed=fixed,
+                                mixed=True,
+                            )
+                            return gpu._prepareOptimizer(D, y, fixed)
+
+                        for mode in ("joint", "supervised", "projection"):
+                            out = []
+                            y = np.zeros(N, np.uint8) if mode == "supervised" else None
+                            if y is not None:
+                                y[:k] = np.arange(1, k + 1)
+                            for x, nrm in ((A, an), (B, bn)):
+                                pp, qq = p.copy(), q.copy()
+                                if y is not None:
+                                    kernels.superQ(qq, y)
+                                with patch.object(gpu, "_selectBackend", side_effect=backend):
+                                    gpu.sqpRun(
+                                        x,
+                                        pp,
+                                        qq,
+                                        nrm,
+                                        y,
+                                        {
+                                            "iter": 4,
+                                            "tole": 0,
+                                            "quiet": True,
+                                            "check": 1,
+                                            "fixed": mode == "projection",
+                                        },
+                                    )
+                                out.append((pp, qq))
+                            for x, z in zip(*out, strict=True):
+                                np.testing.assert_allclose(x, z, atol=3e-10, rtol=0)
+                    for cap in ({}, {"boot_bytes": 17 * A["data"].shape[1]}):
+                        out = [
+                            functions.bootRun(
+                                x,
+                                p,
+                                q,
+                                None,
+                                np.random.default_rng(2906),
+                                {"gpu": True, "boot": 2, "block": 7, "boot_iter": 1, **cap},
+                            )
+                            for x in (A, B)
+                        ]
+                        np.testing.assert_allclose(*out, atol=3e-10, rtol=0)
+        finally:
+            gpu._releaseCuda(cp)
+
+    def test_device_initialization_and_cv_restore_all_mapped_parts(self):
+        cp = loadCupy()
+        try:
+            with tempfile.TemporaryDirectory() as dr:
+                merged, paths, _ = panel(Path(dr), N=269)
+                A, an, _, _ = utils.readPlink(merged)
+                B, bn, _, _ = utils.readPlink(paths)
+                with (
+                    patch.object(defaults, "INITIALIZATION_MARKERS", 50),
+                    patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+                    patch.object(defaults, "ALS_MAX_ITERATIONS", 3),
+                    redirect_stdout(StringIO()),
+                ):
+                    for cap in (0, defaults.GPU_SVD_WORKSPACE_BYTES):
+                        with patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", cap):
+                            out = [
+                                gpu.initializeUnsupervised(
+                                    x, 3, np.random.default_rng(2910), run={"iter": 2, "tole": 0}
+                                )
+                                for x in (A, B)
+                            ]
+                        for a, b in zip(*out, strict=True):
+                            np.testing.assert_allclose(a, b, atol=3e-6, rtol=0)
+                    p, q = out[0]
+                    out = [
+                        app.cvRun(
+                            x,
+                            p,
+                            q,
+                            nrm,
+                            3,
+                            np.random.default_rng(2911),
+                            {"cv": 3, "gpu": True, "iter": 4, "tole": 0, "check": 1},
+                        )
+                        for x, nrm in ((A, an), (B, bn))
+                    ]
+                    for key in ("avg", "std"):
+                        np.testing.assert_allclose(out[0][key], out[1][key], atol=2e-12, rtol=0)
+                    self.assertEqual(out[0]["folds"], out[1]["folds"])
+        finally:
+            gpu._releaseCuda(cp)

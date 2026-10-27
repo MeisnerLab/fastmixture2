@@ -942,9 +942,7 @@ class LargeCudaTest(unittest.TestCase):
             gpu._prepareOptimizer(D, None, fixed)
             p, q = D["P"], D["Q"]
             L = D["likelihood"](D, p, q)
-            L1, first = gpu._likelihoodProposal(
-                D, p, q, D["p1"], D["p2"], D["q1"], D["q2"], L, fixed
-            )
+            L1, first = gpu._gpuEmProposal(D, p, q, D["p1"], D["p2"], D["q1"], D["q2"], L, fixed)
             po = p if fixed else D["p1" if first else "p2"]
             qo = D["q1" if first else "q2"]
             with self.subTest(fixed=fixed):
@@ -977,7 +975,7 @@ class LargeCudaTest(unittest.TestCase):
             gpu._zalCorrect(cp, x1, cp.asarray(v), cp.asarray(a), True)
             with self.subTest(K=K):
                 np.testing.assert_allclose(x1.get(), ref, atol=2e-9, rtol=2e-8)
-                np.testing.assert_allclose(x1.get().sum(axis=1), 1, atol=1e-12)
+                np.testing.assert_allclose(x1.get().sum(axis=1), 1, atol=1e-12, rtol=0)
         del x, x1, x2
         gpu._releaseCuda(cp)
 

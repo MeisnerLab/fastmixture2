@@ -17,9 +17,11 @@ from fastmixture2.functions import (
     logInfo,
     printProgress,
     simplexBasis,
+    startRun,
     zalRestart,
     zalState,
 )
+from fastmixture2.plink import PackedFiles
 
 _CUDA_SOURCE = r"""
 #define FM_K %(components)d
@@ -422,22 +424,13 @@ __device__ __forceinline__ void statistics(
     #pragma unroll
     for (int k = 0; k < FM_K; ++k) prob += q[k] * p[k];
     prob = fmax(fmin(prob, 1.0 - 1e-10), 1e-10);
-    double s1 = 0.0;
-    double s0 = 0.0;
-    double w1 = 0.0;
-    double w0 = 0.0;
-    if (geno >= 1.0) {
-        const double inv = 1.0 / prob;
-        s1 = geno * inv;
-        w1 = s1 * inv;
-    }
-    if (geno <= 1.0) {
-        const double inv = 1.0 / (1.0 - prob);
-        s0 = (2.0 - geno) * inv;
-        w0 = s0 * inv;
-    }
+    const double inv = 1.0 / (prob * (1.0 - prob));
+    const double ih = (1.0 - prob) * inv;
+    const double ia = prob * inv;
+    const double s1 = geno * ih;
+    const double s0 = (2.0 - geno) * ia;
     const double score = s1 - s0;
-    const double weight = w1 + w0;
+    const double weight = s1 * ih + s0 * ia;
     #pragma unroll
     for (int k = 0; k < FM_K; ++k) {
         grad[k] += score * x[k];
@@ -552,26 +545,6 @@ __device__ __forceinline__ void reduce_stats(
 }
 
 #endif
-
-// Decode and center one packed genotype tile.
-extern "C" __global__ void decode_centered_packed(
-        const unsigned char *B, int M, int N, int L,
-        const float *freq, float *X) {
-    const long long size = (long long)M * N;
-    for (long long index =
-            (long long)blockIdx.x * blockDim.x + threadIdx.x;
-            index < size;
-            index += (long long)blockDim.x * gridDim.x) {
-        const int m = (int)(index / N);
-        const int n = (int)(index - (long long)m * N);
-        const int geno = decode_geno(
-            B + (long long)m * L, n
-        );
-        X[index] = geno == 9
-            ? 0.0f
-            : (float)geno - 2.0f * freq[m];
-    }
-}
 
 // Update Q from resident packed genotypes.
 #if FM_K <= 16
@@ -1060,10 +1033,10 @@ extern "C" __global__ void packed_loglike(
                     : geno == 2 ? prob : prob * (1.0 - prob);
                 val += (geno == 1 ? 1.0 : 2.0) * log(v);
             } else {
-                // Eight terms stay normal at the probability bounds.
+                // Fifteen terms stay normal at the 1e-20 probability bound.
                 const double u = 1.0 - prob;
                 prod *= geno == 0 ? u * u : geno == 2 ? prob * prob : prob * u;
-                if (++count == 8) {
+                if (++count == 15) {
                     val += log(prod);
                     prod = 1.0;
                     count = 0;
@@ -1429,6 +1402,105 @@ extern "C" __global__ void tile_solve(
 
 
 _AUX_CUDA_SOURCE = r"""
+// Return float32 posterior dosage for one likelihood triplet.
+__device__ __forceinline__ float gl_dosagef(
+        const float *gl, float h) {
+    h = fminf(fmaxf(h, 1e-5f), 1.0f - 1e-5f);
+    const float u = 1.0f - h;
+    const float l0 = gl[0];
+    const float l1 = gl[1];
+    const float l2 = gl[2];
+    const float w0 = l0 * u * u;
+    const float w1 = 2.0f * l1 * h * u;
+    const float w2 = l2 * h * h;
+    return (w1 + 2.0f * w2) / fmaxf(w0 + w1 + w2, 1e-30f);
+}
+
+// Decode and center one packed genotype tile.
+extern "C" __global__ void decode_centered_packed(
+        const unsigned char *B, int M, int N, int L,
+        const float *freq, float *X) {
+    const long long size = (long long)M * N;
+    for (long long index =
+            (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            index < size;
+            index += (long long)blockDim.x * gridDim.x) {
+        const int m = (int)(index / N);
+        const int n = (int)(index - (long long)m * N);
+        const int code = (B[(long long)m * L + (n >> 2)] >> (2 * (n & 3))) & 3;
+        const int geno = code == 0 ? 2 : (code == 2 ? 1 : (code == 3 ? 0 : 9));
+        X[index] = geno == 9
+            ? 0.0f
+            : (float)geno - 2.0f * freq[m];
+    }
+}
+
+// Center posterior dosages for randomized SVD.
+extern "C" __global__ void center_likelihood(
+        const float *gl, int M, int N, const float *freq,
+        float *X) {
+    const long long size = (long long)M * N;
+    for (long long z = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+            z < size; z += (long long)blockDim.x * gridDim.x) {
+        const int m = (int)(z / N);
+        const float p = freq[m];
+        const float *x = gl + 3 * z;
+        X[z] = (x[0] == x[1] && x[1] == x[2]) ? 0.0f : gl_dosagef(x, p) - 2.0f * p;
+    }
+}
+
+// Estimate pooled marker frequencies from likelihoods.
+extern "C" __global__ void estimate_likelihood_freq(
+        const float *gl, int M, int N, float *freq) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    __shared__ double partial[128];
+    __shared__ double p;
+    __shared__ int done;
+    __shared__ int observed;
+    if (threadIdx.x == 0) {
+        p = 0.3;
+        done = 0;
+        observed = 0;
+    }
+    __syncthreads();
+    for (int it = 0; it < 20; ++it) {
+        double total = 0.0;
+        float chunk = 0.0f;
+        int count = 0;
+        int n_obs = 0;
+        const float p32 = (float)p;
+        for (int n = threadIdx.x; n < N; n += blockDim.x) {
+            const float *x = gl + ((long long)m * N + n) * 3;
+            const bool flat = (x[0] == x[1] && x[1] == x[2]);
+            if (it == 0) n_obs += !flat;
+            chunk += flat ? 0.0f : gl_dosagef(x, p32);
+            if (++count == 16) {
+                total += (double)chunk;
+                chunk = 0.0f;
+                count = 0;
+            }
+        }
+        total += (double)chunk;
+        if (it == 0) atomicAdd(&observed, n_obs);
+        partial[threadIdx.x] = total;
+        __syncthreads();
+        for (int d = blockDim.x / 2; d > 0; d >>= 1) {
+            if (threadIdx.x < d) partial[threadIdx.x] += partial[threadIdx.x + d];
+            __syncthreads();
+        }
+        if (threadIdx.x == 0) {
+            const double next = observed
+                ? fmin(fmax(partial[0] / (2.0 * observed), 1e-5), 1.0 - 1e-5) : -1.0;
+            done = !observed || fabs(next - p) <= 1e-8;
+            p = next;
+        }
+        __syncthreads();
+        if (done) break;
+    }
+    if (threadIdx.x == 0) freq[m] = (float)p;
+}
+
 // Reduce a small row-major result without transferring its partial sums.
 extern "C" __global__ void sum_rows(
         const double *x, int rows, int cols, double *out) {
@@ -1734,28 +1806,9 @@ __device__ __forceinline__ bool gl_flat(const float *gl) {
 }
 #endif
 
-// Clamp one float32 likelihood probability.
-__device__ __forceinline__ float gl_clampf(float x) {
-    return fminf(fmaxf(x, 1e-5f), 1.0f - 1e-5f);
-}
-
 // Clamp one float64 likelihood probability.
 __device__ __forceinline__ double gl_clamp(double x) {
     return fmin(fmax(x, 1e-5), 1.0 - 1e-5);
-}
-
-// Return float32 posterior dosage for one likelihood triplet.
-__device__ __forceinline__ float gl_dosagef(
-        const float *gl, float h) {
-    h = gl_clampf(h);
-    const float u = 1.0f - h;
-    const float l0 = gl[0];
-    const float l1 = gl[1];
-    const float l2 = gl[2];
-    const float w0 = l0 * u * u;
-    const float w1 = 2.0f * l1 * h * u;
-    const float w2 = l2 * h * h;
-    return (w1 + 2.0f * w2) / fmaxf(w0 + w1 + w2, 1e-30f);
 }
 
 // Return posterior float64 EM weights at one probability.
@@ -1852,9 +1905,34 @@ __device__ __forceinline__ void gl_reduce(
 #endif
 }
 
-// Update P with exact likelihood statistics.
-extern "C" __global__ void update_p_likelihood(
-        const float *gl, int M, int N, const double *P,
+// Form exact EM weights from packed genotypes or likelihoods.
+template <bool likelihood>
+__device__ __forceinline__ bool em_weights(
+        const void *data, int L, int m, int n,
+        const double *p, const double *q, double &a, double &b) {
+    if constexpr (likelihood) {
+        const float *gl = (const float *)data + ((long long)m * L + n) * 3;
+        if (signbit(gl[0]) || gl_flat(gl)) return false;
+        gl_weights(gl, p, q, a, b);
+    } else {
+        const unsigned char *row = (const unsigned char *)data + (long long)m * L;
+        const int code = (row[n >> 2] >> (2 * (n & 3))) & 3;
+        if (code == 1) return false;
+        const double d = code == 0 ? 2.0 : code == 2 ? 1.0 : 0.0;
+        double h = 0.0;
+        #pragma unroll
+        for (int k = 0; k < FM_K; ++k) h += p[k] * q[k];
+        const double inv = 1.0 / (h * (1.0 - h));
+        a = d * (1.0 - h) * inv;
+        b = (2.0 - d) * h * inv;
+    }
+    return true;
+}
+
+// Update P from exact EM statistics.
+template <bool likelihood>
+__device__ __forceinline__ void em_p(
+        const void *data, int M, int N, int L, const double *P,
         const double *Q, double *P_out) {
     const int m = blockIdx.x;
     if (m >= M) return;
@@ -1862,10 +1940,8 @@ extern "C" __global__ void update_p_likelihood(
     const double *p = P + (long long)m * FM_K;
     for (int n = threadIdx.x; n < N; n += FM_BLOCK) {
         const double *q = Q + (long long)n * FM_K;
-        const float *x_gl = gl + ((long long)m * N + n) * 3;
-        if (signbit(x_gl[0]) || gl_flat(x_gl)) continue;
         double a, b;
-        gl_weights(x_gl, p, q, a, b);
+        if (!em_weights<likelihood>(data, L, m, n, p, q, a, b)) continue;
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) {
             stat[k] += q[k] * a;
@@ -1887,9 +1963,32 @@ extern "C" __global__ void update_p_likelihood(
     }
 }
 
-// Update Q with exact likelihood statistics.
-extern "C" __global__ void update_q_likelihood(
-        const float *gl, int M, int N, const double *P,
+// Normalize exact Q statistics with the shared bounds.
+__device__ __forceinline__ void em_normalize(
+        const double *q, const double *stat, int stride, double *out) {
+    double sum = 0.0;
+    double raw = 0.0;
+    double x[FM_K];
+    #pragma unroll
+    for (int k = 0; k < FM_K; ++k) {
+        x[k] = q[k] * stat[k * stride];
+        raw += x[k];
+    }
+    if (raw > 0.0) {
+        #pragma unroll
+        for (int k = 0; k < FM_K; ++k) {
+            x[k] = gl_clamp(x[k] / raw);
+            sum += x[k];
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < FM_K; ++k) out[k] = raw > 0.0 ? x[k] / sum : q[k];
+}
+
+// Update Q from exact EM statistics.
+template <bool likelihood>
+__device__ __forceinline__ void em_q(
+        const void *data, int M, int N, int L, const double *P,
         const double *Q, double *Q_out) {
     const int n = blockIdx.x;
     if (n >= N) return;
@@ -1897,10 +1996,8 @@ extern "C" __global__ void update_q_likelihood(
     const double *q = Q + (long long)n * FM_K;
     for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
         const double *p = P + (long long)m * FM_K;
-        const float *x_gl = gl + ((long long)m * N + n) * 3;
-        if (signbit(x_gl[0]) || gl_flat(x_gl)) continue;
         double a, b;
-        gl_weights(x_gl, p, q, a, b);
+        if (!em_weights<likelihood>(data, L, m, n, p, q, a, b)) continue;
         const double c = a - b;
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) stat[k] += p[k] * c + b;
@@ -1908,31 +2005,38 @@ extern "C" __global__ void update_q_likelihood(
     extern __shared__ double sh_gl64[];
     gl_reduce(sh_gl64, stat, FM_K);
     if (threadIdx.x == 0) {
-        double sum = 0.0;
-        double raw = 0.0;
-        double x[FM_K];
-        #pragma unroll
-        for (int k = 0; k < FM_K; ++k) {
-            x[k] = q[k] * sh_gl64[FM_GL_INDEX(k)];
-            raw += x[k];
-        }
-        if (raw > 0.0) {
-            #pragma unroll
-            for (int k = 0; k < FM_K; ++k) {
-                x[k] = gl_clamp(x[k] / raw);
-                sum += x[k];
-            }
-        }
-        #pragma unroll
-        for (int k = 0; k < FM_K; ++k) {
-            Q_out[(long long)n * FM_K + k] = raw > 0.0 ? x[k] / sum : q[k];
-        }
+        em_normalize(q, sh_gl64, FM_GL_INDEX(1), Q_out + (long long)n * FM_K);
     }
 }
 
-// Accumulate streamed likelihood Q statistics.
-extern "C" __global__ void accumulate_q_likelihood(
-        const float *gl, int M, int N, const double *P,
+extern "C" __global__ void update_p_likelihood(
+        const float *G, int M, int N, const double *P,
+        const double *Q, double *out) {
+    em_p<true>(G, M, N, N, P, Q, out);
+}
+
+extern "C" __global__ void update_p_packed_em(
+        const unsigned char *G, int M, int N, int L, const double *P,
+        const double *Q, double *out) {
+    em_p<false>(G, M, N, L, P, Q, out);
+}
+
+extern "C" __global__ void update_q_likelihood(
+        const float *G, int M, int N, const double *P,
+        const double *Q, double *out) {
+    em_q<true>(G, M, N, N, P, Q, out);
+}
+
+extern "C" __global__ void update_q_packed_em(
+        const unsigned char *G, int M, int N, int L, const double *P,
+        const double *Q, double *out) {
+    em_q<false>(G, M, N, L, P, Q, out);
+}
+
+// Accumulate exact streamed Q statistics for either input format.
+template <bool likelihood>
+__device__ __forceinline__ void em_accumulate_q(
+        const void *data, int M, int N, int L, const double *P,
         const double *Q, double *out) {
     const int n = blockIdx.x;
     if (n >= N) return;
@@ -1940,10 +2044,8 @@ extern "C" __global__ void accumulate_q_likelihood(
     const double *q = Q + (long long)n * FM_K;
     for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
         const double *p = P + (long long)m * FM_K;
-        const float *x_gl = gl + ((long long)m * N + n) * 3;
-        if (signbit(x_gl[0]) || gl_flat(x_gl)) continue;
         double a, b;
-        gl_weights(x_gl, p, q, a, b);
+        if (!em_weights<likelihood>(data, L, m, n, p, q, a, b)) continue;
         #pragma unroll
         for (int k = 0; k < FM_K; ++k) stat[k] += p[k] * (a - b) + b;
     }
@@ -1957,32 +2059,25 @@ extern "C" __global__ void accumulate_q_likelihood(
     }
 }
 
-// Solve accumulated streamed likelihood Q statistics.
-extern "C" __global__ void solve_q_likelihood(
+extern "C" __global__ void accumulate_q_likelihood(
+        const float *G, int M, int N, const double *P,
+        const double *Q, double *out) {
+    em_accumulate_q<true>(G, M, N, N, P, Q, out);
+}
+
+extern "C" __global__ void accumulate_q_packed_em(
+        const unsigned char *G, int M, int N, int L, const double *P,
+        const double *Q, double *out) {
+    em_accumulate_q<false>(G, M, N, L, P, Q, out);
+}
+
+// Normalize accumulated exact EM statistics.
+extern "C" __global__ void solve_q_em(
         int N, const double *Q, const double *stat, double *Q_out) {
     const int n = blockIdx.x * blockDim.x + threadIdx.x;
     if (n >= N) return;
-    double sum = 0.0;
-    double raw = 0.0;
-    double x[FM_K];
-    #pragma unroll
-    for (int k = 0; k < FM_K; ++k) {
-        const long long z = (long long)n * FM_K + k;
-        x[k] = Q[z] * stat[z];
-        raw += x[k];
-    }
-    if (raw > 0.0) {
-        #pragma unroll
-        for (int k = 0; k < FM_K; ++k) {
-            x[k] = gl_clamp(x[k] / raw);
-            sum += x[k];
-        }
-    }
-    #pragma unroll
-    for (int k = 0; k < FM_K; ++k) {
-        const long long z = (long long)n * FM_K + k;
-        Q_out[z] = raw > 0.0 ? x[k] / sum : Q[z];
-    }
+    const long long z = (long long)n * FM_K;
+    em_normalize(Q + z, stat + z, 1, Q_out + z);
 }
 
 // Evaluate exact genotype-likelihood log-likelihood rows.
@@ -2096,70 +2191,6 @@ extern "C" __global__ void deviance_fold_likelihood(
     }
 }
 
-// Center posterior dosages for randomized SVD.
-extern "C" __global__ void center_likelihood(
-        const float *gl, int M, int N, const float *freq,
-        float *X) {
-    const long long size = (long long)M * N;
-    for (long long z = (long long)blockIdx.x * blockDim.x + threadIdx.x;
-            z < size; z += (long long)blockDim.x * gridDim.x) {
-        const int m = (int)(z / N);
-        const float p = freq[m];
-        const float *x = gl + 3 * z;
-        X[z] = gl_flat(x) ? 0.0f : gl_dosagef(x, p) - 2.0f * p;
-    }
-}
-
-// Estimate pooled marker frequencies from likelihoods.
-extern "C" __global__ void estimate_likelihood_freq(
-        const float *gl, int M, int N, float *freq) {
-    const int m = blockIdx.x;
-    if (m >= M) return;
-    __shared__ double partial[FM_BLOCK];
-    __shared__ double p;
-    __shared__ int done;
-    __shared__ int observed;
-    if (threadIdx.x == 0) {
-        p = 0.3;
-        done = 0;
-        observed = 0;
-    }
-    __syncthreads();
-    for (int it = 0; it < 20; ++it) {
-        double total = 0.0;
-        float chunk = 0.0f;
-        int count = 0;
-        int n_obs = 0;
-        const float p32 = (float)p;
-        for (int n = threadIdx.x; n < N; n += FM_BLOCK) {
-            const float *x = gl + ((long long)m * N + n) * 3;
-            const bool flat = gl_flat(x);
-            if (it == 0) n_obs += !flat;
-            chunk += flat ? 0.0f : gl_dosagef(x, p32);
-            if (++count == 16) {
-                total += (double)chunk;
-                chunk = 0.0f;
-                count = 0;
-            }
-        }
-        total += (double)chunk;
-        if (it == 0) atomicAdd(&observed, n_obs);
-        partial[threadIdx.x] = total;
-        __syncthreads();
-        for (int d = FM_BLOCK / 2; d > 0; d >>= 1) {
-            if (threadIdx.x < d) partial[threadIdx.x] += partial[threadIdx.x + d];
-            __syncthreads();
-        }
-        if (threadIdx.x == 0) {
-            const double next = observed ? gl_clamp(partial[0] / (2.0 * observed)) : -1.0;
-            done = !observed || fabs(next - p) <= 1e-8;
-            p = next;
-        }
-        __syncthreads();
-        if (done) break;
-    }
-    if (threadIdx.x == 0) freq[m] = (float)p;
-}
 """
 
 
@@ -2319,9 +2350,9 @@ def _compileKernels(cp, K, block, names, gl=False, opt=False, aux=False):
         cached = _CUDA_MODULES.get(key)
         mod = cached[1] if cached is not None and cached[0] is cp else None
         if mod is None:
-            src = _CUDA_SOURCE
-            if gl:
-                src = _CUDA_SOURCE + _LIKELIHOOD_CUDA_SOURCE if opt else _LIKELIHOOD_CUDA_SOURCE
+            src = _CUDA_SOURCE + _LIKELIHOOD_CUDA_SOURCE
+            if gl and not opt:
+                src = _LIKELIHOOD_CUDA_SOURCE
             if tiled:
                 src += _TILED_CUDA_SOURCE
             src = _kernelSource(src, K, block, gl)
@@ -2345,6 +2376,9 @@ def _auxKernels(cp):
     kern = cached[1] if cached is not None and cached[0] is cp else None
     if kern is None:
         names = (
+            "decode_centered_packed",
+            "center_likelihood",
+            "estimate_likelihood_freq",
             "sum_rows",
             "zal_products",
             "zal_products_w",
@@ -2370,6 +2404,27 @@ def _auxKernels(cp):
     return kern
 
 
+### Copy partitioned packed inputs without a merged host allocation
+def _deviceData(cp, X):
+    if not isinstance(X, PackedFiles):
+        return cp.asarray(X)
+    out = cp.empty(X.shape, dtype=X.dtype)
+    _setDevice(out, X)
+    return out
+
+
+### Fill resident device storage through bounded host tiles
+def _setDevice(out, X):
+    if not isinstance(X, PackedFiles):
+        out.set(X)
+        return
+    chunk = max(1, defaults.GPU_TILE_BYTES // X.shape[1])
+    for start, part in zip(X.offsets[:-1], X.parts, strict=True):
+        for b in range(0, len(part), chunk):
+            e = min(b + chunk, len(part))
+            out[start + b : start + e].set(part[b:e])
+
+
 ### Allocate one packed or likelihood SVD tile state
 def _svdTiles(cp, np, G, f, K, max_bytes):
     gl = G.get("likelihoods", False)
@@ -2378,8 +2433,7 @@ def _svdTiles(cp, np, G, f, K, max_bytes):
     width = 16 * N if gl else 4 * N
     chunk = max(1, min(M, defaults.SVD_CHUNK_MARKERS, max_bytes // width))
     block, _, _ = _kernelConfiguration(K)
-    names = ("center_likelihood", "estimate_likelihood_freq") if gl else ("decode_centered_packed",)
-    kern, _ = _compileKernels(cp, K, block, names, gl=gl)
+    kern = _auxKernels(cp)
     shape = (chunk, N, 3) if gl else (chunk, X.shape[1])
     return {
         "np": np,
@@ -2575,6 +2629,24 @@ def _projectP(cp, np, utils, tiles, Q):
     return P
 
 
+### Project full-marker P with the existing initialization tiles
+def projectP(G, f, Q):
+    import numpy as np
+
+    from fastmixture2 import utils
+
+    if Q.shape[0] < defaults.GPU_SVD_MIN_SAMPLES:
+        return utils._projectP(G, f, Q)
+    cp = _loadCupy()
+    try:
+        T = _svdTiles(cp, np, G, f, Q.shape[1], defaults.GPU_SVD_WORKSPACE_BYTES)
+        P = _projectP(cp, np, utils, T, Q)
+        del T
+        return P
+    finally:
+        _releaseCuda(cp)
+
+
 ### Initialize P/Q with CPU/CUDA SVD and ALS paths
 def initializeUnsupervised(G, K, rng, strict=True, run=None):
     import numpy as np
@@ -2680,7 +2752,7 @@ def _tiledRows(M, N, K, fp32=True, limit=None, rows=1024):
 
 
 ### Allocate bounded cuBLAS statistics and global active-set tables
-def _tiledWorkspace(D, kern, mixed=True, rows=None):
+def _tiledWorkspace(D, kern, mixed=True, rows=None, fp64=True):
     cp, K = D["cp"], D["K"]
     limit = defaults.SQP_BLAS_WORKSPACE_BYTES
     fp32 = mixed or not D.get("gl", False)
@@ -2708,7 +2780,7 @@ def _tiledWorkspace(D, kern, mixed=True, rows=None):
     }
     mn = W["m"] * min(r, D["N"])
     for sfx, dtype in (("", cp.float64), ("32", cp.float32)):
-        if sfx and not mixed:
+        if (sfx and not mixed) or (not sfx and not fp64):
             continue
         for key, shape in (("s", mn), ("w", mn), ("z", (r, kp)), ("t", r * kp)):
             W[key + sfx] = cp.empty(shape, dtype=dtype)
@@ -2762,7 +2834,7 @@ def _tiledBackend(
         if not fixed:
             names.append("update_p_likelihood")
         if not resident:
-            names.extend(("accumulate_q_likelihood", "solve_q_likelihood"))
+            names.extend(("accumulate_q_likelihood", "solve_q_em"))
     if mixed:
         names.extend(
             (
@@ -2803,7 +2875,7 @@ def _tiledBackend(
     if resident:
         D.update(
             mode="resident",
-            G=cp.asarray(X),
+            G=_deviceData(cp, X),
             L_row=cp.empty(M, dtype=cp.float64),
             likelihood=_residentLikelihood,
         )
@@ -2823,27 +2895,9 @@ def _tiledBackend(
         )
         D["dims"] = (np.int32(N),) if gl else (np.int32(N), np.int32(D["L"]))
     if gl:
-        D.update(q_mem=K * (block // 32) * 8, q_map=kern["update_q_likelihood"], sqp_q=_tiledQMap)
-        D["map_q"] = _likelihoodResidentQMap if resident else _likelihoodStreamedQMap
+        D.update(_emBackend(D, fixed, kern), sqp_q=_tiledQMap)
         if not fixed:
-            D["p_map" if resident else "p_em"] = kern["update_p_likelihood"]
-            D.update(
-                p_mem=2 * D["q_mem"],
-                sqp=_tiledMap,
-                map=_likelihoodResidentMap if resident else _likelihoodStreamedMap,
-            )
-        if resident and not fixed:
-            D.update(
-                q_stream=cp.cuda.Stream(non_blocking=True),
-                map_ready=cp.cuda.Event(disable_timing=True),
-                q_done=cp.cuda.Event(disable_timing=True),
-            )
-        elif not resident:
-            D.update(
-                g_q=cp.empty((N, K), dtype=cp.float64),
-                q_em=kern["accumulate_q_likelihood"],
-                q_em_solve=kern["solve_q_likelihood"],
-            )
+            D["sqp"] = _tiledMap
     D["tiled"] = _tiledWorkspace(D, kern, mixed=mixed)
     _prepareFold(D, G, kern)
     if resident:
@@ -3038,7 +3092,7 @@ def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False, reuse=False):
         "q_sqp32": kern.get("update_q_packed_fp32"),
         "p_sqp32": kern.get("update_p_packed_fp32"),
         "like": kern["packed_loglike"],
-        "G": cp.asarray(G["data"]),
+        "G": _deviceData(cp, G["data"]),
         "P": cp.asarray(P),
         "Q": cp.asarray(Q),
         "V": cp.asarray(simplexBasis(K)),
@@ -3407,16 +3461,7 @@ def _streamedBackend(
         names.append("update_p_packed")
     blas = mixed and _useBlas(K)
     if blas:
-        names.extend(
-            (
-                "tile_weights",
-                "tile_outer",
-                "tile_solve",
-                "tile_weights32",
-                "tile_outer32",
-                "tile_cast_outer32",
-            )
-        )
+        names.extend(("tile_solve", "tile_weights32", "tile_outer32", "tile_cast_outer32"))
     elif mixed:
         names.append("accumulate_q_packed_fp32")
         if not fixed:
@@ -3465,7 +3510,7 @@ def _streamedBackend(
         "likelihood": _streamedLikelihood,
     }
     if blas:
-        D["tiled"] = _tiledWorkspace(D, kern, mixed=True)
+        D["tiled"] = _tiledWorkspace(D, kern, mixed=True, fp64=False)
     _prepareFold(D, G, kern)
     if prefetch:
         _prepareAsyncTiles(D)
@@ -3564,7 +3609,7 @@ def _foldDeviance(D, p, q):
     if gl:
         tiles = ((0, D["M"], D["M"], D["G"]),) if D["mode"] == "resident" else _backendTiles(D)
     elif D["mode"] == "resident":
-        D["G"].set(D["G_raw"])
+        _setDevice(D["G"], D["G_raw"])
         tiles = ((0, D["M"], D["M"], D["G"]),)
     else:
         cp.cuda.runtime.deviceSynchronize()
@@ -3606,6 +3651,10 @@ def _foldDeviance(D, p, q):
 
 ### Advise sequential reads only for readonly file-backed arrays
 def _mappedAdvice(X, np, name):
+    if isinstance(X, PackedFiles):
+        for part in X.parts:
+            _mappedAdvice(part, np, name)
+        return
     advice = getattr(mmap, name, None)
     if X is None or advice is None or X.flags.writeable:
         return
@@ -3746,34 +3795,26 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
         "block": block,
         "sqp_mem": sqp_mem,
         "like_mem": like_mem,
-        "q_mem": K * block * 8,
-        "q_map": kern["update_q_likelihood"],
         "q_sqp": kern["sqp_q_likelihood"],
         "q_sqp32": kern.get("sqp_q_likelihood_fp32"),
         "like": kern["likelihood_loglike"],
-        "G": cp.asarray(G["data"]),
+        "G": _deviceData(cp, G["data"]),
         "P": cp.asarray(P),
         "Q": cp.asarray(Q),
         "V": cp.asarray(simplexBasis(K)),
         "L_row": cp.empty(M, dtype=cp.float64),
         "dims": (np.int32(M), np.int32(N)),
         "t_compile": t_comp,
-        "map_q": _likelihoodResidentQMap,
         "likelihood": _residentLikelihood,
         "sqp_q": _residentQMap,
     }
     if not fixed:
         D.update(
-            p_mem=2 * K * block * 8,
-            p_map=kern["update_p_likelihood"],
             p_sqp=kern["sqp_p_likelihood"],
             p_sqp32=kern.get("sqp_p_likelihood_fp32"),
-            q_stream=cp.cuda.Stream(non_blocking=True),
-            map_ready=cp.cuda.Event(disable_timing=True),
-            q_done=cp.cuda.Event(disable_timing=True),
-            map=_likelihoodResidentMap,
             sqp=_residentMap,
         )
+    D.update(_emBackend(D, fixed, kern))
     _prepareFold(D, G, kern)
     _maskFoldTile(D, 0, M, D["G"])
     D["blas"] = _blasWorkspace(D, kern) if blas else None
@@ -3784,22 +3825,24 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
     return D
 
 
-### Apply resident likelihood EM updates on independent streams
-def _likelihoodResidentMap(D, p, q, p_out, q_out):
+### Apply resident EM updates on independent streams
+def _residentEmMap(D, p, q, p_out, q_out):
+    E = D.get("em", D)
     args = (D["G"], *D["dims"], p, q)
     cur = D["cp"].cuda.get_current_stream()
-    D["map_ready"].record(cur)
-    D["q_stream"].wait_event(D["map_ready"])
-    with D["q_stream"]:
-        D["q_map"]((D["N"],), (D["block"],), (*args, q_out), shared_mem=D["q_mem"])
-        D["q_done"].record(D["q_stream"])
-    D["p_map"]((D["M"],), (D["block"],), (*args, p_out), shared_mem=D["p_mem"])
-    cur.wait_event(D["q_done"])
+    E["map_ready"].record(cur)
+    E["q_stream"].wait_event(E["map_ready"])
+    with E["q_stream"]:
+        E["q_map"]((D["N"],), (D["block"],), (*args, q_out), shared_mem=E["q_mem"])
+        E["q_done"].record(E["q_stream"])
+    E["p_map"]((D["M"],), (D["block"],), (*args, p_out), shared_mem=E["p_mem"])
+    cur.wait_event(E["q_done"])
 
 
-### Apply a resident fixed-P likelihood EM update
-def _likelihoodResidentQMap(D, p, q, q_out):
-    D["q_map"]((D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, q_out), shared_mem=D["q_mem"])
+### Apply one resident fixed-P EM update
+def _residentEmQMap(D, p, q, q_out):
+    E = D.get("em", D)
+    E["q_map"]((D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, q_out), shared_mem=E["q_mem"])
 
 
 ### Allocate one streamed likelihood backend
@@ -3839,7 +3882,7 @@ def _likelihoodStreamedBackend(
     block, sqp_mem, like_mem = _kernelConfiguration(K)
     names = [
         "accumulate_q_likelihood",
-        "solve_q_likelihood",
+        "solve_q_em",
         "likelihood_loglike",
         "count_likelihood_samples",
         "accumulate_q_sqp_likelihood",
@@ -3886,13 +3929,10 @@ def _likelihoodStreamedBackend(
         "chunk": chunk,
         "block": block,
         "like_mem": like_mem,
-        "q_mem": K * block * 8,
         "stats_mem": sqp_mem,
         "q_acc": kern["accumulate_q_sqp_likelihood"],
         "q_acc32": kern.get("accumulate_q_sqp_likelihood_fp32"),
         "q_solve": kern["solve_q_statistics"],
-        "q_em": kern["accumulate_q_likelihood"],
-        "q_em_solve": kern["solve_q_likelihood"],
         "like": kern["likelihood_loglike"],
         "G_host": X,
         "P": cp.asarray(P),
@@ -3904,19 +3944,16 @@ def _likelihoodStreamedBackend(
         "L_row": cp.empty(chunk, dtype=cp.float64),
         "supervision_bytes": supervision,
         "t_compile": t_comp,
-        "map_q": _likelihoodStreamedQMap,
         "sqp_q": _streamedQMap,
         "likelihood": _streamedLikelihood,
     }
     if not fixed:
         D.update(
-            p_mem=2 * K * block * 8,
-            p_em=kern["update_p_likelihood"],
-            map=_likelihoodStreamedMap,
             p_map=kern["sqp_p_likelihood"],
             p_map32=kern.get("sqp_p_likelihood_fp32"),
             sqp=_streamedMap,
         )
+    D.update(_emBackend(D, fixed, kern))
     if blas:
         D["tiled"] = _tiledWorkspace(D, kern, mixed=True)
     _prepareFold(D, G, kern)
@@ -3927,23 +3964,24 @@ def _likelihoodStreamedBackend(
     return D
 
 
-### Accumulate and solve one streamed likelihood-EM map
-def _likelihoodStreamedMap(D, p, q, p_out, q_out):
-    D["g_q"].fill(0.0)
+### Accumulate and solve one exact streamed EM map
+def _streamedEmMap(D, p, q, p_out, q_out):
+    E = D.get("em", D)
+    q_out.fill(0.0)
     for b, e, m, B in _backendTiles(D):
         args = (B, D["np"].int32(m), *D["dims"], p[b:e], q)
-        D["q_em"]((D["N"],), (D["block"],), (*args, D["g_q"]), shared_mem=D["q_mem"])
+        E["q_em"]((D["N"],), (D["block"],), (*args, q_out), shared_mem=E["q_mem"])
         if p_out is not None:
-            D["p_em"]((m,), (D["block"],), (*args, p_out[b:e]), shared_mem=D["p_mem"])
+            E["p_em"]((m,), (D["block"],), (*args, p_out[b:e]), shared_mem=E["p_mem"])
     block = 128
-    D["q_em_solve"](
-        ((D["N"] + block - 1) // block,), (block,), (D["np"].int32(D["N"]), q, D["g_q"], q_out)
+    E["q_em_solve"](
+        ((D["N"] + block - 1) // block,), (block,), (D["np"].int32(D["N"]), q, q_out, q_out)
     )
 
 
-### Apply a streamed fixed-P likelihood EM update
-def _likelihoodStreamedQMap(D, p, q, q_out):
-    _likelihoodStreamedMap(D, p, q, None, q_out)
+### Apply one streamed fixed-P EM update
+def _streamedEmQMap(D, p, q, q_out):
+    _streamedEmMap(D, p, q, None, q_out)
 
 
 ### Extrapolate Q and optional P without host synchronization
@@ -4167,6 +4205,54 @@ def _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False, tol=0.0)
     return L1, first
 
 
+### Prepare shared EM kernels using existing input and proposal buffers
+def _emBackend(D, fixed, kern=None):
+    cp, K, block = D["cp"], D["K"], D["block"]
+    resident = D["mode"] == "resident"
+    gl = D.get("gl", False)
+    sfx = "likelihood" if gl else "packed_em"
+    q_name = ("update_q_" if resident else "accumulate_q_") + sfx
+    p_name = "update_p_" + sfx
+    if kern is None:
+        names = [q_name]
+        if not resident:
+            names.append("solve_q_em")
+        if not fixed:
+            names.append(p_name)
+        kern, _ = _compileKernels(cp, K, block, names, gl=gl, opt=gl)
+    size = K * (block // 32 if K > 16 else block) * 8
+    E = {"q_mem": size}
+    if resident:
+        E.update(map_q=_residentEmQMap, q_map=kern[q_name])
+        if not fixed:
+            E.update(
+                map=_residentEmMap,
+                p_map=kern[p_name],
+                q_stream=cp.cuda.Stream(non_blocking=True),
+                map_ready=cp.cuda.Event(disable_timing=True),
+                q_done=cp.cuda.Event(disable_timing=True),
+            )
+    else:
+        E.update(map_q=_streamedEmQMap, q_em=kern[q_name], q_em_solve=kern["solve_q_em"])
+        if not fixed:
+            E.update(map=_streamedEmMap, p_em=kern[p_name])
+    if not fixed:
+        E["p_mem"] = 2 * size
+    return E
+
+
+### Keep exact EM/QN on CUDA with a CPU escape on allocation failure
+def _emProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed=False, tol=0.0):
+    try:
+        if "em" not in D:
+            D["em"] = _emBackend(D, fixed)
+        return _gpuEmProposal(D, p, q, p1, p2, q1, q2, L, fixed, tol)
+    except D["cp"].cuda.memory.OutOfMemoryError:
+        D.pop("em", None)
+        _releaseCuda(D["cp"])
+    return _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed, tol)
+
+
 ### Form one exact CPU EM/QN escape from a stalled quadratic map
 def _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed=False, tol=0.0):
     from fastmixture2.functions import quasi
@@ -4202,18 +4288,19 @@ def _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed=False, tol=0.0):
     return L1, True
 
 
-### Form and exactly score one scalar-QN likelihood proposal
-def _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, fixed=False, tol=0.0):
+### Form and exactly score one device EM/QN proposal
+def _gpuEmProposal(D, p, q, p1, p2, q1, q2, L, fixed=False, tol=0.0):
+    E = D.get("em", D)
     if fixed:
-        D["map_q"](D, p, q, q1)
+        E["map_q"](D, p, q, q1)
         _superQ(D, q1)
-        D["map_q"](D, p, q1, q2)
+        E["map_q"](D, p, q1, q2)
         _superQ(D, q2)
         _qn(D["cp"], q, q1, q2, q1)
     else:
-        D["map"](D, p, q, p1, q1)
+        E["map"](D, p, q, p1, q1)
         _superQ(D, q1)
-        D["map"](D, p1, q1, p2, q2)
+        E["map"](D, p1, q1, p2, q2)
         _superQ(D, q2)
         _qn(D["cp"], q, q1, q2, q1, p, p1, p2, p1)
     _superQ(D, q1)
@@ -4254,7 +4341,7 @@ def _likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, L, fixed, tol, base=No
         L1 = D["likelihood"](D, p if fixed else p2, q2)
         if kernels.scoreImproves(L1, L):
             return L1, False
-    return _likelihoodProposal(D, p, q, p1, p2, q1, q2, L, fixed, tol)
+    return _gpuEmProposal(D, p, q, p1, p2, q1, q2, L, fixed, tol)
 
 
 ### Validate and run a CUDA fit, then release its buffers
@@ -4316,19 +4403,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
 
     ts = perf_counter()
     quiet = run.get("quiet", False)
-    mode = "Q" if fixed else "Q and P"
-    logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
-    logInfo(run, f"Initial log-likelihood: {L:.17g}")
-    logInfo(
-        run,
-        "Precision: adaptive float32 SQP statistics with float64 refinement"
-        if n_mixed
-        else "Precision: float64 SQP statistics and likelihood checks",
-    )
-    if not quiet:
-        print(f"Initial log-like: {L:.6f}")
-        print()
-        print(f"Estimating {mode} from genotype likelihoods.")
+    startRun(run, L, fixed, bool(n_mixed), cuda=True)
     lap = perf_counter()
     conv = False
     it = 0
@@ -4452,19 +4527,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
         last = off
 
     quiet = run.get("quiet", False)
-    mode = "Q" if fixed else "Q and P"
-    logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
-    logInfo(run, f"Initial log-likelihood: {L:.17g}")
-    logInfo(
-        run,
-        "Precision: adaptive float32 SQP statistics with float64 refinement"
-        if n_mixed
-        else "Precision: float64 SQP statistics and likelihood checks",
-    )
-    if not quiet:
-        print(f"Initial log-like: {L:.6f}")
-        print()
-        print(f"Estimating {mode} using bounded SQP/ZAL on CUDA.")
+    startRun(run, L, fixed, bool(n_mixed), cuda=True)
     ts = perf_counter()
     lap = ts
     conv = False
@@ -4502,13 +4565,13 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
         if not kernels.scoreImproves(L1, L):
             # Try exact EM/QN before declaring an SQP stall
             rescued = True
-            L1, first = _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed, tole * nrm)
+            L1, first = _emProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed, tole * nrm)
             if np.isfinite(L1) and L1 >= L:
                 zalRestart(Z)
                 mixed = False
                 n_mixed = it - 1
                 if kernels.scoreImproves(L1, L):
-                    logInfo(run, f"Iteration {off + it}: accepted exact CPU EM/QN fallback")
+                    logInfo(run, f"Iteration {off + it}: accepted EM/QN rescue")
         if not np.isfinite(L1) or (L1 < L and kernels.scoreImproves(L, L1)):
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
@@ -4530,7 +4593,7 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
 
         # Check convergence against the exact EM/QN map
         if not mixed and not rescued and exact >= n_exact and dL <= tole * nrm:
-            L1, first = _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed, tole * nrm)
+            L1, first = _emProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed, tole * nrm)
             if kernels.scoreImproves(L1, L):
                 if first:
                     if not fixed:
@@ -4851,7 +4914,7 @@ def _bootBackend(cp, np, G, P, Q, y, run):
     cap = run.get("boot_bytes", min(256 << 20, int(free * 0.25)))
     if src.nbytes <= int(free * 0.75) and "boot_bytes" not in run:
         try:
-            D["G"] = cp.asarray(src)
+            D["G"] = _deviceData(cp, src)
             D["s"] = cp.empty(M, cp.uint32)
             return D
         except cp.cuda.memory.OutOfMemoryError:
@@ -4897,7 +4960,10 @@ def _bootTiles(D):
     for b in range(0, U, D["chunk"]):
         e = min(U, b + D["chunk"])
         H, B = D["H"][: e - b], D["B"][: e - b]
-        np.take(D["src"], D["u"][b:e], axis=0, out=H, mode="clip")
+        if isinstance(D["src"], PackedFiles):
+            D["src"].take(D["u"][b:e], out=H)
+        else:
+            np.take(D["src"], D["u"][b:e], axis=0, out=H, mode="clip")
         B.set(H)
         cp.cuda.get_current_stream().synchronize()
         yield b, e, B, D["idx"][: e - b]

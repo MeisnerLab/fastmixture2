@@ -523,7 +523,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
     def test_rejected_mixed_candidate_retries_exact_before_em(self):
         cp = loadCupy()
         G, p, q = fixture()
-        proposal, em = gpu._sqpProposal, gpu._likelihoodProposal
+        proposal, em = gpu._sqpProposal, gpu._gpuEmProposal
         seen = []
 
         def step(*args, **kwargs):
@@ -539,7 +539,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
         run = {"iter": 5, "tole": 0.0, "check": 100, "quiet": True}
         with (
             patch.object(gpu, "_sqpProposal", side_effect=step),
-            patch.object(gpu, "_likelihoodProposal", side_effect=rescue),
+            patch.object(gpu, "_gpuEmProposal", side_effect=rescue),
         ):
             res = gpu.likelihoodRun(G, p, q, np.full(q.shape[0], 2.0 * p.shape[0]), None, run)
         self.assertEqual(seen[:2], [("sqp", True), ("sqp", False)])

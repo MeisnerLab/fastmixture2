@@ -31,6 +31,23 @@ def logInfo(run, val):
         out(val)
 
 
+### Report the shared optimizer and precision policy
+def startRun(run, L, fixed, mixed=False, cuda=False):
+    mode = "Q" if fixed else "Q and P"
+    stat = (
+        "adaptive float32 SQP statistics with float64 refinement"
+        if mixed
+        else "float64 SQP statistics"
+    )
+    logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
+    logInfo(run, f"Initial log-likelihood: {L:.17g}")
+    logInfo(run, f"Precision: {stat} | float64 EM/QN and likelihood checks")
+    if not run.get("quiet", False):
+        print(f"Initial log-likelihood: {L:.6f}")
+        print()
+        print(f"Estimating {mode} using bounded SQP/ZAL on {'CUDA' if cuda else 'CPU'}.")
+
+
 ### Report optimizer termination
 def printStatus(status):
     if status == "converged":
@@ -471,7 +488,8 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
     with T[0].limit(limits=1, user_api="blas"):
         f, n, s = kernels._mask(G)
         N = Q.shape[0]
-        B = G["data"]
+        B = kernels.nativeData(G)
+        rows = kernels.packedRows(G)
         r = defaults.LIKELIHOOD_TRUST_RADIUS
         g = None if gl else B
         L = B if gl else None
@@ -519,6 +537,7 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
                 markers=markers,
                 weights=weights,
                 score=score,
+                rows=rows,
             )
             if score:
                 ll += z
@@ -538,7 +557,7 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
                     continue
                 u, w = markers[a:z], weights[a:z]
             sqp.updateBlas(
-                g if gl or markers is not None else g[b:e],
+                g if gl or markers is not None or rows is not None else g[b:e],
                 L[b:e] if gl and markers is None else L,
                 P[b:e],
                 Q_out,
@@ -557,6 +576,7 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
                 radius=r,
                 markers=u,
                 weights=w,
+                rows=rows if markers is not None or rows is None else rows[b:e],
             )
         return ll if score else None
 
@@ -647,15 +667,8 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         save(P, Q, L, off)
         last = off
     conv = False
-    mode = "Q" if fixed else "Q and P"
     quiet = run.get("quiet", False)
-    logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
-    logInfo(run, f"Initial log-likelihood: {L:.17g}")
-    logInfo(run, "Precision: float64 SQP statistics and likelihood checks")
-    if not quiet:
-        print(f"Initial log-like: {L:.6f}")
-        print()
-        print(f"Estimating {mode} using bounded SQP/ZAL.")
+    startRun(run, L, fixed)
     ts = time()
     lap = ts
     T = None
@@ -846,15 +859,8 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         save(P, Q, L, off)
         last = off
 
-    mode = "Q" if fixed else "Q and P"
     quiet = run.get("quiet", False)
-    logInfo(run, f"Optimizer: bounded SQP/ZAL | {mode} | EM/QN rescue")
-    logInfo(run, f"Initial log-likelihood: {L:.17g}")
-    logInfo(run, "Precision: float64 SQP statistics and likelihood checks")
-    if not quiet:
-        print(f"Initial log-like: {L:.6f}")
-        print()
-        print(f"Estimating {mode} from genotype likelihoods.")
+    startRun(run, L, fixed)
     ts = time()
     lap = ts
     conv = False
@@ -954,3 +960,81 @@ def hybridRun(G, P, Q, q_nrm, y, run, fixed=False):
         return fit(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
     fit = likelihoodRun if gl else sqpRun
     return fit(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
+
+
+### Try independent Q permutations and keep the best full-data fit
+def restartRun(G, P, Q, q_nrm, rng, run, res, n):
+    from fastmixture2 import utils
+
+    M, K = P.shape
+    if n <= 0 or K == 1 or run["iter"] <= 0 or not np.isfinite(res["like"]):
+        return res
+    m = defaults.initializationMarkerCount(M)
+    limit = defaults.SVD_WORKSPACE_BYTES
+    project = utils._projectP
+    if run.get("gpu"):
+        from fastmixture2 import gpu
+
+        limit = defaults.GPU_SVD_WORKSPACE_BYTES
+        project = gpu.projectP
+    opt = {key: run[key] for key in ("iter", "tole", "check", "gpu") if key in run}
+    opt["quiet"] = True
+    best, keep, win = res, None, "original fit"
+    quiet = run.get("quiet", False)
+    ts = time()
+    if not quiet:
+        print(f"\nTrying {n} Q-permutation restarts.")
+    f = None
+    if m < M:
+        f = np.empty(M, dtype=np.float32)
+        kernels.estimateFreq(G, f, empty=-1.0)
+        utils.prepareFrequencies(f, strict=False)
+    x = np.arange(m, dtype=np.int64)
+    lo, hi = x * M // m, (x + 1) * M // m
+    for i in range(1, n + 1):
+        lap = time()
+        s = rng.integers(lo, hi).astype(np.uint32)
+        j = rng.permutation(K)
+        if np.all(j == np.arange(K)):
+            j = np.roll(j, 1)
+        p, q = P[s], np.ascontiguousarray(Q[:, j])
+        if m == M:
+            cur = hybridRun(G, p, q, q_nrm, None, opt)
+        else:
+            sub = utils._refineSubset(G, p, q, s, opt, hybridRun, limit)
+            if sub is None:
+                msg = f"Restart {i}/{n}: skipped (sample without subset genotypes)"
+                logInfo(run, msg)
+                if not quiet:
+                    print(msg)
+                del p, q
+                continue
+            ps = p
+            p = project(G, f, q)
+            p[s] = ps
+            del ps
+            cur = hybridRun(G, p, q, q_nrm, None, opt)
+        ok = scoreImproves(cur["like"], best["like"])
+        if ok:
+            best, keep, win = cur, (p, q), f"restart {i}"
+            save = run.get("save")
+            if save is not None:
+                save(p, q, cur["like"], cur["iter"])
+        sec = time() - lap
+        tag = "kept" if ok else "discarded"
+        msg = (
+            f"Restart {i}/{n}: log-likelihood {cur['like']:.17g} | "
+            f"{cur['iter']} iterations | {cur['status']} | {tag}"
+        )
+        logInfo(run, f"{msg} | {sec:.1f} s")
+        if not quiet:
+            printTiming(f"Restart {i}/{n}: {cur['like']:.6f} ({tag})", sec)
+        del p, q
+    if keep is not None:
+        np.copyto(P, keep[0])
+        np.copyto(Q, keep[1])
+    sec = time() - ts
+    logInfo(run, f"Restart selection: {win} | {sec:.1f} s")
+    if not quiet:
+        print(f"Best full-data log-likelihood: {best['like']:.6f} | {win}.")
+    return {**best, "elapsed": res["elapsed"] + sec}

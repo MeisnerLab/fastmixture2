@@ -7,7 +7,7 @@ import weakref
 from unittest.mock import patch
 
 import numpy as np
-from helpers import assertValid, makeEmFixture, makeFixture, packGenotypes
+from helpers import assertSvd, assertValid, makeEmFixture, makeFixture, packGenotypes
 
 from fastmixture2 import defaults, kernels, svd, utils
 
@@ -186,6 +186,54 @@ class InitializationTest(unittest.TestCase):
                 self.assertEqual(u.shape, (61, 2))
                 self.assertEqual(s.shape, (2,))
                 self.assertEqual(v.shape, (43, 2))
+
+    def test_cached_svd_matches_streamed_tiles_and_honors_the_budget(self):
+        for kind in ("packed", "likelihood"):
+            G, _, _, _ = makeEmFixture(kind, 137, 53, 3)
+            for masked in (False, True):
+                g = kernels.foldView(G, 1, 3, 317) if masked else G
+                f = np.empty(137, np.float32)
+                kernels.estimateFreq(g, f)
+                for s in (None, np.arange(1, 137, 2, dtype=np.uint32)):
+                    m, n = (137 if s is None else len(s)), 53
+                    rank = defaults.svdWidth(m, n, 2)
+                    cap = 4 * (m * n + rank * (m + 3 * n))
+                    out = []
+                    for budget in (cap - 1, cap):
+                        with (
+                            self.subTest(
+                                kind=kind, masked=masked, subset=s is not None, cap=budget
+                            ),
+                            patch.object(defaults, "SVD_WORKSPACE_BYTES", budget),
+                            patch.object(
+                                utils, "_centeredChunk", wraps=utils._centeredChunk
+                            ) as read,
+                        ):
+                            out.append(
+                                utils.randomSVD(g, f, 2, m, 17, 2, np.random.default_rng(8437), s)
+                            )
+                            tiles = (m + 16) // 17
+                            self.assertEqual(read.call_count, tiles if budget == cap else 4 * tiles)
+                    assertSvd(*out)
+
+    def test_svd_cache_allocation_failure_preserves_streamed_results(self):
+        G, _, _, _ = makeEmFixture("packed", 137, 53, 3)
+        f = np.empty(137, np.float32)
+        kernels.estimateFreq(G, f)
+        with patch.object(defaults, "SVD_WORKSPACE_BYTES", 0):
+            ref = utils.randomSVD(G, f, 2, 137, 17, 2, np.random.default_rng(8441))
+        empty, failed = np.empty, []
+
+        def allocate(shape, *args, **kw):
+            if shape == (137, 53):
+                failed.append(shape)
+                raise MemoryError("Cache allocation failed")
+            return empty(shape, *args, **kw)
+
+        with patch.object(np, "empty", side_effect=allocate):
+            out = utils.randomSVD(G, f, 2, 137, 17, 2, np.random.default_rng(8441))
+        self.assertEqual(failed, [(137, 53)])
+        assertSvd(out, ref)
 
     def test_streamed_subsample_projection_matches_materialized_als(self):
         packed = packGenotypes(G)

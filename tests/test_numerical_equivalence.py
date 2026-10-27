@@ -304,6 +304,49 @@ class CudaEquivalenceTest(unittest.TestCase):
 
     setUpClass = classmethod(setUpClass)
 
+    def test_native_called_derivatives_preserve_fp64_at_probability_bounds(self):
+        cp = self.cp
+        rng = np.random.default_rng(21731)
+        m, n, k = 257, 137, 5
+        p = rng.uniform(0.1, 0.9, (m, k))
+        p[0], p[1], p[2], p[3], p[4] = 0, 1, 1e-5, 1 - 1e-5, 0.5
+        q = np.eye(k)[np.arange(n) % k]
+        x = rng.integers(0, 3, (m, n), dtype=np.uint8)
+        x[::17, ::11], x[:, 7] = 9, 9
+        G = packGenotypes(x)
+        block, mem, _ = gpu._kernelConfiguration(k)
+        kern, _ = gpu._compileKernels(cp, k, block, ("accumulate_q_packed",))
+        g, h = cp.zeros((n, k)), cp.zeros((n, k * (k + 1) // 2))
+        kern["accumulate_q_packed"](
+            (n,),
+            (block,),
+            (
+                cp.asarray(G["data"]),
+                np.int32(m),
+                np.int32(n),
+                np.int32(G["data"].shape[1]),
+                cp.asarray(p),
+                cp.asarray(q),
+                g,
+                h,
+            ),
+            shared_mem=mem,
+        )
+        a = p.astype(np.longdouble)
+        f = np.clip(a @ q.astype(np.longdouble).T, np.longdouble(1e-10), np.longdouble(1 - 1e-10))
+        d = np.where(x == 9, 0, x).astype(np.longdouble)
+        s = np.where(x == 9, 0, d / f - (2 - d) / (1 - f))
+        w = np.where(x == 9, 0, d / (f * f) + (2 - d) / ((1 - f) ** 2))
+        i, j = np.triu_indices(k)
+        gr, hr = s.T @ a, w.T @ (a[:, i] * a[:, j])
+
+        # Bound cancellation by the magnitude of the summed terms
+        eps = np.finfo(float).eps
+        np.testing.assert_array_less(abs(g.get() - gr), 64 * eps * (abs(s).T @ abs(a)) + 1e-10)
+        np.testing.assert_array_less(abs(h.get() - hr), 64 * eps * abs(hr) + 1e-10)
+        np.testing.assert_array_equal(g.get()[7], 0)
+        np.testing.assert_array_equal(h.get()[7], 0)
+
     def test_grouped_scores_match_cpu_at_bounds_and_partial_groups(self):
         cp = self.cp
         rng = np.random.default_rng(711)
@@ -341,6 +384,55 @@ class CudaEquivalenceTest(unittest.TestCase):
                 np.testing.assert_allclose(
                     cp.sum(out).get(), shared.loglikeLikelihood(x, p, q), atol=1e-8, rtol=3e-14
                 )
+
+    def test_packed_scores_cover_product_limits_group_tails_and_allele_flips(self):
+        cp = self.cp
+        rng = np.random.default_rng(21720)
+        for K in (1, 5, 10, 16, 128):
+            block, _, mem = gpu._kernelConfiguration(K)
+            kern, _ = gpu._compileKernels(cp, K, block, ("packed_loglike",))
+            for N in (31, 15 * block - 1, 15 * block, 15 * block + 1, 4099):
+                P = rng.uniform(0.1, 0.9, (8, K))
+                P[0], P[1], P[2], P[3], P[4] = 1e-5, 1 - 1e-5, 0, 1, 0.5
+                Q = np.zeros((N, K))
+                j = np.arange(N) % K
+                Q[np.arange(N), j] = 1
+                x = rng.integers(0, 3, (8, N), dtype=np.uint8)
+                x[0], x[1], x[2], x[3], x[4], x[5] = 2, 0, 2, 0, 1, 9
+                x[6, ::7] = 9
+                for flip in (False, True):
+                    p = np.ascontiguousarray(1 - P if flip else P)
+                    g = np.where(x == 9, 9, 2 - x).astype(np.uint8) if flip else x
+                    G = packGenotypes(g)
+                    h = np.clip(p[:, j], 1e-10, 1 - 1e-10)
+                    v = np.where(g == 0, (1 - h) ** 2, np.where(g == 2, h * h, h * (1 - h)))
+                    v[g == 9] = 1
+                    ref = np.log(v).sum(axis=1)
+                    out = cp.empty(8, dtype=cp.float64)
+                    kern["packed_loglike"](
+                        (8,),
+                        (block,),
+                        (
+                            cp.asarray(G["data"]),
+                            np.int32(8),
+                            np.int32(N),
+                            np.int32(G["data"].shape[1]),
+                            cp.asarray(p),
+                            cp.asarray(Q),
+                            out,
+                        ),
+                        shared_mem=mem,
+                    )
+                    got = out.get()
+                    with self.subTest(K=K, N=N, flipped=flip):
+                        self.assertTrue(np.isfinite(got).all())
+                        self.assertEqual(got[5], 0)
+                        np.testing.assert_allclose(got, ref, atol=1e-8, rtol=3e-14)
+                        np.testing.assert_allclose(got.sum(), ref.sum(), atol=1e-8, rtol=3e-14)
+                        s = np.array([0, 1, 4, 5, 6, 7])
+                        sub = kernels.packedGenotypes(np.ascontiguousarray(G["data"][s]), N)
+                        cpu = kernels.loglikeMissing(sub, np.ascontiguousarray(p[s]), Q)
+                        np.testing.assert_allclose(got[s].sum(), cpu, atol=1e-8, rtol=3e-14)
 
     def test_async_tile_schedule_is_bounded_and_preserves_partial_rows(self):
         cp = self.cp

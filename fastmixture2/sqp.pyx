@@ -11,7 +11,7 @@ from cython.parallel import parallel, prange
 from libc.math cimport fabs, fmax, fmin
 from libc.stddef cimport size_t
 from libc.stdint cimport int64_t, uint8_t, uint32_t, uint64_t, uintptr_t
-from fastmixture2.packed cimport decodePacked, flatLikelihood, fm_simd_init, heldOut
+from fastmixture2.packed cimport packedRow, decodePacked, flatLikelihood, fm_simd_init, heldOut
 from fastmixture2.threads cimport fm_blas_init, fm_blas_restore, fm_blas_serial
 
 ctypedef uint8_t u8
@@ -789,7 +789,8 @@ cdef inline void _tileValues(
         const u8[:, ::1] G, const f32[:, :, ::1] L,
         f64* t, f64* w, int j0, int i0, int jm, int ni,
         bint gl, Py_ssize_t m0, Py_ssize_t n0,
-        Py_ssize_t samples, Py_ssize_t fold, Py_ssize_t folds, uint64_t seed
+        Py_ssize_t samples, Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
+        const uintptr_t[::1] rows=None
     ) noexcept nogil:
     cdef:
         int j, i, idx
@@ -797,7 +798,7 @@ cdef inline void _tileValues(
         f64 h, u, s1, s0, l0, l1, l2, a, den, z, inv, ih, ia
     if not gl and fold < 0:
         for j in range(jm):
-            fm_sqp_values(&G[j0 + j, 0], n0 + i0, ni, t + j * ni, w + j * ni)
+            fm_sqp_values(packedRow(G, rows, j0 + j), n0 + i0, ni, t + j * ni, w + j * ni)
         return
     for j in range(jm):
         for i in range(ni):
@@ -820,7 +821,7 @@ cdef inline void _tileValues(
                 t[idx] = z
                 w[idx] = z * z - 2.0 * a / den
             else:
-                d = decodePacked(&G[j0 + j, 0], n0 + i0 + i)
+                d = decodePacked(packedRow(G, rows, j0 + j), n0 + i0 + i)
                 if d == 9:
                     t[idx] = w[idx] = 0.0
                     continue
@@ -841,7 +842,8 @@ cdef inline void _tileValuesWeighted(
         f64* t, f64* w, int j0, int i0, int jm, int ni,
         bint gl, Py_ssize_t n0, Py_ssize_t samples,
         Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
-        const u32* markers, const u32* weights, bint q_side
+        const u32* markers, const u32* weights, bint q_side,
+        const uintptr_t[::1] rows=None
     ) noexcept nogil:
     cdef int j, i, off
     cdef f64 wt
@@ -854,7 +856,7 @@ cdef inline void _tileValuesWeighted(
             continue
         _tileValues(
             G, L, t + off, w + off, markers[j0 + j], i0, 1, ni,
-            gl, 0, n0, samples, fold, folds, seed
+            gl, 0, n0, samples, fold, folds, seed, rows
         )
         if q_side:
             for i in range(ni):
@@ -867,7 +869,8 @@ cdef inline f64 _tileValuesScored(
         const u8[:, ::1] G, f64* t, f64* w, f64* v, f64* logs,
         int j0, int i0, int jm, int ni,
         Py_ssize_t m0, Py_ssize_t n0, Py_ssize_t samples,
-        Py_ssize_t fold, Py_ssize_t folds, uint64_t seed
+        Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
+        const uintptr_t[::1] rows=None
     ) noexcept nogil:
     cdef:
         int j, i, idx, row
@@ -877,7 +880,7 @@ cdef inline f64 _tileValuesScored(
         for j in range(jm):
             idx = j * ni
             fm_sqp_values_scored(
-                &G[j0 + j, 0], n0 + i0, ni, t + idx, w + idx, v + idx
+                packedRow(G, rows, j0 + j), n0 + i0, ni, t + idx, w + idx, v + idx
             )
         return fm_sqp_log_products(v, logs, jm, ni, 16)
     for j in range(jm):
@@ -888,7 +891,7 @@ cdef inline f64 _tileValuesScored(
                 t[idx] = w[idx] = 0.0
                 v[idx] = 1.0
                 continue
-            d = decodePacked(&G[row, 0], n0 + i0 + i)
+            d = decodePacked(packedRow(G, rows, row), n0 + i0 + i)
             if d == 9:
                 t[idx] = w[idx] = 0.0
                 v[idx] = 1.0
@@ -942,7 +945,8 @@ def updateBlas(
         f64[:, ::1] work, bint q_side, bint gl,
         Py_ssize_t samples, Py_ssize_t n0=0, Py_ssize_t m0=0,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0, f64 radius=0.02,
-        const u32[::1] markers=None, const u32[::1] weights=None, bint score=False
+        const u32[::1] markers=None, const u32[::1] weights=None, bint score=False,
+        const uintptr_t[::1] rows=None
     ):
     cdef:
         int M = P.shape[0], N = Q.shape[0], K = Q.shape[1], kp = K * (K + 1) // 2
@@ -1038,17 +1042,17 @@ def updateBlas(
                     if score:
                         ll = ll + _tileValuesScored(
                             G, t, w, v, logs, j0, i0, jm, ni,
-                            m0, n0, samples, fold, folds, seed
+                            m0, n0, samples, fold, folds, seed, rows
                         )
                     elif ms == NULL:
                         _tileValues(
                             G, L, t, w, j0, i0, jm, ni, gl,
-                            m0, n0, samples, fold, folds, seed
+                            m0, n0, samples, fold, folds, seed, rows
                         )
                     else:
                         _tileValuesWeighted(
                             G, L, t, w, j0, i0, jm, ni, gl,
-                            n0, samples, fold, folds, seed, ms, ws, True
+                            n0, samples, fold, folds, seed, ms, ws, True, rows
                         )
                     _outer(p, z, jm, K)
                     _gemm('T', 'N', ni, K, jm, t, ni, p, K, 1.0, gp, K)
@@ -1068,12 +1072,12 @@ def updateBlas(
                     if ms == NULL:
                         _tileValues(
                             G, L, t, w, j0, i0, jm, ni, gl,
-                            m0, n0, samples, fold, folds, seed
+                            m0, n0, samples, fold, folds, seed, rows
                         )
                     else:
                         _tileValuesWeighted(
                             G, L, t, w, j0, i0, jm, ni, gl,
-                            n0, samples, fold, folds, seed, ms, ws, False
+                            n0, samples, fold, folds, seed, ms, ws, False, rows
                         )
                     _outer(&Q[i0, 0], z, ni, K)
                     _gemm('N', 'N', jm, K, ni, t, ni, &Q[i0, 0], K, 1.0, gp, K)

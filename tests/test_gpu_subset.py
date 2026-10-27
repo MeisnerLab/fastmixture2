@@ -91,7 +91,9 @@ class SubsetPlanTest(unittest.TestCase):
             self.assertIsNone(y)
             self.assertIs(P, p)
             self.assertIs(Q, q)
-            self.assertEqual(run, {"iter": 7, "tole": 3e-11, "check": 1, "quiet": True})
+            self.assertEqual(
+                run, {"iter": 7, "tole": 3e-11, "check": 1, "quiet": True, "gpu": False}
+            )
             P[:] = np.linspace(0.1, 0.9, m * K).reshape(m, K)
             Q[0] = [0.0, 0.1, 0.15, 0.2, 0.25, 0.3]
             want["Q"] = Q.copy()
@@ -429,7 +431,7 @@ class SubsetCudaTest(unittest.TestCase):
                 self.assertEqual(text.count("power iterations"), 1)
                 self.assertEqual(text.count("Optimizer: Bounded SQP/ZAL"), 1)
                 self.assertEqual(text.count("Optimizer elapsed:"), 1)
-                self.assertEqual(console.getvalue().count("Initial log-like:"), 1)
+                self.assertEqual(console.getvalue().count("Initial log-likelihood:"), 1)
         finally:
             gpu._releaseCuda(cp)
 

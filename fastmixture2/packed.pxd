@@ -4,7 +4,7 @@
 
 # Shared genotype decoding, likelihood, and reproducible CV helpers
 
-from libc.stdint cimport uint8_t, uint64_t
+from libc.stdint cimport uint8_t, uint64_t, uintptr_t
 
 ctypedef uint8_t u8
 ctypedef float f32
@@ -259,3 +259,19 @@ cdef inline bint heldOut(
         const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
     ) noexcept nogil:
     return entryFold(j * N + i, seed, folds) == fold
+
+
+### Resolve one packed row without changing the numerical kernels
+cdef inline const u8* packedRow(
+        const u8[:, ::1] B, const uintptr_t[::1] rows, Py_ssize_t j
+    ) noexcept nogil:
+    if rows is None:
+        return &B[j, 0]
+    return <const u8*>rows[j]
+
+
+### Count rows in contiguous or partitioned packed storage
+cdef inline Py_ssize_t packedCount(
+        const u8[:, ::1] B, const uintptr_t[::1] rows
+    ) noexcept nogil:
+    return B.shape[0] if rows is None else rows.shape[0]

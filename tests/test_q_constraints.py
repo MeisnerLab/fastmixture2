@@ -241,8 +241,8 @@ class QConstraintsTest(unittest.TestCase):
                 )
                 p, q = utils._finishALS(rows, rows)
                 assertValid(p, q)
-                np.testing.assert_allclose(q, normalize(rows.astype(float)), atol=1e-15)
-                np.testing.assert_allclose(q[3:], normalize(np.eye(k)), atol=1e-15)
+                np.testing.assert_allclose(q, normalize(rows.astype(float)), atol=1e-15, rtol=0)
+                np.testing.assert_allclose(q[3:], normalize(np.eye(k)), atol=1e-15, rtol=0)
                 self.assertTrue(np.all((q > 0.0) & (q < 1.0)))
 
                 p, q = utils._finishALS(rows, q, gl=True)

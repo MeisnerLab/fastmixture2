@@ -41,6 +41,10 @@ jobs:
           do
             python -m pip install "${whl}[gpu-cuda13]"
           done
-      - name: Require CUDA and run regression suite
+      - name: Require CUDA and test with one and two native threads
         working-directory: ${{ runner.temp }}
-        run: python "${GITHUB_WORKSPACE}/tests/run_tests.py" --threads 2 --require-cuda
+        run: |
+          for threads in 1 2
+          do
+            python "${GITHUB_WORKSPACE}/tests/run_tests.py" --threads "$threads" --require-cuda
+          done

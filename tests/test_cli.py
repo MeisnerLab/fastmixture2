@@ -10,6 +10,7 @@ import tempfile
 import unittest
 import weakref
 from contextlib import redirect_stderr, redirect_stdout
+from importlib.metadata import version
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -27,6 +28,17 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check command-line settings and outputs
 class CliTest(unittest.TestCase):
+    def test_version_matches_installed_metadata_and_cli(self):
+        self.assertEqual(version("fastmixture2"), __version__)
+        res = subprocess.run(
+            [sys.executable, "-m", "fastmixture2.main", "--version"],
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(res.stdout, f"fastmixture2 v{__version__}\n")
+        self.assertEqual(res.stderr, "")
+
     def test_published_files_follow_umask_on_creation_and_replacement(self):
         if os.name != "posix":
             self.skipTest("POSIX permissions required")
@@ -362,12 +374,12 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertIn("Loaded PLINK files.", text)
             self.assertIn("Data size: 40 samples, 80 SNPs.", text)
             self.assertIn("\nInitialization:\nSVD/ALS initialization.", text)
-            self.assertIn("Initial log-like:", text)
+            self.assertIn("Initial log-likelihood:", text)
             self.assertNotIn("\nMode:", text)
             self.assertNotIn("\nDevice:", text)
             self.assertIn("(1)\tLog-like:", text)
             self.assertIn("Final log-likelihood:", text)
-            self.assertIn("\n\nEstimating Q and P", text)
+            self.assertIn("\n\nEstimating Q and P using bounded SQP/ZAL on CPU.\n", text)
             self.assertIn("\n\nTotal elapsed time:", text)
             self.assertIn("Saved Q matrix as", text)
             self.assertFalse(any((line.startswith((" ", "\t")) for line in text.splitlines())))
@@ -386,7 +398,10 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertIn(f"\tSource: {prefix}.bed\n", log_text)
             self.assertIn("\tStorage: Packed 2-bit\n", log_text)
             self.assertIn("\tOptimizer: Bounded SQP/ZAL", log_text)
-            self.assertIn("\tPrecision: Float64 SQP statistics and likelihood checks\n", log_text)
+            self.assertIn(
+                "\tPrecision: Float64 SQP statistics | float64 EM/QN and likelihood checks\n",
+                log_text,
+            )
             self.assertIn("\tStatus: Iteration limit\n", log_text)
             self.assertNotIn("\tOptimizer status:", log_text)
             self.assertNotIn("\tOptimizer iterations:", log_text)

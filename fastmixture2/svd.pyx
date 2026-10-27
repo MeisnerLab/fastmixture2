@@ -7,8 +7,9 @@ __author__ = "Jonas Meisner"
 
 from cython.parallel import prange
 from libc.math cimport fmaxf, fminf, sqrt
-from libc.stdint cimport uint8_t, uint32_t, uint64_t
+from libc.stdint cimport uint8_t, uint32_t, uint64_t, uintptr_t
 from fastmixture2.packed cimport (
+    packedRow,
     decodePacked, flatLikelihood, fm_packed_center, fm_packed_center64, fm_simd_init, heldOut
 )
 
@@ -152,7 +153,8 @@ cdef inline void _nrmQ(f32* q, const Py_ssize_t K) noexcept nogil:
 cpdef void plinkChunkPacked(
         const u8[:, ::1] B, f32[:, ::1] X,
         const f32[::1] f, const Py_ssize_t N, const Py_ssize_t m,
-        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
+        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0,
+        const uintptr_t[::1] rows=None
     ) noexcept nogil:
     cdef:
         Py_ssize_t M = X.shape[0]
@@ -163,17 +165,18 @@ cpdef void plinkChunkPacked(
         center = 2.0 * f[marker]
         if fold >= 0:
             _fillPackedRowFold(
-                &B[marker, 0], &X[j, 0], marker, N,
+                packedRow(B, rows, marker), &X[j, 0], marker, N,
                 fold, folds, seed, center
             )
         else:
-            _fillPackedRow(&B[marker, 0], &X[j, 0], N, center)
+            _fillPackedRow(packedRow(B, rows, marker), &X[j, 0], N, center)
 
 
 ### Widen centered genotypes directly into a float64 tile
 cpdef void plinkChunkPacked64(
         const u8[:, ::1] B, f64[:, ::1] X,
-        const f32[::1] f, const Py_ssize_t N, const Py_ssize_t m
+        const f32[::1] f, const Py_ssize_t N, const Py_ssize_t m,
+        const uintptr_t[::1] rows=None
     ) noexcept nogil:
     cdef:
         Py_ssize_t j, marker
@@ -181,7 +184,7 @@ cpdef void plinkChunkPacked64(
     for j in prange(X.shape[0], schedule="static"):
         marker = m + j
         center = 2.0 * f[marker]
-        fm_packed_center64(&B[marker, 0], &X[j, 0], N, center)
+        fm_packed_center64(packedRow(B, rows, marker), &X[j, 0], N, center)
 
 
 ### Load one indexed centered packed tile
@@ -189,7 +192,8 @@ cpdef void plinkChunkPackedIndexed(
         const u8[:, ::1] B, f32[:, ::1] X,
         const u32[::1] markers, const f32[::1] f,
         const Py_ssize_t N, const Py_ssize_t m, Py_ssize_t fold=-1,
-        Py_ssize_t folds=1, uint64_t seed=0
+        Py_ssize_t folds=1, uint64_t seed=0,
+        const uintptr_t[::1] rows=None
     ) noexcept nogil:
     cdef:
         Py_ssize_t M = X.shape[0]
@@ -200,11 +204,11 @@ cpdef void plinkChunkPackedIndexed(
         center = 2.0 * f[marker]
         if fold >= 0:
             _fillPackedRowFold(
-                &B[marker, 0], &X[j, 0], marker, N,
+                packedRow(B, rows, marker), &X[j, 0], marker, N,
                 fold, folds, seed, center
             )
         else:
-            _fillPackedRow(&B[marker, 0], &X[j, 0], N, center)
+            _fillPackedRow(packedRow(B, rows, marker), &X[j, 0], N, center)
 
 
 ### Center posterior dosages for one likelihood tile

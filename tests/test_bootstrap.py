@@ -499,14 +499,14 @@ class BootstrapTest(unittest.TestCase):
             se = functions.bootRun(G, p, q, None, np.random.default_rng(223), run)
         np.testing.assert_array_equal(p, P)
         np.testing.assert_array_equal(q, Q)
-        np.testing.assert_allclose(se, 0.0, atol=1e-13)
+        np.testing.assert_allclose(se, 0.0, atol=1e-13, rtol=0)
 
         fixed = {**run, "fixed": True}
         with redirect_stdout(StringIO()):
             se = functions.bootRun(G, p, q, None, np.random.default_rng(227), fixed)
         np.testing.assert_array_equal(p, P)
         np.testing.assert_array_equal(q, Q)
-        np.testing.assert_allclose(se, 0.0, atol=1e-13)
+        np.testing.assert_allclose(se, 0.0, atol=1e-13, rtol=0)
 
     def test_weighted_likelihood_matches_repeated_markers(self):
         called, G, P, Q = makeLikelihoodFixture(M=37, N=13)

@@ -8,9 +8,9 @@ __author__ = "Jonas Meisner"
 cimport openmp as omp
 from cython.parallel import parallel, prange
 from libc.math cimport fmax, fmin
-from libc.stdint cimport uint8_t, uint32_t, uint64_t
+from libc.stdint cimport uint8_t, uint32_t, uint64_t, uintptr_t
 from libc.stdlib cimport calloc, free
-from fastmixture2.packed cimport decodePacked, flatLikelihood, heldOut
+from fastmixture2.packed cimport packedRow, packedCount, decodePacked, flatLikelihood, heldOut
 
 ctypedef uint8_t u8
 ctypedef uint32_t u32
@@ -1180,7 +1180,8 @@ cpdef int accelPacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q,
         f64[:, ::1] T, const Py_ssize_t N,
-        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
+        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0,
+        const uintptr_t[::1] rows=None
     ) except -1 nogil:
     cdef:
         bint masked = fold >= 0
@@ -1193,7 +1194,7 @@ cpdef int accelPacked(
         f64* p_all
         f64* q_all
         f64* t = &T[0, 0]
-        Py_ssize_t M = B.shape[0]
+        Py_ssize_t M = packedCount(B, rows)
         Py_ssize_t K = Q.shape[1]
         Py_ssize_t L
         Py_ssize_t i, j, x
@@ -1221,9 +1222,9 @@ cpdef int accelPacked(
         for j in prange(M, schedule="static"):
             p = &P[j, 0]
             if masked:
-                _unpackPackedRowFold(&B[j, 0], g_thr, j, N, fold, folds, seed)
+                _unpackPackedRowFold(packedRow(B, rows, j), g_thr, j, N, fold, folds, seed)
             else:
-                _unpackPackedRow(&B[j, 0], g_thr, N)
+                _unpackPackedRow(packedRow(B, rows, j), g_thr, N)
             if not _specializedEmRow(g_thr, p, &Q[0, 0], &P1[j, 0], q_thr, N, K):
                 for i in range(N):
                     if g_thr[i] == 9:
@@ -1250,7 +1251,8 @@ cpdef int batchPackedW(
         f64[:, ::1] P1, const f64[:, ::1] Q,
         f64[:, ::1] T, const u32[::1] s, const u32[::1] w,
         const Py_ssize_t N, Py_ssize_t fold=-1,
-        Py_ssize_t folds=1, uint64_t seed=0
+        Py_ssize_t folds=1, uint64_t seed=0,
+        const uintptr_t[::1] rows=None
     ) except -1 nogil:
     cdef:
         bint masked = fold >= 0
@@ -1298,11 +1300,11 @@ cpdef int batchPackedW(
                 continue
             if masked:
                 _unpackPackedRowFold(
-                    &B[marker, 0], g_thr, marker, N,
+                    packedRow(B, rows, marker), g_thr, marker, N,
                     fold, folds, seed
                 )
             else:
-                _unpackPackedRow(&B[marker, 0], g_thr, N)
+                _unpackPackedRow(packedRow(B, rows, marker), g_thr, N)
             if not _specializedEmRowW(
                     g_thr, p, &Q[0, 0], &P1[marker, 0], q_thr, wt[j], N, K
                 ):
@@ -1330,7 +1332,8 @@ cpdef int stepQPacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
         const f64[:, ::1] Q, f64[:, ::1] T,
         const Py_ssize_t N, Py_ssize_t fold=-1,
-        Py_ssize_t folds=1, uint64_t seed=0
+        Py_ssize_t folds=1, uint64_t seed=0,
+        const uintptr_t[::1] rows=None
     ) except -1 nogil:
     cdef:
         bint masked = fold >= 0
@@ -1339,7 +1342,7 @@ cpdef int stepQPacked(
         f64* q_thr
         f64* q_all
         f64* t = &T[0, 0]
-        Py_ssize_t M = B.shape[0]
+        Py_ssize_t M = packedCount(B, rows)
         Py_ssize_t K = Q.shape[1]
         Py_ssize_t L
         Py_ssize_t i, j, x
@@ -1362,9 +1365,9 @@ cpdef int stepQPacked(
         g_thr = &g_all[tid * N]
         for j in prange(M, schedule="static"):
             if masked:
-                _unpackPackedRowFold(&B[j, 0], g_thr, j, N, fold, folds, seed)
+                _unpackPackedRowFold(packedRow(B, rows, j), g_thr, j, N, fold, folds, seed)
             else:
-                _unpackPackedRow(&B[j, 0], g_thr, N)
+                _unpackPackedRow(packedRow(B, rows, j), g_thr, N)
             if not _specializedQRow(g_thr, &P[j, 0], &Q[0, 0], q_thr, N, K):
                 for i in range(N):
                     if g_thr[i] == 9:
@@ -1384,7 +1387,8 @@ cpdef int stepBatchQPackedW(
         const u8[:, ::1] B, const f64[:, ::1] P, const f64[:, ::1] Q,
         f64[:, ::1] T, const u32[::1] s, const u32[::1] w,
         const Py_ssize_t N, Py_ssize_t fold=-1,
-        Py_ssize_t folds=1, uint64_t seed=0
+        Py_ssize_t folds=1, uint64_t seed=0,
+        const uintptr_t[::1] rows=None
     ) except -1 nogil:
     cdef:
         bint masked = fold >= 0
@@ -1421,11 +1425,11 @@ cpdef int stepBatchQPackedW(
                 continue
             if masked:
                 _unpackPackedRowFold(
-                    &B[marker, 0], g_thr, marker, N,
+                    packedRow(B, rows, marker), g_thr, marker, N,
                     fold, folds, seed
                 )
             else:
-                _unpackPackedRow(&B[marker, 0], g_thr, N)
+                _unpackPackedRow(packedRow(B, rows, marker), g_thr, N)
             if not _specializedQRowW(
                     g_thr, &P[marker, 0], &Q[0, 0], q_thr, wt[j], N, K
                 ):
@@ -1718,13 +1722,14 @@ cdef int _tiledEm(
         const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T,
         const Py_ssize_t N, const u32[::1] s=None, const u32[::1] weights=None,
-        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
+        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0,
+        const uintptr_t[::1] rows=None
     ) except -1 nogil:
     cdef:
         bint gl = L is not None
-        Py_ssize_t M = (L.shape[0] if gl else B.shape[0]) if s is None else s.shape[0]
+        Py_ssize_t M = (L.shape[0] if gl else packedCount(B, rows)) if s is None else s.shape[0]
         Py_ssize_t K = Q.shape[1]
-        Py_ssize_t c = min(128, max(1, _EM_DATA_TILE_BYTES // (12 * N if gl else B.shape[1])))
+        Py_ssize_t c = min(128, max(1, _EM_DATA_TILE_BYTES // (12 * N if gl else (N + 3) // 4)))
         Py_ssize_t n_blk = min(4096, max(16, _EM_STATS_TILE_BYTES // (8 * K)))
         Py_ssize_t mb, nb, b, e, beg, end, j, marker, z, i, k, x, r
         int tid, n_thr, n_use
@@ -1819,16 +1824,18 @@ cdef int _tiledEm(
                     if not masked:
                         i = 0
                         while i < r and ((z + i) & 3):
-                            g_buf[i] = decodePacked(&B[marker, 0], z + i)
+                            g_buf[i] = decodePacked(packedRow(B, rows, marker), z + i)
                             i = i + 1
                         if i < r:
-                            _unpackPackedRow(&B[marker, (z + i) >> 2], g_buf + i, r - i)
+                            _unpackPackedRow(
+                                packedRow(B, rows, marker) + ((z + i) >> 2), g_buf + i, r - i
+                            )
                     else:
                         for i in range(r):
                             if heldOut(marker, z + i, N, fold, folds, seed):
                                 g_buf[i] = 9
                             else:
-                                g_buf[i] = decodePacked(&B[marker, 0], z + i)
+                                g_buf[i] = decodePacked(packedRow(B, rows, marker), z + i)
                     if fixed:
                         if not _tiledQRowW(g, &P[marker, 0], &Q[z, 0], &T[z, 0], w, r, K):
                             fm_q_weight_generic(&P[marker, 0], &Q[z, 0], &T[z, 0], g, r, w, K)
@@ -1859,9 +1866,10 @@ cpdef int tiledPacked(
         const u8[:, ::1] B, const f64[:, ::1] P,
         f64[:, ::1] P1, const f64[:, ::1] Q, f64[:, ::1] T,
         const Py_ssize_t N, const u32[::1] s=None, const u32[::1] weights=None,
-        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
+        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0,
+        const uintptr_t[::1] rows=None
     ) except -1 nogil:
-    return _tiledEm(B, None, P, P1, Q, T, N, s, weights, fold, folds, seed)
+    return _tiledEm(B, None, P, P1, Q, T, N, s, weights, fold, folds, seed, rows)
 
 
 ### Apply one likelihood full, indexed, or weighted tiled EM map

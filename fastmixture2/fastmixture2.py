@@ -5,6 +5,7 @@ __author__ = "Jonas Meisner"
 import errno
 import json
 import os
+import shlex
 import shutil
 import stat
 import sys
@@ -15,7 +16,7 @@ from contextlib import ExitStack, suppress
 from datetime import datetime
 from time import perf_counter as time
 
-from fastmixture2 import __version__, defaults
+from fastmixture2 import __version__, defaults, plink
 
 CHECKPOINT_VERSION = 4
 OUTPUT_TRANSACTION_VERSION = 1
@@ -23,11 +24,7 @@ OUTPUT_TRANSACTION_VERSION = 1
 
 ### Bind checkpoints to the selected input and auxiliary files
 def inputKey(args):
-    paths = (
-        [f"{args.bfile}.{ext}" for ext in ("bed", "bim", "fam")]
-        if args.bfile is not None
-        else [args.beagle]
-    )
+    paths = list(plink.files(args.bfile)) if args.bfile is not None else [args.beagle]
     paths += [pth for pth in (args.supervised, args.projection) if pth is not None]
     key = []
 
@@ -63,9 +60,9 @@ def _samePath(a, b):
 def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
     inputs = (
         [
-            ("BED input", f"{args.bfile}.bed"),
-            ("BIM input", f"{args.bfile}.bim"),
-            ("FAM input", f"{args.bfile}.fam"),
+            (f"{ext.upper()} input", f"{pfx}.{ext}")
+            for pfx in plink.prefixes(args.bfile)
+            for ext in ("bed", "bim", "fam")
         ]
         if args.bfile is not None
         else [("Beagle input", args.beagle)]
@@ -517,6 +514,8 @@ def methodInfo(args, use_gpu, mode):
             f"Convergence: {defaults.LIKELIHOOD_CONVERGENCE_WINDOW}-iteration window | "
             "independent float64 EM check",
         ]
+    if args.restarts:
+        res.append(f"Restarts: {args.restarts} | Q permutations and fresh SNP subsets")
     return res
 
 
@@ -637,6 +636,10 @@ def _validateArgs(args):
         raise ValueError("Choose either supervised or projection mode")
     if args.random_init and (args.supervised is not None or args.projection is not None):
         raise ValueError("--random-init is available in unsupervised mode")
+    if args.restarts < 0:
+        raise ValueError("--restarts must be non-negative")
+    if args.restarts and (args.supervised is not None or args.projection is not None):
+        raise ValueError("--restarts is available in unsupervised mode")
     if args.allow_ambiguous and args.projection is None:
         raise ValueError("--allow-ambiguous requires --projection")
     save_gl = args.save_gl_cache
@@ -672,8 +675,7 @@ def _validateArgs(args):
         if pth is not None and not os.path.isfile(pth):
             raise FileNotFoundError(pth)
     if args.bfile is not None:
-        for ext in ("bed", "bim", "fam"):
-            pth = f"{args.bfile}.{ext}"
+        for pth in plink.files(args.bfile):
             if not os.path.isfile(pth):
                 raise FileNotFoundError(pth)
     elif not os.path.isfile(args.beagle):
@@ -743,6 +745,8 @@ def _run(args, stack):
                 if val:
                     rows.append(f"--{opt}")
             elif val is not None and not (key == "cv_tole" and args.cv is None):
+                if key == "bfile":
+                    val = shlex.join(plink.prefixes(val))
                 rows.append(f"--{opt} {val}")
         _writeSection(log, "Options", rows)
         _writeSection(log, "Method", methodInfo(args, use_gpu, mode))
@@ -751,7 +755,7 @@ def _run(args, stack):
     from fastmixture2 import functions, kernels, utils
 
     # Load packed genotypes or likelihoods
-    src = args.beagle if gl else f"{args.bfile}.bed"
+    src = args.beagle if gl else plink.label(args.bfile)
     print("Reading data...", end="", flush=True)
     ts = time()
     rng = np.random.default_rng(args.seed)
@@ -944,6 +948,9 @@ def _run(args, stack):
 
     # Run fixed-P projection or joint P/Q estimation
     res = functions.hybridRun(G, P, Q, q_nrm, y, run, fixed=args.projection is not None)
+    if args.restarts:
+        rs_rng = np.random.default_rng(np.random.SeedSequence([args.seed, 0x5253]))
+        res = functions.restartRun(G, P, Q, q_nrm, rs_rng, run, res, args.restarts)
 
     # Refit isolated entry-masked folds from scalable or exact starts
     if args.cv is not None:

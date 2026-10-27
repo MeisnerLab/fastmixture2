@@ -7,19 +7,35 @@ import numpy as np
 from fastmixture2 import defaults
 from fastmixture2 import em as _em
 from fastmixture2 import shared as _shared
+from fastmixture2.plink import PackedFiles
 
 
 ### Wrap one marker-major PLINK two-bit matrix
 def packedGenotypes(B, N, mapped=False):
-    B = np.asarray(B, dtype=np.uint8)
-    if B.ndim != 2 or not B.flags.c_contiguous:
-        B = np.ascontiguousarray(B)
+    if isinstance(B, PackedFiles):
+        mapped = True
+    else:
+        B = np.asarray(B, dtype=np.uint8)
+        if B.ndim != 2 or not B.flags.c_contiguous:
+            B = np.ascontiguousarray(B)
     N = int(N)
     if B.shape[0] == 0 or N <= 0:
         raise ValueError("Packed genotype dimensions must be positive")
     if B.shape[1] != (N + 3) // 4:
         raise ValueError("Packed row width does not match the sample count")
     return {"data": B, "samples": N, "mapped": bool(mapped)}
+
+
+### Retain the direct buffer path for a single packed file
+def nativeData(G):
+    X = G["data"]
+    return None if isinstance(X, PackedFiles) else X
+
+
+### Share native row addresses while retaining their owning mappings
+def packedRows(G):
+    X = G["data"]
+    return X.rows if isinstance(X, PackedFiles) else None
 
 
 ### Validate and wrap marker-major likelihood triplets
@@ -121,10 +137,10 @@ def validateStorage(G, likelihood=None, label="Optimizer"):
         M = X.shape[0]
     else:
         if (
-            not isinstance(X, np.ndarray)
+            not isinstance(X, (np.ndarray, PackedFiles))
             or X.dtype != np.uint8
             or X.ndim != 2
-            or not X.flags.c_contiguous
+            or (isinstance(X, np.ndarray) and not X.flags.c_contiguous)
             or not isinstance(N, (int, np.integer))
             or isinstance(N, (bool, np.bool_))
             or N < 1
@@ -202,10 +218,16 @@ def stoppingCount(G, q_nrm):
 ### Count informative bootstrap pairs with their marker multiplicities
 def stoppingCountWeighted(G, markers, weights):
     gl = isLikelihood(G)
-    B = None if gl else G["data"]
+    B = None if gl else nativeData(G)
     return float(
         _shared.informativeWeightedCount(
-            B, G["data"] if gl else None, markers, weights, G["samples"], *_mask(G)
+            B,
+            G["data"] if gl else None,
+            markers,
+            weights,
+            G["samples"],
+            *_mask(G),
+            rows=packedRows(G),
         )
     )
 
@@ -236,7 +258,7 @@ def maskFold(G, f, n, s, lazy=False):
         if isLikelihood(G):
             _shared.countLikelihoodFold(G["data"], q_nrm, f, n, s)
         else:
-            _shared.countPackedRowsFold(X["data"], q_nrm, N, f, n, s)
+            _shared.countPackedRowsFold(nativeData(X), q_nrm, N, f, n, s, rows=packedRows(X))
         return X, q_nrm
     B = G["data"].copy()
     _shared.maskFoldPacked(B, N, f, n, s)
@@ -269,7 +291,9 @@ def _mask(G):
 def _tiledEM(G, P, P1, Q, T, s=None, w=None):
     if isLikelihood(G):
         return _em.tiledLikelihood(G["data"], P, P1, Q, T, s, w, *_mask(G))
-    return _em.tiledPacked(G["data"], P, P1, Q, T, G["samples"], s, w, *_mask(G))
+    return _em.tiledPacked(
+        nativeData(G), P, P1, Q, T, G["samples"], s, w, *_mask(G), rows=packedRows(G)
+    )
 
 
 ### Dispatch one full-data EM P update
@@ -278,7 +302,7 @@ def accelP(G, *a):
         return _tiledEM(G, *a)
     if isLikelihood(G):
         return _em.accelLikelihood(G["data"], *a, *_mask(G))
-    return _em.accelPacked(G["data"], *a, G["samples"], *_mask(G))
+    return _em.accelPacked(nativeData(G), *a, G["samples"], *_mask(G), rows=packedRows(G))
 
 
 ### Dispatch a weighted marker-bootstrap EM update
@@ -287,7 +311,7 @@ def batchW(G, *a):
         return _tiledEM(G, *a)
     if isLikelihood(G):
         return _em.batchLikelihoodW(G["data"], *a, *_mask(G))
-    return _em.batchPackedW(G["data"], *a, G["samples"], *_mask(G))
+    return _em.batchPackedW(nativeData(G), *a, G["samples"], *_mask(G), rows=packedRows(G))
 
 
 ### Dispatch one full-data fixed-P Q scan
@@ -296,7 +320,7 @@ def stepQ(G, *a):
         return _tiledEM(G, a[0], None, *a[1:])
     if isLikelihood(G):
         return _em.stepQLikelihood(G["data"], *a, *_mask(G))
-    return _em.stepQPacked(G["data"], *a, G["samples"], *_mask(G))
+    return _em.stepQPacked(nativeData(G), *a, G["samples"], *_mask(G), rows=packedRows(G))
 
 
 ### Dispatch a weighted fixed-P bootstrap Q scan
@@ -305,7 +329,7 @@ def stepBatchW(G, *a):
         return _tiledEM(G, a[0], None, *a[1:])
     if isLikelihood(G):
         return _em.stepBatchQLikelihoodW(G["data"], *a, *_mask(G))
-    return _em.stepBatchQPackedW(G["data"], *a, G["samples"], *_mask(G))
+    return _em.stepBatchQPackedW(nativeData(G), *a, G["samples"], *_mask(G), rows=packedRows(G))
 
 
 ### Estimate marker frequencies with a fallback for empty markers
@@ -317,35 +341,43 @@ def estimateFreq(G, f, empty=0.5):
         return
     if isLikelihood(G):
         return _shared.estimateLikelihoodFreq(G["data"], f, *_mask(G), empty)
-    return _shared.estimateFreqPacked(G["data"], f, G["samples"], *_mask(G), empty)
+    return _shared.estimateFreqPacked(
+        nativeData(G), f, G["samples"], *_mask(G), empty, rows=packedRows(G)
+    )
 
 
 ### Initialize supervised P from fixed labels
 def initP(G, P, y):
     if isLikelihood(G):
         return _shared.initLikelihoodP(G["data"], P, y)
-    return _shared.initPPacked(G["data"], P, y, G["samples"])
+    return _shared.initPPacked(nativeData(G), P, y, G["samples"], rows=packedRows(G))
 
 
 ### Score distinct bootstrap markers with their multiplicities
 def loglikeWeighted(G, P, Q, markers, weights):
     gl = isLikelihood(G)
-    B = None if gl else G["data"]
-    return _shared.loglikeWeighted(B, G["data"] if gl else None, P, Q, markers, weights, *_mask(G))
+    B = None if gl else nativeData(G)
+    return _shared.loglikeWeighted(
+        B, G["data"] if gl else None, P, Q, markers, weights, *_mask(G), rows=packedRows(G)
+    )
 
 
 ### Evaluate the full-data binomial likelihood
 def loglike(G, P, Q):
     if isLikelihood(G):
         return _shared.loglikeLikelihood(G["data"], P, Q, *_mask(G))
-    return _shared.loglikePacked(G["data"], P, Q, G["samples"], False, *_mask(G))
+    return _shared.loglikePacked(
+        nativeData(G), P, Q, G["samples"], False, *_mask(G), rows=packedRows(G)
+    )
 
 
 ### Evaluate likelihood while skipping missing genotypes
 def loglikeMissing(G, P, Q):
     if isLikelihood(G):
         return _shared.loglikeLikelihood(G["data"], P, Q, *_mask(G))
-    return _shared.loglikePacked(G["data"], P, Q, G["samples"], True, *_mask(G))
+    return _shared.loglikePacked(
+        nativeData(G), P, Q, G["samples"], True, *_mask(G), rows=packedRows(G)
+    )
 
 
 ### Return held-out CV deviance and observation count
@@ -354,7 +386,9 @@ def devianceFold(G, P, Q, f, n, s):
     if isLikelihood(G):
         _shared.likelihoodFold(G["data"], P, Q, r, f, n, s)
     else:
-        _shared.devianceFoldPacked(G["data"], P, Q, r, G["samples"], f, n, s)
+        _shared.devianceFoldPacked(
+            nativeData(G), P, Q, r, G["samples"], f, n, s, rows=packedRows(G)
+        )
     return r[0], int(r[1])
 
 

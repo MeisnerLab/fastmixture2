@@ -171,7 +171,7 @@ class PrecisionCudaTest(unittest.TestCase):
                 nrm = 2.0 * np.count_nonzero(geno != 9, axis=0)
                 start = kernels.loglikeMissing(G, p, q)
                 attempts, checks, saves = [], [], []
-                proposal, em = gpu._sqpProposal, gpu._cpuEmProposal
+                proposal, em = gpu._sqpProposal, gpu._emProposal
 
                 # Fixed P isolates rounding of the near-collinear Q curvature
                 def step(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False, tol=0.0):
@@ -195,7 +195,7 @@ class PrecisionCudaTest(unittest.TestCase):
                 run = {"iter": 20, "tole": 1e-7, "check": 100, "quiet": True, "save": save}
                 with (
                     patch.object(gpu, "_sqpProposal", side_effect=step),
-                    patch.object(gpu, "_cpuEmProposal", side_effect=confirm),
+                    patch.object(gpu, "_emProposal", side_effect=confirm),
                     patch.object(defaults, "CHECKPOINT_INTERVAL", 1),
                 ):
                     result = gpu.sqpRun(G, p, q, nrm, None, run, L0=start, fixed=True)
@@ -730,7 +730,7 @@ extern "C" __global__ void probe_gl_reduce(
 def reductionProbe(cp, K, block):
     src = gpu._LIKELIHOOD_CUDA_SOURCE
     a = src.index("__device__ __forceinline__ void gl_reduce(")
-    b = src.index('extern "C" __global__ void update_p_likelihood(', a)
+    b = src.index("\n}\n", a) + 3
     gl = src[a:b]
     src = gpu._BOOT_CUDA_SOURCE
     a, b = src.index("__device__ double boot_sum("), src.index("__device__ double boot_entry(")

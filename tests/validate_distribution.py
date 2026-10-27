@@ -21,6 +21,7 @@ _PKG_FILES = {
     "fastmixture2/kernels.py",
     "fastmixture2/main.py",
     "fastmixture2/packed.pxd",
+    "fastmixture2/plink.py",
     "fastmixture2/shared.pyx",
     "fastmixture2/sqp.pyx",
     "fastmixture2/svd.pyx",

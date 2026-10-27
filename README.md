@@ -80,10 +80,24 @@ fastmixture2 --bfile cohort --K 5 --threads 8 --out cohort
 fastmixture2 --beagle cohort.beagle.gz --K 5 --threads 8 --out cohort.gl
 ```
 
-- `--bfile` takes the shared prefix of SNP-major PLINK `.bed`, `.bim` and `.fam`
-  files. Genotypes stay packed on CPU and GPU. Missing genotypes are supported.
+- `--bfile` takes one or more ordered prefixes of SNP-major PLINK `.bed`, `.bim`
+  and `.fam` files. Genotypes stay packed on CPU and GPU. Missing genotypes are
+  supported.
 - `--beagle` takes a gzipped ANGSD Beagle file. Likelihood triplets are normalized
   internally. Exactly uniform triplets contribute no ancestry information.
+
+Per-chromosome inputs are fitted jointly without creating a merged BED:
+
+```bash
+fastmixture2 --bfile chr{1..22} --K 5 --threads 8 --out cohort
+```
+
+The shell expands `chr{1..22}` in chromosome order. Explicit prefixes also work,
+such as `--bfile chr1 chr2 chr3`. All FAM files must have identical FID/IID pairs
+in the same order. Marker rows, including annotated P output, follow the supplied
+file order. The files remain memory-mapped, with an additional native address
+per marker (8 bytes on 64-bit systems) and bounded transfer tiles. This works
+with CPU, CUDA, supervised estimation, projection, CV, bootstrap and checkpoints.
 
 Perform sample and variant QC first. For each K, try several seeds and keep
 the converged fit with the highest log-likelihood. Component labels may change
@@ -93,6 +107,15 @@ Add `--random-init` to draw Q and P randomly instead of using SVD/ALS or pooled
 frequencies. It uses `--seed` and works with either input format on CPU or CUDA
 in unsupervised mode. With `--exact-cv`, each fold also starts randomly.
 Resuming a checkpoint retains its saved estimates.
+
+Add `--restarts N` to try N additional restart attempts in unsupervised mode (default 0).
+Each starts from the original finished fit, permutes Q columns while retaining P, and
+jointly refines a fresh genome-wide 50,000-SNP subset. Smaller panels use all SNPs.
+Larger panels then project P and refit the full data. Only full-data improvements are
+retained. This works with both input formats on CPU and CUDA, uses `--seed`,
+and keeps the same `--iter` and `--tole` per stage. CV and bootstrap retain their
+usual refit settings.
+At K = 1 it has no effect.
 
 Add `--gpu` to use CUDA with either input format:
 
@@ -111,67 +134,28 @@ retain the refined subset rows. This applies to both input formats, including
 missing genotypes.
 Panels up to 50,000 SNPs proceed directly from SVD/ALS to full-data refinement,
 without a duplicate subset fit or projection. For PLINK, subset refinement is
-skipped if any sample has no observed subset genotypes. Exact CV folds and
-`--iter 0` retain SVD/ALS without subset likelihood refinement.
+skipped if any sample has no observed subset genotypes. Exact CV folds skip
+subset likelihood refinement.
 
 Subsets exceeding 512 MiB on CPU or 256 MiB on CUDA are built in bounded blocks
 into a temporary memory-mapped file. CUDA streams the subset when it does not
 fit in VRAM. Temporary files use `TMPDIR`, which can point to disk-backed scratch
 storage.
 
-CUDA SVD starts at 256 samples. Both devices use CPU ALS with float64
-contractions. Fixed-Q P projection uses float64 products on CPU and float32
-products on CUDA.
+Refinement uses safeguarded SQP/ZAL with EM/QN rescue when needed, for both
+input formats and all modes. CPU refinement uses float64. CUDA uses mixed
+SQP statistics before final float64 refinement. Parameters, constrained solves,
+EM/QN and likelihood checks stay in float64. EM/QN runs on CUDA for both
+resident and streamed input. PLINK rescue falls back to CPU if a CUDA allocation
+fails.
 
-Resident and streamed PLINK CUDA fits use float32 SQP statistics while gains
-remain material, then switch to float64 refinement. There is no fixed float32
-iteration cap. Tile products use float32, with float64 sums across tiles.
-Parameters, constrained solves and likelihood checks stay in float64.
-
-Genotype-likelihood fits use Q-first SQP/ZAL on both CPU and CUDA, with exact
-EM/QN rescue and an independent EM check before convergence. CUDA fits start
-with float32 probabilities, derivatives and statistics in either storage mode,
-then switch to float64 refinement. Near frequency bounds, GL probabilities
-and derivatives use float64. cuBLAS tile sums, parameters, solves and scores stay
-in float64.
-CPU and CUDA start directly with SQP and use ZAL history depth 3.
-`--iter` and `--tole` apply to each SQP/ZAL stage.
-EM skips missing genotypes and exactly uniform likelihood triplets, with
-normalization over informative entries. Nonuniform likelihoods are retained.
-Full likelihood scores retain the constant contribution from uniform triplets.
-
-CPU SQP uses tiled BLAS statistics for Q and P at every supported K.
-This applies to PLINK and genotype likelihoods in all modes.
-BLAS scratch and P statistics each have a separate 512 MiB cap. Q statistics
-use 4096-sample shards with a separate 4 GiB cap. Optional update caches
-remain capped at 64 MiB. Input storage, factors and optimizer history are
-additional allocations.
-
-At K <= 16, CUDA fits use native kernels at K = 1..3
-and tiled cuBLAS at K = 4..16 during float32 refinement. Resident tiles share
-64 MiB of scratch and keep float32 copies of P and Q. At K = 8..16,
-resident mixed fits reuse frequency scratch for cooperative float64 solves.
-Tiles that cannot hold the solve tables use the native solve. Streamed fits keep
-float32 copies within tiles and reuse their float64 Q-statistics buffers, with
-up to 128 MiB of compute scratch.
-Final refinement uses native float64 kernels, except
-resident GL P updates at K = 8..16 with up to 1024 samples. Those share the tiled
-cuBLAS P routine and keep combined scratch within 64 MiB.
-Unsupervised resident PLINK fits at K = 10..16 keep the first eight iterations
-fresh, then alternate Q-Hessian reuse during float32 refinement. The cache is
-capped at 64 MiB. Weak cached proposals retry with fresh curvature, and
-float64 refinement always uses fresh curvature.
-
-At K > 16, CUDA uses tiled cuBLAS statistics and a cooperative active-set
-solver for both input formats. Resident and bootstrap maps share 64 MiB of
-scratch. Streamed maps allow up to 128 MiB of compute scratch and 512 MiB of
-Q statistics, with free-VRAM guards. Streamed tiles adapt to the panel width,
-with at most 8192 rows within the same memory caps. Curvature stays fresh.
+Workspaces use bounded blocks. Input storage, Q, P and optimizer history are
+additional allocations that grow with panel size and K.
 
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-10`.
 `--threads` caps CPU computation, including BLAS and GPU host copies.
 The optimizer scales the tolerance by observed genotypes or informative
-likelihood triplets.
+likelihood triplets. `--iter` and `--tole` apply to each refinement stage.
 Check the log for convergence. Run `fastmixture2 --help` for the full CLI.
 
 ### Beagle cache
@@ -291,6 +275,8 @@ fastmixture2 --bfile cohort --K 5 --threads 8 --resume run.ckpt --out cohort
 ```
 
 Keep the same input, supervision and projection files when resuming.
+With `--restarts`, checkpoints retain the best full-data fit. Resuming runs the
+requested number of additional restarts after the resumed fit.
 
 ## Output
 

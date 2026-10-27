@@ -300,7 +300,7 @@ class LikelihoodsTest(unittest.TestCase):
                                 q, q2 = q2, q
                             L = val
                             ph, qh = cp.asnumpy(p), cp.asnumpy(q)
-                            np.testing.assert_allclose(qh.sum(axis=1), 1.0, atol=2e-13)
+                            np.testing.assert_allclose(qh.sum(axis=1), 1.0, atol=2e-13, rtol=0)
                             np.testing.assert_array_equal(qh[:3], Q[:3])
                             self.assertTrue(np.all((ph >= 1e-5) & (ph <= 1 - 1e-5)))
                             self.assertTrue(np.all(qh > 0))
@@ -396,7 +396,7 @@ class LikelihoodsTest(unittest.TestCase):
         q0, q1 = np.zeros_like(Q), np.zeros_like(Q)
         kernels.accelP(called, P, p0, Q, q0)
         kernels.accelP(X, P, p1, Q, q1)
-        np.testing.assert_allclose(p0, p1, atol=1e-12)
+        np.testing.assert_allclose(p0, p1, atol=1e-12, rtol=0)
         np.testing.assert_allclose(q0, q1, atol=1e-11)
         offset = np.count_nonzero(G == 1) * np.log(2.0)
         np.testing.assert_allclose(
@@ -571,29 +571,26 @@ class LikelihoodsTest(unittest.TestCase):
         P = rng.random((17, 4))
         expected = P.copy()
         for j in range(P.shape[0]):
-            for k in range(P.shape[1]):
-                group = (y == k + 1) & (np.ptp(G["data"][j], axis=1) != 0)
-                if not np.any(group):
-                    expected[j, k] = np.clip(expected[j, k], 1e-5, 1.0 - 1e-5)
-                    continue
-                p = 0.3
-                for _ in range(20):
-                    l0 = G["data"][j, group, 0].astype(float)
-                    l1 = G["data"][j, group, 1].astype(float)
-                    l2 = G["data"][j, group, 2].astype(float)
-                    u = 1.0 - p
-                    w0 = l0 * u * u
-                    w1 = 2.0 * l1 * p * u
-                    w2 = l2 * p * p
-                    p = np.clip(
-                        np.sum((w1 + 2.0 * w2) / np.maximum(w0 + w1 + w2, 1e-300))
-                        / (2.0 * np.sum(group)),
-                        1e-5,
-                        1.0 - 1e-5,
-                    )
-                expected[j, k] = p
+            info = np.ptp(G["data"][j], axis=1) != 0
+            group = (y[:, None] == np.arange(1, P.shape[1] + 1)) & info[:, None]
+            n = group.sum(axis=0)
+            p = np.where(n > 0, 0.3, np.clip(expected[j], 1e-5, 1.0 - 1e-5))
+            l0, l1, l2 = G["data"][j].astype(float).T[:, :, None]
+            for _ in range(20):
+                u = 1.0 - p
+                w0, w1, w2 = l0 * u * u, 2.0 * l1 * p * u, l2 * p * p
+                dose = (w1 + 2.0 * w2) / np.maximum(w0 + w1 + w2, 1e-300)
+                p1 = np.divide((dose * group).sum(axis=0), 2 * n, out=p.copy(), where=n > 0)
+                np.clip(p1, 1e-5, 1.0 - 1e-5, out=p1)
+                d = np.max(np.abs(p1 - p))
+                p = p1
+
+                # All represented groups share the row's stopping check
+                if d <= 1e-8:
+                    break
+            expected[j] = p
         kernels.initP(G, P, y)
-        np.testing.assert_allclose(P, expected, atol=1e-14)
+        np.testing.assert_allclose(P, expected, atol=1e-14, rtol=0)
         np.testing.assert_array_equal(P[0], expected[0])
 
     def test_likelihood_scalar_qn_preserves_the_accepted_state(self):
@@ -613,8 +610,8 @@ class LikelihoodsTest(unittest.TestCase):
         kernels.extrapolateQ(Q, q_obs, Q2)
         np.testing.assert_array_equal(P, p0)
         np.testing.assert_array_equal(Q, q0)
-        np.testing.assert_allclose(p_obs, p_exp, atol=1e-15)
-        np.testing.assert_allclose(q_obs, q_exp, atol=1e-15)
+        np.testing.assert_allclose(p_obs, p_exp, atol=1e-15, rtol=0)
+        np.testing.assert_allclose(q_obs, q_exp, atol=1e-15, rtol=0)
 
     def test_likelihood_scalar_qn_roundoff_uses_base_maps(self):
         G = packGenotypes(np.zeros((2, 3), dtype=np.uint8))
@@ -710,7 +707,7 @@ class LikelihoodsTest(unittest.TestCase):
             "map_ready": event("ready"),
             "q_done": event("done"),
         }
-        gpu._likelihoodResidentMap(D, "p", "q", "po", "qo")
+        gpu._residentEmMap(D, "p", "q", "po", "qo")
         self.assertEqual(
             log,
             [
@@ -878,7 +875,7 @@ class LikelihoodsTest(unittest.TestCase):
         shared.estimateLikelihoodFreq(L, expected)
 
         block, _, _ = gpu._kernelConfiguration(3)
-        kern, _ = gpu._compileKernels(cp, 3, block, ("estimate_likelihood_freq",), gl=True)
+        kern = gpu._auxKernels(cp)
         dev = cp.asarray(L)
         actual = cp.empty(1, dtype=cp.float32)
         kern["estimate_likelihood_freq"]((1,), (block,), (dev, np.int32(1), np.int32(N), actual))
@@ -937,7 +934,7 @@ class LikelihoodsTest(unittest.TestCase):
         np.testing.assert_allclose(kernels.loglike(G, P, Q), res["like"], atol=1e-8, rtol=0.0)
         self.assertTrue(np.all((P >= 1e-05) & (P <= 1.0 - 1e-05)))
         self.assertTrue(np.all((Q >= 0.0) & (Q <= 1.0)))
-        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12)
+        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
         cp.get_default_memory_pool().free_all_blocks()
 
     def test_likelihood_p_map_retains_empty_training_row(self):
@@ -993,7 +990,7 @@ class LikelihoodsTest(unittest.TestCase):
         self.assertEqual(update.call_count, 1)
         self.assertTrue(update.call_args.args[9])
         self.assertTrue(np.isfinite(q_out).all())
-        np.testing.assert_allclose(q_out.sum(axis=1), 1.0, atol=1e-12)
+        np.testing.assert_allclose(q_out.sum(axis=1), 1.0, atol=1e-12, rtol=0)
 
     def test_likelihood_run_uses_blas_at_low_k(self):
         for N in (3, 64):
@@ -1188,7 +1185,7 @@ class LikelihoodsTest(unittest.TestCase):
         res = functions.likelihoodRun(G, P, Q, q_nrm, None, {"iter": 4, "tole": 0.0, "check": 10})
         self.assertGreaterEqual(res["like"], L0)
         self.assertTrue(np.all((P >= 1e-05) & (P <= 1.0 - 1e-05)))
-        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12)
+        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
 
     def test_likelihood_sqp_path_keeps_scalar_workspace_lazy(self):
         _, G, P, Q = makeLikelihoodFixture(M=12, N=7, K=2)
@@ -1231,7 +1228,7 @@ class LikelihoodsTest(unittest.TestCase):
         )
         np.testing.assert_array_equal(P, p_ref)
         self.assertGreaterEqual(res["like"], before + 1.0)
-        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12)
+        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
 
     def test_likelihood_optimizer_validates_parameter_boundaries(self):
         _, G, P, Q = makeLikelihoodFixture(M=12, N=7, K=2)
@@ -1287,7 +1284,7 @@ class LikelihoodsTest(unittest.TestCase):
                     np.testing.assert_array_equal(p, a)
                     np.testing.assert_array_equal(q, b)
                     self.assertGreaterEqual(res["like"], before)
-                    np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-12)
+                    np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
                     if fixed:
                         np.testing.assert_array_equal(p, p0)
                     if y is not None:
@@ -1304,7 +1301,7 @@ class LikelihoodsTest(unittest.TestCase):
             G, P, Q, q_nrm, None, {"iter": 4, "tole": 0.0, "check": 10, "quiet": True}, fixed=True
         )
         np.testing.assert_array_equal(P, p0)
-        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12)
+        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
         self.assertGreaterEqual(res["like"], L0)
 
     def test_likelihood_supervision_preserves_reference_rows(self):
@@ -1324,7 +1321,7 @@ class LikelihoodsTest(unittest.TestCase):
             G, P, Q, q_nrm, y, {"iter": 4, "tole": 0.0, "check": 10, "quiet": True}
         )
         np.testing.assert_array_equal(Q[:9], expected)
-        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12)
+        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
         self.assertTrue(np.all(np.isfinite(P)))
         self.assertGreaterEqual(res["like"], L0)
 

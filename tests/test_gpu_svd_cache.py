@@ -8,13 +8,38 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-from helpers import assertSvd, loadCupy, packGenotypes, writeBeagle
+from helpers import assertSvd, loadCupy, makeEmFixture, packGenotypes, writeBeagle
 
 from fastmixture2 import defaults, gpu, kernels, utils
 
 
 ### Check the actual cached and streamed CUDA SVD paths
 class SvdCacheTest(unittest.TestCase):
+    def test_centering_and_frequency_kernels_are_shared_across_k(self):
+        cp = loadCupy()
+        try:
+            for kind in ("packed", "likelihood"):
+                G, _, _, _ = makeEmFixture(kind, 137, 53, 3)
+                f = np.empty(137, np.float32)
+                kernels.estimateFreq(G, f)
+                ref = np.empty((137, 53), np.float32)
+                utils._centeredChunk(G, ref, f, 0)
+                previous = None
+                for k in (3, 10, 32, 128):
+                    T = gpu._svdTiles(cp, np, G, f, k, 6 << 10)
+                    if previous is not None:
+                        self.assertIs(T["center"], previous["center"])
+                        self.assertIs(T["estimate"], previous["estimate"])
+                    out = np.empty_like(ref)
+                    for b, e, X in gpu._svdRows(T):
+                        X.get(out=out[b:e])
+                    np.testing.assert_allclose(out, ref, atol=3e-7, rtol=3e-7)
+                    if kind == "likelihood":
+                        np.testing.assert_allclose(gpu._svdFrequencies(T), f, atol=3e-6, rtol=0)
+                    previous = T
+        finally:
+            gpu._releaseCuda(cp)
+
     def test_single_population_cached_frequencies_skip_svd_storage(self):
         cp = loadCupy()
         try:

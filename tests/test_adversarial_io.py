@@ -325,7 +325,7 @@ class AdversarialIoTest(unittest.TestCase):
                     self.assertEqual(X["data"].nbytes, 6)
                     np.testing.assert_array_equal(_unpack(X), G)
                     np.testing.assert_array_equal(nrm, expected)
-                    np.testing.assert_allclose(X["freq"], [0.5, -1.0, 0.625], atol=0.0)
+                    np.testing.assert_allclose(X["freq"], [0.5, -1.0, 0.625], atol=0.0, rtol=0)
 
     def test_initialization_rejects_oversized_kernel_dimensions(self):
         with self.assertRaisesRegex(ValueError, "signed 32-bit kernel limit"):

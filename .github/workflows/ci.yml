@@ -21,9 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: >-
-          ${{ fromJSON(github.event_name == 'workflow_dispatch'
-              && '["ubuntu-latest", "macos-14"]' || '["ubuntu-latest"]') }}
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, macos-15-intel]
         python: >-
           ${{ fromJSON(github.event_name == 'workflow_dispatch'
               && '["3.11", "3.12", "3.13", "3.14"]' || '["3.14"]') }}
@@ -59,7 +57,10 @@ jobs:
           python tests/validate_distribution.py dist/*
           python -m twine check dist/*
           python -m pip install dist/*.whl
-      - name: Check portable scalar and SIMD paths
+      - name: Check SIMD dispatch
+        working-directory: ${{ runner.temp }}
+        run: python "${GITHUB_WORKSPACE}/tests/check_portable.py" --simd 1
+      - name: Check emulated scalar and AVX2 paths
         if: matrix.os == 'ubuntu-latest' && matrix.python == '3.14'
         working-directory: ${{ runner.temp }}
         run: |

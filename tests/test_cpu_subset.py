@@ -46,12 +46,12 @@ class ProjectionTest(unittest.TestCase):
             for qr in (False, True):
                 seen = []
 
-                def center(B, tile, freq, samples, b):
+                def center(B, tile, freq, samples, b, rows=None):
                     self.assertLessEqual(tile.shape[0], 13)
                     self.assertEqual(tile.dtype, np.float64)
                     self.assertEqual(samples, N)
                     seen.append((b, tile.shape[0]))
-                    return decode(B, tile, freq, samples, b)
+                    return decode(B, tile, freq, samples, b, rows=rows)
 
                 normal = utils._alsNormal
                 with (
@@ -256,7 +256,7 @@ class SubsetKernelTest(unittest.TestCase):
             self.assertEqual(text.count("power iterations"), 1)
             self.assertEqual(text.count("Optimizer: Bounded SQP/ZAL"), 1)
             self.assertEqual(text.count("Optimizer elapsed:"), 1)
-            self.assertEqual(console.getvalue().count("Initial log-like:"), 1)
+            self.assertEqual(console.getvalue().count("Initial log-likelihood:"), 1)
 
     def test_initializer_matches_seeded_pipeline_and_isolates_run_settings(self):
         fit = functions.sqpRun
@@ -286,7 +286,9 @@ class SubsetKernelTest(unittest.TestCase):
             }
 
             def refine(X, P, Q, nrm, y, opts):
-                self.assertEqual(opts, {"iter": it, "tole": 7e-10, "check": 1, "quiet": True})
+                self.assertEqual(
+                    opts, {"iter": it, "tole": 7e-10, "check": 1, "quiet": True, "gpu": False}
+                )
                 self.assertIsNone(y)
                 np.testing.assert_array_equal(X["data"], sub["data"])
                 np.testing.assert_array_equal(nrm, np.full(N, 2.0 * m))

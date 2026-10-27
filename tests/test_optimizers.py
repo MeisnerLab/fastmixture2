@@ -20,9 +20,9 @@ class OptimizersTest(unittest.TestCase):
         for k in (2, 3, 5, 16, defaults.K_MAX):
             B = functions.simplexBasis(k)
             self.assertTrue(B.flags.c_contiguous)
-            np.testing.assert_allclose(B, B.T, atol=2e-15)
-            np.testing.assert_allclose(B.T @ B, np.eye(k), atol=1e-14)
-            np.testing.assert_allclose(B[:, 0], -1.0 / np.sqrt(k), atol=2e-16)
+            np.testing.assert_allclose(B, B.T, atol=2e-15, rtol=0)
+            np.testing.assert_allclose(B.T @ B, np.eye(k), atol=1e-14, rtol=0)
+            np.testing.assert_allclose(B[:, 0], -1.0 / np.sqrt(k), atol=2e-16, rtol=0)
 
     def test_called_cpu_dispatches_directly_to_sqp(self):
         p = P.copy()
@@ -69,8 +69,8 @@ class OptimizersTest(unittest.TestCase):
         p_streamed, q_streamed = np.empty_like(P), np.empty_like(Q)
         functions.sqpMap(packed, P, Q, p_chunked, q_chunked, functions.sqpState(P, Q, 47, 11))
         functions.sqpMap(packed, P, Q, p_streamed, q_streamed, functions.sqpState(P, Q, 47, 7))
-        np.testing.assert_allclose(p_streamed, p_chunked, atol=1e-12)
-        np.testing.assert_allclose(q_streamed, q_chunked, atol=1e-12)
+        np.testing.assert_allclose(p_streamed, p_chunked, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(q_streamed, q_chunked, atol=1e-12, rtol=0)
 
     def test_sqp_automatically_sample_shards_under_memory_bound(self):
         packed = G
@@ -84,8 +84,8 @@ class OptimizersTest(unittest.TestCase):
             sharded = functions.sqpState(P, Q, M, N)
         self.assertEqual(sharded["n"], 11)
         functions.sqpMap(packed, P, Q, p_obs, q_obs, sharded)
-        np.testing.assert_allclose(p_obs, p_ref, atol=1e-12)
-        np.testing.assert_allclose(q_obs, q_ref, atol=1e-12)
+        np.testing.assert_allclose(p_obs, p_ref, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(q_obs, q_ref, atol=1e-12, rtol=0)
 
     def test_sqp_map_improves_likelihood_and_preserves_constraints(self):
         p, q = P.copy(), Q.copy()
@@ -116,7 +116,7 @@ class OptimizersTest(unittest.TestCase):
             samples=1,
         )
         self.assertTrue(np.all(np.isfinite(q_next)))
-        np.testing.assert_allclose(q_next.sum(axis=1), 1.0, atol=1e-12)
+        np.testing.assert_allclose(q_next.sum(axis=1), 1.0, atol=1e-12, rtol=0)
 
         q = np.full((1, k + 1), 1.0 / (k + 1))
         try:
@@ -131,8 +131,8 @@ class OptimizersTest(unittest.TestCase):
         p2, q2 = np.empty_like(P), np.empty_like(Q)
         functions.sqpMap(G, P, Q, p1, q1, functions.sqpState(P, Q, M, N))
         functions.sqpMap(G, P, Q, p2, q2, functions.sqpState(P, Q, 47, 11))
-        np.testing.assert_allclose(p1, p2, atol=1e-12)
-        np.testing.assert_allclose(q1, q2, atol=1e-12)
+        np.testing.assert_allclose(p1, p2, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(q1, q2, atol=1e-12, rtol=0)
 
     def test_sqp_run_returns_monotone_best_estimate(self):
         p, q = P.copy(), Q.copy()
@@ -353,7 +353,7 @@ class OptimizersTest(unittest.TestCase):
         functions.quasi(
             G, P.copy(), q, np.zeros_like(q), None, None, np.empty_like(q), np.empty_like(q)
         )
-        np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-12)
+        np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
 
     def test_projection_sqp_rejects_nonfinite_proposal(self):
         p = P.copy()

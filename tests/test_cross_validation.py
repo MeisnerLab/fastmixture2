@@ -223,7 +223,7 @@ class CrossValidationTest(unittest.TestCase):
         self.assertIn("Cross-validation using 3 folds.", text)
         self.assertIn("CV initialization: Independent masked SVD/ALS (leakage-free).", text)
         self.assertIn("Cross-validation error (SD):", text)
-        self.assertNotIn("Initial log-like:", text)
+        self.assertNotIn("Initial log-likelihood:", text)
         self.assertNotIn("Mini-batch QN warm-up", text)
         self.assertTrue(any((row.startswith("CV fold 1:") for row in runtime)))
         self.assertTrue(np.isfinite(res["avg"]))

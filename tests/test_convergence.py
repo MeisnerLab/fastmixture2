@@ -220,7 +220,7 @@ def checkQn(test, cuda=False):
                 gpu._prepareOptimizer(d, y, fixed)
                 p1, p2, q1, q2 = (d[k] for k in ("p1", "p2", "q1", "q2"))
                 with patch.object(gpu, "_qn", side_effect=weakQn):
-                    val, first = gpu._likelihoodProposal(
+                    val, first = gpu._gpuEmProposal(
                         d, d["P"], d["Q"], p1, p2, q1, q2, L, fixed, 1e-3
                     )
                 tiny = d["likelihood"](d, d["P"] if fixed else p1, q1)
@@ -354,7 +354,7 @@ def checkRoundoff(test, cuda=False):
                 prop = (
                     "_sqpProposal" if cuda else "_likelihoodSqpCandidate" if gl else "_sqpCandidate"
                 )
-                em = "_cpuEmProposal" if cuda else "_emCandidate"
+                em = "_emProposal" if cuda else "_emCandidate"
                 run = {
                     "iter": limit,
                     "tole": 1e-3 / kernels.stoppingCount(X, np.full(13, 62.0)),

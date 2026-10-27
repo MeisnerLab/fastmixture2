@@ -125,7 +125,7 @@ class GpuModesTest(unittest.TestCase):
 
     def test_full_fits_preserve_precision_and_constraints_across_modes(self):
         cp = loadCupy()
-        select, sqp, em = gpu._selectBackend, gpu._sqpProposal, gpu._likelihoodProposal
+        select, sqp, em = gpu._selectBackend, gpu._sqpProposal, gpu._gpuEmProposal
         for K, M, N in ((4, 79, 47), (8, 257, 263), (16, 769, 773), (17, 79, 47)):
             x, gl, p0, q0 = fixture(K, M, N)
             for G in (packGenotypes(x), gl):
@@ -214,7 +214,7 @@ class GpuModesTest(unittest.TestCase):
                             with (
                                 patch.object(gpu, "_selectBackend", side_effect=backend),
                                 patch.object(gpu, "_sqpProposal", side_effect=step),
-                                patch.object(gpu, "_likelihoodProposal", side_effect=candidate),
+                                patch.object(gpu, "_gpuEmProposal", side_effect=candidate),
                                 patch.object(defaults, "CHECKPOINT_INTERVAL", 1),
                             ):
                                 res = functions.hybridRun(G, p, q, nrm, y, run, fixed=fixed)
@@ -350,8 +350,12 @@ class GpuModesTest(unittest.TestCase):
                         self.assertIn("CUDA backend:", text)
                         target = "Q" if mode == "projection" else "Q and P"
                         self.assertIn(
+                            f"Estimating {target} using bounded SQP/ZAL on CUDA.\n", res.stdout
+                        )
+                        self.assertIn(
                             f"\tOptimizer: Bounded SQP/ZAL | {target} | EM/QN rescue\n", text
                         )
+                        self.assertIn("| float64 EM/QN and likelihood checks\n", text)
                         self.assertIn("allocation/transfer", text)
                         self.assertNotIn("Q-first", text)
                         qth, pth = Path(f"{out}.K4.s42.Q"), Path(f"{out}.K4.s42.P")

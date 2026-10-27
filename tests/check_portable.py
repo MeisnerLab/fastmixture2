@@ -1,4 +1,4 @@
-"""Check installed portable SIMD and EM kernels."""
+"""Check installed portable scalar and SIMD kernels."""
 
 __author__ = "Jonas Meisner"
 
@@ -34,9 +34,13 @@ def main():
         "test_genotypes.GenotypesTest.test_packed_svd_decoder_covers_all_bytes_and_sample_tails",
         "test_genotypes.GenotypesTest.test_packed_svd_decoder_preserves_simd_tails_unaligned_rows_and_zero_signs",
         "test_genotypes.GenotypesTest.test_packed_float64_decoder_matches_float32_bits_and_tile_offsets",
+        "test_cpu_scaling.CpuScalingTest.test_full_likelihood_em_matches_extended_precision_posteriors",
         "test_cpu_scaling.BlasTest.test_called_statistics_cover_packed_bytes_offsets_and_scored_tails",
         "test_cpu_scaling.BlasTest.test_called_statistics_match_float64_algebra_at_clipped_bounds",
+        "test_cpu_scaling.BlasTest.test_signed_likelihood_statistics_match_float64_algebra_with_fold_masks",
         "test_sqp_scoring.SqpScoringTest.test_scoring_preserves_statistics_and_matches_exact_objective",
+        "test_numerical_equivalence.CpuEquivalenceTest.test_sqp_p_step_matches_dense_quadratic_solution",
+        "test_optimizers.OptimizersTest.test_simplex_basis_is_symmetric_and_orthogonal",
     )
     suite = unittest.defaultTestLoader.loadTestsFromNames(names)
     result = unittest.TextTestRunner(verbosity=2, buffer=True).run(suite)
