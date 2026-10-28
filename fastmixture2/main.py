@@ -94,7 +94,7 @@ def buildParser():
         metavar="INT",
         type=int,
         default=0,
-        help="Additional unsupervised Q-permutation restarts (0)",
+        help="Additional unsupervised Q-permutation restarts from the best fit (0)",
     )
     parser.add_argument(
         "-o",

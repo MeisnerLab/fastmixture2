@@ -108,15 +108,6 @@ frequencies. It uses `--seed` and works with either input format on CPU or CUDA
 in unsupervised mode. With `--exact-cv`, each fold also starts randomly.
 Resuming a checkpoint retains its saved estimates.
 
-Add `--restarts N` to try N additional restart attempts in unsupervised mode (default 0).
-Each starts from the original finished fit, permutes Q columns while retaining P, and
-jointly refines a fresh genome-wide 50,000-SNP subset. Smaller panels use all SNPs.
-Larger panels then project P and refit the full data. Only full-data improvements are
-retained. This works with both input formats on CPU and CUDA, uses `--seed`,
-and keeps the same `--iter` and `--tole` per stage. CV and bootstrap retain their
-usual refit settings.
-At K = 1 it has no effect.
-
 Add `--gpu` to use CUDA with either input format:
 
 ```bash
@@ -264,6 +255,21 @@ SNPs when map positions are absent or zero. Beagle input always requires
 Add `--gpu` for CUDA refits. Projection errors are conditional on the supplied
 P matrix. Supervised reference samples have zero Q uncertainty. Bootstrap and
 CV must be run separately.
+
+### Restarts
+
+Try additional unsupervised fits with `--restarts N` (default 0):
+
+```bash
+fastmixture2 --bfile cohort --K 5 --threads 8 --restarts 3 --out cohort
+```
+
+Each attempt permutes Q from the best accepted fit, retaining P initially.
+Panels over 50000 SNPs first refine a fresh subset and project P. The full data
+are then refitted, retaining only full-data likelihood improvements.
+
+Restarts support both input formats on CPU and CUDA, use `--seed`, and keep
+the same `--iter` and `--tole` per stage. At K = 1 they have no effect.
 
 ### Checkpointing
 

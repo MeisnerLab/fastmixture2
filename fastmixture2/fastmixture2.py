@@ -515,7 +515,7 @@ def methodInfo(args, use_gpu, mode):
             "independent float64 EM check",
         ]
     if args.restarts:
-        res.append(f"Restarts: {args.restarts} | Q permutations and fresh SNP subsets")
+        res.append(f"Restarts: {args.restarts} | best-fit Q permutations and fresh SNP subsets")
     return res
 
 

@@ -962,7 +962,7 @@ def hybridRun(G, P, Q, q_nrm, y, run, fixed=False):
     return fit(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
 
 
-### Try independent Q permutations and keep the best full-data fit
+### Permute the best accepted fit and retain full-data improvements
 def restartRun(G, P, Q, q_nrm, rng, run, res, n):
     from fastmixture2 import utils
 
@@ -983,7 +983,7 @@ def restartRun(G, P, Q, q_nrm, rng, run, res, n):
     quiet = run.get("quiet", False)
     ts = time()
     if not quiet:
-        print(f"\nTrying {n} Q-permutation restarts.")
+        print(f"\nTrying {n} Q-permutation restarts from the best fit.")
     f = None
     if m < M:
         f = np.empty(M, dtype=np.float32)
@@ -997,7 +997,8 @@ def restartRun(G, P, Q, q_nrm, rng, run, res, n):
         j = rng.permutation(K)
         if np.all(j == np.arange(K)):
             j = np.roll(j, 1)
-        p, q = P[s], np.ascontiguousarray(Q[:, j])
+        p, q = (P, Q) if keep is None else keep
+        p, q = p[s], np.ascontiguousarray(q[:, j])
         if m == M:
             cur = hybridRun(G, p, q, q_nrm, None, opt)
         else:

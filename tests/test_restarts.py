@@ -89,6 +89,7 @@ def _checkCli(test, cuda):
             np.testing.assert_allclose(np.loadtxt(root / "fit.K3.s31.Q"), q0, atol=5.1e-11, rtol=0)
             test.assertIn("Restart 2/2:", log)
             test.assertIn("Restart selection:", log)
+            test.assertIn("Restarts: 2 | best-fit Q permutations", log)
 
             with (
                 patch.object(utils, "initializeRandom", side_effect=AssertionError("Initialized")),
@@ -141,16 +142,26 @@ class RestartTest(unittest.TestCase):
             np.testing.assert_array_equal(q, q0)
             self.assertEqual(rng.bit_generator.state, state)
 
-    def test_independent_subsets_restore_rows_and_keep_only_full_data_winners(self):
-        M, N, K, m = 31, 13, 3, 9
-        g, p, q, rng = makeEmFixture("packed", M, N, K)
-        p[:, 0] = np.linspace(0.1, 0.9, M)
+    def _checkParents(self, kind, cuda, m):
+        M, N, K = 31, 13, 3
+        g, p, q, rng = makeEmFixture(kind, M, N, K)
         p0, q0 = p.copy(), q.copy()
-        nrm, run = _controls(g)
+        nrm, run = _controls(g, cuda=cuda)
         messages, saved, subsets = [], [], []
         run.update(L0=1e99, off=100, log=messages.append)
         scores = [-10.0, -30.0, -5.0, np.nan]
         want, calls = [], [0] * 4
+        draw = np.random.default_rng()
+        draw.bit_generator.state = rng.bit_generator.state
+        lo = np.arange(m) * M // m
+        hi = (np.arange(m) + 1) * M // m
+        plans = []
+        for _ in scores:
+            s = draw.integers(lo, hi).astype(np.uint32)
+            j = draw.permutation(K)
+            if np.all(j == np.arange(K)):
+                j = np.roll(j, 1)
+            plans.append((s, j))
 
         def save(a, b, L, it):
             saved.append((a.copy(), b.copy(), L, it))
@@ -161,27 +172,34 @@ class RestartTest(unittest.TestCase):
             self.assertNotIn("save", opt)
             self.assertNotIn("log", opt)
             self.assertIsNone(y)
-            i = len(subsets) if a.shape[0] == m else len(subsets) - 1
-            if a.shape[0] == m:
-                s = np.searchsorted(p0[:, 0], a[:, 0])
-                np.testing.assert_array_equal(a, p0[s])
-                np.testing.assert_array_equal(np.sort(b, axis=1), np.sort(q0, axis=1))
-                self.assertFalse(np.array_equal(b, q0))
+            self.assertEqual(opt["gpu"], cuda)
+            np.testing.assert_array_equal(p, p0)
+            np.testing.assert_array_equal(q, q0)
+            i = len(want)
+            src = (p0, q0) if i == 0 else want[0] if i < 3 else want[2]
+            s, j = plans[i]
+            if m < M and a.shape[0] == m:
+                np.testing.assert_array_equal(a, src[0][s])
+                np.testing.assert_array_equal(b, src[1][:, j])
                 np.testing.assert_array_equal(X["data"], g["data"][s])
-                lo = np.arange(m) * M // m
-                hi = (np.arange(m) + 1) * M // m
                 self.assertTrue(np.all((s >= lo) & (s < hi)))
                 subsets.append(s)
                 a.fill(0.4 + i / 20)
                 L = 1e6 - i
             else:
                 self.assertEqual(calls[i], 0)
-                s = subsets[-1]
-                mask = np.ones(M, dtype=bool)
-                mask[s] = False
-                np.testing.assert_array_equal(a[s], np.full((m, K), 0.4 + i / 20))
-                np.testing.assert_array_equal(a[mask], np.full((M - m, K), 0.25))
+                if m < M:
+                    np.testing.assert_array_equal(s, subsets[-1])
+                    mask = np.ones(M, dtype=bool)
+                    mask[s] = False
+                    np.testing.assert_array_equal(a[s], np.full((m, K), 0.4 + i / 20))
+                    np.testing.assert_array_equal(a[mask], np.full((M - m, K), 0.25))
+                else:
+                    np.testing.assert_array_equal(X["data"], g["data"])
+                    np.testing.assert_array_equal(a, src[0][s])
+                np.testing.assert_array_equal(b, src[1][:, j])
                 a.fill(0.3 + i / 20)
+                b[:] = (0.2 + i / 20, 0.3, 0.5 - i / 20)
                 L = scores[i]
                 want.append((a.copy(), b.copy()))
                 calls[i] += 1
@@ -204,9 +222,12 @@ class RestartTest(unittest.TestCase):
         with (
             patch.object(defaults, "INITIALIZATION_MARKERS", m),
             patch.object(functions, "hybridRun", side_effect=fit),
-            patch.object(utils, "_projectP", side_effect=lambda *a: np.full((M, K), 0.25)),
+            patch.object(utils, "_projectP", side_effect=lambda *a: np.full((M, K), 0.25)) as cpu,
+            patch.object(gpu, "projectP", side_effect=lambda *a: np.full((M, K), 0.25)) as device,
         ):
             out = functions.restartRun(g, p, q, nrm, rng, run, res, 4)
+        self.assertEqual(cpu.call_count, 4 if m < M and not cuda else 0)
+        self.assertEqual(device.call_count, 4 if m < M and cuda else 0)
         self.assertEqual(out["like"], -5.0)
         self.assertEqual(out["iter"], 3)
         self.assertEqual(out["status"], "iteration limit")
@@ -217,9 +238,22 @@ class RestartTest(unittest.TestCase):
             i = 0 if L == -10.0 else 2
             np.testing.assert_array_equal(a, want[i][0])
             np.testing.assert_array_equal(b, want[i][1])
-        self.assertTrue(any(not np.array_equal(subsets[0], s) for s in subsets[1:]))
+        if m < M:
+            self.assertTrue(any(not np.array_equal(subsets[0], s) for s in subsets[1:]))
         self.assertEqual(calls, [1, 1, 1, 1])
         self.assertEqual(messages[-1].split(" | ")[0], "Restart selection: restart 3")
+
+    def test_subsets_use_the_best_full_data_parent_and_restore_rows(self):
+        for kind in ("packed", "likelihood"):
+            for cuda in (False, True):
+                with self.subTest(kind=kind, cuda=cuda):
+                    self._checkParents(kind, cuda, 9)
+
+    def test_small_panels_use_the_best_parent_without_subset_projection(self):
+        for kind in ("packed", "likelihood"):
+            for cuda in (False, True):
+                with self.subTest(kind=kind, cuda=cuda):
+                    self._checkParents(kind, cuda, 31)
 
     def test_small_panels_use_all_markers_without_copying_or_projection(self):
         g, p, q, rng = makeEmFixture("packed", 29, 13, 2)
