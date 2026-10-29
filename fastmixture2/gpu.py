@@ -2972,8 +2972,9 @@ def _tiledQMap(D, p, q, out, mixed=False):
     math = blas.getMathMode(handle)
     try:
         blas.setMathMode(handle, blas.CUBLAS_DEFAULT_MATH)
-        for b in range(0, D["N"], W["qn"]):
-            e = min(b + W["qn"], D["N"])
+        stop = D.get("q_stop", D["N"])
+        for b in range(0, stop, W["qn"]):
+            e = min(b + W["qn"], stop)
             g, h = W["g"][: e - b], W["h"][: e - b]
             g.fill(0)
             h.fill(0)
@@ -3119,7 +3120,12 @@ def _residentQMap(D, p, q, q_out, mixed=False):
     else:
         fn = D["q_sqp32"] if mixed else D["q_sqp"]
         shared = D["sqp_mem"] // 2 if mixed else D["sqp_mem"]
-        fn((D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, D["V"], q_out), shared_mem=shared)
+        fn(
+            (D.get("q_stop", D["N"]),),
+            (D["block"],),
+            (D["G"], *D["dims"], p, q, D["V"], q_out),
+            shared_mem=shared,
+        )
     _superQ(D, q_out)
 
 
@@ -3190,7 +3196,7 @@ def _blasMap(D, p, q, out, q_side, copy_p=True):
     blas = cp.cuda.cublas
     handle = cp.cuda.device.get_cublas_handle()
     mode, math = blas.getPointerMode(handle), blas.getMathMode(handle)
-    owner, source = (D["N"], D["M"]) if q_side else (D["M"], D["N"])
+    owner, source = (D.get("q_stop", D["N"]), D["M"]) if q_side else (D["M"], D["N"])
     step, tile = (W["n"], W["m"]) if q_side else (W["m"], W["n"])
     reuse = q_side and W["hq"] is not None and W["reuse"] and W["ready"]
     once = not q_side and D["N"] <= W["n"]
@@ -3698,20 +3704,21 @@ def _streamedQMap(D, p, q, q_out, mixed=False):
     D["H_q"].fill(0.0)
     fn = D["q_acc32"] if mixed else D["q_acc"]
     shared = D["stats_mem"] // 2 if mixed else D["stats_mem"]
+    stop = D.get("q_stop", D["N"])
 
     # Q statistics span all marker tiles and are solved once
     for b, e, m, B in _backendTiles(D):
         fn(
-            (D["N"],),
+            (stop,),
             (D["block"],),
             (B, D["np"].int32(m), *D["dims"], p[b:e], q, D["g_q"], D["H_q"]),
             shared_mem=shared,
         )
     block = 64
     D["q_solve"](
-        ((D["N"] + block - 1) // block,),
+        ((stop + block - 1) // block,),
         (block,),
-        (D["dims"][0], q, D["V"], D["g_q"], D["H_q"], q_out),
+        (D["np"].int32(stop), q, D["V"], D["g_q"], D["H_q"], q_out),
     )
     _superQ(D, q_out)
 
@@ -3833,7 +3840,7 @@ def _residentEmMap(D, p, q, p_out, q_out):
     E["map_ready"].record(cur)
     E["q_stream"].wait_event(E["map_ready"])
     with E["q_stream"]:
-        E["q_map"]((D["N"],), (D["block"],), (*args, q_out), shared_mem=E["q_mem"])
+        E["q_map"]((D.get("q_stop", D["N"]),), (D["block"],), (*args, q_out), shared_mem=E["q_mem"])
         E["q_done"].record(E["q_stream"])
     E["p_map"]((D["M"],), (D["block"],), (*args, p_out), shared_mem=E["p_mem"])
     cur.wait_event(E["q_done"])
@@ -3842,7 +3849,12 @@ def _residentEmMap(D, p, q, p_out, q_out):
 ### Apply one resident fixed-P EM update
 def _residentEmQMap(D, p, q, q_out):
     E = D.get("em", D)
-    E["q_map"]((D["N"],), (D["block"],), (D["G"], *D["dims"], p, q, q_out), shared_mem=E["q_mem"])
+    E["q_map"](
+        (D.get("q_stop", D["N"]),),
+        (D["block"],),
+        (D["G"], *D["dims"], p, q, q_out),
+        shared_mem=E["q_mem"],
+    )
 
 
 ### Allocate one streamed likelihood backend
@@ -3967,15 +3979,16 @@ def _likelihoodStreamedBackend(
 ### Accumulate and solve one exact streamed EM map
 def _streamedEmMap(D, p, q, p_out, q_out):
     E = D.get("em", D)
+    stop = D.get("q_stop", D["N"])
     q_out.fill(0.0)
     for b, e, m, B in _backendTiles(D):
         args = (B, D["np"].int32(m), *D["dims"], p[b:e], q)
-        E["q_em"]((D["N"],), (D["block"],), (*args, q_out), shared_mem=E["q_mem"])
+        E["q_em"]((stop,), (D["block"],), (*args, q_out), shared_mem=E["q_mem"])
         if p_out is not None:
             E["p_em"]((m,), (D["block"],), (*args, p_out[b:e]), shared_mem=E["p_mem"])
     block = 128
     E["q_em_solve"](
-        ((D["N"] + block - 1) // block,), (block,), (D["np"].int32(D["N"]), q, q_out, q_out)
+        ((stop + block - 1) // block,), (block,), (D["np"].int32(stop), q, q_out, q_out)
     )
 
 
@@ -4004,23 +4017,31 @@ def _qn(cp, q, q1, q2, qo, p=None, p1=None, p2=None, po=None):
     )
 
 
-### Store and restore fixed supervised Q rows on the device
+### Store ancestry labels or a frozen tail of fitted Q rows
 def _prepareSupervision(D, y):
     if y is None:
         return
     np, cp = D["np"], D["cp"]
+    if y.ndim == 2:
+        D["q_stop"] = D["N"] - y.shape[0]
+        D["y_idx"] = D["q_stop"]
+        D["y_val"] = cp.asarray(y)
+        return
     idx = np.flatnonzero(y)
     if idx.size:
         D["y_idx"] = cp.asarray(idx)
         D["y_val"] = cp.asarray(np.ascontiguousarray(y[idx], dtype=np.uint8))
 
 
-### Restore fixed supervised Q rows after one device proposal
+### Restore fixed Q rows after one device proposal
 def _superQ(D, q):
     if "y_idx" not in D:
         return
     cp = D["cp"]
     idx, val = D["y_idx"], D["y_val"]
+    if val.ndim == 2:
+        cp.copyto(q[idx:], val)
+        return
     nt = 256
     nb = min(65_535, (idx.size + nt - 1) // nt)
     _auxKernels(cp)["super_q"]((nb,), (nt,), (q, idx, val, cp.int64(idx.size), cp.int32(D["K"])))
@@ -4043,7 +4064,7 @@ def _optimizerBytes(M, N, K, fixed=False):
 
 ### Return compact device supervision storage
 def _supervisionBytes(np, y):
-    return 0 if y is None else 9 * int(np.count_nonzero(y))
+    return 0 if y is None else y.nbytes if y.ndim == 2 else 9 * int(np.count_nonzero(y))
 
 
 ### Allocate optimizer state before accepting one CUDA storage plan

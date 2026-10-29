@@ -838,32 +838,84 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
     return P, Q
 
 
+### Merge nearby frequency columns and split another component
+def _mergeSplit(P, Q, rng, i):
+    K = Q.shape[1]
+    A = P.T @ P
+    d = np.diag(A)
+    A = d[:, None] + d[None, :] - 2.0 * A
+    idx = np.triu_indices(K, 1)
+    j = np.argsort(A[idx], kind="stable")[i % K]
+    u, v = idx[0][j], idx[1][j]
+    w = Q.sum(axis=0)
+    z = w.copy()
+    z[[u, v]] = -1.0
+    c = int(np.argmax(z))
+    d = 0.5 * (P[:, u] - P[:, v])
+    a, b = w[u], w[v]
+    if a + b == 0.0:
+        a = b = 1.0
+    P[:, u] = (a * P[:, u] + b * P[:, v]) / (a + b)
+    np.clip(P[:, u], 1e-5, 1.0 - 1e-5, out=P[:, u])
+    Q[:, u] += Q[:, v]
+    z = rng.uniform(0.25, 0.75, len(Q))
+    Q[:, v] = Q[:, c] * z
+    Q[:, c] *= 1.0 - z
+    np.clip(P[:, c] - d, 1e-5, 1.0 - 1e-5, out=P[:, v])
+    np.clip(P[:, c] + d, 1e-5, 1.0 - 1e-5, out=P[:, c])
+
+
 ### Gather selected rows within the copy budget
-def _subsetData(G, s, limit):
+def _subsetData(G, s, limit, order=None):
     X = G["data"]
+    gl = isLikelihood(G)
     shape = (len(s), *X.shape[1:])
     row = X[0].nbytes
     mapped = len(s) * row > limit
-    if mapped:
-        r = max(1, min(defaults.SVD_CHUNK_MARKERS, limit // row))
-        with tempfile.TemporaryFile(prefix=".fastmixture2-init-", buffering=0) as out:
+    if mapped or order is not None:
+        r = max(
+            1, min(defaults.SVD_CHUNK_MARKERS, limit // ((8 if order is not None else 1) * row))
+        )
+        out = tempfile.TemporaryFile(prefix=".fastmixture2-init-", buffering=0) if mapped else None
+        try:
+            Y = None if mapped else np.empty(shape, dtype=X.dtype)
             for b in range(0, len(s), r):
-                X[s[b : b + r]].tofile(out)
-            X = np.memmap(out, mode="r", dtype=X.dtype, shape=shape)
+                e = min(b + r, len(s))
+                x = X[s[b:e]]
+                if order is not None:
+                    if gl:
+                        x = np.ascontiguousarray(x[:, order])
+                    else:
+                        z = np.full(x.shape, 0x55, dtype=np.uint8)
+                        for j in range(4):
+                            idx = order[j::4]
+                            code = (x[:, idx // 4] >> (2 * (idx % 4)).astype(np.uint8)) & 3
+                            block = z[:, : len(idx)]
+                            block &= np.uint8(255 ^ (3 << (2 * j)))
+                            block |= code << (2 * j)
+                        x = z
+                if mapped:
+                    x.tofile(out)
+                else:
+                    Y[b:e] = x
+            X = np.memmap(out, mode="r", dtype=X.dtype, shape=shape) if mapped else Y
+        finally:
+            if out is not None:
+                out.close()
     else:
         X = X[s]
-    if isLikelihood(G):
+    if gl:
         return likelihoodData(X, mapped=mapped, check=False)
     return packedGenotypes(X, G["samples"], mapped=mapped)
 
 
 ### Refine subset P/Q with isolated fit settings
-def _refineSubset(G, P, Q, s, run, fit, limit=None):
+def _refineSubset(G, P, Q, s, run, fit, limit=None, order=None):
     from fastmixture2.functions import logInfo
 
     N, m = Q.shape[0], len(s)
     limit = defaults.SVD_WORKSPACE_BYTES if limit is None else limit
-    X = _subsetData(G, s, limit)
+    X = _subsetData(G, s, limit, order=order)
     nrm = np.full(N, 2.0 * m)
     if not isLikelihood(G):
         shared.countPackedRows(X["data"], nrm, N)
@@ -877,7 +929,16 @@ def _refineSubset(G, P, Q, s, run, fit, limit=None):
         "quiet": True,
         "gpu": opt.get("gpu", False),
     }
-    res = fit(X, P, Q, nrm, None, sub)
+    y = None
+    dst = Q
+    if order is not None:
+        Q = np.ascontiguousarray(Q[order])
+        if N > 1:
+            sub["n_chunk"] = min(defaults.SQP_SAMPLE_CHUNK, N - N // 2)
+            y = Q[N - N // 2 :].copy()
+    res = fit(X, P, Q, nrm, y, sub)
+    if order is not None:
+        dst[order] = Q
     del X
     if run is not None:
         run["init"] = {**res, "markers": m}

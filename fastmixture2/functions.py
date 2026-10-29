@@ -488,6 +488,7 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
     with T[0].limit(limits=1, user_api="blas"):
         f, n, s = kernels._mask(G)
         N = Q.shape[0]
+        stop = N - y.shape[0] if y is not None and y.ndim == 2 else N
         B = kernels.nativeData(G)
         rows = kernels.packedRows(G)
         r = defaults.LIKELIHOOD_TRUST_RADIUS
@@ -511,9 +512,9 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
         if reuse:
             np.copyto(Q_out, S["q"])
         c = S["n"]
-        for b in range(0, 0 if reuse else N, c):
-            e = min(b + c, N)
-            if y is not None and np.all(y[b:e]):
+        for b in range(0, 0 if reuse else stop, c):
+            e = min(b + c, stop)
+            if y is not None and y.ndim == 1 and np.all(y[b:e]):
                 continue
             q = e - b
             z = sqp.updateBlas(
@@ -636,6 +637,9 @@ def _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, y=None, tol=0.0):
 ### Run joint or fixed-P SQP/ZAL optimization
 def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed)
+    if y is not None and y.ndim == 2:
+        kernels.superQ(Q, y)
+        L0 = None
     n_it, tole, check = run["iter"], run["tole"], run["check"]
     nrm = kernels.stoppingCount(G, q_nrm)
     like = _loglike(G, q_nrm)
@@ -755,7 +759,7 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
 ### Form and score a safeguarded EM/QN proposal
 def _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tol=0.0):
     fixed = P1 is None
-    if fixed:
+    if fixed and y is not None and y.ndim == 1:
         y = None
     _emMaps(G, P, Q, T, P1, P2, Q1, Q2, y)
     if not fixed:
@@ -828,6 +832,9 @@ def _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fixed=F
 ### Run safeguarded SQP/ZAL likelihood optimization
 def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed, likelihood=True)
+    if y is not None and y.ndim == 2:
+        kernels.superQ(Q, y)
+        L0 = None
     n_it, tole, check = run["iter"], run["tole"], run["check"]
     off = run.get("off", 0)
     nrm = kernels.stoppingCount(G, q_nrm)
@@ -957,16 +964,17 @@ def hybridRun(G, P, Q, q_nrm, y, run, fixed=False):
         from fastmixture2 import gpu
 
         fit = gpu.likelihoodRun if gl else gpu.sqpRun
-        return fit(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
-    fit = likelihoodRun if gl else sqpRun
+    else:
+        fit = likelihoodRun if gl else sqpRun
     return fit(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
 
 
-### Permute the best accepted fit and retain full-data improvements
+### Run paired restart rounds with independent parents
 def restartRun(G, P, Q, q_nrm, rng, run, res, n):
     from fastmixture2 import utils
 
     M, K = P.shape
+    N = Q.shape[0]
     if n <= 0 or K == 1 or run["iter"] <= 0 or not np.isfinite(res["like"]):
         return res
     m = defaults.initializationMarkerCount(M)
@@ -979,11 +987,13 @@ def restartRun(G, P, Q, q_nrm, rng, run, res, n):
         project = gpu.projectP
     opt = {key: run[key] for key in ("iter", "tole", "check", "gpu") if key in run}
     opt["quiet"] = True
-    best, keep, win = res, None, "original fit"
+    keep = [(P, Q, res["like"])] * (2 if K >= 3 else 1)
+    best, win, choice = res, None, "original fit"
     quiet = run.get("quiet", False)
     ts = time()
     if not quiet:
-        print(f"\nTrying {n} Q-permutation restarts from the best fit.")
+        width = len(f"Restart {n}/{n}: {res['like']:.6f} (unchanged)")
+        print(f"\nTrying {n} restart rounds.")
     f = None
     if m < M:
         f = np.empty(M, dtype=np.float32)
@@ -993,49 +1003,80 @@ def restartRun(G, P, Q, q_nrm, rng, run, res, n):
     lo, hi = x * M // m, (x + 1) * M // m
     for i in range(1, n + 1):
         lap = time()
+        L0, cur = best["like"], None
+        # Share each marker plan between the two tracks
         s = rng.integers(lo, hi).astype(np.uint32)
         j = rng.permutation(K)
         if np.all(j == np.arange(K)):
             j = np.roll(j, 1)
-        p, q = (P, Q) if keep is None else keep
-        p, q = p[s], np.ascontiguousarray(q[:, j])
-        if m == M:
+        for t in range(len(keep)):
+            step = time()
+            name = "merge/split" if t else "Q permutation"
+            draw = (
+                np.random.default_rng(
+                    np.random.SeedSequence([run["seed"], K, i, 0x4D53 if t else 0x4652])
+                )
+                if "seed" in run
+                else rng
+            )
+            p, q, L = keep[t]
+            p = p[s]
+            order = None
+            if t:
+                q = q.copy()
+                utils._mergeSplit(p, q, draw, i - 1)
+            else:
+                q = np.ascontiguousarray(q[:, j])
+                held = np.sort(draw.choice(N, N // 2, replace=False))
+                free = np.ones(N, dtype=bool)
+                free[held] = False
+                order = np.r_[np.flatnonzero(free), held]
+                del free, held
+            if m < M or not t:
+                sub = utils._refineSubset(G, p, q, s, opt, hybridRun, limit, order=order)
+                order = None
+                if sub is None:
+                    msg = f"Restart {i}/{n}: {name} | skipped (sample without subset genotypes)"
+                    logInfo(run, msg)
+                    del p, q
+                    continue
+            if m < M:
+                ps = p
+                p = project(G, f, q)
+                p[s] = ps
+                del ps
             cur = hybridRun(G, p, q, q_nrm, None, opt)
-        else:
-            sub = utils._refineSubset(G, p, q, s, opt, hybridRun, limit)
-            if sub is None:
-                msg = f"Restart {i}/{n}: skipped (sample without subset genotypes)"
-                logInfo(run, msg)
-                if not quiet:
-                    print(msg)
-                del p, q
-                continue
-            ps = p
-            p = project(G, f, q)
-            p[s] = ps
-            del ps
-            cur = hybridRun(G, p, q, q_nrm, None, opt)
-        ok = scoreImproves(cur["like"], best["like"])
-        if ok:
-            best, keep, win = cur, (p, q), f"restart {i}"
-            save = run.get("save")
-            if save is not None:
-                save(p, q, cur["like"], cur["iter"])
+            ok = scoreImproves(cur["like"], L)
+            if ok:
+                keep[t] = p, q, cur["like"]
+            top = scoreImproves(cur["like"], best["like"])
+            if top:
+                best, win, choice = cur, t, f"restart {i} ({name})"
+                save = run.get("save")
+                if save is not None:
+                    save(p, q, cur["like"], cur["iter"])
+            sec = time() - step
+            tag = "best" if top else "kept" if ok else "discarded"
+            msg = (
+                f"Restart {i}/{n}: {name} | log-likelihood {cur['like']:.17g} | "
+                f"{cur['iter']} iterations | {cur['status']} | {tag}"
+            )
+            logInfo(run, f"{msg} | {sec:.1f} s")
+            del p, q
         sec = time() - lap
-        tag = "kept" if ok else "discarded"
-        msg = (
-            f"Restart {i}/{n}: log-likelihood {cur['like']:.17g} | "
-            f"{cur['iter']} iterations | {cur['status']} | {tag}"
+        tag = "skipped" if cur is None else "improved" if best["like"] > L0 else "unchanged"
+        logInfo(
+            run,
+            f"Restart {i}/{n} summary: best log-likelihood {best['like']:.17g} | {tag} | {sec:.1f} s",
         )
-        logInfo(run, f"{msg} | {sec:.1f} s")
         if not quiet:
-            printTiming(f"Restart {i}/{n}: {cur['like']:.6f} ({tag})", sec)
-        del p, q
-    if keep is not None:
-        np.copyto(P, keep[0])
-        np.copyto(Q, keep[1])
+            msg = f"Restart {i}/{n}: {best['like']:.6f} ({tag})"
+            printTiming(msg.ljust(width), sec)
+    if win is not None:
+        np.copyto(P, keep[win][0])
+        np.copyto(Q, keep[win][1])
     sec = time() - ts
-    logInfo(run, f"Restart selection: {win} | {sec:.1f} s")
+    logInfo(run, f"Restart selection: {choice} | {sec:.1f} s")
     if not quiet:
-        print(f"Best full-data log-likelihood: {best['like']:.6f} | {win}.")
+        print(f"Best full-data log-likelihood: {best['like']:.6f} | {choice}.")
     return {**best, "elapsed": res["elapsed"] + sec}

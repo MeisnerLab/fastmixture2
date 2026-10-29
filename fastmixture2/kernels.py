@@ -195,7 +195,20 @@ def validateOptimizerState(G, P, Q, q_nrm, y, fixed=False, likelihood=False, lab
     if not np.isfinite(lo) or not np.isfinite(hi) or lo <= 0.0 or hi > 2.0 * M:
         raise ValueError(f"{label} genotype counts must be finite float64 values within (0, 2M]")
     if y is not None:
-        if (
+        if isinstance(y, np.ndarray) and y.ndim == 2 and y.dtype == np.float64:
+            if (
+                not y.flags.c_contiguous
+                or y.shape[1] != K
+                or not 0 < y.shape[0] < N
+                or np.shares_memory(y, Q)
+                or np.shares_memory(y, P)
+                or not np.all(np.isfinite(y))
+                or np.min(y) < 0.0
+                or np.max(y) > 1.0
+                or np.max(np.abs(y.sum(axis=1) - 1.0)) > 1e-10
+            ):
+                raise ValueError(f"{label} frozen Q rows must be independent valid float64 rows")
+        elif (
             not isinstance(y, np.ndarray)
             or y.dtype != np.uint8
             or y.shape != (N,)
@@ -392,6 +405,14 @@ def devianceFold(G, P, Q, f, n, s):
     return r[0], int(r[1])
 
 
+### Restore ancestry labels or a frozen tail of fitted Q rows
+def superQ(Q, y):
+    if y.ndim == 2:
+        np.copyto(Q[-y.shape[0] :], y)
+    else:
+        _shared.superQ(Q, y)
+
+
 # Re-export layout-independent native helpers
 accelQ = _em.accelQ
 blend = _shared.blend
@@ -402,7 +423,6 @@ acceptRows = _em.acceptRows
 jumpP = _em.jumpP
 jumpQ = _em.jumpQ
 initQ = _shared.initQ
-superQ = _shared.superQ
 zalCorrectP = _shared.zalCorrectP
 zalCorrectQ = _shared.zalCorrectQ
 zalProducts = _shared.zalProducts

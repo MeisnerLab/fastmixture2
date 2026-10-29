@@ -514,8 +514,11 @@ def methodInfo(args, use_gpu, mode):
             f"Convergence: {defaults.LIKELIHOOD_CONVERGENCE_WINDOW}-iteration window | "
             "independent float64 EM check",
         ]
-    if args.restarts:
-        res.append(f"Restarts: {args.restarts} | best-fit Q permutations and fresh SNP subsets")
+    if args.restarts and args.K > 1:
+        n = args.restarts if args.K >= 3 else 0
+        res.append(
+            f"Restarts: {args.restarts} rounds | Q permutations {args.restarts} | merge/split {n}"
+        )
     return res
 
 
@@ -810,6 +813,7 @@ def _run(args, stack):
         boot_h, b_chr = utils.bootBlock(args.bfile, M, args.bootstrap_block)
 
     run = {
+        "seed": args.seed,
         "iter": args.iter,
         "tole": args.tole,
         "check": check,

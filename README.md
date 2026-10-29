@@ -261,15 +261,20 @@ CV must be run separately.
 Try additional unsupervised fits with `--restarts N` (default 0):
 
 ```bash
-fastmixture2 --bfile cohort --K 5 --threads 8 --restarts 3 --out cohort
+fastmixture2 --bfile cohort --K 5 --threads 8 --restarts 6 --out cohort
 ```
 
-Each attempt permutes Q from the best accepted fit, retaining P initially.
-Panels over 50000 SNPs first refine a fresh subset and project P. The full data
-are then refitted, retaining only full-data likelihood improvements.
+Each round tries both a Q-column permutation with half of Q fixed initially
+and a component merge/split mutation. The two tracks retain independent best
+parents and share the round's SNP subset. `--restarts N` gives N proposals per
+track, for 2N additional full-data fits.
+
+Panels over 50000 SNPs refine a fresh subset and then project P. All Q rows are
+free for the full-data refit. Outputs and checkpoints retain the best full-data fit.
 
 Restarts support both input formats on CPU and CUDA, use `--seed`, and keep
-the same `--iter` and `--tole` per stage. At K = 1 they have no effect.
+the same `--iter` and `--tole` per stage. K = 2 uses only Q permutations.
+At K = 1 they have no effect.
 
 ### Checkpointing
 
@@ -282,7 +287,7 @@ fastmixture2 --bfile cohort --K 5 --threads 8 --resume run.ckpt --out cohort
 
 Keep the same input, supervision and projection files when resuming.
 With `--restarts`, checkpoints retain the best full-data fit. Resuming runs the
-requested number of additional restarts after the resumed fit.
+requested number of additional restart rounds after the resumed fit.
 
 ## Output
 

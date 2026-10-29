@@ -1,4 +1,4 @@
-"""Check optional Q-permutation restarts and full-data selection."""
+"""Check paired restart rounds, independent parents and full-data selection."""
 
 __author__ = "Jonas Meisner"
 
@@ -12,16 +12,18 @@ from unittest.mock import patch
 
 import numpy as np
 from helpers import (
+    _unpack,
     assertValid,
     loadCupy,
     makeEmFixture,
     makeLikelihoodFixture,
     packGenotypes,
+    referenceEmMap,
     writeBeagle,
     writePlink,
 )
 
-from fastmixture2 import defaults, functions, gpu, kernels, shared, utils
+from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import buildParser
 
@@ -32,7 +34,7 @@ def _controls(G, cuda=False, it=3):
     nrm = np.full(N, 2.0 * M)
     if not kernels.isLikelihood(G):
         shared.countPackedRows(G["data"], nrm, N)
-    run = {"iter": it, "tole": 1e-10, "check": 1, "quiet": True, "gpu": cuda}
+    run = {"iter": it, "tole": 1e-10, "check": 1, "quiet": True, "gpu": cuda, "seed": 31}
     return nrm, run
 
 
@@ -67,7 +69,8 @@ def _checkCli(test, cuda):
             if cuda:
                 args.append("--gpu")
             ckpt = root / "fit.npz"
-            with redirect_stdout(StringIO()):
+            console = StringIO()
+            with redirect_stdout(console):
                 app.main(parser.parse_args(args + ["--out", str(root / "base")]))
                 app.main(
                     parser.parse_args(
@@ -89,7 +92,22 @@ def _checkCli(test, cuda):
             np.testing.assert_allclose(np.loadtxt(root / "fit.K3.s31.Q"), q0, atol=5.1e-11, rtol=0)
             test.assertIn("Restart 2/2:", log)
             test.assertIn("Restart selection:", log)
-            test.assertIn("Restarts: 2 | best-fit Q permutations", log)
+            test.assertIn("Restarts: 2 rounds | Q permutations 2 | merge/split 2", log)
+            for i in (1, 2):
+                for name in ("Q permutation", "Merge/split"):
+                    test.assertIn(f"Restart {i}/2: {name} |", log)
+            lines = [
+                s.expandtabs(8) for s in console.getvalue().splitlines() if s.startswith("Restart ")
+            ]
+            test.assertEqual(len(lines), 2)
+            test.assertEqual([s.rfind("(") for s in lines], [48, 48])
+            for i, line in enumerate(lines, 1):
+                test.assertTrue(line.startswith(f"Restart {i}/2:"))
+                test.assertRegex(line, r"\((improved|unchanged)\) +\(\d+\.\ds\)$")
+                row = next(s for s in log.splitlines() if f"Restart {i}/2 summary:" in s)
+                score, tag, sec = row.split("log-likelihood ", 1)[1].split(" | ")
+                test.assertIn(f"{float(score):.6f} ({tag})", line)
+                test.assertTrue(line.endswith(f"({float(sec.split()[0]):.1f}s)"))
 
             with (
                 patch.object(utils, "initializeRandom", side_effect=AssertionError("Initialized")),
@@ -103,7 +121,9 @@ def _checkCli(test, cuda):
                 )
             with np.load(ckpt, allow_pickle=False) as dat:
                 test.assertGreaterEqual(float(dat["likelihood"]), l0)
-            test.assertIn("Restart 1/1:", (root / "resume.K3.s31.log").read_text())
+            log = (root / "resume.K3.s31.log").read_text()
+            for name in ("Q permutation", "Merge/split"):
+                test.assertIn(f"Restart 1/1: {name} |", log)
 
 
 ### Check selection, isolation and actual CPU refits
@@ -147,62 +167,94 @@ class RestartTest(unittest.TestCase):
         g, p, q, rng = makeEmFixture(kind, M, N, K)
         p0, q0 = p.copy(), q.copy()
         nrm, run = _controls(g, cuda=cuda)
-        messages, saved, subsets = [], [], []
-        run.update(L0=1e99, off=100, log=messages.append)
-        scores = [-10.0, -30.0, -5.0, np.nan]
-        want, calls = [], [0] * 4
+        messages, saved, console = [], [], StringIO()
+        run.update(L0=1e99, off=100, log=messages.append, quiet=False)
+        scores = [-60.0, -80.0, -65.0, -70.0, -55.0, -50.0, -54.0, np.nan]
+        parents = [None, None, 0, 1, 0, 3, 4, 5]
+        want, refined, mutated = [], {}, {}
         draw = np.random.default_rng()
         draw.bit_generator.state = rng.bit_generator.state
-        lo = np.arange(m) * M // m
-        hi = (np.arange(m) + 1) * M // m
+        lo, hi = np.arange(m) * M // m, (np.arange(m) + 1) * M // m
         plans = []
-        for _ in scores:
+        for i in range(4):
             s = draw.integers(lo, hi).astype(np.uint32)
             j = draw.permutation(K)
             if np.all(j == np.arange(K)):
                 j = np.roll(j, 1)
-            plans.append((s, j))
+            r = np.random.default_rng(np.random.SeedSequence([run["seed"], K, i + 1, 0x4652]))
+            held = np.sort(r.choice(N, N // 2, replace=False))
+            free = np.ones(N, dtype=bool)
+            free[held] = False
+            plans.append((s, j, np.r_[np.flatnonzero(free), held]))
 
-        def save(a, b, L, it):
-            saved.append((a.copy(), b.copy(), L, it))
+        def source(i):
+            return (p0, q0) if parents[i] is None else want[parents[i]]
+
+        def mutate(a, b, r, step):
+            i = len(want)
+            self.assertEqual(i % 2, 1)
+            self.assertEqual(step, i // 2)
+            s = plans[step][0]
+            src = source(i)
+            np.testing.assert_array_equal(a, src[0][s])
+            np.testing.assert_array_equal(b, src[1])
+            ref = np.random.default_rng(np.random.SeedSequence([run["seed"], K, step + 1, 0x4D53]))
+            np.testing.assert_array_equal(r.uniform(size=N), ref.uniform(size=N))
+            a.fill(0.2 + i / 100)
+            b[:] = (0.2 + i / 100, 0.3, 0.5 - i / 100)
+            mutated[i] = a.copy(), b.copy()
 
         def fit(X, a, b, nr, y, opt, **kw):
-            self.assertNotIn("L0", opt)
-            self.assertNotIn("off", opt)
-            self.assertNotIn("save", opt)
-            self.assertNotIn("log", opt)
-            self.assertIsNone(y)
+            for key in ("L0", "off", "save", "log"):
+                self.assertNotIn(key, opt)
             self.assertEqual(opt["gpu"], cuda)
             np.testing.assert_array_equal(p, p0)
             np.testing.assert_array_equal(q, q0)
             i = len(want)
-            src = (p0, q0) if i == 0 else want[0] if i < 3 else want[2]
-            s, j = plans[i]
-            if m < M and a.shape[0] == m:
-                np.testing.assert_array_equal(a, src[0][s])
-                np.testing.assert_array_equal(b, src[1][:, j])
-                np.testing.assert_array_equal(X["data"], g["data"][s])
+            s, j, order = plans[i // 2]
+            if X is not g:
+                if i % 2:
+                    self.assertIsNone(y)
+                    np.testing.assert_array_equal(a, mutated[i][0])
+                    np.testing.assert_array_equal(b, mutated[i][1])
+                    order = np.arange(N)
+                else:
+                    src = source(i)
+                    np.testing.assert_array_equal(a, src[0][s])
+                    np.testing.assert_array_equal(b, src[1][:, j][order])
+                    np.testing.assert_array_equal(y, b[N - N // 2 :])
+                    self.assertFalse(np.shares_memory(b, y))
+                x = X["data"] if kind == "likelihood" else _unpack(X)
+                old = g["data"] if kind == "likelihood" else _unpack(g)
+                np.testing.assert_array_equal(x, old[s][:, order])
+                if kind == "packed":
+                    np.testing.assert_array_equal(nr, 2.0 * (x != 9).sum(axis=0))
                 self.assertTrue(np.all((s >= lo) & (s < hi)))
-                subsets.append(s)
-                a.fill(0.4 + i / 20)
-                L = 1e6 - i
+                a.fill(0.4 + i / 100)
+                stop = N if y is None else N - N // 2
+                b[:stop] = (0.1 + i / 100, 0.3, 0.6 - i / 100)
+                restored = np.empty_like(b)
+                restored[order] = b
+                refined[i] = restored
+                L = 1e6
             else:
-                self.assertEqual(calls[i], 0)
+                self.assertIsNone(y)
                 if m < M:
-                    np.testing.assert_array_equal(s, subsets[-1])
                     mask = np.ones(M, dtype=bool)
                     mask[s] = False
-                    np.testing.assert_array_equal(a[s], np.full((m, K), 0.4 + i / 20))
+                    np.testing.assert_array_equal(a[s], np.full((m, K), 0.4 + i / 100))
                     np.testing.assert_array_equal(a[mask], np.full((M - m, K), 0.25))
+                    np.testing.assert_array_equal(b, refined[i])
+                elif i % 2:
+                    np.testing.assert_array_equal(a, mutated[i][0])
+                    np.testing.assert_array_equal(b, mutated[i][1])
                 else:
-                    np.testing.assert_array_equal(X["data"], g["data"])
-                    np.testing.assert_array_equal(a, src[0][s])
-                np.testing.assert_array_equal(b, src[1][:, j])
-                a.fill(0.3 + i / 20)
-                b[:] = (0.2 + i / 20, 0.3, 0.5 - i / 20)
+                    np.testing.assert_array_equal(a, np.full((m, K), 0.4 + i / 100))
+                    np.testing.assert_array_equal(b, refined[i])
+                a.fill(0.3 + i / 100)
+                b[:] = (0.2 + i / 100, 0.3, 0.5 - i / 100)
                 L = scores[i]
                 want.append((a.copy(), b.copy()))
-                calls[i] += 1
             return {
                 "like": L,
                 "iter": i + 1,
@@ -211,9 +263,9 @@ class RestartTest(unittest.TestCase):
                 "status": "iteration limit",
             }
 
-        run["save"] = save
+        run["save"] = lambda a, b, L, it: saved.append((a.copy(), b.copy(), L, it))
         res = {
-            "like": -20.0,
+            "like": -100.0,
             "iter": 100,
             "elapsed": 0.0,
             "status": "stalled optimization",
@@ -222,85 +274,160 @@ class RestartTest(unittest.TestCase):
         with (
             patch.object(defaults, "INITIALIZATION_MARKERS", m),
             patch.object(functions, "hybridRun", side_effect=fit),
+            patch.object(utils, "_mergeSplit", side_effect=mutate) as mutation,
             patch.object(utils, "_projectP", side_effect=lambda *a: np.full((M, K), 0.25)) as cpu,
             patch.object(gpu, "projectP", side_effect=lambda *a: np.full((M, K), 0.25)) as device,
+            patch.object(functions, "time", side_effect=range(100)),
+            redirect_stdout(console),
         ):
             out = functions.restartRun(g, p, q, nrm, rng, run, res, 4)
-        self.assertEqual(cpu.call_count, 4 if m < M and not cuda else 0)
-        self.assertEqual(device.call_count, 4 if m < M and cuda else 0)
-        self.assertEqual(out["like"], -5.0)
-        self.assertEqual(out["iter"], 3)
+        self.assertEqual(mutation.call_count, 4)
+        self.assertEqual(cpu.call_count, 8 if m < M and not cuda else 0)
+        self.assertEqual(device.call_count, 8 if m < M and cuda else 0)
+        self.assertEqual(out["like"], -50.0)
+        self.assertEqual(out["iter"], 6)
         self.assertEqual(out["status"], "iteration limit")
-        np.testing.assert_array_equal(p, want[2][0])
-        np.testing.assert_array_equal(q, want[2][1])
-        self.assertEqual([a[2] for a in saved], [-10.0, -5.0])
-        for a, b, L, _ in saved:
-            i = 0 if L == -10.0 else 2
+        np.testing.assert_array_equal(p, want[5][0])
+        np.testing.assert_array_equal(q, want[5][1])
+        self.assertEqual([a[2] for a in saved], [-60.0, -55.0, -50.0])
+        for (a, b, _, _), i in zip(saved, (0, 4, 5)):
             np.testing.assert_array_equal(a, want[i][0])
             np.testing.assert_array_equal(b, want[i][1])
-        if m < M:
-            self.assertTrue(any(not np.array_equal(subsets[0], s) for s in subsets[1:]))
-        self.assertEqual(calls, [1, 1, 1, 1])
-        self.assertEqual(messages[-1].split(" | ")[0], "Restart selection: restart 3")
+        self.assertEqual(len(want), 8)
+        self.assertEqual(len(refined), 8 if m < M else 4)
+        self.assertEqual(messages[-1].split(" | ")[0], "Restart selection: restart 3 (merge/split)")
+        fits = [s for s in messages if " | log-likelihood " in s]
+        self.assertEqual(len(fits), 8)
+        for i, msg in enumerate(fits):
+            name = "merge/split" if i % 2 else "Q permutation"
+            self.assertTrue(msg.startswith(f"Restart {i // 2 + 1}/4: {name} |"))
+        for i in (1, 3, 6):
+            self.assertIn("| kept", fits[i])
+        lines = [s for s in console.getvalue().splitlines() if s.startswith("Restart ")]
+        self.assertEqual(len(lines), 4)
+        for i, (L, tag) in enumerate(
+            zip((-60.0, -60.0, -50.0, -50.0), ("improved", "unchanged") * 2), 1
+        ):
+            self.assertIn(f"{L:.6f} ({tag})", lines[i - 1])
+            self.assertIn(
+                f"Restart {i}/4 summary: best log-likelihood {L:.17g} | {tag} | 5.0 s", messages
+            )
+        return console.getvalue(), messages
 
-    def test_subsets_use_the_best_full_data_parent_and_restore_rows(self):
+    def test_subsets_keep_independent_parents_and_restore_rows(self):
         for kind in ("packed", "likelihood"):
+            seen = []
             for cuda in (False, True):
                 with self.subTest(kind=kind, cuda=cuda):
-                    self._checkParents(kind, cuda, 9)
+                    seen.append(self._checkParents(kind, cuda, 9))
+            self.assertEqual(*seen)
 
-    def test_small_panels_use_the_best_parent_without_subset_projection(self):
+    def test_small_panels_keep_independent_parents_without_projection(self):
         for kind in ("packed", "likelihood"):
+            seen = []
             for cuda in (False, True):
                 with self.subTest(kind=kind, cuda=cuda):
-                    self._checkParents(kind, cuda, 31)
+                    seen.append(self._checkParents(kind, cuda, 31))
+            self.assertEqual(*seen)
 
-    def test_small_panels_use_all_markers_without_copying_or_projection(self):
+    def test_two_components_refine_without_merge_or_projection(self):
         g, p, q, rng = makeEmFixture("packed", 29, 13, 2)
         nrm, run = _controls(g)
         p0, q0 = p.copy(), q.copy()
         res = {"like": 0.0, "iter": 3, "elapsed": 0.0}
 
         def fit(X, a, b, nr, y, opt):
-            np.testing.assert_array_equal(X["data"], g["data"])
-            np.testing.assert_array_equal(a, p0)
-            np.testing.assert_array_equal(b, q0[:, ::-1])
-            a.fill(0.1)
+            if y is not None:
+                np.testing.assert_array_equal(a, p0)
+                self.assertEqual(y.shape, (6, 2))
+                np.testing.assert_array_equal(y, b[-6:])
+                a.fill(0.1)
+            else:
+                np.testing.assert_array_equal(X["data"], g["data"])
+                np.testing.assert_array_equal(a, np.full_like(p0, 0.1))
+                np.testing.assert_array_equal(b, q0[:, ::-1])
             return {"like": -1.0, "iter": 1, "elapsed": 0.0, "status": "converged"}
 
         with (
             patch.object(functions, "hybridRun", side_effect=fit) as stage,
             patch.object(utils, "_projectP", side_effect=AssertionError("Projected")),
-            patch.object(utils, "_subsetData", side_effect=AssertionError("Copied full input")),
             patch.object(kernels, "estimateFreq", side_effect=AssertionError("Scanned")),
         ):
             out = functions.restartRun(g, p, q, nrm, rng, run, res, 3)
-        self.assertEqual(stage.call_count, 3)
+        self.assertEqual(stage.call_count, 6)
         self.assertEqual(out["like"], res["like"])
         np.testing.assert_array_equal(p, p0)
         np.testing.assert_array_equal(q, q0)
 
-    def test_subset_without_observations_keeps_the_original(self):
-        M, m = 29, 5
-        seed = 394
+    def test_each_round_runs_both_tracks_with_low_component_fallback(self):
+        for K in (1, 2, 3):
+            for m in (11, 29):
+                for n in (0, 1, 2, 3, 5, 12):
+                    g, p, q, rng = makeEmFixture("packed", 29, 13, K)
+                    nr, run = _controls(g)
+                    calls = []
+
+                    def fit(X, a, b, nrm, y, opt):
+                        calls.append((X is g, y is not None))
+                        return {"like": -1.0, "iter": 1, "elapsed": 0.0, "status": "converged"}
+
+                    with (
+                        self.subTest(K=K, m=m, n=n),
+                        patch.object(defaults, "INITIALIZATION_MARKERS", m),
+                        patch.object(functions, "hybridRun", side_effect=fit),
+                        patch.object(utils, "_mergeSplit", wraps=utils._mergeSplit) as mutate,
+                        patch.object(utils, "_projectP", return_value=p.copy()) as project,
+                    ):
+                        out = functions.restartRun(
+                            g, p, q, nr, rng, run, {"like": 0.0, "elapsed": 0.0}, n
+                        )
+                    perm = n if K > 1 else 0
+                    split = n if K >= 3 else 0
+                    count = perm + split
+                    self.assertEqual(sum(full for full, _ in calls), count)
+                    self.assertEqual(sum(frozen for _, frozen in calls), perm)
+                    self.assertEqual(
+                        [frozen for full, frozen in calls if not full],
+                        ([True, False] * n if K >= 3 and m < 29 else [True] * perm),
+                    )
+                    self.assertEqual(mutate.call_count, split)
+                    self.assertEqual(
+                        [c.args[-1] for c in mutate.call_args_list], list(range(split))
+                    )
+                    self.assertEqual(len(calls), count + (count if m < 29 else perm))
+                    self.assertEqual(project.call_count, count if m < 29 else 0)
+                    self.assertEqual(out["like"], 0.0)
+
+    def test_skipped_subset_attempts_both_tracks_and_keeps_the_original(self):
+        M, m, seed = 29, 5, 394
         r = np.random.default_rng(seed)
         s = r.integers(np.arange(m) * M // m, (np.arange(m) + 1) * M // m)
         x = np.ones((M, 3), dtype=np.uint8)
         x[s, 0] = 9
         g = packGenotypes(x)
-        p, q = np.full((M, 2), 0.4), np.full((3, 2), 0.5)
+        p, q = np.full((M, 3), 0.4), np.full((3, 3), 1 / 3)
         nrm, run = _controls(g)
         messages = []
-        run["log"] = messages.append
+        console = StringIO()
+        run.update(log=messages.append, quiet=False)
         res = {"like": -1.0, "iter": 3, "elapsed": 0.0}
         with (
             patch.object(defaults, "INITIALIZATION_MARKERS", m),
             patch.object(functions, "hybridRun", side_effect=AssertionError("Fitted")),
+            patch.object(utils, "_projectP", side_effect=AssertionError("Projected")),
+            redirect_stdout(console),
         ):
             out = functions.restartRun(g, p, q, nrm, np.random.default_rng(seed), run, res, 1)
         self.assertEqual(out["like"], res["like"])
-        self.assertIn("skipped", messages[0])
-        np.testing.assert_array_equal(p, np.full((M, 2), 0.4))
+        self.assertEqual(sum("| skipped (sample" in s for s in messages), 2)
+        self.assertTrue(any("summary: best log-likelihood -1 | skipped |" in s for s in messages))
+        for name in ("Q permutation", "merge/split"):
+            self.assertTrue(any(s.startswith(f"Restart 1/1: {name} | skipped") for s in messages))
+        lines = [s for s in console.getvalue().splitlines() if s.startswith("Restart ")]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("-1.000000 (skipped)", lines[0])
+        np.testing.assert_array_equal(p, np.full((M, 3), 0.4))
+        np.testing.assert_array_equal(q, np.full((3, 3), 1 / 3))
 
     def test_native_cpu_refits_are_reproducible_with_mapped_subsets(self):
         for kind in ("packed", "likelihood"):
@@ -322,10 +449,10 @@ class RestartTest(unittest.TestCase):
                 patch.object(defaults, "SVD_WORKSPACE_BYTES", 256),
                 patch.object(functions, "hybridRun", side_effect=inspect),
             ):
-                out = functions.restartRun(g, p, q, nrm, np.random.default_rng(391), run, res, 2)
+                out = functions.restartRun(g, p, q, nrm, np.random.default_rng(391), run, res, 5)
                 p1, q1 = p0.copy(), q0.copy()
-                out1 = functions.restartRun(g, p1, q1, nrm, np.random.default_rng(391), run, res, 2)
-            self.assertEqual(seen, [True] * 4)
+                out1 = functions.restartRun(g, p1, q1, nrm, np.random.default_rng(391), run, res, 5)
+            self.assertEqual(seen, [True] * 20)
             self.assertGreaterEqual(out["like"], res["like"])
             self.assertEqual(out["like"], out1["like"])
             np.testing.assert_array_equal(p, p1)
@@ -337,10 +464,340 @@ class RestartTest(unittest.TestCase):
         _checkCli(self, False)
 
 
+### Check component mutation geometry and boundary cases
+class MergeSplitTest(unittest.TestCase):
+    def test_merge_and_split_preserve_mass_and_transfer_frequency_contrast(self):
+        for K in (3, 5, 9):
+            rng = np.random.default_rng(19)
+            p0 = rng.uniform(0.3, 0.7, (37, K))
+            p0[0] = 1e-5
+            p0[1] = 1 - 1e-5
+            q0 = rng.dirichlet(np.ones(K), 13)
+            pairs = sorted(
+                (np.sum((p0[:, u] - p0[:, v]) ** 2), u, v)
+                for u in range(K)
+                for v in range(u + 1, K)
+            )
+            for i in range(K + 1):
+                p, q = p0.copy(), q0.copy()
+                _, u, v = pairs[i % K]
+                w = q0.sum(axis=0)
+                z = w.copy()
+                z[[u, v]] = -1
+                c = int(np.argmax(z))
+                with self.subTest(K=K, i=i):
+                    utils._mergeSplit(p, q, np.random.default_rng(17), i)
+                    assertValid(p, q)
+                    np.testing.assert_allclose(q.sum(axis=1), q0.sum(axis=1), atol=2e-15, rtol=0)
+                    np.testing.assert_allclose(q[:, u], q0[:, u] + q0[:, v], atol=2e-15, rtol=0)
+                    np.testing.assert_allclose(q[:, v] + q[:, c], q0[:, c], atol=2e-15, rtol=0)
+                    np.testing.assert_allclose(
+                        (w[u] + w[v]) * p[:, u],
+                        w[u] * p0[:, u] + w[v] * p0[:, v],
+                        atol=2e-15,
+                        rtol=0,
+                    )
+                    np.testing.assert_allclose(
+                        p[:, c] - p[:, v], p0[:, u] - p0[:, v], atol=2e-15, rtol=0
+                    )
+                    np.testing.assert_allclose(
+                        (p[:, c] + p[:, v]) / 2, p0[:, c], atol=2e-15, rtol=0
+                    )
+                    idx = [j for j in range(K) if j not in (u, v, c)]
+                    np.testing.assert_array_equal(p[:, idx], p0[:, idx])
+                    np.testing.assert_array_equal(q[:, idx], q0[:, idx])
+                    self.assertTrue(np.all(q[:, v] >= 0.25 * q0[:, c]))
+                    self.assertTrue(np.all(q[:, v] <= 0.75 * q0[:, c]))
+                    p1, q1 = p0.copy(), q0.copy()
+                    utils._mergeSplit(p1, q1, np.random.default_rng(17), i)
+                    np.testing.assert_array_equal(p, p1)
+                    np.testing.assert_array_equal(q, q1)
+                    p1, q1 = p0.copy(), q0.copy()
+                    flip = np.arange(len(p1)) % 3 == 0
+                    p1[flip] = 1 - p1[flip]
+                    utils._mergeSplit(p1, q1, np.random.default_rng(17), i)
+                    p1[flip] = 1 - p1[flip]
+                    np.testing.assert_allclose(p1, p, atol=4e-15, rtol=0)
+                    np.testing.assert_array_equal(q1, q)
+
+    def test_empty_components_and_boundary_frequencies_remain_finite(self):
+        for N in (1, 13):
+            p = np.full((23, 3), 1 - 1e-5)
+            p[:, 2] = 1e-5
+            q = np.zeros((N, 3))
+            q[:, 2] = 1
+            with self.subTest(N=N):
+                utils._mergeSplit(p, q, np.random.default_rng(2), 0)
+                assertValid(p, q)
+                self.assertTrue(np.isfinite(p).all() and np.isfinite(q).all())
+                np.testing.assert_array_equal(q[:, 0], 0)
+                np.testing.assert_allclose(q.sum(axis=1), 1, atol=2e-15, rtol=0)
+                self.assertGreaterEqual(p.min(), 1e-5)
+                self.assertLessEqual(p.max(), 1 - 1e-5)
+
+
+### Check fitted Q anchors independently of restart selection
+class FrozenQTest(unittest.TestCase):
+    def test_cpu_proposals_preserve_anchors_and_include_all_samples_in_p(self):
+        for kind in ("packed", "likelihood"):
+            g, p, q, _ = makeEmFixture(kind, 73, 17, 5)
+            nr, run = _controls(g, it=4)
+            anchor = q[9:].copy()
+            p1, p2 = np.empty_like(p), np.empty_like(p)
+            q1, q2 = np.empty_like(q), np.empty_like(q)
+            n0 = kernels.stoppingCount(g, nr)
+            data = g["data"] if kind == "likelihood" else _unpack(g)
+            expected, _ = referenceEmMap(data, p, q)
+            update, like = sqp.updateBlas, kernels.loglikeMissing
+            seen = []
+
+            def check_update(*a, **kw):
+                if a[9]:
+                    self.assertLessEqual(kw.get("n0", 0) + len(a[3]), 9)
+                else:
+                    self.assertEqual(len(a[3]), 17)
+                    np.testing.assert_array_equal(a[3][9:], anchor)
+                seen.append(a[9])
+                return update(*a, **kw)
+
+            def check_like(X, a, b):
+                np.testing.assert_array_equal(b[9:], anchor)
+                return like(X, a, b)
+
+            with self.subTest(kind=kind), patch.object(sqp, "updateBlas", side_effect=check_update):
+                S = functions.sqpState(p, q, n_chunk=6)
+                Z = functions.zalState(p, q)
+                functions.sqpZal(g, p, q, p1, p2, q1, q2, S, Z, anchor)
+                np.testing.assert_array_equal(q1[9:], anchor)
+                np.testing.assert_array_equal(q2[9:], anchor)
+                functions._emMaps(g, p, q, np.zeros_like(q), p1, p2, q1, q2, anchor)
+                np.testing.assert_allclose(p1, expected, atol=2e-12, rtol=2e-12)
+                np.testing.assert_array_equal(q1[9:], anchor)
+                np.testing.assert_array_equal(q2[9:], anchor)
+                for fixed in (False, True):
+                    functions._emCandidate(
+                        g,
+                        p,
+                        q,
+                        None if fixed else p1,
+                        None if fixed else p2,
+                        q1,
+                        q2,
+                        np.zeros_like(q),
+                        check_like,
+                        like(g, p, q),
+                        anchor,
+                    )
+                    np.testing.assert_array_equal(q1[9:], anchor)
+                    np.testing.assert_array_equal(q2[9:], anchor)
+                with (
+                    patch.object(kernels, "loglike", side_effect=check_like),
+                    patch.object(kernels, "loglikeMissing", side_effect=check_like),
+                ):
+                    res = functions.hybridRun(g, p, q, nr, anchor, {**run, "L0": 1e99})
+                np.testing.assert_array_equal(q[9:], anchor)
+            self.assertIn(True, seen)
+            self.assertIn(False, seen)
+            self.assertAlmostEqual(res["like"], like(g, p, q), delta=1e-8)
+            self.assertEqual(kernels.stoppingCount(g, nr), n0)
+            assertValid(p, q)
+
+    def test_frozen_rows_must_be_valid_independent_snapshots(self):
+        g, p, q, _ = makeEmFixture("packed", 29, 13, 3)
+        nr, _ = _controls(g)
+        bad = [
+            q[-6:],
+            np.empty((0, 3)),
+            q.copy(),
+            np.ones((6, 3)),
+            np.full((6, 3), np.nan),
+            np.ones((6, 2)),
+            q[-6:, ::-1],
+        ]
+        for y in bad:
+            with self.subTest(shape=y.shape), self.assertRaises(ValueError):
+                kernels.validateOptimizerState(g, p, q, nr, y)
+        y = q[-6:].copy()
+        kernels.validateOptimizerState(g, p, q, nr, y)
+        out = np.zeros_like(q)
+        kernels.superQ(out, y)
+        np.testing.assert_array_equal(out[-6:], y)
+        np.testing.assert_array_equal(out[:-6], 0)
+
+    def test_cuda_anchor_storage_and_resident_launch_preserve_physical_dimensions(self):
+        M, N, K, stop = 19, 13, 5, 7
+        p = np.full((M, K), 0.4)
+        q = np.full((N, K), 1 / K)
+        q[stop:] = np.random.default_rng(32).dirichlet(np.ones(K), N - stop)
+        y, out = q[stop:].copy(), np.empty_like(q)
+        seen = []
+
+        def q_map(grid, block, args, shared_mem):
+            self.assertEqual(grid, (stop,))
+            self.assertEqual(args[2], N)
+            args[-1][:stop] = 1 / K
+            seen.append("q")
+
+        def p_map(grid, block, args, shared_mem):
+            self.assertEqual(grid, (M,))
+            self.assertEqual(args[2], N)
+            np.testing.assert_array_equal(args[-2][stop:], y)
+            args[-1][:] = p
+            seen.append("p")
+
+        D = {
+            "cp": np,
+            "np": np,
+            "N": N,
+            "M": M,
+            "K": K,
+            "dims": (M, N, 4),
+            "block": 64,
+            "sqp_mem": 32,
+            "G": object(),
+            "V": object(),
+            "q_sqp": q_map,
+            "p_sqp": p_map,
+        }
+        gpu._prepareSupervision(D, y)
+        self.assertEqual(gpu._supervisionBytes(np, y), y.nbytes)
+        self.assertEqual(D["q_stop"], stop)
+        gpu._residentMap(D, p, q, np.empty_like(p), out)
+        self.assertEqual(seen, ["q", "p"])
+        np.testing.assert_array_equal(out[stop:], y)
+
+    def test_cuda_streamed_sqp_and_em_skip_frozen_owners_but_keep_all_p_samples(self):
+        M, N, K, stop = 19, 13, 5, 7
+        p = np.full((M, K), 0.4)
+        q = np.random.default_rng(33).dirichlet(np.ones(K), N)
+        y, out = q[stop:].copy(), np.empty_like(q)
+        tiles = ((0, 8, 8, object()), (8, M, M - 8, object()))
+        seen = []
+
+        def accumulate(grid, block, args, shared_mem):
+            self.assertEqual(grid, (stop,))
+            self.assertEqual(args[2], N)
+            seen.append("q")
+
+        def solve(grid, block, args):
+            self.assertEqual(args[0], stop)
+            args[-1][:stop] = 1 / K
+
+        def p_map(grid, block, args, shared_mem):
+            self.assertEqual(args[2], N)
+            self.assertEqual(len(args[-2]), N)
+            np.testing.assert_array_equal(args[-2][stop:], y)
+            seen.append("p")
+
+        D = {
+            "cp": np,
+            "np": np,
+            "N": N,
+            "M": M,
+            "K": K,
+            "dims": (N, 4),
+            "block": 64,
+            "stats_mem": 32,
+            "V": object(),
+            "g_q": np.empty_like(q),
+            "H_q": np.empty((N, K, K)),
+            "q_acc": accumulate,
+            "q_solve": solve,
+            "p_map": p_map,
+            "em": {
+                "q_mem": 32,
+                "p_mem": 64,
+                "q_em": accumulate,
+                "p_em": p_map,
+                "q_em_solve": solve,
+            },
+        }
+        gpu._prepareSupervision(D, y)
+        with patch.object(gpu, "_backendTiles", side_effect=lambda _: iter(tiles)):
+            gpu._streamedMap(D, p, q, np.empty_like(p), out)
+            np.testing.assert_array_equal(out[stop:], y)
+            gpu._streamedEmMap(D, p, q, np.empty_like(p), out)
+            gpu._superQ(D, out)
+        self.assertEqual(seen.count("p"), 4)
+        self.assertEqual(seen.count("q"), 4)
+        np.testing.assert_array_equal(out[stop:], y)
+
+
 ### Exercise the same restart driver with actual resident and streamed CUDA kernels
 class CudaRestartTest(unittest.TestCase):
     def setUp(self):
         self.cp = loadCupy()
+
+    def test_fitted_anchors_survive_all_scores_and_cpu_rescue(self):
+        cp = self.cp
+        for kind in ("packed", "likelihood"):
+            for K in (3, 5, 17):
+                g, P, Q, _ = makeEmFixture(kind, 79, 41, K)
+                nr, run = _controls(g, cuda=True, it=4)
+                y = Q[21:].copy()
+                for streamed in (False, True):
+                    p, q = P.copy(), Q.copy()
+                    if streamed:
+                        build = (
+                            gpu._likelihoodStreamedBackend
+                            if kind == "likelihood"
+                            else gpu._streamedBackend
+                        )
+                        D = build(
+                            cp,
+                            np,
+                            g,
+                            p,
+                            q,
+                            max_bytes=11 * g["data"][0].nbytes,
+                            prefetch=False,
+                            exact=True,
+                            mixed=True,
+                        )
+                    else:
+                        build = (
+                            gpu._likelihoodResidentBackend
+                            if kind == "likelihood"
+                            else gpu._residentBackend
+                        )
+                        D = build(cp, np, g, p, q, mixed=True)
+                    gpu._prepareOptimizer(D, y, False)
+                    score, seen = D["likelihood"], []
+
+                    def check(D, a, b):
+                        np.testing.assert_array_equal(b.get()[21:], y)
+                        L = score(D, a, b)
+                        seen.append(L)
+                        return L
+
+                    D["likelihood"] = check
+                    with self.subTest(kind=kind, K=K, streamed=streamed):
+                        gpu._superQ(D, D["Q"])
+                        L = score(D, D["P"], D["Q"])
+                        gpu._cpuEmProposal(
+                            D,
+                            g,
+                            P,
+                            D["P"],
+                            D["Q"],
+                            D["p1"],
+                            D["p2"],
+                            D["q1"],
+                            D["q2"],
+                            L,
+                            y,
+                            tol=float("inf"),
+                        )
+                        self.assertEqual(len(seen), 2)
+                        with patch.object(gpu, "_selectBackend", return_value=D):
+                            res = functions.hybridRun(g, p, q, nr, y, run)
+                        np.testing.assert_array_equal(q[21:], y)
+                        self.assertAlmostEqual(
+                            res["like"], kernels.loglikeMissing(g, p, q), delta=2e-8
+                        )
+                        assertValid(p, q)
+                    del D
+                    gpu._releaseCuda(cp)
 
     def test_cuda_subset_projection_and_full_data_selection(self):
         for kind in ("packed", "likelihood"):
@@ -382,8 +839,8 @@ class CudaRestartTest(unittest.TestCase):
                     out = functions.restartRun(
                         g, p, q, nrm, np.random.default_rng(391), run, res, 2
                     )
-                self.assertEqual(project.call_count, 2)
-                self.assertEqual(stage.call_count, 5)
+                self.assertEqual(project.call_count, 4)
+                self.assertEqual(stage.call_count, 9)
                 self.assertGreaterEqual(out["like"], res["like"])
                 self.assertAlmostEqual(out["like"], kernels.loglikeMissing(g, p, q), delta=1e-8)
                 assertValid(p, q)

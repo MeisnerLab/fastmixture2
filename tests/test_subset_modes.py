@@ -39,8 +39,8 @@ def checkPipeline(test, device, N, M=139, mapped=False, streamed=False):
         limit = m * G["data"][0].nbytes - 1 if mapped else defaults.SVD_WORKSPACE_BYTES
         subset = utils._subsetData
 
-        def data(*args):
-            out = subset(*args)
+        def data(*args, **kwargs):
+            out = subset(*args, **kwargs)
             test.assertEqual(kernels.isMemoryMapped(out), mapped)
             return out
 
@@ -141,9 +141,9 @@ def checkStorage(test, device, N):
             results = []
             for mapped in (False, True):
 
-                def storage(G, s, limit):
+                def storage(G, s, limit, order=None):
                     limit = 3 * G["data"][0].nbytes if mapped else G["data"].nbytes
-                    X = subset(G, s, limit)
+                    X = subset(G, s, limit, order=order)
                     test.assertEqual(X["mapped"], mapped)
                     return X
 
