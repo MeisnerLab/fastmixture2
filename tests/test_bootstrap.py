@@ -13,6 +13,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 from helpers import (
     bootstrapStep,
+    cudaEmpty,
     loadCupy,
     makeEmFixture,
     makeFixture,
@@ -865,11 +866,14 @@ class CudaBootstrapTest(unittest.TestCase):
             memory=SimpleNamespace(OutOfMemoryError=MemoryError),
         )
         seen = []
+        failed = False
 
-        def upload(x):
-            if x is G["data"]:
+        def allocate(shape, dtype):
+            nonlocal failed
+            if not failed and shape == G["data"].shape and np.dtype(dtype) == G["data"].dtype:
+                failed = True
                 raise MemoryError("resident data")
-            return np.asarray(x)
+            return cudaEmpty(shape, dtype)
 
         def indices(n, dtype):
             seen.append(n)
@@ -879,10 +883,10 @@ class CudaBootstrapTest(unittest.TestCase):
 
         cp = SimpleNamespace(
             cuda=cuda,
-            empty=np.empty,
+            empty=allocate,
             empty_like=np.empty_like,
             zeros_like=np.zeros_like,
-            asarray=upload,
+            asarray=np.asarray,
             arange=indices,
             uint32=np.uint32,
             float32=np.float32,

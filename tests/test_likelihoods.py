@@ -18,6 +18,7 @@ from helpers import (
     bootstrapStep,
     cpuSqp,
     cudaAux,
+    cudaEmpty,
     foldMask,
     loadCupy,
     makeLikelihoodFixture,
@@ -729,7 +730,7 @@ class LikelihoodsTest(unittest.TestCase):
             Event=lambda **_kwargs: MagicMock(),
             runtime=SimpleNamespace(deviceSynchronize=lambda: None),
         )
-        cp = SimpleNamespace(asarray=np.asarray, empty=np.empty, float64=np.float64, cuda=cuda)
+        cp = SimpleNamespace(asarray=np.asarray, empty=cudaEmpty, float64=np.float64, cuda=cuda)
         compiled = {}
 
         ### Record one requested likelihood-kernel set
@@ -748,7 +749,7 @@ class LikelihoodsTest(unittest.TestCase):
     def test_likelihood_projection_backend_compiles_only_q_kernels(self):
         _, G, P, Q = makeLikelihoodFixture(M=12, N=5)
         cuda = SimpleNamespace(runtime=SimpleNamespace(deviceSynchronize=lambda: None))
-        cp = SimpleNamespace(asarray=np.asarray, empty=np.empty, float64=np.float64, cuda=cuda)
+        cp = SimpleNamespace(asarray=np.asarray, empty=cudaEmpty, float64=np.float64, cuda=cuda)
         requested = []
 
         ### Record one requested likelihood-kernel set
@@ -776,7 +777,7 @@ class LikelihoodsTest(unittest.TestCase):
             Event=lambda **_kwargs: MagicMock(),
             runtime=SimpleNamespace(deviceSynchronize=lambda: None),
         )
-        cp = SimpleNamespace(asarray=np.asarray, empty=np.empty, float64=np.float64, cuda=cuda)
+        cp = SimpleNamespace(asarray=np.asarray, empty=cudaEmpty, float64=np.float64, cuda=cuda)
         compiled = {}
 
         ### Record one requested likelihood-kernel set

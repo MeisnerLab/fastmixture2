@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from helpers import assertValid, foldMask, loadCupy, makeLikelihoodFixture, packGenotypes
+from helpers import assertValid, cudaEmpty, foldMask, loadCupy, makeLikelihoodFixture, packGenotypes
 
 from fastmixture2 import defaults, functions, gpu, kernels
 
@@ -442,7 +442,7 @@ class PrecisionHostTest(unittest.TestCase):
 
     def test_called_workspaces_allocate_float32_only_when_enabled(self):
         cp = SimpleNamespace(
-            empty=np.empty,
+            empty=cudaEmpty,
             empty_like=np.empty_like,
             asarray=np.asarray,
             float32=np.float32,

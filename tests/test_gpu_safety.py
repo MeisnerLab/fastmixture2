@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from helpers import cudaAux, loadCupy
+from helpers import cudaAux, cudaEmpty, loadCupy
 
 from fastmixture2 import defaults, functions, gpu, kernels, utils
 
@@ -459,7 +459,7 @@ class GpuSafetyTest(unittest.TestCase):
             )
             cp = SimpleNamespace(
                 asarray=np.asarray,
-                empty=np.empty,
+                empty=cudaEmpty,
                 float64=np.float64,
                 float32=np.float32,
                 cuda=cuda,

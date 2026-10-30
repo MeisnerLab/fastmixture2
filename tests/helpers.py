@@ -12,6 +12,17 @@ from fastmixture2 import functions, gpu, kernels, sqp, utils
 from fastmixture2.kernels import isFoldMasked, packedGenotypes
 
 
+### CPU-backed device buffers for planner tests
+class _CudaArray(np.ndarray):
+    def set(self, x):
+        np.copyto(self, x)
+
+
+### Allocate one planner test buffer
+def cudaEmpty(*args, **kwargs):
+    return np.empty(*args, **kwargs).view(_CudaArray)
+
+
 ### Apply production CPU statistics with explicit shard metadata
 def cpuSqp(X, P, Q, out, hess, grad, q_side, gl=False, B=None, **kw):
     pool, work = sqp.blasWorkspace(Q.shape[1], P.shape[0], Q.shape[0], fixed=q_side)

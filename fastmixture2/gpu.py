@@ -2436,25 +2436,23 @@ def _auxKernels(cp):
     return kern
 
 
-### Copy partitioned packed inputs without a merged host allocation
+### Load input directly into device storage
 def _deviceData(cp, X):
-    if not isinstance(X, PackedFiles):
-        return cp.asarray(X)
     out = cp.empty(X.shape, dtype=X.dtype)
     _setDevice(out, X)
     return out
 
 
-### Fill resident device storage through bounded host tiles
-def _setDevice(out, X):
+### Copy ordered host rows directly into device storage
+def _setDevice(out, X, b=0):
     if not isinstance(X, PackedFiles):
-        out.set(X)
+        out.set(X[b : b + out.shape[0]])
         return
     chunk = max(1, defaults.GPU_TILE_BYTES // X.shape[1])
-    for start, part in zip(X.offsets[:-1], X.parts, strict=True):
-        for b in range(0, len(part), chunk):
-            e = min(b + chunk, len(part))
-            out[start + b : start + e].set(part[b:e])
+    for i, x in X.blocks(b, b + out.shape[0]):
+        for j in range(0, len(x), chunk):
+            e = min(j + chunk, len(x))
+            out[i + j : i + e].set(x[j:e])
 
 
 ### Allocate one packed or likelihood SVD tile state
@@ -2493,12 +2491,23 @@ def _svdFrequencies(T):
         e = min(b + T["chunk"], T["M"])
         m = e - b
         B = T["B"][:m]
-        B.set(np.ascontiguousarray(T["G"][b:e]))
+        _setDevice(B, T["G"], b)
         x = T["f"][:m]
         T["estimate"]((m,), (T["block"],), (B, np.int32(m), np.int32(T["N"]), x))
         x.get(out=f[b:e])
     T["f_host"] = f
     return f
+
+
+### Upload one sequential or selected SVD tile
+def _svdCopy(T, B, f, b, e, s):
+    np = T["np"]
+    idx = slice(b, e) if s is None else s[b:e]
+    if s is None:
+        _setDevice(B, T["G"], b)
+    else:
+        B.set(np.ascontiguousarray(T["G"][idx]))
+    f.set(np.ascontiguousarray(T["f_host"][idx], dtype=np.float32))
 
 
 ### Yield sequential or selected centered SVD tiles
@@ -2516,11 +2525,8 @@ def _svdRows(T, s=None, A=None):
         if isinstance(A, tuple):
             B, f = A[0][b:e], A[1][b:e]
         else:
-            idx = slice(b, e) if s is None else s[b:e]
-            B = T["B"][:m]
-            f = T["f"][:m]
-            B.set(np.ascontiguousarray(T["G"][idx]))
-            f.set(np.ascontiguousarray(T["f_host"][idx], dtype=np.float32))
+            B, f = T["B"][:m], T["f"][:m]
+            _svdCopy(T, B, f, b, e, s)
         X = T["X"][:m]
         nt = 256
         cap = 65_535 if T["gl"] else 2_147_483_647
@@ -2598,9 +2604,7 @@ def _randomSVD(cp, np, tiles, s, K, power, rng):
         if B is not None:
             for b in range(0, M, tiles["chunk"]):
                 e = min(b + tiles["chunk"], M)
-                idx = slice(b, e) if s is None else s[b:e]
-                B[0][b:e].set(np.ascontiguousarray(tiles["G"][idx]))
-                B[1][b:e].set(np.ascontiguousarray(tiles["f_host"][idx], dtype=np.float32))
+                _svdCopy(tiles, B[0][b:e], B[1][b:e], b, e, s)
 
     for b, e, X in _svdRows(tiles, s, B):
         cp.matmul(X.T, R[b:e], out=T)
@@ -3343,7 +3347,7 @@ def _deviceTiles(B, G, chunk):
         e = min(b + chunk, M)
         m = e - b
         X = B[:m]
-        X.set(G[b:e])
+        _setDevice(X, G, b)
         yield b, e, m, X
 
 
@@ -3417,12 +3421,19 @@ def _prepareAsyncTiles(D):
 
 
 ### Queue disjoint row copies into the existing pinned buffers
-def _copyRows(np, H, X, pool, n):
+def _copyRows(np, H, X, b, pool, n):
+    if isinstance(X, PackedFiles):
+        if pool is None:
+            X.copyto(H, b)
+            return ()
+        r = max(1, (H.shape[0] + n - 1) // n)
+        return [pool.submit(X.copyto, H[i : i + r], b + i) for i in range(0, H.shape[0], r)]
+    X = X[b : b + H.shape[0]]
     if pool is None:
         np.copyto(H, X)
         return ()
     r = max(1, (X.shape[0] + n - 1) // n)
-    return [pool.submit(np.copyto, H[b : b + r], X[b : b + r]) for b in range(0, X.shape[0], r)]
+    return [pool.submit(np.copyto, H[i : i + r], X[i : i + r]) for i in range(0, X.shape[0], r)]
 
 
 ### Overlap copies and kernels within the requested CPU budget
@@ -3442,7 +3453,7 @@ def _asyncDeviceTiles(D, start=0, fill_cache=False):
         m, slot = e - b, 0
         if D["tile_copied"][slot]:
             D["copy_done"][slot].synchronize()
-        np.copyto(D["B_host"][slot][:m], G[b:e])
+        _copyRows(np, D["B_host"][slot][:m], G, b, None, 1)
         with D["copy_stream"]:
             if D["tile_used"][slot]:
                 D["copy_stream"].wait_event(D["compute_done"][slot])
@@ -3459,7 +3470,7 @@ def _asyncDeviceTiles(D, start=0, fill_cache=False):
                     m1, slot1 = e1 - b1, 1 - slot
                     if D["tile_copied"][slot1]:
                         D["copy_done"][slot1].synchronize()
-                    jobs = _copyRows(np, D["B_host"][slot1][:m1], G[b1:e1], pool, n - 1)
+                    jobs = _copyRows(np, D["B_host"][slot1][:m1], G, b1, pool, n - 1)
                 cur.wait_event(D["copy_done"][slot])
                 try:
                     yield b, e, m, D["B"][slot][:m]

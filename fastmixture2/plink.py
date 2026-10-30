@@ -97,15 +97,26 @@ class PackedFiles:
             k = bisect_right(self.offsets, b) - 1
             if e <= self.offsets[k + 1]:
                 return self.parts[k][b - self.offsets[k] : e - self.offsets[k]]
-            out = np.empty((e - b, self.shape[1]), dtype=self.dtype)
-            j = b
-            while j < e:
-                k = bisect_right(self.offsets, j) - 1
-                end = min(e, self.offsets[k + 1])
-                out[j - b : end - b] = self.parts[k][j - self.offsets[k] : end - self.offsets[k]]
-                j = end
-            return out
+            return self.copyto(np.empty((e - b, self.shape[1]), dtype=self.dtype), b)
         return self.take(key)
+
+    def copyto(self, out, b=0):
+        import numpy as np
+
+        if out.shape[1:] != self.shape[1:] or out.dtype != self.dtype:
+            raise ValueError("Packed row output has incompatible dimensions or dtype")
+        for j, x in self.blocks(b, b + out.shape[0]):
+            np.copyto(out[j : j + len(x)], x)
+        return out
+
+    def blocks(self, b, e):
+        if not 0 <= b <= e <= self.shape[0]:
+            raise IndexError("Packed row range is outside the panel")
+        j, k = b, bisect_right(self.offsets, b) - 1
+        while j < e:
+            end = min(e, self.offsets[k + 1])
+            yield j - b, self.parts[k][j - self.offsets[k] : end - self.offsets[k]]
+            j, k = end, k + 1
 
     def take(self, idx, out=None):
         import numpy as np

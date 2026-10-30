@@ -18,6 +18,7 @@ from helpers import (
     _unpack,
     assertValid,
     cudaAux,
+    cudaEmpty,
     loadCupy,
     makeFixture,
     makeLikelihoodFixture,
@@ -38,7 +39,7 @@ class GpuCalledTest(unittest.TestCase):
     def test_gpu_small_resident_blas_dispatch_depends_only_on_k_and_precision(self):
         cp = SimpleNamespace(
             asarray=np.asarray,
-            empty=np.empty,
+            empty=cudaEmpty,
             empty_like=np.empty_like,
             float32=np.float32,
             float64=np.float64,
@@ -235,7 +236,7 @@ class GpuCalledTest(unittest.TestCase):
 
     def test_gpu_fixed_backend_compiles_only_q_statistics(self):
         cuda = SimpleNamespace(runtime=SimpleNamespace(deviceSynchronize=lambda: None))
-        cp = SimpleNamespace(asarray=np.asarray, empty=np.empty, float64=np.float64, cuda=cuda)
+        cp = SimpleNamespace(asarray=np.asarray, empty=cudaEmpty, float64=np.float64, cuda=cuda)
         requested = []
 
         ### Record one requested called-genotype kernel set
@@ -413,6 +414,7 @@ class GpuCalledTest(unittest.TestCase):
             def view(key):
                 X = MagicMock()
                 X.data = B.data[key]
+                X.shape = X.data.shape
                 X.set.side_effect = lambda data: np.copyto(X.data, data)
                 return X
 

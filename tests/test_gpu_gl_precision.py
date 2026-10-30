@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from helpers import assertValid, loadCupy
+from helpers import assertValid, cudaEmpty, loadCupy
 
 from fastmixture2 import defaults, functions, gpu, kernels
 
@@ -36,7 +36,7 @@ extern "C" __global__ void probe(
 def fakeCupy():
     return SimpleNamespace(
         asarray=np.asarray,
-        empty=np.empty,
+        empty=cudaEmpty,
         empty_like=np.empty_like,
         float32=np.float32,
         float64=np.float64,

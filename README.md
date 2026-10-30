@@ -91,7 +91,7 @@ fastmixture2 --beagle cohort.beagle.gz --K 5 --threads 8 --out cohort.gl
 - `--beagle` takes a gzipped ANGSD Beagle file. Likelihood triplets are normalized
   internally. Exactly uniform triplets contribute no ancestry information.
 
-Per-chromosome inputs are fitted jointly without creating a merged BED:
+Per-chromosome inputs are memory-mapped and fitted jointly without a merged BED:
 
 ```bash
 fastmixture2 --bfile chr{1..22} --K 5 --threads 8 --out cohort
