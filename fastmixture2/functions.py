@@ -7,7 +7,7 @@ from time import perf_counter as time
 
 import numpy as np
 
-from fastmixture2 import defaults, kernels, sqp
+from fastmixture2 import defaults, kernels, plink, shared, sqp
 from fastmixture2.kernels import genotypeShape, isLikelihood, scoreImproves
 
 
@@ -54,6 +54,8 @@ def printStatus(status):
         print("Converged.")
     elif status == "iteration limit":
         print("Iteration limit reached.")
+    elif status == "subset handoff":
+        print("Continuing with all markers.")
     elif status == "numerical failure":
         print("Numerical failure. Returning the best accepted estimate.")
     else:
@@ -512,36 +514,57 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
         if reuse:
             np.copyto(Q_out, S["q"])
         c = S["n"]
-        for b in range(0, 0 if reuse else stop, c):
-            e = min(b + c, stop)
-            if y is not None and y.ndim == 1 and np.all(y[b:e]):
-                continue
-            q = e - b
-            z = sqp.updateBlas(
-                g,
-                L,
-                P,
-                Q[b:e],
-                Q_out[b:e],
-                S["hq"][:q],
-                S["gq"][:q],
-                S["B"],
-                T[1],
-                True,
-                gl,
-                N,
-                n0=b,
-                fold=f,
-                folds=n,
-                seed=s,
-                radius=r,
-                markers=markers,
-                weights=weights,
-                score=score,
-                rows=rows,
+        hint = not reuse and N > c
+        touch = (
+            hint
+            and not gl
+            and G.get("mapped", False)
+            and markers is None
+            and weights is None
+            and (
+                not g.flags.writeable
+                if rows is None
+                else all(not x.flags.writeable for x in G["data"].parts)
             )
-            if score:
-                ll += z
+        )
+        if hint:
+            plink.mappedAdvice(G["data"], np, "MADV_RANDOM")
+        try:
+            for b in range(0, 0 if reuse else stop, c):
+                e = min(b + c, stop)
+                if y is not None and y.ndim == 1 and np.all(y[b:e]):
+                    continue
+                q = e - b
+                if touch:
+                    shared.prefaultPacked(g, b, e, rows=rows)
+                z = sqp.updateBlas(
+                    g,
+                    L,
+                    P,
+                    Q[b:e],
+                    Q_out[b:e],
+                    S["hq"][:q],
+                    S["gq"][:q],
+                    S["B"],
+                    T[1],
+                    True,
+                    gl,
+                    N,
+                    n0=b,
+                    fold=f,
+                    folds=n,
+                    seed=s,
+                    radius=r,
+                    markers=markers,
+                    weights=weights,
+                    score=score,
+                    rows=rows,
+                )
+                if score:
+                    ll += z
+        finally:
+            if hint:
+                plink.mappedAdvice(G["data"], np, "MADV_NORMAL")
         if y is not None:
             kernels.superQ(Q_out, y)
         if P_out is None:
@@ -635,7 +658,7 @@ def _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, y=None, tol=0.0):
 
 
 ### Run joint or fixed-P SQP/ZAL optimization
-def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
+def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
     kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed)
     if y is not None and y.ndim == 2:
         kernels.superQ(Q, y)
@@ -682,6 +705,10 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
         rescued = False
         L1, first = _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, score, L, y, tole * nrm)
 
+        if subset and not scoreImproves(L1, L):
+            status = "subset handoff"
+            break
+
         if not scoreImproves(L1, L):
             # Try the scalar EM/QN map before declaring a quadratic stall
             rescued = True
@@ -707,6 +734,10 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                     P, P2 = P2, P
                 Q, Q2 = Q2, Q
             L = L1
+
+        if subset and dL <= tole * nrm:
+            status = "subset handoff"
+            break
 
         # Check a small SQP gain against the EM/QN map
         if not rescued and dL <= tole * nrm:
@@ -830,7 +861,7 @@ def _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fixed=F
 
 
 ### Run safeguarded SQP/ZAL likelihood optimization
-def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
+def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
     kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed, likelihood=True)
     if y is not None and y.ndim == 2:
         kernels.superQ(Q, y)
@@ -877,6 +908,10 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
     win_n, win_L = 0, L
     for it in range(1, n_it + 1):
         L1, first = _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed)
+        if subset and not scoreImproves(L1, L):
+            status = "subset handoff"
+            break
+
         if not scoreImproves(L1, L):
             S.pop("base_src", None)
             zalRestart(S["Z"])
@@ -900,6 +935,10 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False):
                     P, P2 = P2, P
                 Q, Q2 = Q2, Q
             L = L1
+
+        if subset and dL <= tole * nrm:
+            status = "subset handoff"
+            break
 
         # Confirm a quiet window with an independent plain EM map
         if win_n == 0:

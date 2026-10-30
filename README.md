@@ -12,9 +12,8 @@
 
 `fastmixture2` estimates ancestry proportions (`Q`) and ancestral allele
 frequencies (`P`) by maximum likelihood. It reads SNP-major PLINK genotypes
-or ANGSD Beagle genotype likelihoods. Unsupervised initialization uses SVD/ALS
-for K > 1, with subset likelihood refinement for large panels.
-All modes use safeguarded SQP/ZAL updates on CPU or, with `--gpu`, on NVIDIA CUDA.
+or ANGSD Beagle genotype likelihoods. Unsupervised, supervised and projection
+modes run on CPU or, with `--gpu`, on NVIDIA CUDA.
 
 ## Installation
 
@@ -101,9 +100,7 @@ fastmixture2 --bfile chr{1..22} --K 5 --threads 8 --out cohort
 The shell expands `chr{1..22}` in chromosome order. Explicit prefixes also work,
 such as `--bfile chr1 chr2 chr3`. All FAM files must have identical FID/IID pairs
 in the same order. Marker rows, including annotated P output, follow the supplied
-file order. The files remain memory-mapped, with an additional native address
-per marker (8 bytes on 64-bit systems) and bounded transfer tiles. This works
-with CPU, CUDA, supervised estimation, projection, CV, bootstrap and checkpoints.
+file order. Per-chromosome input works on CPU and CUDA in all modes.
 
 Perform sample and variant QC first. For each K, try several seeds and keep
 the converged fit with the highest log-likelihood. Component labels may change
@@ -124,36 +121,20 @@ CPU and CUDA support `1 <= K <= 128` for both input formats in all modes.
 CUDA keeps input data on the GPU when they fit and streams in blocks otherwise.
 Small CPU/GPU differences can arise from floating-point arithmetic.
 
-At K > 1, unsupervised initialization uses 10 SVD power iterations on all SNPs
-up to 50,000, or a genome-wide 50,000-SNP subset otherwise. Larger panels refine
-subset Q/P with SQP/ZAL, then fit full-marker P by least squares at fixed Q and
-retain the refined subset rows. This applies to both input formats, including
-missing genotypes.
-Panels up to 50,000 SNPs proceed directly from SVD/ALS to full-data refinement,
-without a duplicate subset fit or projection. For PLINK, subset refinement is
-skipped if any sample has no observed subset genotypes. Exact CV folds skip
-subset likelihood refinement.
+At K > 1, unsupervised fits use SVD/ALS on up to 50,000 genome-wide SNPs, with
+subset refinement for larger panels. All modes use safeguarded SQP/ZAL with EM/QN
+rescue and float64 likelihood checks. CPU fitting uses float64. CUDA uses
+mixed precision followed by float64 refinement.
 
-Subsets exceeding 512 MiB on CPU or 256 MiB on CUDA are built in bounded blocks
-into a temporary memory-mapped file. CUDA streams the subset when it does not
-fit in VRAM. Temporary files use `TMPDIR`, which can point to disk-backed scratch
-storage.
-
-Refinement uses safeguarded SQP/ZAL with EM/QN rescue when needed, for both
-input formats and all modes. CPU refinement uses float64. CUDA uses mixed
-SQP statistics before final float64 refinement. Parameters, constrained solves,
-EM/QN and likelihood checks stay in float64. EM/QN runs on CUDA for both
-resident and streamed input. PLINK rescue falls back to CPU if a CUDA allocation
-fails.
-
-Workspaces use bounded blocks. Input storage, Q, P and optimizer history are
-additional allocations that grow with panel size and K.
+Processing uses bounded tiles. Total memory still grows with panel size and K.
+Temporary files use `TMPDIR`. For large panels, point it to disk-backed scratch
+with sufficient space.
 
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-10`.
-`--threads` caps CPU computation, including BLAS and GPU host copies.
+`--threads` also controls CPU work during GPU fits.
 The optimizer scales the tolerance by observed genotypes or informative
 likelihood triplets. `--iter` and `--tole` apply to each refinement stage.
-Check the log for convergence. Run `fastmixture2 --help` for the full CLI.
+Run `fastmixture2 --help` for the full CLI.
 
 ### Beagle cache
 
@@ -248,7 +229,7 @@ fastmixture2 --bfile cohort --K 5 --threads 8 \
 ```
 
 `--bootstrap` defaults to 200 replicates. Each replicate starts from the
-full-data fit and takes up to three weighted SQP/ZAL iterations with EM rescue.
+full-data fit and takes up to three refinement iterations.
 Use `--bootstrap-iter` for longer refits. Add `--bootstrap-tole` to stop at a mean
 likelihood gain per informative entry, within that iteration limit. The log
 reports refit termination. Short refits give a local estimate of uncertainty.
@@ -270,13 +251,10 @@ Try additional unsupervised fits with `--restarts N` (default 0):
 fastmixture2 --bfile cohort --K 5 --threads 8 --restarts 6 --out cohort
 ```
 
-Each round tries both a Q-column permutation with half of Q fixed initially
-and a component merge/split mutation. The two tracks retain independent best
-parents and share the round's SNP subset. `--restarts N` gives N proposals per
-track, for 2N additional full-data fits.
-
-Panels over 50000 SNPs refine a fresh subset and then project P. All Q rows are
-free for the full-data refit. Outputs and checkpoints retain the best full-data fit.
+Each round tries a Q-column permutation and a component merge/split mutation,
+followed by full-data refits. Panels above 50,000 SNPs use fresh subsets.
+For K >= 3, N rounds add up to 2N full-data fits. Outputs and checkpoints
+retain the best full-data fit.
 
 Restarts support both input formats on CPU and CUDA, use `--seed`, and keep
 the same `--iter` and `--tole` per stage. K = 2 uses only Q permutations.
@@ -311,10 +289,8 @@ Rows follow input order and columns correspond to components. Use
 P. Projection does not write P. For PLINK, P is the frequency of BIM A1.
 For Beagle, it is the frequency of allele2.
 
-Q and Q_se contain N x K values, and P contains M x K values. Matrices use
-ten decimal places. The log records export counts and full-precision
-likelihoods before output rounding. Console likelihoods use six decimal
-places. Numbers have no thousands separators.
+Matrices use ten decimal places. Logs retain full-precision likelihoods and
+iteration counts, including ALS when used.
 
 Outputs, checkpoints and caches use standard file permissions controlled by
 your umask.
@@ -324,7 +300,6 @@ numerical failure. Unsuccessful fits retain the best accepted parameters.
 
 Parallel jobs should use distinct output prefixes. Build each likelihood cache
 with one job, then reuse it across fits, or use a separate cache path per job.
-fastmixture2 does not create filesystem locks or require private lock directories.
 
 ## Authors and license
 

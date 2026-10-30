@@ -16,6 +16,21 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check initialization
 class InitializationTest(unittest.TestCase):
+    def test_als_logs_completed_sweeps_without_changing_results_or_rng(self):
+        rng = np.random.default_rng(4621)
+        X = rng.random((37, 3), dtype=np.float32)
+        W = rng.random((19, 3), dtype=np.float32)
+        for it, tol, count in ((0, 0.0, 0), (4, 0.0, 4), (4, float("inf"), 1)):
+            with self.subTest(iterations=it, tolerance=tol):
+                r0, r1 = np.random.default_rng(31), np.random.default_rng(31)
+                expected = utils._factorALS(X, W, it, tol, r0)
+                lines = []
+                actual = utils._factorALS(X, W, it, tol, r1, log=lines.append)
+                self.assertEqual(lines, [f"ALS iterations: {count}"])
+                for a, b in zip(actual, expected, strict=True):
+                    np.testing.assert_array_equal(a, b)
+                self.assertEqual(r0.bit_generator.state, r1.bit_generator.state)
+
     def test_random_initialization_is_seeded_and_bounded_without_scanning_data(self):
         for kind in ("packed", "likelihood"):
             g, _, _, _ = makeEmFixture(kind, 131, 129, 3)

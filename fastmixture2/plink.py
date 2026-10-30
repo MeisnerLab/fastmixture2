@@ -2,6 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
+import mmap
 import os
 from bisect import bisect_right
 from itertools import accumulate
@@ -27,6 +28,23 @@ def files(bfile):
 def label(bfile):
     p = prefixes(bfile)
     return f"{p[0]}.bed" if len(p) == 1 else f"{p[0]}.bed ... {p[-1]}.bed ({len(p)} files)"
+
+
+### Apply access hints only to readonly file-backed arrays
+def mappedAdvice(X, np, name):
+    a = getattr(mmap, name, None)
+    if a is None:
+        return
+    for X in X.parts if isinstance(X, PackedFiles) else (X,):
+        if X is None or X.flags.writeable:
+            continue
+        while X is not None and not isinstance(X, np.memmap):
+            X = getattr(X, "base", None)
+        if X is not None and X.mode == "r":
+            try:
+                X._mmap.madvise(a)
+            except (AttributeError, OSError, ValueError):
+                pass
 
 
 ### Retain mapped chromosomes and one native address per marker

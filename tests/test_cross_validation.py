@@ -226,6 +226,11 @@ class CrossValidationTest(unittest.TestCase):
         self.assertNotIn("Initial log-likelihood:", text)
         self.assertNotIn("Mini-batch QN warm-up", text)
         self.assertTrue(any((row.startswith("CV fold 1:") for row in runtime)))
+        for fold in range(1, 4):
+            self.assertEqual(
+                sum(row.startswith(f"CV fold {fold}: ALS iterations: ") for row in runtime), 1
+            )
+        self.assertNotIn("ALS iterations:", text)
         self.assertTrue(np.isfinite(res["avg"]))
         self.assertTrue(np.isfinite(res["std"]))
         self.assertGreaterEqual(res["avg"], 0.0)

@@ -7,12 +7,15 @@ import json
 import os
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+from helpers import writePlink
 
-from fastmixture2 import defaults, kernels, shared, utils
+from fastmixture2 import defaults, functions, kernels, shared, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import buildParser
 
@@ -40,6 +43,78 @@ def makeCachedFixture(tmp_path):
 
 ### Check frequency cache
 class FrequencyCacheTest(unittest.TestCase):
+    def test_cli_keeps_cached_frequencies_until_restarts_finish(self):
+        for gl in (False, True):
+            with self.subTest(gl=gl), tempfile.TemporaryDirectory() as dr:
+                root = Path(dr)
+                if gl:
+                    source, cache, G, cached = makeCachedFixture(root)
+                    opts = ["--beagle", str(source), "--gl-cache", str(cache)]
+                else:
+                    rng = np.random.default_rng(916)
+                    raw = rng.integers(0, 3, (31, 11), dtype=np.uint8)
+                    raw[0] = 9
+                    source = root / "panel"
+                    writePlink(source, raw)
+                    G, _, _, _ = utils.readPlink(source)
+                    cached = G["freq"]
+                    opts = ["--bfile", str(source)]
+                ref = np.empty(G["data"].shape[0], dtype=np.float32)
+                kernels.estimateFreq(
+                    {key: value for key, value in G.items() if key != "freq"}, ref, empty=-1.0
+                )
+                np.testing.assert_array_equal(cached, ref)
+                for n in (0, 1):
+                    seen = []
+
+                    def fit(X, *_args, **_kw):
+                        self.assertEqual("freq" in X, bool(n))
+                        seen.append(X)
+                        return {"like": -1.0, "iter": 1, "conv": True, "status": "converged"}
+
+                    def restart(X, _P, _Q, _nrm, _rng, _run, res, count):
+                        self.assertEqual(count, 1)
+                        self.assertIs(X, seen[0])
+                        self.assertIn("freq", X)
+                        f = np.empty_like(ref)
+                        kernels.estimateFreq(X, f, empty=-1.0)
+                        np.testing.assert_array_equal(f, ref)
+                        return res
+
+                    args = opts + [
+                        "--K",
+                        "3",
+                        "--random-init",
+                        "--threads",
+                        "1",
+                        "--iter",
+                        "1",
+                        "--restarts",
+                        str(n),
+                        "--out",
+                        str(root / f"fit{n}"),
+                    ]
+                    with (
+                        self.subTest(restarts=n),
+                        patch.object(functions, "hybridRun", side_effect=fit),
+                        patch.object(functions, "restartRun", side_effect=restart) as repeat,
+                        patch.object(
+                            shared,
+                            "estimateFreqPacked",
+                            side_effect=AssertionError("BED rescanned"),
+                        ),
+                        patch.object(
+                            shared,
+                            "estimateLikelihoodFreq",
+                            side_effect=AssertionError("GL rescanned"),
+                        ),
+                        redirect_stdout(StringIO()),
+                    ):
+                        app.main(buildParser().parse_args(args))
+                    self.assertEqual(repeat.call_count, n)
+                    self.assertEqual(len(seen), 1)
+                    self.assertNotIn("freq", seen[0])
+
     def test_metadata_keeps_its_generation_when_cache_is_replaced(self):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)

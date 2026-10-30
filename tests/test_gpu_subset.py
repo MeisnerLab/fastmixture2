@@ -42,6 +42,14 @@ def fixture(K=5, singular=False):
 
 ### Check projection algebra and bounded products without CUDA
 class SubsetPlanTest(unittest.TestCase):
+    def test_handoff_status_does_not_claim_convergence_or_stall(self):
+        out = StringIO()
+        with redirect_stdout(out):
+            functions.printStatus("subset handoff")
+        self.assertIn("Continuing with all markers.", out.getvalue())
+        self.assertNotIn("Converged", out.getvalue())
+        self.assertNotIn("stalled", out.getvalue())
+
     def test_initialization_rejects_k_above_markers_before_cuda(self):
         G = packGenotypes(np.ones((2, 53), dtype=np.uint8))
         with patch.object(gpu, "_loadCupy") as load:
@@ -82,9 +90,11 @@ class SubsetPlanTest(unittest.TestCase):
 
         def factor(*_args, **_kw):
             self.assertTrue(all(r() is None for r in refs))
+            release.assert_called_once_with(np, sync=False)
             return p, q
 
-        def fit(X, P, Q, nrm, y, run):
+        def fit(X, P, Q, nrm, y, run, subset=False):
+            self.assertTrue(subset)
             self.assertTrue(all(r() is None for r in refs))
             np.testing.assert_array_equal(X["data"], G["data"][s])
             np.testing.assert_array_equal(nrm, np.full(N, 2.0 * m))
@@ -107,6 +117,7 @@ class SubsetPlanTest(unittest.TestCase):
             patch.object(defaults, "INITIALIZATION_MARKERS", m),
             patch.object(gpu, "_svdTiles", new=tiles),
             patch.object(gpu, "_randomSVD", new=svd),
+            patch.object(gpu, "_releaseCuda") as release,
             patch.object(utils, "factorALS", new=factor),
             patch.object(utils, "factorSub", side_effect=AssertionError("full ALS")),
             patch.object(gpu, "_projectSVD", side_effect=AssertionError("full SVD projection")),
@@ -221,6 +232,8 @@ class SubsetPlanTest(unittest.TestCase):
             self.assertEqual(cpu_fit.call_count, 2)
             self.assertEqual(gl_fit.call_count, 1)
             self.assertEqual(cpu_gl_fit.call_count, 1)
+            for stage in (fit, cpu_fit, gl_fit, cpu_gl_fit):
+                self.assertTrue(all(call.kwargs["subset"] for call in stage.call_args_list))
         self.assertEqual(
             seen,
             [
@@ -327,6 +340,98 @@ class SubsetPlanTest(unittest.TestCase):
 
 ### Check actual packed decoding and cuBLAS projection with marker tails
 class SubsetCudaTest(unittest.TestCase):
+    def test_subset_handoff_keeps_accepted_state_without_em_maps(self):
+        cp = loadCupy()
+        rng = np.random.default_rng(492)
+        b = rng.integers(0, 256, (617, 75), dtype=np.uint8)
+        g = kernels.packedGenotypes(b, 300)
+        nrm = np.full(300, 1234.0)
+        shared.countPackedRows(b, nrm, 300)
+        p0 = np.clip(rng.random((617, 5)), 1e-5, 1.0 - 1e-5)
+        q0 = rng.random((300, 5))
+        q0 /= q0.sum(axis=1, keepdims=True)
+        proposal, resident = gpu._sqpProposal, gpu._residentBackend
+        try:
+            for exact, streamed in ((a, b) for a in (False, True) for b in (False, True)):
+                for mode in (
+                    "small gain",
+                    "rejected proposal",
+                    "nonfinite proposal",
+                    "iteration budget",
+                ):
+                    calls, expected = [], {}
+
+                    def step(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False, tol=0.0):
+                        self.assertEqual(mixed, not exact)
+                        calls.append(True)
+                        L1, first = proposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed, tol)
+                        if mode == "rejected proposal":
+                            return L - 1.0, first
+                        if mode == "nonfinite proposal":
+                            return np.nan, first
+                        expected.update(
+                            p=cp.asnumpy(p1 if first else p2),
+                            q=cp.asnumpy(q1 if first else q2),
+                            like=L1,
+                        )
+                        return L1, first
+
+                    opt = {
+                        "iter": 2 if exact else 5,
+                        "tole": 1e9 if mode == "small gain" else 0.0,
+                        "check": 1,
+                        "quiet": True,
+                    }
+                    before = opt.copy()
+                    p, q = p0.copy(), q0.copy()
+                    with (
+                        self.subTest(exact=exact, streamed=streamed, mode=mode),
+                        patch.object(gpu, "_sqpProposal", side_effect=step),
+                        patch.object(
+                            gpu, "_emProposal", side_effect=AssertionError("Subset EM/QN")
+                        ),
+                        patch.object(
+                            gpu,
+                            "_residentBackend",
+                            wraps=resident,
+                            side_effect=cp.cuda.memory.OutOfMemoryError(1, 1) if streamed else None,
+                        ),
+                    ):
+                        res = gpu.sqpRun(g, p, q, nrm, None, opt, subset=True)
+                        limit = exact and mode == "iteration budget"
+                        self.assertEqual(
+                            res["status"], "iteration limit" if limit else "subset handoff"
+                        )
+                        self.assertFalse(res["conv"])
+                        self.assertEqual(opt, before)
+                        if mode in ("rejected proposal", "nonfinite proposal"):
+                            np.testing.assert_array_equal(p, p0)
+                            np.testing.assert_array_equal(q, q0)
+                        else:
+                            np.testing.assert_array_equal(p, expected["p"])
+                            np.testing.assert_array_equal(q, expected["q"])
+                            self.assertEqual(res["like"], expected["like"])
+                        self.assertEqual(
+                            len(calls), (2 if exact else 3) if mode == "iteration budget" else 1
+                        )
+                        assertValid(p, q)
+
+            for it in (2, 5):
+                opt = {"iter": it, "tole": 1e9, "check": 1, "quiet": True}
+                p, q = p0.copy(), q0.copy()
+                gpu.sqpRun(g, p, q, nrm, None, opt, subset=True)
+                p, q = p0.copy(), q0.copy()
+                with (
+                    patch.object(gpu, "_sqpProposal", wraps=proposal) as maps,
+                    patch.object(gpu, "_emProposal", wraps=gpu._emProposal) as em,
+                ):
+                    res = gpu.sqpRun(g, p, q, nrm, None, opt)
+                self.assertTrue(res["conv"])
+                self.assertTrue(any(not call.args[10] for call in maps.call_args_list))
+                self.assertGreater(em.call_count, 0)
+        finally:
+            gpu._releaseCuda(cp)
+
     def test_initializer_gate_preserves_cached_frequencies_in_both_formats(self):
         loadCupy()
         for gl in (False, True):
@@ -380,9 +485,9 @@ class SubsetCudaTest(unittest.TestCase):
         seen = []
         sqp = gpu.sqpRun
 
-        def fit(G, P, Q, nrm, y, run, L0=None, fixed=False):
-            res = sqp(G, P, Q, nrm, y, run, L0=L0, fixed=fixed)
-            seen.append((P.shape[0], run.copy(), res))
+        def fit(G, P, Q, nrm, y, run, L0=None, fixed=False, subset=False):
+            res = sqp(G, P, Q, nrm, y, run, L0=L0, fixed=fixed, subset=subset)
+            seen.append((P.shape[0], run.copy(), res, subset))
             return res
 
         try:
@@ -408,6 +513,8 @@ class SubsetCudaTest(unittest.TestCase):
                 ):
                     app.main(args)
                 self.assertEqual([x[0] for x in seen], [m, M])
+                self.assertEqual([x[3] for x in seen], [True, False])
+                self.assertEqual(seen[0][2]["status"], "subset handoff")
                 self.assertNotIn("save", seen[0][1])
                 self.assertNotIn("off", seen[0][1])
                 self.assertNotIn("log", seen[0][1])
@@ -426,6 +533,8 @@ class SubsetCudaTest(unittest.TestCase):
                     like, kernels.loglikeMissing(packGenotypes(g), p, q), atol=1e-7, rtol=2e-13
                 )
                 text = Path(f"{output}.K{K}.s42.log").read_text()
+                self.assertEqual(text.count("ALS iterations:"), 1)
+                self.assertRegex(text, r"ALS iterations: [1-3]\n")
                 self.assertEqual(text.count("Subset refinement:"), 1)
                 self.assertIn(f"Subset refinement: {m} SNPs |", text)
                 self.assertEqual(text.count("power iterations"), 1)
@@ -463,6 +572,7 @@ class SubsetCudaTest(unittest.TestCase):
         cp = loadCupy()
         cases = [(K, 139, 53, 67, 3) for K in (2, 3, 5, 9, 16, 32)]
         cases.append((128, 263, 137, 131, 1))
+        cases.append((128, 263, 137, 131, 3))
         try:
             for K, M, N, m, it in cases:
                 rng = np.random.default_rng(782)
@@ -484,7 +594,7 @@ class SubsetCudaTest(unittest.TestCase):
                     patch.object(utils, "factorALS", side_effect=sharedAls()) as als,
                 ):
                     p0, q0 = gpu.initializeUnsupervised(sub, K, r0)
-                    gpu.sqpRun(sub, p0, q0, np.full(N, 2.0 * m), None, run.copy())
+                    gpu.sqpRun(sub, p0, q0, np.full(N, 2.0 * m), None, run.copy(), subset=True)
                     tiles = gpu._svdTiles(cp, np, G, f, K, defaults.GPU_SVD_WORKSPACE_BYTES)
                     ps = p0
                     p0 = gpu._projectP(cp, np, utils, tiles, q0)

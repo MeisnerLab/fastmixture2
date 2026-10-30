@@ -388,6 +388,9 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             log_path = Path(f"{output}.K3.s42.log")
             self.assertIn(f"Saved log file as {log_path}", text)
             log_text = log_path.read_text()
+            self.assertEqual(log_text.count("ALS iterations:"), 1)
+            self.assertRegex(log_text, r"ALS iterations: [1-9][0-9]*\n")
+            self.assertNotIn("ALS iterations:", text)
             sections = ("Options:", "Method:", "Data:", "Runtime:", "Results:", "Output:")
             self.assertEqual(
                 [log_text.index(section) for section in sections],
@@ -434,6 +437,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             with redirect_stdout(console):
                 app.main(second)
             self.assertIn("Resumed checkpoint at iteration 1.", console.getvalue())
+            self.assertNotIn("ALS iterations:", Path(f"{resumed}.K3.s42.log").read_text())
             with np.load(ckpt, allow_pickle=False) as saved:
                 self.assertEqual(int(saved["iteration"]), 2)
 

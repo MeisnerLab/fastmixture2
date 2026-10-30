@@ -10,6 +10,7 @@ import tempfile
 import uuid
 import zlib
 from contextlib import suppress
+from functools import partial
 from itertools import zip_longest
 from os.path import getsize
 
@@ -806,6 +807,7 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
     if K == 1:
         return np.clip(f[:, None].astype(float), 1e-5, 1.0 - 1e-5), np.ones((N, 1))
 
+    log = None if run is None else run.get("log")
     refine = _subsetMarkers(G, run)
     m = defaults.initializationMarkerCount(M)
     s = initializationMarkers(M, m) if m < M else None
@@ -813,7 +815,7 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
     U, S, V = randomSVD(G, f, K - 1, m, c, defaults.SVD_POWER_ITERATIONS, rng, s)
     if s is not None and not refine:
         return factorSubStream(
-            G, U, S, V, f, s, c, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng
+            G, U, S, V, f, s, c, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng, log=log
         )
     P, Q = factorALS(
         U,
@@ -824,13 +826,14 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
         defaults.ALS_TOLERANCE,
         rng,
         gl=gl,
+        log=log,
     )
     del U, S, V
     if refine:
         if fit is None:
             from fastmixture2 import functions
 
-            fit = functions.likelihoodRun if gl else functions.sqpRun
+            fit = partial(functions.likelihoodRun if gl else functions.sqpRun, subset=True)
         _refineSubset(G, P, Q, s, run, fit, limit)
         P0 = P
         P = _projectP(G, f, Q)
@@ -1283,7 +1286,7 @@ def _finishALS(P, Q, gl=False):
 
 
 ### Alternate the two augmented least-squares maps
-def _factorALS(X, W, iter, tole, rng):
+def _factorALS(X, W, iter, tole, rng, log=None):
     # Reuse float64 factors across sweeps within the memory limit
     if X.size + W.size <= defaults.ALS_CACHE_BYTES // 8:
         try:
@@ -1294,42 +1297,47 @@ def _factorALS(X, W, iter, tole, rng):
     np.clip(P, 1e-5, 1.0 - 1e-5, out=P)
     Q = _alsStep(P, W, X, svd.projectQ)
 
-    for _ in range(iter):
+    n = 0
+    for n in range(1, iter + 1):
         Q0 = Q
         P = _alsStep(Q, X, W, svd.projectP)
         Q = _alsStep(P, W, X, svd.projectQ)
 
         if svd.rmseQ(Q, Q0) < tole:
             break
+    if log is not None:
+        log(f"ALS iterations: {n}")
     return P, Q
 
 
 ### Factor one randomized SVD into ancestry parameters
-def factorALS(U, S, V, f, iter, tole, rng, gl=False):
+def factorALS(U, S, V, f, iter, tole, rng, gl=False, log=None):
     X, W = _alsFactors(U, S, V, f)
-    P, Q = _factorALS(X, W, iter, tole, rng)
+    P, Q = _factorALS(X, W, iter, tole, rng, log=log)
+    del X, W
     return _finishALS(P, Q, gl)
 
 
 ### Fit the SVD subset before one order-preserving full ALS sweep
-def factorSub(U0, U, S, V, f, s, iter, tole, rng, gl=False):
+def factorSub(U0, U, S, V, f, s, iter, tole, rng, gl=False, log=None):
     X, W = _alsFactors(U0, S, V, f[s])
-    P0, Q = _factorALS(X, W, iter, tole, rng)
+    P0, Q = _factorALS(X, W, iter, tole, rng, log=log)
     del X, P0
 
     X = (U, 0.5 * S.astype(np.float64), f)
     P = _alsStep(Q, X, W, svd.projectP)
     Q = _alsStep(P, W, X, svd.projectQ)
+    del X, W
     return _finishALS(P, Q, gl)
 
 
 ### Stream the full-marker SVD projection into one final ALS sweep
-def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng):
+def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng, log=None):
     gl = isLikelihood(G)
     M, N = genotypeShape(G)
     r = U.shape[1]
     X0, W = _alsFactors(U, S, V, f[s])
-    P0, Q = _factorALS(X0, W, iter, tole, rng)
+    P0, Q = _factorALS(X0, W, iter, tole, rng, log=log)
     del X0, P0
 
     A = _alsRegression(Q, W).T
@@ -1363,4 +1371,6 @@ def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng):
         C = _alsQR(P, projected, chunk)
     Q = _alsApply(W, C.T)
     svd.projectQ(Q)
+    del projected, W
+    T = H = Z = None
     return _finishALS(P, Q, gl)

@@ -151,7 +151,6 @@ class GlDispatchTest(unittest.TestCase):
                             self.assertEqual(D["blas"]["solve_p"] is None, fixed)
                             self.assertEqual(D["blas"]["solve"] is not None, K >= 8)
                             self.assertEqual(C["blas"]["solve"] is not None, K >= 8)
-                            self.assertIsNone(D["blas"]["hq"])
                         if "tiled" in D:
                             self.assertNotIn("p32", D["tiled"])
 
@@ -334,7 +333,6 @@ class GlPrecisionCudaTest(unittest.TestCase):
                 D = gpu._likelihoodResidentBackend(cp, np, G, p, q, fixed=fixed, mixed=True)
                 F = gpu._likelihoodResidentBackend(cp, np, G, p, q, fixed=fixed)
                 D["blas"]["m"], D["blas"]["n"] = 71, 43
-                self.assertIsNone(D["blas"]["hq"])
                 self.assertIsNone(F["blas"])
                 for d in (D, F):
                     gpu._prepareSupervision(d, y)
@@ -386,6 +384,50 @@ class GlPrecisionCudaTest(unittest.TestCase):
                     )
                 np.testing.assert_array_equal(G["data"], raw)
         gpu._releaseCuda(cp)
+
+    def test_streamed_pair_preserves_rotations_tails_and_frozen_rows(self):
+        cp = loadCupy()
+        for K in (4, 5, 8, 10):
+            G, p, q = fixture(K, M=257, N=141)
+            G["data"][::17, ::19, 0] *= -1
+            G["data"][3], G["data"][:, 4] = np.float32(1 / 3), np.float32(1 / 3)
+            raw = G["data"].copy()
+            D = gpu._likelihoodStreamedBackend(
+                cp,
+                np,
+                G,
+                p,
+                q,
+                max_bytes=19 * G["data"][0].nbytes,
+                prefetch=False,
+                exact=True,
+                mixed=True,
+            )
+            ny = 80 if K == 8 else 3
+            D = gpu._prepareOptimizer(D, q[-ny:], False)
+            D["tiled"]["m"], D["tiled"]["n"] = 32, 64
+            p, q, p1, p2, q1, q2 = (D[key] for key in ("P", "Q", "p1", "p2", "q1", "q2"))
+            for rot in range(3):
+                with self.subTest(K=K, rotation=rot):
+                    if rot:
+                        self.assertIsNot(p2, D["p2"])
+                    D["sqp"](D, p, q, p1, q1, True)
+                    D["sqp"](D, p1, q1, p2, q2, True)
+                    ref = [x.get() for x in (p1, p2, q1, q2)]
+                    p2.fill(cp.nan)
+                    size = cp.get_default_memory_pool().used_bytes()
+                    self.assertTrue(gpu._streamedPair(D, p, q, p1, p2, q1, q2))
+                    got = [x.get() for x in (p1, p2, q1, q2)]
+                    for a, b in zip(got, ref, strict=True):
+                        np.testing.assert_array_equal(a, b)
+                    self.assertEqual(cp.get_default_memory_pool().used_bytes(), size)
+                    assertValid(got[1], got[3])
+                    np.testing.assert_array_equal(got[3][-ny:], D["y_val"].get())
+                    p, p1, p2 = p2, p, p1
+                    q, q1, q2 = q2, q, q1
+            np.testing.assert_array_equal(G["data"], raw)
+            del D, p, q, p1, p2, q1, q2
+            gpu._releaseCuda(cp)
 
     def test_boundary_fixed_p_fit_preserves_scores_and_final_em_stationarity(self):
         cp = loadCupy()
@@ -623,6 +665,7 @@ class GlTiledPlanTest(unittest.TestCase):
         names = (
             "likelihood_weights32",
             "outer32",
+            "accumulate_q_sqp_likelihood",
             "solve_q_statistics",
             "solve_p_statistics",
             "tile_weights",

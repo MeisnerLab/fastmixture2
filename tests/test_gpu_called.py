@@ -78,7 +78,13 @@ class GpuCalledTest(unittest.TestCase):
                     "Q": np.empty((N, K)),
                 }
                 kern = {
-                    name: None for name in ("packed_weights32", "outer32", "solve_q_statistics")
+                    name: None
+                    for name in (
+                        "packed_weights32",
+                        "outer32",
+                        "solve_q_statistics",
+                        "accumulate_q_packed",
+                    )
                 }
                 W = gpu._blasWorkspace(D, kern)
                 size = sum(W[k].nbytes for k in ("s", "w", "z", "t", "g64", "h64"))
@@ -117,123 +123,6 @@ class GpuCalledTest(unittest.TestCase):
                         ):
                             mode = gpu._selectBackend(cp, np, G, p, q, {"iter": it}, fixed=fixed)
                         self.assertEqual(mode, "resident" if free == size + reserve else "streamed")
-
-    def test_gpu_q_cache_respects_k_and_the_memory_cap(self):
-        cap = defaults.GPU_SQP_Q_CACHE_BYTES
-        for K in range(2, 10):
-            self.assertEqual(gpu._qCacheBytes(3406, K), 0)
-        for K in (10, 12, 16):
-            with self.subTest(K=K):
-                row = 2 * K * (K + 1)
-                self.assertEqual(gpu._qCacheBytes(3406, K), 3406 * row)
-                self.assertEqual(gpu._qCacheBytes(cap // row, K), cap // row * row)
-                self.assertEqual(gpu._qCacheBytes(cap // row + 1, K), 0)
-        D = {"cp": np, "M": 23, "N": 11, "K": 10, "P": np.empty((23, 10)), "Q": np.empty((11, 10))}
-        kern = {name: None for name in ("packed_weights32", "outer32", "solve_q_statistics")}
-        self.assertIsNone(gpu._blasWorkspace(D, kern)["hq"])
-        W = gpu._blasWorkspace(D, kern, reuse=True)
-        self.assertEqual(W["hq"].nbytes, gpu._qCacheBytes(11, 10))
-        self.assertFalse(W["ready"] or W["reuse"])
-        with patch.object(defaults, "GPU_SQP_Q_CACHE_BYTES", 1):
-            self.assertIsNone(gpu._blasWorkspace(D, kern, reuse=True)["hq"])
-
-    def test_gpu_q_cache_is_limited_to_resident_unsupervised_called_fits(self):
-        p, q = np.full((23, 10), 0.4), np.full((11, 10), 0.1)
-        G = packGenotypes(np.zeros((23, 11), dtype=np.uint8))
-        total = 16 << 30
-        cp = SimpleNamespace(
-            cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (total, total))),
-            get_default_memory_pool=lambda: SimpleNamespace(free_all_blocks=lambda: None),
-        )
-        cases = (
-            (G, {"iter": 13}, {}, True),
-            (G, {"iter": 12}, {}, False),
-            (G, {"iter": 100, "off": 1}, {}, False),
-            (G, {"iter": 100}, {"fixed": True}, False),
-            (G, {"iter": 100}, {"y": np.ones(11, dtype=np.uint8)}, False),
-            (kernels.foldView(G, 0, 2, 19), {"iter": 100}, {}, False),
-            (G, {"iter": 100}, {"gl": True}, False),
-        )
-        for data, run, args, expected in cases:
-            with (
-                self.subTest(run=run, args=args, fold="fold" in data),
-                patch.object(gpu, "_residentBackend", return_value="called") as resident,
-                patch.object(gpu, "_likelihoodResidentBackend", return_value="gl") as gl,
-                patch.object(gpu, "_prepareOptimizer", side_effect=lambda D, *_args: D),
-            ):
-                gpu._selectBackend(cp, np, data, p, q, run, **args)
-                if args.get("gl"):
-                    resident.assert_not_called()
-                    gl.assert_called_once()
-                else:
-                    self.assertEqual(resident.call_args.kwargs["reuse"], expected)
-
-    def test_gpu_q_cache_keeps_full_resident_maps_when_memory_is_tight(self):
-        p, q = np.full((23, 10), 0.4), np.full((11, 10), 0.1)
-        G = packGenotypes(np.zeros((23, 11), dtype=np.uint8))
-        total = 16 << 30
-        reserve = max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
-        base = G["data"].nbytes + 12 * (p.size + q.size) + gpu._optimizerBytes(23, 11, 10)
-        base += 8 * p.shape[0] + (64 << 20) + reserve
-        cache = gpu._qCacheBytes(11, 10)
-        for free, expected in ((base + cache, True), (base + cache - 1, False)):
-            cp = SimpleNamespace(
-                cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (free, total))),
-                get_default_memory_pool=lambda: SimpleNamespace(free_all_blocks=lambda: None),
-            )
-            with (
-                self.subTest(free=free),
-                patch.object(gpu, "_residentBackend", return_value="resident") as resident,
-                patch.object(gpu, "_streamedBackend") as streamed,
-                patch.object(gpu, "_prepareOptimizer", side_effect=lambda D, *_args: D),
-            ):
-                self.assertEqual(gpu._selectBackend(cp, np, G, p, q, {"iter": 100}), "resident")
-                self.assertEqual(resident.call_args.kwargs["reuse"], expected)
-                streamed.assert_not_called()
-
-    def test_gpu_q_cache_preserves_the_delay_and_fresh_polishing(self):
-        p, q = np.full((23, 10), 0.4), np.full((11, 10), 0.1)
-        G = packGenotypes(np.zeros((23, 11), dtype=np.uint8))
-        W = {"hq": np.empty((11, 55), dtype=np.float32), "reuse": False}
-        D = {
-            "cp": np,
-            "np": np,
-            "P": p,
-            "Q": q,
-            "M": 23,
-            "N": 11,
-            "K": 10,
-            "mode": "resident",
-            "blas": W,
-        }
-        gpu._prepareOptimizer(D, None, False)
-        seen = []
-
-        def proposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed, tol):
-            seen.append((mixed, W["reuse"]))
-            np.copyto(p1, p)
-            np.copyto(q1, q)
-            return L + 1.0, True
-
-        with (
-            patch.object(gpu, "_selectBackend", return_value=D),
-            patch.object(gpu, "_cudaInfo"),
-            patch.object(gpu, "_sqpProposal", side_effect=proposal),
-            patch.object(gpu, "_finishCuda"),
-        ):
-            gpu._sqpRun(
-                np,
-                np,
-                G,
-                p,
-                q,
-                np.full(11, 46.0),
-                None,
-                {"iter": 14, "tole": 0.0, "check": 100, "quiet": True},
-                0.0,
-                False,
-            )
-        self.assertEqual(seen, [(it <= 12, it == 10) for it in range(1, 15)])
 
     def test_nonfinite_em_confirmation_preserves_accepted_device_state(self):
         for fixed in (False, True):
@@ -591,6 +480,8 @@ class GpuCalledTest(unittest.TestCase):
             seen, lock = set(), threading.Lock()
             completed, failed = set(), False
             active, peak = 0, 0
+            blocked = None
+            hold, started = threading.Event(), threading.Event()
 
             def copy(out, data):
                 nonlocal active, peak
@@ -599,6 +490,9 @@ class GpuCalledTest(unittest.TestCase):
                     active += 1
                     peak = max(peak, active)
                 try:
+                    if data[0, 0] == blocked:
+                        started.set()
+                        hold.wait()
                     if failed and data[0, 0] == 51:
                         raise RuntimeError("copy failed")
                     np.copyto(out, data)
@@ -623,9 +517,7 @@ class GpuCalledTest(unittest.TestCase):
                 "tile_used": [False, False],
             }
             with patch.dict(os.environ, OMP_NUM_THREADS=str(n)):
-                with patch(
-                    "concurrent.futures.ThreadPoolExecutor", wraps=ThreadPoolExecutor
-                ) as pool:
+                with patch.object(gpu, "ThreadPoolExecutor", wraps=ThreadPoolExecutor) as pool:
                     rows = [X.data.copy() for _, _, _, X in gpu._asyncDeviceTiles(D)]
             self.assertEqual(pool.call_count, int(n > 1))
             if n > 1:
@@ -636,6 +528,60 @@ class GpuCalledTest(unittest.TestCase):
             if n < 3:
                 self.assertEqual(len(seen), n)
             np.testing.assert_array_equal(np.concatenate(rows), G)
+            if n > 1:
+                with (
+                    patch.dict(os.environ, OMP_NUM_THREADS=str(n)),
+                    ThreadPoolExecutor(max_workers=n - 1) as workers,
+                ):
+                    D["copy_pool"] = workers
+                    with patch.object(gpu, "ThreadPoolExecutor") as create:
+                        for _ in range(2):
+                            rows = [X.data.copy() for _, _, _, X in gpu._asyncDeviceTiles(D)]
+                            np.testing.assert_array_equal(np.concatenate(rows), G)
+                    create.assert_not_called()
+                    if n == 16:
+                        for close in (True, False):
+                            blocked, failed = (51, False) if close else (57, True)
+                            hold.clear()
+                            started.clear()
+                            ended, errors = threading.Event(), []
+                            tiles = gpu._asyncDeviceTiles(D)
+                            before = D["compute_done"][0].record.call_count
+                            thread = None
+
+                            def finish():
+                                try:
+                                    if close:
+                                        tiles.close()
+                                    else:
+                                        next(tiles)
+                                except Exception as err:
+                                    errors.append(err)
+                                finally:
+                                    ended.set()
+
+                            try:
+                                next(tiles)
+                                self.assertTrue(started.wait(5))
+                                thread = threading.Thread(target=finish, daemon=True)
+                                thread.start()
+                                self.assertFalse(ended.wait(0.05))
+                            finally:
+                                hold.set()
+                                if thread is not None:
+                                    thread.join(5)
+                                blocked, failed = None, False
+                            self.assertFalse(thread.is_alive())
+                            self.assertEqual(active, 0)
+                            self.assertEqual(len(errors), int(not close))
+                            if errors:
+                                self.assertRegex(str(errors[0]), "copy failed")
+                            self.assertEqual(D["compute_done"][0].record.call_count, before + 1)
+                            self.assertTrue(D["tile_used"][0])
+                            rows = [X.data.copy() for _, _, _, X in gpu._asyncDeviceTiles(D)]
+                            np.testing.assert_array_equal(np.concatenate(rows), G)
+                    self.assertEqual(workers.submit(lambda: 1).result(), 1)
+                D.pop("copy_pool")
             if n == 16:
                 completed.clear()
                 failed = True
@@ -767,7 +713,8 @@ class GpuCalledTest(unittest.TestCase):
         starts = []
 
         ### Supply one isolated fold-aware CPU start
-        def initialize(X, k, _rng, strict=True):
+        def initialize(X, k, _rng, strict=True, run=None):
+            self.assertTrue(callable(run["log"]))
             self.assertTrue(isFoldMasked(X))
             self.assertEqual(k, K)
             self.assertIs(strict, False)
@@ -905,17 +852,16 @@ class CudaCalledTest(unittest.TestCase):
                     with np.load(path, allow_pickle=False) as dat:
                         self.assertEqual("P" in dat.files, not fixed)
 
-    def test_cuda_small_blas_maps_refresh_parameters_without_q_cache(self):
+    def test_cuda_small_blas_maps_refresh_parameters(self):
         cp = loadCupy()
         rng = np.random.default_rng(742)
         M, N = 257, 141
-        for K in (4, 5, 8, 10, 16):
+        for K in (4, 5, 8, 10, 12, 16):
             p, q = rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N)
             geno = rng.binomial(2, p @ q.T).astype(np.uint8)
             geno[::13, ::11] = 9
             G = packGenotypes(geno)
             D = gpu._residentBackend(cp, np, G, p, q, mixed=True)
-            self.assertIsNone(D["blas"]["hq"])
             po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
             for mixed in (True, True, False):
                 with self.subTest(K=K, mixed=mixed):
@@ -933,7 +879,122 @@ class CudaCalledTest(unittest.TestCase):
             del D, po, qo
         gpu._releaseCuda(cp)
 
-    def test_cuda_q_cache_keeps_current_gradients_and_fresh_p_statistics(self):
+    def test_cuda_streamed_pair_preserves_rotations_and_tails(self):
+        cp = loadCupy()
+        rng = np.random.default_rng(751)
+        M, N = 257, 141
+        for K in range(4, 11):
+            p = rng.uniform(0.1, 0.9, (M, K))
+            q = rng.dirichlet(np.ones(K), N)
+            geno = rng.binomial(2, p @ q.T).astype(np.uint8)
+            geno[::13, ::11] = 9
+            geno[3], geno[:, 4] = 9, 9
+            B = packGenotypes(geno)["data"]
+            with tempfile.TemporaryDirectory() as dr:
+                path = Path(dr) / "packed.npy"
+                np.save(path, B)
+                raw = np.load(path, mmap_mode="r")
+                G = packedGenotypes(np.asarray(raw), N, mapped=True)
+                D = gpu._streamedBackend(
+                    cp, np, G, p, q, max_bytes=B.nbytes, prefetch=True, exact=True, mixed=True
+                )
+                for key in ("G_cache", "cache_rows", "cache_ready"):
+                    D.pop(key, None)
+                ny = 80 if K == 8 else 3
+                D = gpu._prepareOptimizer(D, q[-ny:], False)
+                p, q, p1, p2, q1, q2 = (D[key] for key in ("P", "Q", "p1", "p2", "q1", "q2"))
+                self.assertTrue(D["async_tiles"])
+                self.assertFalse(D["G_host"].flags.writeable)
+                for x in (p1, p2, q1, q2):
+                    x.fill(cp.nan)
+                with patch.object(gpu, "_streamedQMap", side_effect=AssertionError("No scratch")):
+                    self.assertFalse(gpu._streamedPair(D, p, q, p1, p2, q1, q2))
+                for x in (p1, p2, q1, q2):
+                    self.assertTrue(np.isnan(x.get()).all())
+                del x
+                W = D["tiled"]
+                D["chunk"] = 19
+                W["m"], W["n"] = 32, 64
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    D["copy_pool"] = pool
+                    for rot in range(3):
+                        with self.subTest(K=K, rotation=rot):
+                            if rot:
+                                self.assertIsNot(p2, D["p2"])
+                            D["map"](D, p, q, p1, q1, True)
+                            D["map"](D, p1, q1, p2, q2, True)
+                            ref = [x.get() for x in (p1, p2, q1, q2)]
+                            p2.fill(cp.nan)
+                            size = cp.get_default_memory_pool().used_bytes()
+                            self.assertTrue(gpu._streamedPair(D, p, q, p1, p2, q1, q2))
+                            got = [x.get() for x in (p1, p2, q1, q2)]
+                            for a, b in zip(got, ref, strict=True):
+                                np.testing.assert_array_equal(a, b)
+                            self.assertEqual(cp.get_default_memory_pool().used_bytes(), size)
+                            assertValid(got[1], got[3])
+                            np.testing.assert_array_equal(got[3][-ny:], D["y_val"].get())
+                            p, p1, p2 = p2, p, p1
+                            q, q1, q2 = q2, q, q1
+                np.testing.assert_array_equal(raw, B)
+                del D, W, p, q, p1, p2, q1, q2, G, raw
+            gpu._releaseCuda(cp)
+
+    def test_cuda_exact_q_shards_preserve_native_solves_and_frozen_tails(self):
+        cp = loadCupy()
+        rng = np.random.default_rng(748)
+        M, N = 257, 141
+        geno = rng.integers(0, 3, (M, N), dtype=np.uint8)
+        geno[::13, ::11] = 9
+        G = packGenotypes(geno)
+        for K in (4, 5, 8, 10, 16):
+            p, q = rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N)
+            D = gpu._residentBackend(cp, np, G, p, q, mixed=True)
+            gpu._prepareSupervision(D, q[-3:])
+            W = D["blas"]
+            W["g64"], W["h64"] = W["g64"][:37], W["h64"][:37]
+            out, ref = cp.empty_like(D["Q"]), cp.empty_like(D["Q"])
+            D["blas"] = None
+            gpu._residentQMap(D, D["P"], D["Q"], ref)
+            D["blas"] = W
+            fns = (None,) if W["solve"] is None else (W["solve"], None)
+            for solve in fns:
+                with self.subTest(K=K, cooperative=solve is not None):
+                    W["solve"] = solve
+                    gpu._residentQMap(D, D["P"], D["Q"], out)
+                    np.testing.assert_array_equal(out.get(), ref.get())
+                    np.testing.assert_array_equal(out[-3:].get(), q[-3:])
+            del D, W, out, ref
+        gpu._releaseCuda(cp)
+
+    def test_cuda_exact_phase_releases_mixed_storage_without_changing_maps(self):
+        cp = loadCupy()
+        rng = np.random.default_rng(749)
+        M, N = 257, 141
+        G = packGenotypes(rng.integers(0, 3, (M, N), dtype=np.uint8))
+        for K in (5, 16, 17, 32):
+            p, q = rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N)
+            for resident in (False, True):
+                with self.subTest(K=K, resident=resident):
+                    D = (
+                        gpu._residentBackend(cp, np, G, p, q, mixed=True)
+                        if resident
+                        else gpu._streamedBackend(
+                            cp, np, G, p, q, max_bytes=2048, prefetch=False, exact=True, mixed=True
+                        )
+                    )
+                    po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
+                    D["map"](D, D["P"], D["Q"], po, qo)
+                    ref = po.get(), qo.get()
+                    before = cp.get_default_memory_pool().used_bytes()
+                    gpu._releaseMixed(D)
+                    self.assertLess(cp.get_default_memory_pool().used_bytes(), before)
+                    D["map"](D, D["P"], D["Q"], po, qo)
+                    np.testing.assert_array_equal(po.get(), ref[0])
+                    np.testing.assert_array_equal(qo.get(), ref[1])
+                    del D, po, qo
+        gpu._releaseCuda(cp)
+
+    def test_cuda_q_curvature_refreshes_after_parameter_updates(self):
         cp = loadCupy()
         rng = np.random.default_rng(741)
         M, N = 257, 141
@@ -941,110 +1002,54 @@ class CudaCalledTest(unittest.TestCase):
         geno[::13, ::11] = 9
         G = packGenotypes(geno)
         for K in (10, 12, 16):
-            with self.subTest(K=K):
-                p, q = rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N)
-                D = gpu._residentBackend(cp, np, G, p, q, mixed=True, reuse=True)
+            p, q = rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N)
+            D = gpu._residentBackend(cp, np, G, p, q, mixed=True)
+            W = D["blas"]
+            W["m"], W["n"] = 64, 64
+            po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
+            pf, qf = cp.empty_like(po), cp.empty_like(qo)
+            solve, tile = W["solve_q"], W["solve"]
+            states, prev = [], None
+
+            def record(grid, block, args):
+                tiled = len(args) == 8
+                i = 4 if tiled else 3
+                states.append((args[i].copy(), args[i + 1].copy()))
+                (tile if tiled else solve)(grid, block, args)
+
+            W["solve_q"] = record
+            W["solve"] = record if tile is not None else None
+            for step in range(2):
+                p, q = 0.99 * p + 0.005, 0.99 * q + 0.01 / K
+                a, b = cp.asarray(p), cp.asarray(q)
                 F = gpu._residentBackend(cp, np, G, p, q, mixed=True)
-                W, V = D["blas"], F["blas"]
-                W["m"], W["n"] = V["m"], V["n"] = 64, 64
-                po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
-                pf, qf = cp.empty_like(po), cp.empty_like(qo)
-                states = []
-                solve, tile = W["solve_q"], W["solve"]
-
-                def record(grid, block, args):
-                    tiled = len(args) == 8
-                    i = 4 if tiled else 3
-                    states.append((args[i].copy(), args[i + 1].copy()))
-                    (tile if tiled else solve)(grid, block, args)
-
-                W["solve_q"] = V["solve_q"] = record
-                W["solve"] = V["solve"] = record if tile is not None else None
-                W["reuse"] = True
-                gpu._blasMap(D, D["P"], D["Q"], qo, True)
-                h = W["hq"].copy()
-                self.assertTrue(W["ready"])
-                gpu._blasMap(F, F["P"], F["Q"], qf, True)
-                np.testing.assert_array_equal(qo.get(), qf.get())
-                np.testing.assert_array_equal(
-                    h.get(), cp.concatenate([x[1] for x in states[:3]]).astype(cp.float32).get()
-                )
-                a, b = cp.asarray(0.99 * p + 0.005), cp.asarray(0.99 * q + 0.01 / K)
-                states.clear()
-                gpu._blasMap(D, a, b, qo, True)
-                gpu._blasMap(F, a, b, qf, True)
-                for old, fresh in zip(states[:3], states[3:], strict=True):
-                    np.testing.assert_array_equal(old[0].get(), fresh[0].get())
-                np.testing.assert_array_equal(W["hq"].get(), h.get())
-                np.testing.assert_array_equal(
-                    cp.concatenate([x[1] for x in states[:3]]).get(), h.get()
-                )
-                self.assertGreater(
-                    float(cp.max(cp.abs(cp.concatenate([x[1] for x in states[3:]]) - h)).get()), 0.0
-                )
-                gpu._blasMap(D, a, qo, po, False)
-                gpu._blasMap(F, a, qo, pf, False)
-                np.testing.assert_array_equal(po.get(), pf.get())
-                assertValid(po.get(), qo.get())
-                D["map"](D, a, b, po, qo)
-                F["map"](F, a, b, pf, qf)
-                np.testing.assert_array_equal(po.get(), pf.get())
-                np.testing.assert_array_equal(qo.get(), qf.get())
-                np.testing.assert_array_equal(W["hq"].get(), h.get())
-        cp.get_default_memory_pool().free_all_blocks()
-
-    def test_cuda_weak_cached_proposals_retry_fresh_before_other_rescues(self):
-        cp = loadCupy()
-        rng = np.random.default_rng(741)
-        M, N, K = 257, 141, 10
-        p, q = rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N)
-        geno = rng.binomial(2, p @ q.T).astype(np.uint8)
-        geno[::13, ::11] = 9
-        G = packGenotypes(geno)
-        q_nrm = 2.0 * np.count_nonzero(geno != 9, axis=0)
-        fn = gpu._sqpProposal
-        for kind in ("rejected", "weak", "nonfinite"):
-            seen = []
-            forced = False
-
-            def proposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed, tol):
-                nonlocal forced
-                reuse = D["blas"]["reuse"]
-                seen.append((mixed, reuse, Z["n"], L))
-                out = fn(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed, tol)
-                if reuse and not forced:
-                    forced = True
-                    val = (
-                        L - 1.0
-                        if kind == "rejected"
-                        else (L + tol * 0.5 if kind == "weak" else np.nan)
-                    )
-                    return val, out[1]
-                return out
-
-            with (
-                self.subTest(kind=kind),
-                patch.object(defaults, "GPU_SQP_Q_REUSE_DELAY", 0),
-                patch.object(gpu, "_sqpProposal", side_effect=proposal),
-            ):
-                a, b = p.copy(), q.copy()
-                L = kernels.loglikeMissing(G, a, b)
-                res = gpu.sqpRun(
-                    G,
-                    a,
-                    b,
-                    q_nrm,
-                    None,
-                    {"iter": 6, "tole": 1e-9, "check": 100, "quiet": True},
-                    L0=L,
-                )
-            self.assertTrue(forced)
-            idx = next(i for i, x in enumerate(seen) if x[1])
-            self.assertEqual(seen[idx + 1], (True, False, 0, seen[idx][3]))
-            self.assertGreaterEqual(res["like"], L)
-            self.assertAlmostEqual(res["like"], kernels.loglikeMissing(G, a, b), places=8)
-            assertValid(a, b)
-        cp.get_default_memory_pool().free_all_blocks()
+                V = F["blas"]
+                V["m"], V["n"] = 64, 64
+                V["solve_q"] = record
+                V["solve"] = record if tile is not None else None
+                with self.subTest(K=K, step=step):
+                    states.clear()
+                    gpu._blasMap(D, a, b, qo, True)
+                    got = [cp.concatenate([x[i] for x in states]).get() for i in (0, 1)]
+                    states.clear()
+                    gpu._blasMap(F, F["P"], F["Q"], qf, True)
+                    ref = [cp.concatenate([x[i] for x in states]).get() for i in (0, 1)]
+                    for x, y in zip(got, ref, strict=True):
+                        np.testing.assert_array_equal(x, y)
+                    np.testing.assert_array_equal(qo.get(), qf.get())
+                    if prev is not None:
+                        for x, y in zip(got, prev, strict=True):
+                            self.assertGreater(float(np.max(np.abs(x - y))), 0.0)
+                    prev = got
+                    for mixed in (True, False):
+                        D["map"](D, a, b, po, qo, mixed)
+                        F["map"](F, F["P"], F["Q"], pf, qf, mixed)
+                        np.testing.assert_array_equal(po.get(), pf.get())
+                        np.testing.assert_array_equal(qo.get(), qf.get())
+                        assertValid(po.get(), qo.get())
+                del F, V
+            del D, W, po, qo, pf, qf
+        gpu._releaseCuda(cp)
 
     def test_cuda_tiled_blas_maps_match_cpu_with_tails_folds_and_supervision(self):
         cp = loadCupy()

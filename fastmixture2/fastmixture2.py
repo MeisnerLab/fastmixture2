@@ -577,7 +577,11 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
             if run.get("random_init", False):
                 P, Q = utils.initializeRandom(X, K, rng)
             else:
-                P, Q = utils.initializeUnsupervised(X, K, rng, strict=False)
+
+                def log(val):
+                    functions.logInfo(run, f"CV fold {f + 1}: {val}")
+
+                P, Q = utils.initializeUnsupervised(X, K, rng, strict=False, run={"log": log})
         f_run = dict(run)
         f_run.pop("log", None)
         f_run["quiet"] = True
@@ -920,8 +924,9 @@ def _run(args, stack):
         else:
             P, Q = resumed[:2]
 
-    # Release pooled frequencies after initialization
-    G.pop("freq", None)
+    # Restarts reuse pooled frequencies for full-marker projection
+    if not args.restarts:
+        G.pop("freq", None)
 
     # Reject input changes during parsing or initialization
     if inputKey(args) != src_key:
@@ -955,6 +960,7 @@ def _run(args, stack):
     if args.restarts:
         rs_rng = np.random.default_rng(np.random.SeedSequence([args.seed, 0x5253]))
         res = functions.restartRun(G, P, Q, q_nrm, rs_rng, run, res, args.restarts)
+        G.pop("freq", None)
 
     # Refit isolated entry-masked folds from scalable or exact starts
     if args.cv is not None:

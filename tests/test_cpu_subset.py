@@ -77,6 +77,60 @@ class ProjectionTest(unittest.TestCase):
 
 ### Check subset eligibility and preservation of existing initialization profiles
 class SubsetPlanTest(unittest.TestCase):
+    def test_als_releases_dead_factors_and_tiles_before_conversion(self):
+        M, N, K, m, chunk = 19, 23, 3, 7, 5
+        rng = np.random.default_rng(786)
+        G = packGenotypes(rng.integers(0, 3, (M, N), dtype=np.uint8))
+        f = np.empty(M, dtype=np.float32)
+        kernels.estimateFreq(G, f)
+        s = utils.initializationMarkers(M, m)
+        U, S, V = utils.randomSVD(G, f, K - 1, m, chunk, 1, rng, s)
+        full = rng.normal(size=(M, K - 1)).astype(np.float32)
+        full[s] = U
+        factors, finish = utils._alsFactors, utils._finishALS
+        empty, contiguous = np.empty, np.ascontiguousarray
+        refs = []
+
+        def factor(*args):
+            out = factors(*args)
+            refs.extend(weakref.ref(a) for a in out)
+            return out
+
+        def alloc(shape, *args, **kw):
+            out = empty(shape, *args, **kw)
+            if out.shape in ((chunk, N), (chunk, K - 1)):
+                refs.append(weakref.ref(out))
+            return out
+
+        def layout(*args, **kw):
+            out = contiguous(*args, **kw)
+            if out.shape == (N, K - 1):
+                refs.append(weakref.ref(out))
+            return out
+
+        def done(P, Q, gl=False):
+            self.assertTrue(all(ref() is None for ref in refs))
+            return finish(P, Q, gl)
+
+        for mode in ("subset", "full", "streamed"):
+            refs.clear()
+            with (
+                self.subTest(mode=mode),
+                patch.object(utils, "_alsFactors", new=factor),
+                patch.object(utils, "_finishALS", new=done),
+                patch.object(np, "empty", new=alloc),
+                patch.object(np, "ascontiguousarray", new=layout),
+            ):
+                draw = np.random.default_rng(41)
+                if mode == "subset":
+                    P, Q = utils.factorALS(U, S, V, f[s], 2, 0.0, draw)
+                elif mode == "full":
+                    P, Q = utils.factorSub(U, full, S, V, f, s, 2, 0.0, draw)
+                else:
+                    P, Q = utils.factorSubStream(G, U, S, V, f, s, chunk, 2, 0.0, draw)
+                self.assertEqual(len(refs), 5 if mode == "streamed" else 2)
+                assertValid(P, Q)
+
     def test_retained_factors_and_scratch_have_bounded_lifetimes(self):
         M, N, K, m = 67, 43, 3, 20
         G = packGenotypes(np.ones((M, N), dtype=np.uint8))
@@ -92,7 +146,8 @@ class SubsetPlanTest(unittest.TestCase):
             refs["P"] = weakref.ref(p)
             return p, q
 
-        def fit(X, P, Q, nrm, y, run):
+        def fit(X, P, Q, nrm, y, run, subset=False):
+            self.assertTrue(subset)
             self.assertTrue(all(refs[name]() is None for name in ("U", "S", "V")))
             refs["X"] = weakref.ref(X["data"])
             P[:] = np.linspace(0.1, 0.9, m * K).reshape(m, K)
@@ -202,15 +257,86 @@ class SubsetPlanTest(unittest.TestCase):
 
 ### Compare the public initializer with native SQP and an explicit seeded pipeline
 class SubsetKernelTest(unittest.TestCase):
+    def test_subset_handoff_keeps_accepted_state_without_em_maps(self):
+        rng = np.random.default_rng(795)
+        g = rng.integers(0, 3, (139, 53), dtype=np.uint8)
+        g[::13, ::7] = 9
+        G = packGenotypes(g)
+        nrm = np.full(53, 278.0)
+        shared.countPackedRows(G["data"], nrm, 53)
+        p0 = rng.uniform(0.1, 0.9, (139, 5))
+        q0 = rng.dirichlet(np.ones(5), 53)
+        candidate = functions._sqpCandidate
+        for mode in ("small gain", "rejected proposal", "nonfinite proposal", "iteration budget"):
+            calls, expected, saved = [], {}, []
+
+            def step(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, y, tol):
+                calls.append(True)
+                L1, first = candidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, y, tol)
+                if mode == "rejected proposal":
+                    return L - 1.0, first
+                if mode == "nonfinite proposal":
+                    return np.nan, first
+                expected.update(
+                    p=(P1 if first else P2).copy(), q=(Q1 if first else Q2).copy(), like=L1
+                )
+                return L1, first
+
+            def save(P, Q, L, it):
+                saved.append((P.copy(), Q.copy(), L, it))
+
+            opt = {
+                "iter": 5,
+                "tole": 1e9 if mode == "small gain" else 0.0,
+                "check": 1,
+                "quiet": True,
+                "save": save,
+            }
+            before = opt.copy()
+            p, q = p0.copy(), q0.copy()
+            with (
+                self.subTest(mode=mode),
+                patch.object(functions, "_sqpCandidate", side_effect=step),
+                patch.object(functions, "_emCandidate", side_effect=AssertionError("Subset EM/QN")),
+            ):
+                res = functions.sqpRun(G, p, q, nrm, None, opt, subset=True)
+            limit = mode == "iteration budget"
+            self.assertEqual(res["status"], "iteration limit" if limit else "subset handoff")
+            self.assertFalse(res["conv"])
+            self.assertEqual(res["iter"], 5 if limit else 1)
+            self.assertEqual(len(calls), res["iter"])
+            self.assertEqual(opt, before)
+            if mode in ("rejected proposal", "nonfinite proposal"):
+                np.testing.assert_array_equal(p, p0)
+                np.testing.assert_array_equal(q, q0)
+            else:
+                np.testing.assert_array_equal(p, expected["p"])
+                np.testing.assert_array_equal(q, expected["q"])
+                self.assertEqual(res["like"], expected["like"])
+            np.testing.assert_array_equal(saved[-1][0], p)
+            np.testing.assert_array_equal(saved[-1][1], q)
+            self.assertEqual(saved[-1][2:], (res["like"], res["iter"]))
+            np.testing.assert_allclose(
+                res["like"], kernels.loglikeMissing(G, p, q), atol=1e-8, rtol=5e-13
+            )
+            assertValid(p, q)
+
+        p, q = p0.copy(), q0.copy()
+        opt = {"iter": 5, "tole": 1e9, "check": 1, "quiet": True}
+        with patch.object(functions, "_emCandidate", wraps=functions._emCandidate) as em:
+            res = functions.sqpRun(G, p, q, nrm, None, opt)
+        self.assertTrue(res["conv"])
+        self.assertGreater(em.call_count, 0)
+
     def test_cli_keeps_subset_logs_and_checkpoints_separate(self):
         rng = np.random.default_rng(794)
         M, N, K, m = 139, 53, 6, 67
         g = rng.integers(0, 3, (M, N), dtype=np.uint8)
         sqp, seen = functions.sqpRun, []
 
-        def fit(G, P, Q, nrm, y, run, L0=None, fixed=False):
-            res = sqp(G, P, Q, nrm, y, run, L0=L0, fixed=fixed)
-            seen.append((P.shape[0], run.copy(), res))
+        def fit(G, P, Q, nrm, y, run, L0=None, fixed=False, subset=False):
+            res = sqp(G, P, Q, nrm, y, run, L0=L0, fixed=fixed, subset=subset)
+            seen.append((P.shape[0], run.copy(), res, subset))
             return res
 
         with tempfile.TemporaryDirectory() as dr:
@@ -233,6 +359,7 @@ class SubsetKernelTest(unittest.TestCase):
             ):
                 app.main(args)
             self.assertEqual([x[0] for x in seen], [m, M])
+            self.assertEqual([x[3] for x in seen], [True, False])
             for key in ("save", "off", "log"):
                 self.assertNotIn(key, seen[0][1])
             self.assertIn("save", seen[1][1])
@@ -251,6 +378,8 @@ class SubsetKernelTest(unittest.TestCase):
                 like, kernels.loglikeMissing(packGenotypes(g), p, q), atol=1e-7, rtol=2e-13
             )
             text = Path(f"{output}.K{K}.s42.log").read_text()
+            self.assertEqual(text.count("ALS iterations:"), 1)
+            self.assertRegex(text, r"ALS iterations: [1-3]\n")
             self.assertEqual(text.count("Subset refinement:"), 1)
             self.assertIn(f"Subset refinement: {m} SNPs |", text)
             self.assertEqual(text.count("power iterations"), 1)
@@ -285,14 +414,15 @@ class SubsetKernelTest(unittest.TestCase):
                 "init": {"stale": True},
             }
 
-            def refine(X, P, Q, nrm, y, opts):
+            def refine(X, P, Q, nrm, y, opts, subset=False):
+                self.assertTrue(subset)
                 self.assertEqual(
                     opts, {"iter": it, "tole": 7e-10, "check": 1, "quiet": True, "gpu": False}
                 )
                 self.assertIsNone(y)
                 np.testing.assert_array_equal(X["data"], sub["data"])
                 np.testing.assert_array_equal(nrm, np.full(N, 2.0 * m))
-                return fit(X, P, Q, nrm, y, opts)
+                return fit(X, P, Q, nrm, y, opts, subset=subset)
 
             with (
                 self.subTest(K=K),
@@ -310,6 +440,7 @@ class SubsetKernelTest(unittest.TestCase):
                     np.full(N, 2.0 * m),
                     None,
                     {"iter": it, "tole": 7e-10, "check": 1, "quiet": True},
+                    subset=True,
                 )
                 ps = p0
                 p0 = utils._projectP(G, f, q0)
@@ -322,8 +453,11 @@ class SubsetKernelTest(unittest.TestCase):
                 save.assert_not_called()
                 self.assertEqual(run["init"]["markers"], m)
                 self.assertEqual(run["init"]["iter"], it)
-                self.assertEqual(len(messages), 1)
-                self.assertIn(f"{m} SNPs | {it} SQP iterations", messages[0])
+                self.assertEqual(len(messages), 2)
+                self.assertTrue(messages[0].startswith("ALS iterations: "))
+                self.assertGreaterEqual(int(messages[0].split(": ")[1]), 1)
+                self.assertLessEqual(int(messages[0].split(": ")[1]), it)
+                self.assertIn(f"{m} SNPs | {it} SQP iterations", messages[1])
                 self.assertEqual(r0.bit_generator.state, r1.bit_generator.state)
                 np.testing.assert_allclose(p, p0, atol=2e-6, rtol=0)
                 np.testing.assert_allclose(q, q0, atol=2e-6, rtol=0)

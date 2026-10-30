@@ -7,9 +7,10 @@ import json
 import tempfile
 import unittest
 import weakref
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -77,6 +78,23 @@ class PlinkFilesTest(unittest.TestCase):
         gc.collect()
         self.assertIsNotNone(ref())
         self.assertTrue(np.isfinite(kernels.loglike(view, np.full((M, 1), 0.5), np.ones((N, 1)))))
+
+    def test_access_advice_covers_readonly_mapped_parts(self):
+        G, _, _, _ = utils.readPlink(self.paths)
+        seen = []
+        with ExitStack() as stack:
+            for i, part in enumerate(G["data"].parts):
+
+                def advise(value, i=i):
+                    seen.append((i, value))
+
+                stack.enter_context(patch.object(part, "_mmap", SimpleNamespace(madvise=advise)))
+            stack.enter_context(
+                patch.object(plink, "mmap", SimpleNamespace(MADV_RANDOM=1, MADV_NORMAL=0))
+            )
+            plink.mappedAdvice(G["data"], np, "MADV_RANDOM")
+            plink.mappedAdvice(G["data"], np, "MADV_NORMAL")
+        self.assertEqual(seen, [(i, value) for value in (1, 0) for i in range(3)])
 
     def test_access_never_gathers_outside_the_requested_window(self):
         G, _, _, _ = utils.readPlink(self.paths)

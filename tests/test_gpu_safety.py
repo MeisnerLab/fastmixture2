@@ -2,6 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
+import os
 import tempfile
 import unittest
 import weakref
@@ -40,6 +41,65 @@ def _cupy(free=0, total=16 << 30):
 
 ### Check GPU validation and allocation fallbacks
 class GpuSafetyTest(unittest.TestCase):
+    def test_gpu_mixed_release_preserves_exact_buffers_and_drops_owners(self):
+        cp = object()
+        drop = ("s32", "w32", "z32", "t32", "p32", "q32", "weights32", "outer32", "cast_outer")
+        keep = ("s", "w", "z", "t", "g", "h", "tab", "weights", "outer", "solve")
+        cases = (
+            (
+                "blas",
+                "resident",
+                10,
+                ("p", "q", "w", "z", "t", "weights", "outer", "solve_p"),
+                ("s", "g64", "h64", "q_acc", "solve_q", "solve"),
+            ),
+            ("tiled", "resident", 32, drop, keep),
+            ("tiled", "streamed", 32, drop, keep),
+            ("tiled", "streamed", 5, drop, keep),
+            ("tiled", "streamed", 16, drop, keep),
+        )
+        for key, mode, k, drop, keep in cases:
+            D = {"cp": cp, "mode": mode, "K": k}
+            D[key] = {name: np.empty(1) for name in (*drop, *keep)}
+            extra = {}
+            if key == "blas":
+                D["tiled"] = {name: np.empty(1) for name in ("s", "g", "h", "tab")}
+                extra = {name: weakref.ref(value) for name, value in D["tiled"].items()}
+            if mode == "streamed" and k <= 16:
+                D["g_q"], D["H_q"] = D[key]["g"], D[key]["h"]
+                drop, keep = tuple(name for name in D[key] if name not in ("g", "h")), ("g", "h")
+            dead = [weakref.ref(D[key][name]) for name in drop]
+            live = {name: weakref.ref(D[key][name]) for name in keep}
+
+            def release(value, sync=True):
+                self.assertIs(value, cp)
+                self.assertFalse(sync)
+                self.assertTrue(all(ref() is None for ref in dead))
+                self.assertTrue(all(ref() is not None for ref in live.values()))
+                if mode == "streamed" and k <= 16:
+                    self.assertNotIn("tiled", D)
+                    self.assertIs(D["g_q"], live["g"]())
+                    self.assertIs(D["H_q"], live["h"]())
+                else:
+                    self.assertEqual(set(D[key]), set(keep))
+                    for name, ref in live.items():
+                        self.assertIs(D[key][name], ref())
+                for name, ref in extra.items():
+                    self.assertIs(D["tiled"][name], ref())
+
+            with (
+                self.subTest(workspace=key, mode=mode, K=k),
+                patch.object(gpu, "_releaseCuda", side_effect=release) as cleanup,
+            ):
+                gpu._releaseMixed(D)
+                cleanup.assert_called_once_with(cp, sync=False)
+                gpu._releaseMixed(D)
+                cleanup.assert_called_once_with(cp, sync=False)
+        with patch.object(gpu, "_releaseCuda") as cleanup:
+            for D in ({"cp": cp}, {"cp": cp, "blas": None}, {"cp": cp, "tiled": {}}):
+                gpu._releaseMixed(D)
+            cleanup.assert_not_called()
+
     def test_gpu_final_parameters_share_cpu_output_precision(self):
         p = np.array([[1e-5, 0.123456789123, 0.5], [0.99999, 0.7, 0.3]])
         q = np.array([[0.123456789123, 0.4, 0.476543210877], [1e-5, 0.5, 0.49999]])
@@ -342,6 +402,7 @@ class GpuSafetyTest(unittest.TestCase):
         kern = {
             "packed_weights32": weights,
             "outer32": outer,
+            "accumulate_q_packed": None,
             "solve_q_statistics": solveQ,
             "solve_p_statistics": solveP,
         }
@@ -832,15 +893,26 @@ class GpuSafetyTest(unittest.TestCase):
         G, P, Q, q_nrm = _state()
         cp, pool, pinned = _cupy()
         run = {"iter": 1, "tole": 0.0, "check": 1}
+        workers = []
+
+        def failed(_cp, _np, _G, _P, _Q, _nrm, _y, opt, _L0, _fixed):
+            workers.append(opt["_copy_pool"])
+            workers[-1].submit(lambda: None).result()
+            raise RuntimeError("failed")
+
         with (
+            patch.dict(os.environ, OMP_NUM_THREADS="2"),
             patch.object(gpu, "_loadCupy", return_value=cp),
-            patch.object(gpu, "_sqpRun", side_effect=RuntimeError("failed")),
+            patch.object(gpu, "_sqpRun", side_effect=failed),
             self.assertRaisesRegex(RuntimeError, "failed"),
         ):
             gpu.sqpRun(G, P, Q, q_nrm, None, run)
         pool.free_all_blocks.assert_called_once()
         pinned.free_all_blocks.assert_called_once()
         cp.cuda.runtime.deviceSynchronize.assert_called_once()
+        self.assertNotIn("_copy_pool", run)
+        with self.assertRaisesRegex(RuntimeError, "shutdown"):
+            workers[0].submit(lambda: None)
 
 
 if __name__ == "__main__":

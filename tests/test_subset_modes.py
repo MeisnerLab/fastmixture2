@@ -18,7 +18,9 @@ from fastmixture2 import defaults, functions, gpu, kernels, shared, utils
 def checkPipeline(test, device, N, M=139, mapped=False, streamed=False):
     K, m = 3, 50
     init = gpu.initializeUnsupervised if device else utils.initializeUnsupervised
+    module = gpu if device else functions
     for kind in ("packed", "likelihood"):
+        fit = module.likelihoodRun if kind == "likelihood" else module.sqpRun
         G, _, _, _ = makeEmFixture(kind, M, N, K)
         f = np.empty(M, dtype=np.float32)
         kernels.estimateFreq(G, f, empty=-1.0)
@@ -68,7 +70,7 @@ def checkPipeline(test, device, N, M=139, mapped=False, streamed=False):
             patch.object(gpu, "_selectBackend", side_effect=backend),
         ):
             ps, q0 = init(X, K, r0)
-            functions.hybridRun(X, ps, q0, nrm, None, run.copy())
+            fit(X, ps, q0, nrm, None, run.copy(), subset=True)
             before = q0.copy()
             if device:
                 cp = loadCupy()

@@ -11,7 +11,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import _unpack, assertValid, cpuSqp, foldMask, makeEmFixture, packGenotypes
 
-from fastmixture2 import defaults, functions, kernels, shared, sqp
+from fastmixture2 import defaults, functions, kernels, plink, shared, sqp
 
 
 ### Compare tiled CPU maps across storage layouts
@@ -294,6 +294,209 @@ class CpuScalingTest(unittest.TestCase):
 
 ### Check BLAS statistics, workspaces and threading
 class BlasTest(unittest.TestCase):
+    def test_mapped_q_prefault_preserves_maps_and_skips_other_storage(self):
+        G, P, Q, _ = makeEmFixture("packed", 139, 137, 5)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "packed.bin"
+            path.write_bytes(G["data"].tobytes())
+            raw = np.memmap(path, np.uint8, "r", shape=G["data"].shape)
+            G = kernels.packedGenotypes(raw, Q.shape[0], mapped=True)
+            S = functions.sqpState(P, Q, 31, 43)
+            p, q, pr, qr = (np.empty_like(P), np.empty_like(Q), np.empty_like(P), np.empty_like(Q))
+            with patch.object(shared, "prefaultPacked"):
+                functions.sqpMap(G, P, Q, pr, qr, S)
+            with patch.object(shared, "prefaultPacked", wraps=shared.prefaultPacked) as touch:
+                functions.sqpMap(G, P, Q, p, q, S)
+                self.assertEqual(
+                    [(x.args[1], x.args[2]) for x in touch.call_args_list],
+                    [(0, 43), (43, 86), (86, 129), (129, 137)],
+                )
+                np.testing.assert_array_equal(p, pr)
+                np.testing.assert_array_equal(q, qr)
+                touch.reset_mock()
+                full = functions.sqpState(P, Q, 31, Q.shape[0])
+                functions.sqpMap(G, P, Q, p, q, full)
+                touch.assert_not_called()
+                markers = np.arange(P.shape[0], dtype=np.uint32)
+                weights = np.ones(markers.size, dtype=np.uint32)
+                functions.sqpMap(G, P, Q, p, q, S, markers=markers, weights=weights)
+                touch.assert_not_called()
+                for mapped, writable in ((False, False), (True, True)):
+                    X = G["data"].copy()
+                    X.flags.writeable = writable
+                    H = kernels.packedGenotypes(X, Q.shape[0], mapped=mapped)
+                    functions.sqpMap(H, P, Q, p, q, S)
+                    touch.assert_not_called()
+                H, a, b, _ = makeEmFixture("likelihood", 139, 137, 5)
+                with patch.object(sqp, "updateBlas"):
+                    functions.sqpMap(H, a, b, p, q, S)
+                touch.assert_not_called()
+                scored = functions.sqpState(P, Q, 31, 43, score=True)
+                functions._sqpScore(G, P, Q, scored)
+                touch.reset_mock()
+                functions.sqpMap(G, P, Q, p, q, scored)
+                touch.assert_not_called()
+
+    def test_packed_prefault_covers_partitioned_rows_and_wide_sample_windows(self):
+        rng = np.random.default_rng(1861)
+        B = rng.integers(0, 256, (17, 20_003), dtype=np.uint8)
+        B.flags.writeable = False
+        X = plink.PackedFiles((B[:1], B[1:9], B[9:]))
+        for b, e in ((0, 1), (3, 4), (3, 4099), (11, 80_009)):
+            shared.prefaultPacked(B, b, e)
+            shared.prefaultPacked(None, b, e, rows=X.rows)
+        np.testing.assert_array_equal(np.vstack(X.parts), B)
+
+    def test_q_advice_restores_normal_before_p_and_after_failure(self):
+        G, P, Q, _ = makeEmFixture("packed", 43, 37, 5)
+        S = functions.sqpState(P, Q, 17, 13)
+        p, q, pr, qr = np.empty_like(P), np.empty_like(Q), np.empty_like(P), np.empty_like(Q)
+        with patch.object(plink, "mappedAdvice"):
+            functions.sqpMap(G, P, Q, pr, qr, S)
+        events = []
+        fn = sqp.updateBlas
+
+        def advise(X, lib, name):
+            self.assertIs(X, G["data"])
+            self.assertIs(lib, np)
+            events.append(name)
+
+        def update(*args, **kwargs):
+            events.append("q" if args[9] else "p")
+            return fn(*args, **kwargs)
+
+        with (
+            patch.object(plink, "mappedAdvice", side_effect=advise),
+            patch.object(sqp, "updateBlas", side_effect=update),
+        ):
+            functions.sqpMap(G, P, Q, p, q, S)
+            self.assertEqual(events, ["MADV_RANDOM", "q", "q", "q", "MADV_NORMAL", "p", "p", "p"])
+            np.testing.assert_allclose(p, pr, atol=2e-12, rtol=2e-12)
+            np.testing.assert_allclose(q, qr, atol=2e-12, rtol=2e-12)
+            S = functions.sqpState(P, Q, 17, 13, score=True)
+            functions._sqpScore(G, P, Q, S)
+            events.clear()
+            functions.sqpMap(G, P, Q, p, q, S)
+            self.assertEqual(events, ["p", "p", "p"])
+            events.clear()
+            full = functions.sqpState(P, Q, 17, Q.shape[0])
+            functions.sqpMap(G, P, Q, p, q, full)
+            self.assertEqual(events, ["q", "p", "p", "p"])
+
+        def fail(*args, **kwargs):
+            events.append("q")
+            raise RuntimeError("statistics failed")
+
+        events.clear()
+        with (
+            patch.object(plink, "mappedAdvice", side_effect=advise),
+            patch.object(sqp, "updateBlas", side_effect=fail),
+            self.assertRaisesRegex(RuntimeError, "statistics failed"),
+        ):
+            functions.sqpMap(G, P, Q, p, q, S)
+        self.assertEqual(events, ["MADV_RANDOM", "q", "MADV_NORMAL"])
+
+    def test_outer_products_are_fresh_and_match_allocation_fallback(self):
+        for k in (1, 5, 16, 32, 64, 128):
+            G, P, Q, _ = makeEmFixture("packed", 139, 137, k)
+            G["data"].flags.writeable = False
+            pool, work = sqp.blasWorkspace(k, P.shape[0], Q.shape[0])
+            B = functions.simplexBasis(k)
+            for q_side in (False, True):
+                shape = Q.shape if q_side else P.shape
+                out, ref = np.empty(shape), np.empty(shape)
+                H, H0 = np.empty((*shape, k)), np.empty((*shape, k))
+                g, g0 = np.empty(shape), np.empty(shape)
+                for changed in (False, True):
+                    if changed:
+                        P[:] = 1.0 - P
+                        Q[:] = np.roll(Q, 1, axis=1)
+                    P.flags.writeable = Q.flags.writeable = False
+                    with (
+                        self.subTest(K=k, q_side=q_side, changed=changed),
+                        pool.limit(limits=1, user_api="blas"),
+                    ):
+                        with patch.object(np, "empty", wraps=np.empty) as alloc:
+                            sqp.updateBlas(
+                                G["data"], None, P, Q, out, H, g, B, work, q_side, False, Q.shape[0]
+                            )
+                        nr = P.shape[0] if q_side else Q.shape[0]
+                        size = nr * k * (k + 1) // 2 * 8
+                        cached = k >= 16 and work.nbytes + size <= 64 << 20
+                        self.assertEqual(alloc.call_count, int(cached))
+                        if cached:
+                            self.assertEqual(alloc.call_args.args[0], (nr, k * (k + 1) // 2))
+                        with patch.object(np, "empty", side_effect=MemoryError):
+                            sqp.updateBlas(
+                                G["data"],
+                                None,
+                                P,
+                                Q,
+                                ref,
+                                H0,
+                                g0,
+                                B,
+                                work,
+                                q_side,
+                                False,
+                                Q.shape[0],
+                            )
+                        np.testing.assert_allclose(H, H0, atol=3e-12, rtol=3e-12)
+                        np.testing.assert_allclose(g, g0, atol=3e-12, rtol=3e-12)
+                        np.testing.assert_allclose(out, ref, atol=3e-12, rtol=3e-12)
+                    P.flags.writeable = Q.flags.writeable = True
+
+    def test_outer_products_respect_worker_memory_and_weighted_rows(self):
+        k = 16
+        G, P, Q, _ = makeEmFixture("packed", 139, 137, k)
+        pool, work = sqp.blasWorkspace(k, P.shape[0], Q.shape[0])
+        B = functions.simplexBasis(k)
+        wide = np.empty((work.shape[0], (64 << 20) // (8 * work.shape[0]) + 1))
+        ids = np.arange(0, P.shape[0], 2, dtype=np.uint32)
+        weights = np.arange(ids.size, dtype=np.uint32) % 3
+        p = P.copy()
+        for q_side in (False, True):
+            P = p.copy()
+            shape = Q.shape if q_side else P.shape
+            out, ref = np.empty(shape), np.empty(shape)
+            H, H0 = np.empty((*shape, k)), np.empty((*shape, k))
+            g, g0 = np.empty(shape), np.empty(shape)
+            with self.subTest(q_side=q_side), pool.limit(limits=1, user_api="blas"):
+                sqp.updateBlas(
+                    G["data"], None, P, Q, ref, H0, g0, B, work, q_side, False, Q.shape[0]
+                )
+                with patch.object(np, "empty", side_effect=AssertionError("Cache exceeded budget")):
+                    sqp.updateBlas(
+                        G["data"], None, P, Q, out, H, g, B, wide, q_side, False, Q.shape[0]
+                    )
+                np.testing.assert_allclose(H, H0, atol=3e-12, rtol=3e-12)
+                np.testing.assert_allclose(g, g0, atol=3e-12, rtol=3e-12)
+                np.testing.assert_allclose(out, ref, atol=3e-12, rtol=3e-12)
+                P[ids[weights == 0]] = np.nan
+                P.flags.writeable = Q.flags.writeable = False
+                with patch.object(
+                    np, "empty", side_effect=AssertionError("Weighted cache allocated")
+                ):
+                    sqp.updateBlas(
+                        G["data"],
+                        None,
+                        P,
+                        Q,
+                        out,
+                        H,
+                        g,
+                        B,
+                        work,
+                        q_side,
+                        False,
+                        Q.shape[0],
+                        markers=ids,
+                        weights=weights,
+                    )
+                active = np.arange(Q.shape[0]) if q_side else ids[weights > 0]
+                self.assertTrue(np.isfinite(out[active]).all())
+                P.flags.writeable = Q.flags.writeable = True
+
     def test_all_components_and_panel_sizes_use_blas(self):
         for k in (2, 3, 4, 5, 6, 7, 8, 16, 128):
             for n in (1, 33, 63, 64, 137, 256):

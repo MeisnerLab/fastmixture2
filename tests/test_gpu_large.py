@@ -13,7 +13,7 @@ from unittest.mock import Mock, call, patch
 import numpy as np
 from helpers import assertValid, loadCupy, packGenotypes
 
-from fastmixture2 import defaults, functions, gpu, kernels
+from fastmixture2 import defaults, functions, gpu, kernels, plink
 
 
 ### Build full-rank statistics with missing and ambiguous entries
@@ -48,13 +48,13 @@ class LargePlanTest(unittest.TestCase):
                     X = np.asarray(src)
                     if mode != "r":
                         X.flags.writeable = False
-                        gpu._mappedAdvice(X, np, "MADV_SEQUENTIAL")
+                        plink.mappedAdvice(X, np, "MADV_SEQUENTIAL")
                     else:
                         X = np.array(X, copy=True)
                         X.flags.writeable = False
-                        gpu._mappedAdvice(X, np, "MADV_SEQUENTIAL")
+                        plink.mappedAdvice(X, np, "MADV_SEQUENTIAL")
                         with patch.object(mmap, "MADV_SEQUENTIAL", None, create=True):
-                            gpu._mappedAdvice(np.asarray(src), np, "MADV_SEQUENTIAL")
+                            plink.mappedAdvice(np.asarray(src), np, "MADV_SEQUENTIAL")
                     advice.assert_not_called()
 
             src = np.load(pth, mmap_mode="r")
@@ -63,7 +63,7 @@ class LargePlanTest(unittest.TestCase):
             constants = SimpleNamespace(MADV_SEQUENTIAL=2, MADV_NORMAL=0)
             with (
                 patch.object(src, "_mmap", SimpleNamespace(madvise=advice)),
-                patch.object(gpu, "mmap", constants),
+                patch.object(plink, "mmap", constants),
                 patch.object(gpu, "_deviceTiles", side_effect=RuntimeError("transfer failed")),
                 self.assertRaisesRegex(RuntimeError, "transfer failed"),
             ):
@@ -491,7 +491,7 @@ class LargeCudaTest(unittest.TestCase):
                         with (
                             self.subTest(gl=gl, sliced=sliced, prefetch=prefetch, threads=n),
                             patch.object(src, "_mmap", SimpleNamespace(madvise=advice)),
-                            patch("concurrent.futures.ThreadPoolExecutor", Pool),
+                            patch.object(gpu, "ThreadPoolExecutor", Pool),
                             patch.dict(gpu.os.environ, OMP_NUM_THREADS=str(n)),
                         ):
                             rows = [B.get() for _, _, _, B in gpu._backendTiles(D)]

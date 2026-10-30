@@ -42,6 +42,10 @@ cdef extern from *:
     #include <Accelerate/Accelerate.h>
     #endif
 
+    static inline void fm_sqp_barrier(void) {
+        #pragma omp barrier
+    }
+
     static inline void fm_sqp_decode(
             const uint8_t *row, ptrdiff_t start, int n,
             double *d, double *a) {
@@ -266,6 +270,7 @@ cdef extern from *:
     }
     """
     void fm_sqp_values(const u8*, Py_ssize_t, int, f64*, f64*) noexcept nogil
+    void fm_sqp_barrier() noexcept nogil
     void fm_sqp_values_scored(
         const u8*, Py_ssize_t, int, f64*, f64*, f64*
     ) noexcept nogil
@@ -952,7 +957,7 @@ def updateBlas(
         int M = P.shape[0], N = Q.shape[0], K = Q.shape[1], kp = K * (K + 1) // 2
         int tj = 64, ti = 128
         int nt = min(work.shape[0], omp.omp_get_max_threads())
-        int tiles, owner, source, mode = 0
+        int tiles, owner, source, nr, pre, mode = 0
         Py_ssize_t width
         f64* t = NULL
         f64* w = NULL
@@ -963,6 +968,8 @@ def updateBlas(
         f64* v = NULL
         f64* logs = NULL
         f64[::1] parts = None
+        f64[:, ::1] prod = None
+        const f64* zz = NULL
         f64 ll, total = 0.0
         const f64* p = NULL
         const u32* ms = NULL
@@ -1007,8 +1014,25 @@ def updateBlas(
         parts = np.empty(tiles)
     if work.shape[1] < width:
         raise ValueError("BLAS workspace is smaller than one tile")
+
+    # Keep high-K products and worker scratch within 64 MiB
+    nr = P.shape[0] if q_side else N
+    if K >= 16 and ms == NULL and (
+            8 * (nr * <Py_ssize_t>kp + work.shape[0] * work.shape[1]) <= 64 << 20
+        ):
+        import numpy as np
+        try:
+            prod = np.empty((nr, kp))
+        except MemoryError:
+            pass
     with nogil, parallel(num_threads=nt):
         mode = fm_blas_serial()
+        if prod is not None:
+            for pre in prange(nr, schedule="static"):
+                _outer(&P[pre, 0] if q_side else &Q[pre, 0], &prod[pre, 0], 1, K)
+
+            # prange has no implicit barrier inside a parallel region
+            fm_sqp_barrier()
         t = &work[omp.omp_get_thread_num(), 0]
         w = t + tj * ti
         z = w + tj * ti
@@ -1054,9 +1078,13 @@ def updateBlas(
                             G, L, t, w, j0, i0, jm, ni, gl,
                             n0, samples, fold, folds, seed, ms, ws, True, rows
                         )
-                    _outer(p, z, jm, K)
+                    if prod is None:
+                        _outer(p, z, jm, K)
+                        zz = z
+                    else:
+                        zz = &prod[j0, 0]
                     _gemm('T', 'N', ni, K, jm, t, ni, p, K, 1.0, gp, K)
-                    _gemm('T', 'N', ni, kp, jm, w, ni, z, kp, 1.0, hp, kp)
+                    _gemm('T', 'N', ni, kp, jm, w, ni, zz, kp, 1.0, hp, kp)
             else:
                 j0 = beg
                 jm = count
@@ -1079,9 +1107,13 @@ def updateBlas(
                             G, L, t, w, j0, i0, jm, ni, gl,
                             n0, samples, fold, folds, seed, ms, ws, False, rows
                         )
-                    _outer(&Q[i0, 0], z, ni, K)
+                    if prod is None:
+                        _outer(&Q[i0, 0], z, ni, K)
+                        zz = z
+                    else:
+                        zz = &prod[i0, 0]
                     _gemm('N', 'N', jm, K, ni, t, ni, &Q[i0, 0], K, 1.0, gp, K)
-                    _gemm('N', 'N', jm, kp, ni, w, ni, z, kp, 1.0, hp, kp)
+                    _gemm('N', 'N', jm, kp, ni, w, ni, zz, kp, 1.0, hp, kp)
             if score:
                 parts[blk] = ll
             for idx in range(count):

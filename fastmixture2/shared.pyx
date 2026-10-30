@@ -38,6 +38,16 @@ cdef extern from *:
     #include <stdint.h>
     #include <string.h>
 
+    // Fault marker-owned pages before sample-owned packed contractions
+    static inline void fm_touch_packed(
+            const uint8_t *row, ptrdiff_t lo, ptrdiff_t hi) {
+        const volatile uint8_t *p = row;
+        for (ptrdiff_t j = lo; j < hi; j += 4096) {
+            (void)p[j];
+        }
+        (void)p[hi];
+    }
+
     // Read one float payload without fast-math sign assumptions.
     static inline uint32_t fm_float_bits(float x) {
         uint32_t bits;
@@ -220,6 +230,7 @@ cdef extern from *:
     FM_DEFINE_ZAL_PRODUCTS(fm_zal_products_w, 1)
     #undef FM_DEFINE_ZAL_PRODUCTS
     """
+    void fm_touch_packed(const u8*, Py_ssize_t, Py_ssize_t) noexcept nogil
     int fm_likelihood_triplet_valid(f32, f32, f32, int) noexcept nogil
     f32 fm_canonical_zero(f32) noexcept nogil
     void fm_h_row_2(const f64*, const f64*, f64*, size_t) noexcept nogil
@@ -1177,6 +1188,20 @@ cpdef void superQ(f64[:, ::1] Q, const u8[::1] y) noexcept nogil:
     for i in prange(N, schedule="guided"):
         if y[i] > 0:
             _setQ(&Q[i, 0], y[i] - 1, K)
+
+
+### Populate mapped sample-window pages without sharing faults between owners
+cpdef void prefaultPacked(
+        const u8[:, ::1] B, Py_ssize_t b, Py_ssize_t e,
+        const uintptr_t[::1] rows=None
+    ) noexcept nogil:
+    cdef:
+        Py_ssize_t j
+        Py_ssize_t M = packedCount(B, rows)
+        Py_ssize_t lo = b // 4
+        Py_ssize_t hi = (e - 1) // 4
+    for j in prange(M, schedule="static"):
+        fm_touch_packed(packedRow(B, rows, j), lo, hi)
 
 
 ### Estimate packed marker allele frequencies
