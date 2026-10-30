@@ -1043,6 +1043,7 @@ def restartRun(G, P, Q, q_nrm, rng, run, res, n):
     for i in range(1, n + 1):
         lap = time()
         L0, cur = best["like"], None
+
         # Share each marker plan between the two tracks
         s = rng.integers(lo, hi).astype(np.uint32)
         j = rng.permutation(K)
