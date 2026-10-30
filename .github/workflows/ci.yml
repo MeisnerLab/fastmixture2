@@ -21,7 +21,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, macos-14, macos-15-intel]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15, macos-15-intel]
         python: >-
           ${{ fromJSON(github.event_name == 'workflow_dispatch'
               && '["3.11", "3.12", "3.13", "3.14"]' || '["3.14"]') }}

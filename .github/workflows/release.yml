@@ -89,7 +89,7 @@ jobs:
             arch: x86_64
           - name: macOS Apple Silicon
             id: macos-arm64
-            os: macos-14
+            os: macos-15
             arch: arm64
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
