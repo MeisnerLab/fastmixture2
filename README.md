@@ -1,7 +1,7 @@
 # fastmixture2
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/MeisnerLab/fastmixture2/main/assets/fastmixture2-logo-small-wordmark.png" alt="fastmixture2 logo: a snake-shaped 2 intertwined with a colorful DNA helix" width="300">
+  <img src="assets/fastmixture2-logo-small-wordmark.png" alt="fastmixture2 logo: a snake-shaped 2 intertwined with a colorful DNA helix" width="300">
 </p>
 
 <p align="center">
