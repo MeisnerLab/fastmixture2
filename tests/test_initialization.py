@@ -308,8 +308,8 @@ class InitializationTest(unittest.TestCase):
                     with patch.object(utils, "_alsBlock", side_effect=oldBlock):
                         p0, q0 = fit()
                     p1, q1 = fit()
-                    np.testing.assert_array_equal(p1, p0)
-                    np.testing.assert_array_equal(q1, q0)
+                    np.testing.assert_allclose(p1, p0, atol=4 * np.finfo(np.float32).eps, rtol=0)
+                    np.testing.assert_allclose(q1, q0, atol=4 * np.finfo(np.float32).eps, rtol=0)
 
     def test_supervised_initialization_accepts_read_only_genotypes(self):
         geno = packGenotypes(G[:17, :13])

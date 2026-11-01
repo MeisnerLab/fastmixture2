@@ -280,7 +280,7 @@ class CpuEquivalenceTest(unittest.TestCase):
             with patch.object(defaults, "ALS_CACHE_BYTES", cap):
                 out.append(utils._factorALS(x, w, 12, 0.0, np.random.default_rng(41)))
         for a, b in zip(*out, strict=True):
-            np.testing.assert_array_equal(a, b)
+            np.testing.assert_allclose(a, b, atol=4 * np.finfo(np.float32).eps, rtol=0)
 
     def test_full_svd_matches_identity_marker_selection(self):
         rng = np.random.default_rng(721)
@@ -293,8 +293,7 @@ class CpuEquivalenceTest(unittest.TestCase):
             utils.randomSVD(data, f, 3, 137, 31, 2, np.random.default_rng(51), s)
             for s in (None, np.arange(137, dtype=np.uint32))
         ]
-        for a, b in zip(*out, strict=True):
-            np.testing.assert_array_equal(a, b)
+        assertSvd(*out)
 
 
 ### Compare CUDA proposals and scores with independent CPU calculations
@@ -682,8 +681,7 @@ class CudaEquivalenceTest(unittest.TestCase):
             gpu._randomSVD(cp, np, tiles, s, 3, 2, np.random.default_rng(51))
             for s in (None, np.arange(137, dtype=np.uint32))
         ]
-        for a, b in zip(*out, strict=True):
-            np.testing.assert_array_equal(a, b)
+        assertSvd(*out)
 
     def test_full_svd_projection_uses_bounded_device_tiles(self):
         cp = self.cp

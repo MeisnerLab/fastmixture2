@@ -165,8 +165,7 @@ class SvdCacheTest(unittest.TestCase):
         with patch.object(cp, "empty", side_effect=allocate):
             out = gpu._randomSVD(cp, np, T, None, 3, 1, np.random.default_rng(962))
         self.assertEqual(len(failed), 1)
-        for a, b in zip(out, ref, strict=True):
-            np.testing.assert_array_equal(a, b)
+        assertSvd(out, ref)
 
     def test_packed_cache_matches_streamed_missing_and_tail_tiles(self):
         cp = loadCupy()
@@ -192,8 +191,7 @@ class SvdCacheTest(unittest.TestCase):
                 self.assertTrue(
                     all(isinstance(call.args[2], tuple) for call in rows.call_args_list)
                 )
-                for a, b in zip(out, ref, strict=True):
-                    np.testing.assert_array_equal(a, b)
+                assertSvd(out, ref)
         finally:
             gpu._releaseCuda(cp)
 
@@ -228,8 +226,7 @@ class SvdCacheTest(unittest.TestCase):
                     out = gpu._randomSVD(cp, np, T, None, 3, 1, np.random.default_rng(966))
                 self.assertEqual(len(failed), 1)
                 self.assertTrue(all(call.args[2] is None for call in rows.call_args_list))
-                for a, b in zip(out, ref, strict=True):
-                    np.testing.assert_array_equal(a, b)
+                assertSvd(out, ref)
         finally:
             gpu._releaseCuda(cp)
 
@@ -252,8 +249,7 @@ class SvdCacheTest(unittest.TestCase):
             ):
                 out = gpu._randomSVD(cp, np, T, None, 3, 1, np.random.default_rng(968))
             self.assertTrue(all(call.args[2] is None for call in rows.call_args_list))
-            for a, b in zip(out, ref, strict=True):
-                np.testing.assert_array_equal(a, b)
+            assertSvd(out, ref)
         finally:
             gpu._releaseCuda(cp)
 

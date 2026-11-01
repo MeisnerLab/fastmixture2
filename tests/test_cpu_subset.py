@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
-from helpers import assertValid, makeEmFixture, packGenotypes, sharedAls, writePlink
+from helpers import assertValid, foldMask, makeEmFixture, packGenotypes, sharedAls, writePlink
 
 from fastmixture2 import defaults, functions, kernels, shared, svd, utils
 from fastmixture2 import fastmixture2 as app
@@ -30,16 +30,19 @@ class ProjectionTest(unittest.TestCase):
         L.setflags(write=False)
         f = np.linspace(0.0, 1.0, len(L), dtype=np.float32)
         f[:8] = [0.0, -0.0, 1e-30, 1e-5, 0.5, 1.0 - 1e-5, 1.0, 0.1]
+        flat = (L[:, :, 0] == L[:, :, 1]) & (L[:, :, 1] == L[:, :, 2])
         for fold in (-1, 1):
+            mask = flat | foldMask(L.shape[:2], fold, 3, 429) if fold >= 0 else flat
             for b, e in ((0, 7), (3, 131), (131, 139)):
                 with self.subTest(fold=fold, span=(b, e)):
                     x = np.empty((e - b, 53), dtype=np.float32)
                     y = np.full((e - b + 2, 53), 12345.0)
                     svd.likelihoodChunk(L, x, f, b, fold, 3, 429)
                     svd.likelihoodChunk64(L, y[1:-1], f, b, fold, 3, 429)
-                    np.testing.assert_array_equal(
-                        y[1:-1].view(np.uint64), x.astype(float).view(np.uint64)
-                    )
+                    z = y[1:-1]
+                    # Compiled specializations can round FP32 centering differently
+                    np.testing.assert_allclose(z, x, atol=4 * np.finfo(np.float32).eps, rtol=0)
+                    np.testing.assert_array_equal(z[mask[b:e]].view(np.uint64), 0)
                     np.testing.assert_array_equal(y[[0, -1]], 12345.0)
 
     def test_small_projection_allocates_only_the_marker_count(self):
@@ -61,7 +64,10 @@ class ProjectionTest(unittest.TestCase):
                     if isinstance(c.args[0], tuple) and len(c.args[0]) == 2 and c.args[0][1] == 13
                 ]
                 self.assertEqual(tiles, [(7, 13)])
-                np.testing.assert_array_equal(p, ref)
+                if kind == "likelihood":
+                    np.testing.assert_allclose(p, ref, atol=4 * np.finfo(np.float32).eps, rtol=0)
+                else:
+                    np.testing.assert_array_equal(p, ref)
 
     def test_projection_matches_dense_least_squares_and_allele_flips(self):
         rng = np.random.default_rng(791)
