@@ -27,7 +27,7 @@ class GenotypesTest(unittest.TestCase):
     def test_packed_frequency_tables_cover_all_bytes_and_tails(self):
         codes = np.array([2, 9, 1, 0], dtype=np.uint8)
         raw = np.arange(256, dtype=np.uint8)
-        for N in range(1, 9):
+        for N in (*range(1, 9), 127, 128, 129, 255, 256, 257, 1025):
             B = np.tile(raw[:, None], (1, (N + 3) // 4))
             G = np.empty((256, N), np.uint8)
             for i in range(N):
@@ -46,6 +46,33 @@ class GenotypesTest(unittest.TestCase):
                 np.testing.assert_array_equal(q, nrm)
                 shared.estimateFreqPacked(B, f, N, empty=-1.0)
                 np.testing.assert_array_equal(f, expected)
+                shared.countPackedRows(B, q, N)
+                np.testing.assert_array_equal(q, nrm)
+                u = np.arange(255, -1, -1, dtype=np.uint32)
+                w = np.arange(256, dtype=np.uint32)
+                w[1] = np.iinfo(np.uint32).max
+                w[::7] = 0
+                want = np.sum(obs[u].sum(axis=1, dtype=np.uint64) * w.astype(np.uint64))
+                self.assertEqual(shared.informativeWeightedCount(B, None, u, w, N), int(want))
+
+    def test_weighted_counts_cover_unaligned_rows_and_vector_tails(self):
+        for N in (31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1025):
+            n = (N + 3) // 4
+            raw = np.full(257 * n + 2, 0x55, np.uint8)
+            B = raw[1:-1].reshape(257, n)
+            for j in range(n):
+                B[:, j] = (np.arange(257, dtype=np.uint16) * 173 + j * 31) % 256
+            B.flags.writeable = False
+            G = kernels.packedGenotypes(B, N)
+            obs = (_unpack(G) != 9).sum(axis=1, dtype=np.uint64)
+            u = np.arange(256, -1, -1, dtype=np.uint32)
+            w = np.arange(257, dtype=np.uint32)
+            w[::7] = 0
+            w[1::17] = np.iinfo(np.uint32).max
+            with self.subTest(samples=N):
+                want = int(np.sum(obs[u] * w.astype(np.uint64)))
+                self.assertEqual(kernels.stoppingCountWeighted(G, u, w), want)
+                np.testing.assert_array_equal(raw[[0, -1]], 0x55)
 
     def test_packed_svd_decoder_covers_all_bytes_and_sample_tails(self):
         f = np.linspace(0.0, 1.0, 256, dtype=np.float32)

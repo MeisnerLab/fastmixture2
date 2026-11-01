@@ -320,6 +320,26 @@ class LikelihoodsTest(unittest.TestCase):
         ref = M * N * np.log(float(x))
         self.assertAlmostEqual(kernels.loglike(G, P, Q), ref, delta=1e-7)
 
+    def test_vector_scores_match_reference_at_sample_tails_and_bounds(self):
+        rng = np.random.default_rng(1702)
+        for N, K in product((1, 7, 8, 63, 64, 65, 511, 512, 513), (1, 3, 5, 10, 16, 17)):
+            L = rng.dirichlet([0.3, 0.4, 0.5], (7, N)).astype(np.float32)
+            L[0] = [0.0, 0.0, 1.0]
+            L[1] = [1.0, 0.0, 0.0]
+            L[2] = np.float32(1 / 3)
+            P = rng.uniform(0.02, 0.98, (7, K))
+            P[0], P[1] = 1e-5, 1.0 - 1e-5
+            Q = rng.dirichlet(np.ones(K), N)
+            G = kernels.likelihoodData(L)
+            h = np.clip(P @ Q.T, 1e-5, 1.0 - 1e-5)
+            x = L.astype(np.float64)
+            v = np.log(x[:, :, 0] * (1 - h) ** 2 + 2 * x[:, :, 1] * h * (1 - h) + x[:, :, 2] * h**2)
+            for fold in (False, True):
+                X = kernels.foldView(G, 1, 3, 71) if fold else G
+                ref = np.where(foldMask((7, N), 1, 3, 71), 0.0, v).sum() if fold else v.sum()
+                with self.subTest(N=N, K=K, fold=fold):
+                    np.testing.assert_allclose(kernels.loglike(X, P, Q), ref, atol=2e-8, rtol=2e-13)
+
     def test_likelihood_streamed_sqp_maps_match_cpu_when_available(self):
         cp = loadCupy()
         for K in (3, 4, 8, 16):

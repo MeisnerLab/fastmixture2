@@ -52,28 +52,29 @@ class PlinkFilesTest(unittest.TestCase):
         a, an, M, N = utils.readPlink(self.merged)
         b, bn, m, n = utils.readPlink(self.paths)
         X = b["data"]
-        self.assertIsInstance(X, plink.PackedFiles)
+        self.assertIsInstance(X, dict)
         self.assertTrue(kernels.isMemoryMapped(b))
         self.assertEqual((M, N), (m, n))
-        self.assertEqual(X.rows.nbytes, M * np.dtype(np.uintp).itemsize)
-        self.assertFalse(X.rows.flags.writeable)
+        self.assertEqual(plink.layout(X), plink.layout(a["data"]))
+        self.assertEqual(X["rows"].nbytes, M * np.dtype(np.uintp).itemsize)
+        self.assertFalse(X["rows"].flags.writeable)
         np.testing.assert_array_equal(an, bn)
         np.testing.assert_array_equal(a["freq"], b["freq"])
-        for start, part in zip(X.offsets[:-1], X.parts, strict=True):
+        for start, part in zip(X["off"][:-1], X["parts"], strict=True):
             self.assertIsInstance(part, np.memmap)
             self.assertFalse(part.flags.writeable)
-            self.assertTrue(np.shares_memory(X[start : start + len(part)], part))
+            self.assertTrue(
+                np.shares_memory(next(plink.blocks(X, start, start + len(part)))[1], part)
+            )
             expected = part.ctypes.data + np.arange(len(part), dtype=np.uintp) * part.shape[1]
-            np.testing.assert_array_equal(X.rows[start : start + len(part)], expected)
-        for key in (slice(None), slice(0, 3), slice(65, 73), slice(138, 139), slice(9, 9), -1):
-            np.testing.assert_array_equal(X[key], a["data"][key])
+            np.testing.assert_array_equal(X["rows"][start : start + len(part)], expected)
         idx = np.array([138, 0, 69, 1, 68, 69], np.uint32)
-        np.testing.assert_array_equal(X[idx], a["data"][idx])
-        for u in (idx, np.sort(idx)):
-            buf = np.empty((len(u), X.shape[1]), np.uint8)
-            self.assertIs(X.take(u, out=buf), buf)
+        np.testing.assert_array_equal(plink.takeRows(X, idx), a["data"][idx])
+        for u in (idx, np.sort(idx), np.array([], np.int64), np.array([-1, 0, -70, -1])):
+            buf = np.empty((len(u), X["shape"][1]), np.uint8)
+            self.assertIs(plink.takeRows(X, u, out=buf), buf)
             np.testing.assert_array_equal(buf, a["data"][u])
-        ref = weakref.ref(X.parts[0])
+        ref = weakref.ref(X["parts"][0])
         view = kernels.foldView(b, 1, 3, 71)
         del X, b
         gc.collect()
@@ -84,7 +85,7 @@ class PlinkFilesTest(unittest.TestCase):
         G, _, _, _ = utils.readPlink(self.paths)
         seen = []
         with ExitStack() as stack:
-            for i, part in enumerate(G["data"].parts):
+            for i, part in enumerate(G["data"]["parts"]):
 
                 def advise(value, i=i):
                     seen.append((i, value))
@@ -102,7 +103,7 @@ class PlinkFilesTest(unittest.TestCase):
         X = G["data"]
         merged = utils.readPlink(self.merged)[0]["data"]
         idx = np.array([0, 1, 69, 138], np.uint32)
-        expected = X[idx]
+        expected = plink.takeRows(X, idx)
         allocate = np.empty
         sizes = []
 
@@ -114,66 +115,62 @@ class PlinkFilesTest(unittest.TestCase):
 
         with patch.object(np, "empty", side_effect=bounded):
             for b in range(0, len(self.g), 17):
-                np.testing.assert_array_equal(X[b : b + 17], merged[b : b + 17])
-            np.testing.assert_array_equal(X[idx], expected)
+                e = min(b + 17, len(self.g))
+                out = np.empty((e - b, X["shape"][1]), np.uint8)
+                np.testing.assert_array_equal(plink.copyRows(X, out, b), merged[b:e])
+            np.testing.assert_array_equal(plink.takeRows(X, idx), expected)
         self.assertTrue(sizes)
         with self.assertRaises(IndexError):
-            X[np.array([139], np.uint32)]
+            plink.takeRows(X, np.array([139], np.uint32))
         with self.assertRaises(IndexError):
-            X[np.array([np.iinfo(np.uint64).max], np.uint64)]
+            plink.takeRows(X, np.array([np.iinfo(np.uint64).max], np.uint64))
         with self.assertRaises(IndexError):
-            X[np.array([1.5])]
-        with self.assertRaises(ValueError):
-            X[::2]
+            plink.takeRows(X, np.array([1.5]))
         for parts in ((), (np.empty((0, 2), np.uint8),), (np.empty((2, 2)),)):
             with self.assertRaises(ValueError):
-                plink.PackedFiles(parts)
+                plink.packedFiles(parts)
 
     def test_direct_copies_preserve_windows_without_gathering(self):
         X = utils.readPlink(self.paths)[0]["data"]
         merged = utils.readPlink(self.merged)[0]["data"]
-        before = tuple(x.tobytes() for x in X.parts)
+        before = tuple(x.tobytes() for x in X["parts"])
         for b, e in ((0, 139), (0, 1), (1, 69), (68, 73), (69, 139), (138, 139), (139, 139)):
-            H = np.full((e - b + 2, X.shape[1]), 157, np.uint8)
+            H = np.full((e - b + 2, X["shape"][1]), 157, np.uint8)
             out = H[1:-1]
             with (
                 self.subTest(start=b, end=e),
-                patch.object(
-                    plink.PackedFiles, "__getitem__", side_effect=AssertionError("gather")
-                ),
+                patch.object(plink, "takeRows", side_effect=AssertionError("gather")),
                 patch.object(np, "empty", side_effect=AssertionError("allocation")),
             ):
-                result = X.copyto(out, b)
+                result = plink.copyRows(X, out, b)
             self.assertIs(result, out)
             np.testing.assert_array_equal(out, merged[b:e])
             np.testing.assert_array_equal(H[[0, -1]], 157)
-        self.assertEqual(tuple(x.tobytes() for x in X.parts), before)
-        for out in (np.empty((2, X.shape[1] + 1), np.uint8), np.empty((2, X.shape[1]))):
+        self.assertEqual(tuple(x.tobytes() for x in X["parts"]), before)
+        for out in (np.empty((2, X["shape"][1] + 1), np.uint8), np.empty((2, X["shape"][1]))):
             with self.assertRaises(ValueError):
-                X.copyto(out)
+                plink.copyRows(X, out)
         for b in (-1, 139):
             with self.assertRaises(IndexError):
-                X.copyto(np.empty((1, X.shape[1]), np.uint8), b)
+                plink.copyRows(X, np.empty((1, X["shape"][1]), np.uint8), b)
 
     def test_blocks_expose_only_requested_chromosome_views(self):
         X = utils.readPlink(self.paths)[0]["data"]
         merged = utils.readPlink(self.merged)[0]["data"]
         for b, e in ((0, 139), (1, 69), (65, 73), (138, 139), (139, 139)):
-            with patch.object(
-                plink.PackedFiles, "__getitem__", side_effect=AssertionError("gather")
-            ):
-                blocks = list(X.blocks(b, e))
+            with patch.object(plink, "takeRows", side_effect=AssertionError("gather")):
+                blocks = list(plink.blocks(X, b, e))
             j = 0
             for start, part in blocks:
                 self.assertEqual(start, j)
-                self.assertTrue(any(np.shares_memory(part, p) for p in X.parts))
+                self.assertTrue(any(np.shares_memory(part, p) for p in X["parts"]))
                 self.assertFalse(part.flags.writeable)
                 np.testing.assert_array_equal(part, merged[b + j : b + j + len(part)])
                 j += len(part)
             self.assertEqual(j, e - b)
         for b, e in ((-1, 1), (0, 140), (3, 2)):
             with self.assertRaises(IndexError):
-                list(X.blocks(b, e))
+                list(plink.blocks(X, b, e))
 
     def test_staging_copies_partitioned_rows_directly_with_and_without_workers(self):
         X = utils.readPlink(self.paths)[0]["data"]
@@ -182,16 +179,12 @@ class PlinkFilesTest(unittest.TestCase):
             for src in (merged, X):
                 for workers in (None, pool):
                     for b, e in ((0, 17), (1, 139), (65, 73), (136, 139), (139, 139)):
-                        H = np.full((e - b + 2, X.shape[1]), 157, np.uint8)
+                        H = np.full((e - b + 2, X["shape"][1]), 157, np.uint8)
                         with (
                             self.subTest(
                                 partitioned=src is X, workers=workers is not None, start=b
                             ),
-                            patch.object(
-                                plink.PackedFiles,
-                                "__getitem__",
-                                side_effect=AssertionError("gather"),
-                            ),
+                            patch.object(plink, "takeRows", side_effect=AssertionError("gather")),
                             patch.object(np, "empty", side_effect=AssertionError("allocation")),
                         ):
                             for job in gpu._copyRows(np, H[1:-1], src, b, workers, 2):
@@ -346,6 +339,8 @@ class PlinkFilesTest(unittest.TestCase):
             out = []
             for x, nrm in ((A, an), (B, bn)):
                 pp, qq = p.copy(), q.copy()
+                if mode == "projection":
+                    pp.flags.writeable = False
                 if y is not None:
                     kernels.superQ(qq, y)
                 functions.hybridRun(
@@ -354,14 +349,11 @@ class PlinkFilesTest(unittest.TestCase):
                     qq,
                     nrm,
                     y,
-                    {
-                        "iter": 3,
-                        "tole": 0,
-                        "check": 1,
-                        "quiet": True,
-                        "fixed": mode == "projection",
-                    },
+                    {"iter": 3, "tole": 0, "check": 1, "quiet": True},
+                    fixed=mode == "projection",
                 )
+                if mode == "projection":
+                    np.testing.assert_array_equal(pp, p)
                 assertValid(pp, qq)
                 out.append((pp, qq))
             for x, z in zip(*out, strict=True):
@@ -479,9 +471,7 @@ class PlinkFilesCudaTest(unittest.TestCase):
                     with (
                         self.subTest(layout=type(src).__name__),
                         patch.object(cp, "asarray", side_effect=AssertionError("staged input")),
-                        patch.object(
-                            plink.PackedFiles, "__getitem__", side_effect=AssertionError("gather")
-                        ),
+                        patch.object(plink, "takeRows", side_effect=AssertionError("gather")),
                     ):
                         B = gpu._deviceData(cp, src)
                     np.testing.assert_array_equal(B.get(), A if src is G["data"] else src)
@@ -490,9 +480,7 @@ class PlinkFilesCudaTest(unittest.TestCase):
                 T = gpu._svdTiles(cp, np, G, G["freq"], 5, 17 * 4 * 269)
                 ref = np.empty((139, 269), np.float32)
                 utils._centeredChunk(G, ref, G["freq"], 0)
-                with patch.object(
-                    plink.PackedFiles, "__getitem__", side_effect=AssertionError("gather")
-                ):
+                with patch.object(plink, "takeRows", side_effect=AssertionError("gather")):
                     for _ in range(3):
                         for b, e, _, tile in gpu._deviceTiles(B, G["data"], 17):
                             np.testing.assert_array_equal(tile.get(), A[b:e])
@@ -512,7 +500,7 @@ class PlinkFilesCudaTest(unittest.TestCase):
                 merged, paths, _ = panel(Path(dr), N=269)
                 A = utils.readPlink(merged)[0]["data"]
                 G = utils.readPlink(paths)[0]
-                before = tuple(x.tobytes() for x in G["data"].parts)
+                before = tuple(x.tobytes() for x in G["data"]["parts"])
                 P, Q = utils.initializeRandom(G, 5, np.random.default_rng(2907))
                 D = gpu._streamedBackend(
                     cp,
@@ -536,9 +524,7 @@ class PlinkFilesCudaTest(unittest.TestCase):
                                 self.subTest(threads=n, start=start),
                                 patch.dict("os.environ", {"OMP_NUM_THREADS": str(n)}),
                                 patch.object(
-                                    plink.PackedFiles,
-                                    "__getitem__",
-                                    side_effect=AssertionError("gather"),
+                                    plink, "takeRows", side_effect=AssertionError("gather")
                                 ),
                             ):
                                 seen = []
@@ -548,7 +534,7 @@ class PlinkFilesCudaTest(unittest.TestCase):
                                     seen.append(b)
                                 self.assertEqual(seen, list(range(start, len(A), 17)))
                     self.assertEqual(cp.get_default_memory_pool().used_bytes(), used)
-                self.assertEqual(tuple(x.tobytes() for x in G["data"].parts), before)
+                self.assertEqual(tuple(x.tobytes() for x in G["data"]["parts"]), before)
                 del D
         finally:
             gpu._releaseCuda(cp)
@@ -574,7 +560,7 @@ class PlinkFilesCudaTest(unittest.TestCase):
                                 G,
                                 P,
                                 Q,
-                                max_bytes=17 * G["data"].shape[1],
+                                max_bytes=17 * plink.layout(G["data"])[0][1],
                                 exact=True,
                                 prefetch=True,
                                 fixed=fixed,
@@ -589,6 +575,8 @@ class PlinkFilesCudaTest(unittest.TestCase):
                                 y[:k] = np.arange(1, k + 1)
                             for x, nrm in ((A, an), (B, bn)):
                                 pp, qq = p.copy(), q.copy()
+                                if mode == "projection":
+                                    pp.flags.writeable = False
                                 if y is not None:
                                     kernels.superQ(qq, y)
                                 with patch.object(gpu, "_selectBackend", side_effect=backend):
@@ -598,14 +586,11 @@ class PlinkFilesCudaTest(unittest.TestCase):
                                         qq,
                                         nrm,
                                         y,
-                                        {
-                                            "iter": 4,
-                                            "tole": 0,
-                                            "quiet": True,
-                                            "check": 1,
-                                            "fixed": mode == "projection",
-                                        },
+                                        {"iter": 4, "tole": 0, "quiet": True, "check": 1},
+                                        fixed=mode == "projection",
                                     )
+                                if mode == "projection":
+                                    np.testing.assert_array_equal(pp, p)
                                 out.append((pp, qq))
                             for x, z in zip(*out, strict=True):
                                 np.testing.assert_allclose(x, z, atol=3e-10, rtol=0)

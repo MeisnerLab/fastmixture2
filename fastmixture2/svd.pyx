@@ -18,6 +18,10 @@ ctypedef uint32_t u32
 ctypedef float f32
 ctypedef double f64
 
+ctypedef fused real:
+    f32
+    f64
+
 PACKED_SIMD = bool(fm_simd_init())
 
 cdef const f32 PRO_MIN = 1e-5
@@ -106,7 +110,7 @@ cdef inline void _fillPackedRowFold(
 
 ### Center one genotype-likelihood marker row
 cdef inline void _fillLikelihoodRow(
-        const f32* gl, f32* out, const Py_ssize_t marker,
+        const f32* gl, real* out, const Py_ssize_t marker,
         const Py_ssize_t N, const Py_ssize_t fold,
         const Py_ssize_t folds, const uint64_t seed, const f32 p
     ) noexcept nogil:
@@ -131,7 +135,9 @@ cdef inline void _fillLikelihoodRow(
         w1 = 2.0 * l1 * p * u
         w2 = l2 * p * p
         den = fmaxf(w0 + w1 + w2, 1e-30)
-        out[i] = (w1 + 2.0 * w2) / den - 2.0 * p
+
+        # Preserve float32 rounding before widening
+        out[i] = <f32>((w1 + 2.0 * w2) / den - 2.0 * p)
 
 
 ### Clip and normalize one ancestry row
@@ -211,12 +217,11 @@ cpdef void plinkChunkPackedIndexed(
             _fillPackedRow(packedRow(B, rows, marker), &X[j, 0], N, center)
 
 
-### Center posterior dosages for one likelihood tile
-cpdef void likelihoodChunk(
-        const f32[:, :, ::1] L, f32[:, ::1] X,
+### Share posterior centering across output precisions
+cdef inline void _likelihoodChunk(
+        const f32[:, :, ::1] L, real[:, ::1] X,
         const f32[::1] f, const Py_ssize_t m,
-        Py_ssize_t fold=-1, Py_ssize_t folds=1,
-        uint64_t seed=0
+        Py_ssize_t fold, Py_ssize_t folds, uint64_t seed
     ) noexcept nogil:
     cdef:
         Py_ssize_t M = X.shape[0]
@@ -227,6 +232,24 @@ cpdef void likelihoodChunk(
         marker = m + j
         p = f[marker]
         _fillLikelihoodRow(&L[marker, 0, 0], &X[j, 0], marker, N, fold, folds, seed, p)
+
+
+### Center posterior dosages for one SVD tile
+cpdef void likelihoodChunk(
+        const f32[:, :, ::1] L, f32[:, ::1] X,
+        const f32[::1] f, const Py_ssize_t m,
+        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
+    ) noexcept nogil:
+    _likelihoodChunk(L, X, f, m, fold, folds, seed)
+
+
+### Widen centered dosages directly into a projection tile
+cpdef void likelihoodChunk64(
+        const f32[:, :, ::1] L, f64[:, ::1] X,
+        const f32[::1] f, const Py_ssize_t m,
+        Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
+    ) noexcept nogil:
+    _likelihoodChunk(L, X, f, m, fold, folds, seed)
 
 
 ### Center indexed posterior dosages for one likelihood tile

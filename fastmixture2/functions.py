@@ -524,7 +524,7 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
             and (
                 not g.flags.writeable
                 if rows is None
-                else all(not x.flags.writeable for x in G["data"].parts)
+                else all(not x.flags.writeable for x in G["data"]["parts"])
             )
         )
         if hint:

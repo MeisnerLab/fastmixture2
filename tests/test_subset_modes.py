@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
-from helpers import assertValid, loadCupy, makeEmFixture, sharedAls
+from helpers import _unpack, assertValid, loadCupy, makeEmFixture, packGenotypes, sharedAls
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, utils
 
@@ -170,6 +170,54 @@ def checkStorage(test, device, N):
 
 ### Check bounded copying, row order and temporary-file cleanup
 class SubsetStorageTest(unittest.TestCase):
+    def test_gathered_and_reordered_tiles_expire_before_the_next_copy(self):
+        s = np.arange(2, 63, dtype=np.uint32)
+        for kind in ("packed", "likelihood"):
+            G, _, _, rng = makeEmFixture(kind, 73, 21, 3)
+            for order in (None, rng.permutation(21)):
+                refs = []
+
+                class Rows(np.ndarray):
+                    def __getitem__(self, key):
+                        if isinstance(key, np.ndarray):
+                            if any(ref() is not None for ref in refs):
+                                raise AssertionError("Previous subset tile is still retained")
+                            out = super().__getitem__(key)
+                            refs.append(weakref.ref(out))
+                            return out
+                        return super().__getitem__(key)
+
+                full, contiguous = np.full, np.ascontiguousarray
+
+                def alloc(*args, **kw):
+                    out = full(*args, **kw)
+                    refs.append(weakref.ref(out))
+                    return out
+
+                def layout(*args, **kw):
+                    out = contiguous(*args, **kw)
+                    refs.append(weakref.ref(out))
+                    return out
+
+                expected = G["data"][s]
+                if order is not None:
+                    expected = (
+                        expected[:, order]
+                        if kind == "likelihood"
+                        else packGenotypes(_unpack(G)[s][:, order])["data"]
+                    )
+                X = {**G, "data": G["data"].view(Rows)}
+                X["data"].flags.writeable = False
+                with (
+                    self.subTest(kind=kind, ordered=order is not None),
+                    patch.object(np, "full", new=alloc),
+                    patch.object(np, "ascontiguousarray", new=layout),
+                ):
+                    sub = utils._subsetData(X, s, 24 * G["data"][0].nbytes, order=order)
+                    self.assertTrue(sub["mapped"])
+                    self.assertTrue(all(ref() is None for ref in refs))
+                    self.assertEqual(sub["data"].tobytes(), expected.tobytes())
+
     def test_mapped_and_memory_subsets_match_bytes_with_bounded_gathers(self):
         s = np.array([26, 1, 13, 7, 19, 2, 30], dtype=np.uint32)
         for kind in ("packed", "likelihood"):

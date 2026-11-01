@@ -2,6 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
+import gc
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,6 +15,62 @@ from fastmixture2 import defaults, gpu, kernels, shared
 
 ### Check allocation bounds and low-memory fallback without CUDA
 class StreamedPlanTest(unittest.TestCase):
+    def test_fixed_q_products_use_only_spare_workspace(self):
+        def empty(shape, dtype):
+            size = int(np.prod(shape)) * np.dtype(dtype).itemsize
+            return SimpleNamespace(shape=shape, nbytes=size)
+
+        cp = SimpleNamespace(
+            empty=empty,
+            float32=np.float32,
+            float64=np.float64,
+            cuda=SimpleNamespace(
+                memory=SimpleNamespace(OutOfMemoryError=MemoryError),
+                runtime=SimpleNamespace(memGetInfo=lambda: (64 << 30, 64 << 30)),
+            ),
+        )
+        names = (
+            "tile_solve",
+            "tile_weights",
+            "tile_weights32",
+            "likelihood_weights32",
+            "tile_outer",
+            "tile_outer32",
+            "tile_cast_outer32",
+        )
+        for mode in ("resident", "streamed"):
+            for K in (5, 10, 32, 128):
+                for N in (317, 400_000, 1_000_000):
+                    D = dict(cp=cp, M=1_000_000, N=N, K=K, mode=mode, fixed=False)
+                    W = gpu._tiledWorkspace(D, dict.fromkeys(names))
+                    cap = (
+                        defaults.GPU_SQP_WORKSPACE_BYTES
+                        if mode == "streamed"
+                        else defaults.SQP_BLAS_WORKSPACE_BYTES
+                    )
+                    size = sum(
+                        v.nbytes
+                        for k, v in W.items()
+                        if hasattr(v, "nbytes") and (k not in ("g", "h") or mode != "streamed")
+                    )
+                    with self.subTest(mode=mode, K=K, N=N):
+                        self.assertLessEqual(size, cap)
+                        if "prod" in W:
+                            self.assertEqual(W["prod"].nbytes, 4 * N * (K + K * (K + 1) // 2))
+                            target = W["prod"].shape
+
+                            def fail(shape, dtype):
+                                if shape == target:
+                                    raise MemoryError
+                                return empty(shape, dtype)
+
+                            with patch.object(cp, "empty", side_effect=fail):
+                                fallback = gpu._tiledWorkspace(D, dict.fromkeys(names))
+                            self.assertNotIn("prod", fallback)
+                            self.assertEqual(fallback["qn"], W["qn"])
+                        D["fixed"] = True
+                        self.assertNotIn("prod", gpu._tiledWorkspace(D, dict.fromkeys(names)))
+
     def test_rectangular_tiles_preserve_workspace_caps(self):
         def empty(shape, dtype):
             return SimpleNamespace(
@@ -172,6 +229,171 @@ class StreamedPlanTest(unittest.TestCase):
 
 ### Check actual native and cuBLAS kernels with shards and tile tails
 class StreamedCudaTest(unittest.TestCase):
+    def test_q_cast_reuse_preserves_shards_and_rotating_states(self):
+        cp = loadCupy()
+        try:
+            for gl in (False, True):
+                for mode in ("resident", "streamed"):
+                    G, P, Q, _ = makeEmFixture("likelihood" if gl else "packed", 139, 53, 32)
+                    X = kernels.foldView(G, 1, 3, 493)
+                    kw = (
+                        {}
+                        if mode == "resident"
+                        else {"max_bytes": 11 * G["data"][0].nbytes, "exact": True}
+                    )
+                    with patch.object(gpu, "_tiledRows", return_value=17):
+                        D = gpu._tiledBackend(cp, np, X, P, Q, gl=gl, mixed=True, **kw)
+                    gpu._prepareSupervision(D, Q[-7:].copy())
+                    W = D["tiled"]
+                    W["qn"] = 17
+                    prod = W.pop("prod")
+                    q, out = D["Q"], cp.empty_like(D["Q"])
+                    for rot in range(3):
+                        with self.subTest(gl=gl, mode=mode, rotation=rot):
+                            gpu._tiledQMap(D, D["P"], q, out, True)
+                            ref = [x.get() for x in (out, W["g"], W["h"])]
+                            W["prod"] = prod
+                            prod.fill(cp.nan)
+                            W["q32"].fill(cp.nan)
+                            gpu._tiledQMap(D, D["P"], q, out, True)
+                            for x, y in zip((out, W["g"], W["h"]), ref, strict=True):
+                                np.testing.assert_array_equal(x.get(), y)
+                            q, out = out, q
+                            W.pop("prod")
+                    del D, W, prod, q, out
+                    gpu._releaseCuda(cp)
+        finally:
+            gpu._releaseCuda(cp)
+
+    def test_fixed_q_products_preserve_rotating_maps_and_curvature(self):
+        cp = loadCupy()
+        try:
+            for K in (5, 17, 32, 128):
+                for N in (13, 53):
+                    for gl in (False, True):
+                        G, P, Q, _ = makeEmFixture("likelihood" if gl else "packed", 139, N, K)
+                        G["mapped"] = True
+                        G["data"].flags.writeable = False
+                        X = kernels.foldView(G, 1, 3, 491)
+                        build = gpu._likelihoodStreamedBackend if gl else gpu._streamedBackend
+                        with patch.object(gpu, "_tiledRows", return_value=17):
+                            D = build(
+                                cp,
+                                np,
+                                X,
+                                P,
+                                Q,
+                                max_bytes=11 * G["data"][0].nbytes,
+                                prefetch=True,
+                                exact=True,
+                                mixed=True,
+                            )
+                        gpu._prepareOptimizer(D, Q[-7:].copy(), False)
+                        gpu._superQ(D, D["Q"])
+                        W = D["tiled"]
+                        prod = W.pop("prod")
+                        p, q, p1, p2, q1, q2 = (D[k] for k in ("P", "Q", "p1", "p2", "q1", "q2"))
+                        step = D["sqp" if gl else "map"]
+                        for rot in range(3):
+                            with self.subTest(K=K, N=N, gl=gl, rotation=rot):
+                                step(D, p, q, p1, q1, True)
+                                step(D, p1, q1, p2, q2, True)
+                                ref = [a.get() for a in (p1, p2, q1, q2)]
+                                W["prod"] = prod
+                                prod.fill(cp.nan)
+                                if not gpu._streamedPair(D, p, q, p1, p2, q1, q2):
+                                    step(D, p, q, p1, q1, True)
+                                    step(D, p1, q1, p2, q2, True)
+                                for a, b in zip((p1, p2, q1, q2), ref, strict=True):
+                                    np.testing.assert_array_equal(a.get(), b)
+                                assertValid(p2.get(), q2.get())
+                                p, p1, p2 = p2, p, p1
+                                q, q1, q2 = q2, q, q1
+                                W.pop("prod")
+                        W["prod"] = prod
+                        gpu._releaseMixed(D)
+                        self.assertNotIn("prod", D.get("tiled", {}))
+                        del D, W, prod, p, q, p1, p2, q1, q2, step
+                        gpu._releaseCuda(cp)
+        finally:
+            gpu._releaseCuda(cp)
+
+    def test_native_pair_preserves_maps_storage_masks_and_rotations(self):
+        cp = loadCupy()
+        try:
+            for K in (1, 2, 3):
+                for gl in (False, True):
+                    for fold in (False, True):
+                        M, N = 139, 141
+                        G, P, Q, _ = makeEmFixture("likelihood" if gl else "packed", M, N, K)
+                        G["mapped"] = True
+                        G["data"].flags.writeable = False
+                        before = G["data"].tobytes()
+                        X = kernels.foldView(G, 1, 3, 491) if fold else G
+                        y = Q[-17:].copy() if fold else None
+                        if fold and K == 2:
+                            y = np.zeros(N, dtype=np.uint8)
+                            y[::7], y[1::7] = 1, 2
+                        build = gpu._likelihoodStreamedBackend if gl else gpu._streamedBackend
+                        D = build(
+                            cp,
+                            np,
+                            X,
+                            P,
+                            Q,
+                            max_bytes=11 * G["data"][0].nbytes,
+                            prefetch=fold,
+                            exact=True,
+                            mixed=True,
+                        )
+                        for key in ("G_cache", "cache_rows", "cache_ready"):
+                            D.pop(key, None)
+                        gpu._prepareOptimizer(D, y, False)
+                        gpu._superQ(D, D["Q"])
+                        self.assertNotIn("tiled", D)
+                        step = D["sqp"] if gl else D["map"]
+                        p, q, p1, p2, q1, q2 = (
+                            D[key] for key in ("P", "Q", "p1", "p2", "q1", "q2")
+                        )
+                        tiles, seen = gpu._backendTiles, []
+
+                        def count(X):
+                            seen.append(None)
+                            yield from tiles(X)
+
+                        for rot in range(3):
+                            with self.subTest(K=K, gl=gl, fold=fold, rotation=rot):
+                                seen.clear()
+                                with patch.object(gpu, "_backendTiles", new=count):
+                                    step(D, p, q, p1, q1, True)
+                                    step(D, p1, q1, p2, q2, True)
+                                self.assertEqual(len(seen), 4)
+                                ref = [x.get().view(np.uint64) for x in (p1, p2, q1, q2)]
+                                p2.fill(cp.nan)
+                                gc.collect()
+                                size = cp.get_default_memory_pool().used_bytes()
+                                seen.clear()
+                                with patch.object(gpu, "_backendTiles", new=count):
+                                    self.assertTrue(gpu._streamedPair(D, p, q, p1, p2, q1, q2))
+                                self.assertEqual(len(seen), 3)
+                                got = [x.get().view(np.uint64) for x in (p1, p2, q1, q2)]
+                                for a, b in zip(got, ref, strict=True):
+                                    np.testing.assert_array_equal(a, b)
+                                self.assertEqual(cp.get_default_memory_pool().used_bytes(), size)
+                                assertValid(p2.get(), q2.get())
+                                p, p1, p2 = p2, p, p1
+                                q, q1, q2 = q2, q, q1
+                        D["p_map32"] = None
+                        with patch.object(
+                            gpu, "_streamedQMap", side_effect=AssertionError("Exact map")
+                        ):
+                            self.assertFalse(gpu._streamedPair(D, p, q, p1, p2, q1, q2))
+                        self.assertEqual(G["data"].tobytes(), before)
+                        del D, p, q, p1, p2, q1, q2, step
+                        gpu._releaseCuda(cp)
+        finally:
+            gpu._releaseCuda(cp)
+
     def test_gl_statistics_preserve_bounds_masks_and_signed_curvature(self):
         cp = loadCupy()
         try:

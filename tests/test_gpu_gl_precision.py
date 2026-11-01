@@ -312,16 +312,18 @@ class GlPrecisionCudaTest(unittest.TestCase):
 
     def test_blas_maps_refresh_tails_folds_and_fixed_rows_before_native_exact(self):
         cp = loadCupy()
-        for K, mode, fold in (
-            (4, "joint", False),
-            (5, "joint", False),
-            (8, "joint", True),
-            (16, "joint", False),
-            (8, "fixed", True),
-            (8, "supervised", True),
+        for K, mode, fold, M in (
+            (4, "joint", False, 257),
+            (5, "joint", False, 257),
+            (8, "joint", True, 257),
+            (16, "joint", False, 257),
+            (8, "fixed", True, 257),
+            (8, "supervised", True, 257),
+            (5, "joint", False, 8193),
+            (16, "joint", True, 8193),
         ):
-            with self.subTest(K=K, mode=mode, fold=fold):
-                G, p, q = fixture(K, M=257, N=141)
+            with self.subTest(K=K, mode=mode, fold=fold, M=M):
+                G, p, q = fixture(K, M=M, N=141)
                 G["data"][:2] = np.float32(1 / 3)
                 G["data"][17::19, 7::11] = [0.49, 0.02, 0.49]
                 G = kernels.foldView(G, 1, 3, 953) if fold else G
@@ -332,7 +334,10 @@ class GlPrecisionCudaTest(unittest.TestCase):
                     y[::11] = np.resize([1, K], y[::11].shape)
                 D = gpu._likelihoodResidentBackend(cp, np, G, p, q, fixed=fixed, mixed=True)
                 F = gpu._likelihoodResidentBackend(cp, np, G, p, q, fixed=fixed)
-                D["blas"]["m"], D["blas"]["n"] = 71, 43
+                if M == 257:
+                    D["blas"]["m"], D["blas"]["n"] = 71, 43
+                else:
+                    self.assertEqual(D["blas"]["m"], 8192)
                 self.assertIsNone(F["blas"])
                 for d in (D, F):
                     gpu._prepareSupervision(d, y)
@@ -676,8 +681,10 @@ class GlTiledPlanTest(unittest.TestCase):
             for M, N in (
                 (1, 1),
                 (23, 11),
+                (37567, 73),
                 (32768, 170),
                 (32768, 330),
+                (32768, 512),
                 (1000000, 1),
                 (1000000, 317),
                 (1000000, 1024),

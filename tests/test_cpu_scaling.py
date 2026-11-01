@@ -341,11 +341,11 @@ class BlasTest(unittest.TestCase):
         rng = np.random.default_rng(1861)
         B = rng.integers(0, 256, (17, 20_003), dtype=np.uint8)
         B.flags.writeable = False
-        X = plink.PackedFiles((B[:1], B[1:9], B[9:]))
+        X = plink.packedFiles((B[:1], B[1:9], B[9:]))
         for b, e in ((0, 1), (3, 4), (3, 4099), (11, 80_009)):
             shared.prefaultPacked(B, b, e)
-            shared.prefaultPacked(None, b, e, rows=X.rows)
-        np.testing.assert_array_equal(np.vstack(X.parts), B)
+            shared.prefaultPacked(None, b, e, rows=X["rows"])
+        np.testing.assert_array_equal(np.vstack(X["parts"]), B)
 
     def test_q_advice_restores_normal_before_p_and_after_failure(self):
         G, P, Q, _ = makeEmFixture("packed", 43, 37, 5)
@@ -740,7 +740,7 @@ class BlasTest(unittest.TestCase):
                         np.testing.assert_allclose(grad, ref_g, atol=2e-10, rtol=2e-12)
 
     def test_maps_preserve_modes_with_readonly_storage_and_small_shards(self):
-        for k in (2, 3, 4, 7, 8, 16, 64, 128):
+        for k in (1, 2, 3, 4, 7, 8, 16, 64, 128):
             for kind in ("packed", "likelihood"):
                 for masked in (False, True):
                     with tempfile.TemporaryDirectory() as dr:

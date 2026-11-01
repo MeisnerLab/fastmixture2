@@ -67,7 +67,19 @@ class GpuCalledTest(unittest.TestCase):
                         self.assertEqual(D["blas"]["solve"] is not None, K >= 8)
 
     def test_gpu_blas_workspace_is_bounded(self):
-        for M, N, K in ((20_000, 330, 4), (500_000, 3406, 10), (1_000_000, 500_000, 16)):
+        for M, N, K, m in (
+            (37_567, 73, 4, 8192),
+            (37_567, 73, 16, 8192),
+            (20_000, 256, 16, 8192),
+            (20_000, 257, 16, 8064),
+            (20_000, 330, 4, 6272),
+            (20_000, 512, 16, 4096),
+            (20_000, 1024, 16, 2048),
+            (1_000_000, 2504, 5, 2048),
+            (1_000_000, 31_500, 5, 1920),
+            (1_000_000, 63_000, 10, 1792),
+            (1_000_000, 500_000, 16, 1664),
+        ):
             with self.subTest(M=M, N=N, K=K):
                 D = {
                     "cp": np,
@@ -90,7 +102,7 @@ class GpuCalledTest(unittest.TestCase):
                 W = gpu._blasWorkspace(D, kern)
                 size = sum(W[k].nbytes for k in ("s", "w", "z", "t", "g64", "h64"))
                 self.assertLessEqual(size, defaults.SQP_BLAS_WORKSPACE_BYTES)
-                self.assertLessEqual(W["m"], min(M, 2048))
+                self.assertEqual(W["m"], m)
                 self.assertLessEqual(W["n"], min(N, 4096))
                 self.assertEqual(W["p"].nbytes + W["q"].nbytes, 4 * K * (M + N))
 
@@ -857,8 +869,10 @@ class CudaCalledTest(unittest.TestCase):
     def test_cuda_small_blas_maps_refresh_parameters(self):
         cp = loadCupy()
         rng = np.random.default_rng(742)
-        M, N = 257, 141
-        for K in (4, 5, 8, 10, 12, 16):
+        for M, N, K in (
+            *((257, 141, k) for k in (4, 5, 8, 10, 12, 16)),
+            *((8193, 73, k) for k in (4, 7, 16)),
+        ):
             p, q = rng.uniform(0.1, 0.9, (M, K)), rng.dirichlet(np.ones(K), N)
             geno = rng.binomial(2, p @ q.T).astype(np.uint8)
             geno[::13, ::11] = 9
@@ -866,7 +880,7 @@ class CudaCalledTest(unittest.TestCase):
             D = gpu._residentBackend(cp, np, G, p, q, mixed=True)
             po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
             for mixed in (True, True, False):
-                with self.subTest(K=K, mixed=mixed):
+                with self.subTest(M=M, N=N, K=K, mixed=mixed):
                     p, q = 0.98 * p + 0.01, 0.98 * q + 0.02 / K
                     D["P"].set(p)
                     D["Q"].set(q)

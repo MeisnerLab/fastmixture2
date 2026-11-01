@@ -127,8 +127,9 @@ rescue and float64 likelihood checks. CPU fitting uses float64. CUDA uses
 mixed precision followed by float64 refinement.
 
 Processing uses bounded tiles. Total memory still grows with panel size and K.
-Temporary files use `TMPDIR`. For large panels, point it to disk-backed scratch
-with sufficient space.
+Initialization subsets use memory-mapped temporary files when needed. Temporary
+files use `TMPDIR`. For large panels, point it to disk-backed scratch with
+sufficient space.
 
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-10`.
 `--threads` also controls CPU work during GPU fits.

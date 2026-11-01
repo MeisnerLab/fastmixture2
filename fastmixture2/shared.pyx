@@ -10,13 +10,17 @@ from cython.parallel import parallel, prange
 from libc.math cimport fabs, fmax, fmin, isfinite, log, pow
 from libc.stdint cimport uint8_t, uint32_t, uint64_t, uintptr_t
 from libc.stdlib cimport calloc, free, malloc
-from fastmixture2.packed cimport packedRow, packedCount, decodePacked, entryFold, flatLikelihood, heldOut
+from fastmixture2.packed cimport (
+    packedRow, packedCount, decodePacked, entryFold, flatLikelihood, fm_simd_init, heldOut
+)
 from fastmixture2.threads cimport fm_blas_init, fm_blas_serial
 
 ctypedef uint8_t u8
 ctypedef uint32_t u32
 ctypedef float f32
 ctypedef double f64
+
+fm_simd_init()
 
 
 ### Apply a new CPU budget to an already loaded native runtime
@@ -37,6 +41,60 @@ cdef extern from *:
     #include <stddef.h>
     #include <stdint.h>
     #include <string.h>
+
+    // Sum 128 packed calls per vector block
+    #if FM_AVX2
+    static FM_TARGET_AVX2 ptrdiff_t fm_freq_avx2(
+            const uint8_t *row, uint32_t *missing, const uint8_t *miss,
+            ptrdiff_t n, uint64_t *count, uint64_t *alleles) {
+        const __m256i mask = _mm256_set1_epi8(15);
+        const __m128i s = _mm_setr_epi8(4, 2, 3, 2, 2, 0, 1, 0, 3, 1, 2, 1, 2, 0, 1, 0);
+        const __m128i a = _mm_setr_epi8(4, 2, 4, 4, 2, 0, 2, 2, 4, 2, 4, 4, 4, 2, 4, 4);
+        const __m256i st = _mm256_broadcastsi128_si256(s);
+        const __m256i at = _mm256_broadcastsi128_si256(a);
+        const __m256i zero = _mm256_setzero_si256();
+        __m256i sum = zero, obs = zero;
+        ptrdiff_t b = 0;
+        for (; b + 32 <= n / 4; b += 32) {
+            const __m256i x = _mm256_loadu_si256((const __m256i *)(row + b));
+            const __m256i lo = _mm256_and_si256(x, mask);
+            const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(x, 4), mask);
+            const __m256i v = _mm256_add_epi8(
+                _mm256_shuffle_epi8(st, lo), _mm256_shuffle_epi8(st, hi));
+            const __m256i w = _mm256_add_epi8(
+                _mm256_shuffle_epi8(at, lo), _mm256_shuffle_epi8(at, hi));
+            sum = _mm256_add_epi64(sum, _mm256_sad_epu8(v, zero));
+            obs = _mm256_add_epi64(obs, _mm256_sad_epu8(w, zero));
+            const __m256i full = _mm256_cmpeq_epi8(w, _mm256_set1_epi8(8));
+            if (missing && (uint32_t)_mm256_movemask_epi8(full) != UINT32_MAX) {
+                for (ptrdiff_t j = b; j < b + 32; ++j) {
+                    const uint8_t bits = miss[row[j]];
+                    if (bits) {
+                        missing[4 * j] += bits & 1;
+                        missing[4 * j + 1] += (bits >> 1) & 1;
+                        missing[4 * j + 2] += (bits >> 2) & 1;
+                        missing[4 * j + 3] += (bits >> 3) & 1;
+                    }
+                }
+            }
+        }
+        uint64_t z[4];
+        _mm256_storeu_si256((__m256i *)z, sum);
+        *count = z[0] + z[1] + z[2] + z[3];
+        _mm256_storeu_si256((__m256i *)z, obs);
+        *alleles = z[0] + z[1] + z[2] + z[3];
+        return 4 * b;
+    }
+    #endif
+
+    static inline ptrdiff_t fm_freq(
+            const uint8_t *row, uint32_t *missing, const uint8_t *miss,
+            ptrdiff_t n, uint64_t *count, uint64_t *alleles) {
+        #if FM_AVX2
+        if (fm_avx2 && n >= 128) return fm_freq_avx2(row, missing, miss, n, count, alleles);
+        #endif
+        return 0;
+    }
 
     // Fault marker-owned pages before sample-owned packed contractions
     static inline void fm_touch_packed(
@@ -123,10 +181,19 @@ cdef extern from *:
     FM_DEFINE_H_ROW(15)
     FM_DEFINE_H_ROW(16)
 
+    // Select wider portable vector logarithms
+    #if defined(FASTMIXTURE2_DISPATCH) && defined(__GLIBC__) && \
+            (defined(__x86_64__) || defined(__i386__)) && \
+            defined(__GNUC__) && __GNUC__ >= 11 && !defined(__clang__)
+    #define FM_LOG_TARGET __attribute__((target_clones("arch=x86-64-v3", "avx2", "default")))
+    #else
+    #define FM_LOG_TARGET inline
+    #endif
+
     #ifdef __APPLE__
     #include <Accelerate/Accelerate.h>
     static inline int fm_vector_log_available(void) { return 1; }
-    static inline void fm_vector_logs(
+    static FM_LOG_TARGET void fm_vector_logs(
             double *h, double *log_h, double *log_c, size_t n) {
         const int count = (int)n;
         vvlog(log_h, h, &count);
@@ -135,7 +202,7 @@ cdef extern from *:
     }
     #elif defined(__linux__)
     static inline int fm_vector_log_available(void) { return 1; }
-    static inline void fm_vector_logs(
+    static FM_LOG_TARGET void fm_vector_logs(
             double *h, double *log_h, double *log_c, size_t n) {
         #pragma omp simd
         for (size_t i = 0; i < n; ++i) log_h[i] = log(h[i]);
@@ -146,7 +213,7 @@ cdef extern from *:
     }
     #else
     static inline int fm_vector_log_available(void) { return 0; }
-    static inline void fm_vector_logs(
+    static FM_LOG_TARGET void fm_vector_logs(
             double *h, double *log_h, double *log_c, size_t n) {
         (void)h;
         (void)log_h;
@@ -155,7 +222,7 @@ cdef extern from *:
     }
     #endif
 
-    static inline void fm_log_values(const double *x, double *out, size_t n) {
+    static FM_LOG_TARGET void fm_log_values(const double *x, double *out, size_t n) {
         #ifdef __APPLE__
         const int count = (int)n;
         vvlog(out, x, &count);
@@ -230,6 +297,10 @@ cdef extern from *:
     FM_DEFINE_ZAL_PRODUCTS(fm_zal_products_w, 1)
     #undef FM_DEFINE_ZAL_PRODUCTS
     """
+    Py_ssize_t fm_freq(
+        const u8*, u32*, const u8*, Py_ssize_t, uint64_t*, uint64_t*
+    ) noexcept nogil
+
     void fm_touch_packed(const u8*, Py_ssize_t, Py_ssize_t) noexcept nogil
     int fm_likelihood_triplet_valid(f32, f32, f32, int) noexcept nogil
     f32 fm_canonical_zero(f32) noexcept nogil
@@ -400,6 +471,8 @@ cdef inline f32 _packedFrequency(
         Py_ssize_t i = 0
         uint64_t count = 0
         uint64_t alleles = 0
+
+    i = fm_freq(row, missing, &_PACKED_MISS[0], N, &count, &alleles)
 
     # Sum four adjacent samples with compact byte tables
     while i + 4 <= N:
@@ -803,22 +876,22 @@ cdef inline f64 _packedLoglikeFoldBlocked(
 ### Count missing entries from one packed row
 cdef inline void _countPackedRowMissing(
         const u8* row, u32* missing,
-        const Py_ssize_t N, const Py_ssize_t L
+        const Py_ssize_t N
     ) noexcept nogil:
     cdef:
-        u8 byte
-        Py_ssize_t b, sample
-    for b in range(L):
-        byte = row[b]
-        sample = b << 2
-        if (byte & 3) == 1 and sample < N:
-            missing[sample] += 1
-        if ((byte >> 2) & 3) == 1 and sample + 1 < N:
-            missing[sample + 1] += 1
-        if ((byte >> 4) & 3) == 1 and sample + 2 < N:
-            missing[sample + 2] += 1
-        if (byte >> 6) == 1 and sample + 3 < N:
-            missing[sample + 3] += 1
+        u8 bits
+        Py_ssize_t b, i
+    for b in range(N >> 2):
+        bits = _PACKED_MISS[row[b]]
+        if bits:
+            i = b << 2
+            missing[i] += bits & 1
+            missing[i + 1] += (bits >> 1) & 1
+            missing[i + 2] += (bits >> 2) & 1
+            missing[i + 3] += (bits >> 3) & 1
+    for i in range(N & ~3, N):
+        if decodePacked(row, i) == 9:
+            missing[i] += 1
 
 
 ### Count missing or held-out packed entries
@@ -863,7 +936,6 @@ cdef int _inspectPackedRows(
         u32* missing
         u32* miss_all
         Py_ssize_t M = packedCount(B, rows)
-        Py_ssize_t L = (N + 3) // 4
         Py_ssize_t i, j
         int n_thr = _sharedWorkers(M, N, sizeof(u32), 1)
         int tid
@@ -881,7 +953,7 @@ cdef int _inspectPackedRows(
         missing = &miss_all[omp.omp_get_thread_num() * N]
         for j in prange(M, schedule="static"):
             if f is NULL:
-                _countPackedRowMissing(packedRow(B, rows, j), missing, N, L)
+                _countPackedRowMissing(packedRow(B, rows, j), missing, N)
             else:
                 f[j] = _packedFrequency(packedRow(B, rows, j), missing, N, empty)
     for i in prange(N, schedule="static"):
@@ -1058,13 +1130,27 @@ cpdef uint64_t informativeWeightedCount(
     cdef:
         Py_ssize_t z, j, i
         uint64_t count = 0
-        uint64_t wt
+        uint64_t wt, cnt, obs
         u8 d
+        const u8* row
     for z in prange(markers.shape[0], schedule="static"):
         wt = weights[z]
         if wt == 0:
             continue
         j = markers[z]
+        if L is None and fold < 0:
+            row = packedRow(B, rows, j)
+            i = 0
+            if N >= 128:
+                cnt = obs = 0
+                i = fm_freq(row, NULL, _PACKED_MISS, N, &cnt, &obs)
+                count += wt * (obs >> 1)
+            for i in range(i >> 2, N >> 2):
+                count += wt * (_PACKED_ALLELES[row[i]] >> 1)
+            for i in range(N & ~3, N):
+                if decodePacked(row, i) != 9:
+                    count += wt
+            continue
         for i in range(N):
             if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
                 continue

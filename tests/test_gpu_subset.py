@@ -13,9 +13,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-from helpers import assertValid, loadCupy, packGenotypes, sharedAls, writePlink
+from helpers import assertValid, loadCupy, makeEmFixture, packGenotypes, sharedAls, writePlink
 
-from fastmixture2 import defaults, functions, gpu, kernels, shared, utils
+from fastmixture2 import defaults, functions, gpu, kernels, plink, shared, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import buildParser
 
@@ -24,6 +24,89 @@ from fastmixture2.main import buildParser
 class Array(np.ndarray):
     def get(self, *, out):
         np.copyto(out, self)
+
+
+### Check projection buffering against the synchronous CUDA products
+class ProjectionBufferTest(unittest.TestCase):
+    def test_narrow_mapped_projection_keeps_direct_buffers(self):
+        cp = loadCupy()
+        try:
+            G, _, Q, _ = makeEmFixture("packed", 139, 137, 5)
+            G["mapped"] = True
+            f = np.empty(139, np.float32)
+            kernels.estimateFreq(G, f)
+            with patch.object(defaults, "SVD_CHUNK_MARKERS", 17):
+                T = gpu._svdTiles(cp, np, G, f, 5, defaults.GPU_SVD_WORKSPACE_BYTES)
+                with patch.object(
+                    gpu, "_projectBuffered", side_effect=AssertionError("Small tile")
+                ):
+                    p = gpu._projectP(cp, np, utils, T, Q)
+                self.assertEqual(T["chunk"], 17)
+                assertValid(p, Q)
+        finally:
+            gpu._releaseCuda(cp)
+
+    def test_buffered_projection_preserves_bits_masks_tails_and_input_layouts(self):
+        cp = loadCupy()
+        try:
+            for kind in ("packed", "likelihood"):
+                for K in (3, 10, 32, 128):
+                    G, _, Q, _ = makeEmFixture(kind, 139, 137, K)
+                    f = np.empty(139, np.float32)
+                    kernels.estimateFreq(G, f)
+                    f.setflags(write=False)
+                    Q.setflags(write=False)
+                    inputs = [G]
+                    if kind == "packed":
+                        B = G["data"]
+                        inputs.append(
+                            kernels.packedGenotypes(
+                                plink.packedFiles([B[:19].copy(), B[19:93].copy(), B[93:].copy()]),
+                                137,
+                            )
+                        )
+                    for X in inputs:
+                        X = {**X, "mapped": True}
+                        cap = 17 * (16 if kind == "likelihood" else 4) * 137
+                        T = gpu._svdTiles(cp, np, X, f, K, cap)
+                        ref = gpu._projectP(cp, np, utils, {**T, "mapped": False}, Q)
+                        for custom in (False, True):
+                            stream = (
+                                cp.cuda.Stream(non_blocking=True) if custom else cp.cuda.Stream.null
+                            )
+                            with (
+                                self.subTest(
+                                    kind=kind, K=K, parts=isinstance(X["data"], dict), custom=custom
+                                ),
+                                stream,
+                            ):
+                                with patch.object(
+                                    gpu, "_projectBuffered", wraps=gpu._projectBuffered
+                                ) as buffered:
+                                    p = gpu._projectP(cp, np, utils, T, Q)
+                                buffered.assert_called_once()
+                                np.testing.assert_array_equal(p, ref)
+                                assertValid(p, Q)
+                        del T
+                        gpu._releaseCuda(cp)
+        finally:
+            gpu._releaseCuda(cp)
+
+    def test_buffered_projection_falls_back_after_allocation_failures(self):
+        cp = loadCupy()
+        try:
+            G, _, Q, _ = makeEmFixture("packed", 139, 137, 5)
+            G["mapped"] = True
+            f = np.empty(139, np.float32)
+            kernels.estimateFreq(G, f)
+            T = gpu._svdTiles(cp, np, G, f, 5, 17 * 4 * 137)
+            ref = gpu._projectP(cp, np, utils, {**T, "mapped": False}, Q)
+            with patch.object(cp.cuda, "alloc_pinned_memory", side_effect=MemoryError):
+                np.testing.assert_array_equal(gpu._projectP(cp, np, utils, T, Q), ref)
+            with patch.object(cp.cuda.runtime, "memGetInfo", return_value=(0, 16 << 30)):
+                np.testing.assert_array_equal(gpu._projectP(cp, np, utils, T, Q), ref)
+        finally:
+            gpu._releaseCuda(cp)
 
 
 ### Build complete genotypes and independent fixed-Q projection targets

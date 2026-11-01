@@ -121,7 +121,7 @@ def readPlink(bfile):
                 src.seek(3)
                 B = np.fromfile(src, dtype=np.uint8).reshape(m, L)
         parts.append(B)
-    B = parts[0] if len(parts) == 1 else plink.PackedFiles(parts)
+    B = parts[0] if len(parts) == 1 else plink.packedFiles(parts)
     G = packedGenotypes(B, N, mapped=mapped)
     q_nrm = np.empty(N)
     f = np.empty(M, dtype=np.float32)
@@ -872,8 +872,9 @@ def _mergeSplit(P, Q, rng, i):
 def _subsetData(G, s, limit, order=None):
     X = G["data"]
     gl = isLikelihood(G)
-    shape = (len(s), *X.shape[1:])
-    row = X[0].nbytes
+    shape, dt, size = plink.layout(X)
+    row = size // shape[0]
+    shape = (len(s), *shape[1:])
     mapped = len(s) * row > limit
     if mapped or order is not None:
         r = max(
@@ -881,10 +882,10 @@ def _subsetData(G, s, limit, order=None):
         )
         out = tempfile.TemporaryFile(prefix=".fastmixture2-init-", buffering=0) if mapped else None
         try:
-            Y = None if mapped else np.empty(shape, dtype=X.dtype)
+            Y = None if mapped else np.empty(shape, dtype=dt)
             for b in range(0, len(s), r):
                 e = min(b + r, len(s))
-                x = X[s[b:e]]
+                x = plink.takeRows(X, s[b:e])
                 if order is not None:
                     if gl:
                         x = np.ascontiguousarray(x[:, order])
@@ -897,16 +898,18 @@ def _subsetData(G, s, limit, order=None):
                             block &= np.uint8(255 ^ (3 << (2 * j)))
                             block |= code << (2 * j)
                         x = z
+                        del z, block, code
                 if mapped:
                     x.tofile(out)
                 else:
                     Y[b:e] = x
-            X = np.memmap(out, mode="r", dtype=X.dtype, shape=shape) if mapped else Y
+                del x
+            X = np.memmap(out, mode="r", dtype=dt, shape=shape) if mapped else Y
         finally:
             if out is not None:
                 out.close()
     else:
-        X = X[s]
+        X = plink.takeRows(X, s)
     if gl:
         return likelihoodData(X, mapped=mapped, check=False)
     return packedGenotypes(X, G["samples"], mapped=mapped)
@@ -969,25 +972,22 @@ def _projectP(G, f, Q):
     M, N = genotypeShape(G)
     A = np.ascontiguousarray(_projectCoef(Q).T)
     gl = isLikelihood(G)
-    r = max(
-        1, min(defaults.SVD_CHUNK_MARKERS, defaults.SVD_WORKSPACE_BYTES // ((12 if gl else 8) * N))
-    )
+    r = max(1, min(M, defaults.SVD_CHUNK_MARKERS, defaults.SVD_WORKSPACE_BYTES // (8 * N)))
     X = np.empty((r, N), dtype=np.float64)
-    T = np.empty((r, N), dtype=np.float32) if gl else None
     P = np.empty((M, Q.shape[1]), dtype=np.float64)
     B, rows = nativeData(G), packedRows(G)
     for b in range(0, M, r):
         e = min(b + r, M)
         x = X[: e - b]
+        p = P[b:e]
         if gl:
-            _centeredChunk(G, T[: e - b], f, b)
-            np.copyto(x, T[: e - b])
+            _centeredChunk(G, x, f, b)
         else:
             svd.plinkChunkPacked64(B, x, f, N, b, rows=rows)
-        np.matmul(x, A, out=P[b:e])
-        P[b:e] *= 0.5
-        P[b:e] += f[b:e, None]
-        np.clip(P[b:e], 1e-5, 1.0 - 1e-5, out=P[b:e])
+        np.matmul(x, A, out=p)
+        p *= 0.5
+        p += f[b:e, None]
+        np.clip(p, 1e-5, 1.0 - 1e-5, out=p)
     return P
 
 
@@ -1015,7 +1015,8 @@ def _centeredChunk(G, X, f, m, s=None):
     fold, folds, seed = (G["fold"], G["folds"], G["fold_seed"]) if isFoldMasked(G) else (-1, 1, 0)
     if isLikelihood(G):
         if s is None:
-            svd.likelihoodChunk(G["data"], X, f, m, fold, folds, seed)
+            fn = svd.likelihoodChunk64 if X.dtype == np.float64 else svd.likelihoodChunk
+            fn(G["data"], X, f, m, fold, folds, seed)
         else:
             svd.likelihoodChunkIndexed(G["data"], X, s, f, m, fold, folds, seed)
         return
@@ -1124,7 +1125,7 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None):
     H = np.zeros((N, L), dtype=np.float32)
     Ht = np.empty_like(H)
 
-    # Retain centered rows only within the existing SVD budget
+    # Retain centered rows within the SVD budget
     r = M if 4 * (M * N + L * (M + 3 * N)) <= defaults.SVD_WORKSPACE_BYTES else min(chunk, M)
     try:
         X = np.empty((r, N), dtype=np.float32)
@@ -1369,8 +1370,9 @@ def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng, log=None):
     C = _alsNormal(PP, PX)
     if C is None:
         C = _alsQR(P, projected, chunk)
+    del projected
+    T = H = Z = None
     Q = _alsApply(W, C.T)
     svd.projectQ(Q)
-    del projected, W
-    T = H = Z = None
+    del W
     return _finishALS(P, Q, gl)

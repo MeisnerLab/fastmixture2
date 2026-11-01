@@ -4,24 +4,24 @@ __author__ = "Jonas Meisner"
 
 import numpy as np
 
-from fastmixture2 import defaults
+from fastmixture2 import defaults, plink
 from fastmixture2 import em as _em
 from fastmixture2 import shared as _shared
-from fastmixture2.plink import PackedFiles
 
 
 ### Wrap one marker-major PLINK two-bit matrix
 def packedGenotypes(B, N, mapped=False):
-    if isinstance(B, PackedFiles):
+    if isinstance(B, dict):
         mapped = True
     else:
         B = np.asarray(B, dtype=np.uint8)
         if B.ndim != 2 or not B.flags.c_contiguous:
             B = np.ascontiguousarray(B)
+    shape, _, _ = plink.layout(B)
     N = int(N)
-    if B.shape[0] == 0 or N <= 0:
+    if shape[0] == 0 or N <= 0:
         raise ValueError("Packed genotype dimensions must be positive")
-    if B.shape[1] != (N + 3) // 4:
+    if shape[1] != (N + 3) // 4:
         raise ValueError("Packed row width does not match the sample count")
     return {"data": B, "samples": N, "mapped": bool(mapped)}
 
@@ -29,13 +29,13 @@ def packedGenotypes(B, N, mapped=False):
 ### Retain the direct buffer path for a single packed file
 def nativeData(G):
     X = G["data"]
-    return None if isinstance(X, PackedFiles) else X
+    return None if isinstance(X, dict) else X
 
 
 ### Share native row addresses while retaining their owning mappings
 def packedRows(G):
     X = G["data"]
-    return X.rows if isinstance(X, PackedFiles) else None
+    return X["rows"] if isinstance(X, dict) else None
 
 
 ### Validate and wrap marker-major likelihood triplets
@@ -74,7 +74,7 @@ def isPacked(G):
 
 ### Return marker and sample counts for either layout
 def genotypeShape(G):
-    return G["data"].shape[0], G["samples"]
+    return plink.layout(G["data"])[0][0], G["samples"]
 
 
 ### Identify memory-mapped storage
@@ -136,18 +136,20 @@ def validateStorage(G, likelihood=None, label="Optimizer"):
             )
         M = X.shape[0]
     else:
+        if not isinstance(X, (np.ndarray, dict)):
+            raise ValueError(f"{label} requires packed genotype rows")
+        shape, dt, _ = plink.layout(X)
         if (
-            not isinstance(X, (np.ndarray, PackedFiles))
-            or X.dtype != np.uint8
-            or X.ndim != 2
+            dt != np.uint8
+            or len(shape) != 2
             or (isinstance(X, np.ndarray) and not X.flags.c_contiguous)
             or not isinstance(N, (int, np.integer))
             or isinstance(N, (bool, np.bool_))
             or N < 1
-            or X.shape[1] != (N + 3) // 4
+            or shape[1] != (N + 3) // 4
         ):
             raise ValueError(f"{label} packed genotype storage does not match its sample count")
-        M = X.shape[0]
+        M = shape[0]
     M, N = int(M), int(N)
     if M < 1 or N < 1:
         raise ValueError(f"{label} input dimensions must be positive")

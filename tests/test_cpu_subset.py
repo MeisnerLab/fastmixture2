@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
-from helpers import assertValid, packGenotypes, sharedAls, writePlink
+from helpers import assertValid, makeEmFixture, packGenotypes, sharedAls, writePlink
 
 from fastmixture2 import defaults, functions, kernels, shared, svd, utils
 from fastmixture2 import fastmixture2 as app
@@ -21,6 +21,48 @@ from fastmixture2.main import buildParser
 
 ### Check native decoding, least squares and bounded projection tiles
 class ProjectionTest(unittest.TestCase):
+    def test_likelihood_widening_preserves_float32_values_and_masks(self):
+        G, _, _, _ = makeEmFixture("likelihood", 139, 53, 5)
+        L = G["data"]
+        L[:4] = np.eye(3, dtype=np.float32)[np.arange(4) % 3, None]
+        L[4] = np.float32(1.0 / 3.0)
+        L[5] = [1e-30, 1e-20, 1.0]
+        L.setflags(write=False)
+        f = np.linspace(0.0, 1.0, len(L), dtype=np.float32)
+        f[:8] = [0.0, -0.0, 1e-30, 1e-5, 0.5, 1.0 - 1e-5, 1.0, 0.1]
+        for fold in (-1, 1):
+            for b, e in ((0, 7), (3, 131), (131, 139)):
+                with self.subTest(fold=fold, span=(b, e)):
+                    x = np.empty((e - b, 53), dtype=np.float32)
+                    y = np.full((e - b + 2, 53), 12345.0)
+                    svd.likelihoodChunk(L, x, f, b, fold, 3, 429)
+                    svd.likelihoodChunk64(L, y[1:-1], f, b, fold, 3, 429)
+                    np.testing.assert_array_equal(
+                        y[1:-1].view(np.uint64), x.astype(float).view(np.uint64)
+                    )
+                    np.testing.assert_array_equal(y[[0, -1]], 12345.0)
+
+    def test_small_projection_allocates_only_the_marker_count(self):
+        for kind in ("packed", "likelihood"):
+            G, _, Q, _ = makeEmFixture(kind, 7, 13, 3)
+            f = np.empty(7, dtype=np.float32)
+            kernels.estimateFreq(G, f)
+            X = np.empty((7, 13), dtype=np.float32)
+            utils._centeredChunk(G, X, f, 0)
+            ref = X.astype(float) @ np.ascontiguousarray(utils._projectCoef(Q).T)
+            ref *= 0.5
+            ref += f[:, None]
+            np.clip(ref, 1e-5, 1.0 - 1e-5, out=ref)
+            with self.subTest(kind=kind), patch.object(np, "empty", wraps=np.empty) as alloc:
+                p = utils._projectP(G, f, Q)
+                tiles = [
+                    c.args[0]
+                    for c in alloc.call_args_list
+                    if isinstance(c.args[0], tuple) and len(c.args[0]) == 2 and c.args[0][1] == 13
+                ]
+                self.assertEqual(tiles, [(7, 13)])
+                np.testing.assert_array_equal(p, ref)
+
     def test_projection_matches_dense_least_squares_and_allele_flips(self):
         rng = np.random.default_rng(791)
         M, N = 139, 53
@@ -75,7 +117,7 @@ class ProjectionTest(unittest.TestCase):
                 assertValid(p, q)
 
 
-### Check subset eligibility and preservation of existing initialization profiles
+### Check subset selection and initialization paths
 class SubsetPlanTest(unittest.TestCase):
     def test_als_releases_dead_factors_and_tiles_before_conversion(self):
         M, N, K, m, chunk = 19, 23, 3, 7, 5
@@ -88,6 +130,7 @@ class SubsetPlanTest(unittest.TestCase):
         full = rng.normal(size=(M, K - 1)).astype(np.float32)
         full[s] = U
         factors, finish = utils._alsFactors, utils._finishALS
+        apply, normal = utils._alsApply, utils._alsNormal
         empty, contiguous = np.empty, np.ascontiguousarray
         refs = []
 
@@ -112,12 +155,21 @@ class SubsetPlanTest(unittest.TestCase):
             self.assertTrue(all(ref() is None for ref in refs))
             return finish(P, Q, gl)
 
-        for mode in ("subset", "full", "streamed"):
+        def applyQ(*args, **kw):
+            if mode in ("streamed", "qr") and len(refs) == 5:
+                self.assertTrue(all(ref() is None for ref in refs[2:]))
+            return apply(*args, **kw)
+
+        for mode in ("subset", "full", "streamed", "qr"):
             refs.clear()
             with (
                 self.subTest(mode=mode),
                 patch.object(utils, "_alsFactors", new=factor),
                 patch.object(utils, "_finishALS", new=done),
+                patch.object(utils, "_alsApply", new=applyQ),
+                patch.object(
+                    utils, "_alsNormal", side_effect=(lambda *_: None) if mode == "qr" else normal
+                ),
                 patch.object(np, "empty", new=alloc),
                 patch.object(np, "ascontiguousarray", new=layout),
             ):
@@ -128,7 +180,7 @@ class SubsetPlanTest(unittest.TestCase):
                     P, Q = utils.factorSub(U, full, S, V, f, s, 2, 0.0, draw)
                 else:
                     P, Q = utils.factorSubStream(G, U, S, V, f, s, chunk, 2, 0.0, draw)
-                self.assertEqual(len(refs), 5 if mode == "streamed" else 2)
+                self.assertEqual(len(refs), 5 if mode in ("streamed", "qr") else 2)
                 assertValid(P, Q)
 
     def test_retained_factors_and_scratch_have_bounded_lifetimes(self):

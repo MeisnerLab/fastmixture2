@@ -126,7 +126,14 @@ class GpuModesTest(unittest.TestCase):
     def test_full_fits_preserve_precision_and_constraints_across_modes(self):
         cp = loadCupy()
         select, sqp, em = gpu._selectBackend, gpu._sqpProposal, gpu._gpuEmProposal
-        for K, M, N in ((4, 79, 47), (8, 257, 263), (16, 769, 773), (17, 79, 47)):
+        for K, M, N in (
+            (1, 79, 47),
+            (3, 79, 47),
+            (4, 79, 47),
+            (8, 257, 263),
+            (16, 769, 773),
+            (17, 79, 47),
+        ):
             x, gl, p0, q0 = fixture(K, M, N)
             for G in (packGenotypes(x), gl):
                 is_gl = kernels.isLikelihood(G)
@@ -232,7 +239,9 @@ class GpuModesTest(unittest.TestCase):
                             self.assertFalse(any(s.startswith("CUDA streaming:") for s in runtime))
                             self.assertEqual(backends[0][0], "streamed" if stream else "resident")
                             if not stream and K <= 16:
-                                self.assertTrue(backends[0][1])
+                                self.assertEqual(backends[0][1], K >= 4)
+                            if K <= 3:
+                                self.assertFalse(backends[0][2])
                             if stream and K >= 4:
                                 self.assertTrue(backends[0][2])
                             if K == 17:
