@@ -715,6 +715,14 @@ def _blasSetter(fn):
     return setThreads
 
 
+### Balance sample tiles across worker waves
+cdef inline int _sampleTile(Py_ssize_t N, int nt) noexcept nogil:
+    cdef Py_ssize_t n = nt
+    if nt > 1:
+        n *= max(1, (N + 64 * nt - 1) // (64 * nt))
+    return min(64, max(8, ((N + n - 1) // n + 7) // 8 * 8))
+
+
 ### Bind SciPy BLAS lazily and bound the tile scratch across workers
 def blasWorkspace(
         int K, int M, int N, bint fixed=False,
@@ -728,7 +736,7 @@ def blasWorkspace(
     cdef:
         int kp = K * (K + 1) // 2
         int nt = max(1, omp.omp_get_max_threads())
-        int ti = min(64, max(8, ((<Py_ssize_t>N + nt - 1) // nt + 7) // 8 * 8))
+        int ti = _sampleTile(N, nt)
         int tiles = (<Py_ssize_t>N + ti - 1) // ti
         Py_ssize_t width = 2 * 64 * 64 + 64 * kp + 64 * (kp + K) + 64 * K
         object cap, info
@@ -1000,7 +1008,7 @@ def updateBlas(
             return 0.0 if score else None
         ms, ws = &markers[0], &weights[0]
     if q_side:
-        ti = min(64, max(8, ((<Py_ssize_t>N + nt - 1) // nt + 7) // 8 * 8))
+        ti = _sampleTile(N, nt)
     owner = ti if q_side else tj
     source = tj if q_side else ti
     tiles = ((<Py_ssize_t>N if q_side else <Py_ssize_t>M) + owner - 1) // owner
@@ -1015,9 +1023,9 @@ def updateBlas(
     if work.shape[1] < width:
         raise ValueError("BLAS workspace is smaller than one tile")
 
-    # Keep high-K products and worker scratch within 64 MiB
+    # Cache reused products within the worker memory budget
     nr = P.shape[0] if q_side else N
-    if K >= 16 and ms == NULL and (
+    if tiles > 1 and (not q_side or (K >= 16 and ms == NULL)) and (
             8 * (nr * <Py_ssize_t>kp + work.shape[0] * work.shape[1]) <= 64 << 20
         ):
         import numpy as np
