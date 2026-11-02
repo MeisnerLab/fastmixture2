@@ -447,21 +447,10 @@ def simplexBasis(K):
 
 
 ### Allocate bounded SQP workspaces
-def sqpState(
-    P,
-    Q,
-    m_chunk=defaults.SQP_MARKER_CHUNK,
-    n_chunk=defaults.SQP_SAMPLE_CHUNK,
-    fixed=False,
-    score=False,
-):
+def sqpState(P, Q, m_chunk=defaults.SQP_MARKER_CHUNK, n_chunk=None, fixed=False, score=False):
     K = defaults.validateK(Q.shape[1])
     m_chunk = defaults.sqpMarkerChunk(P.shape[0], K, m_chunk)
-
-    # Bound Q statistics independently of panel size
-    b = (K * K + K) * 8
-    N = max(1, defaults.SQP_SAMPLE_WORKSPACE_BYTES // b)
-    n_chunk = min(Q.shape[0], n_chunk, N)
+    n_chunk = defaults.sqpSampleChunk(Q.shape[0], K, n_chunk)
 
     # Omit P curvature buffers in projection mode
     S = {
@@ -532,8 +521,14 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
         try:
             for b in range(0, 0 if reuse else stop, c):
                 e = min(b + c, stop)
-                if y is not None and y.ndim == 1 and np.all(y[b:e]):
-                    continue
+                if y is not None and y.ndim == 1:
+                    # Trim fixed rows at shard boundaries
+                    u = y[b:e]
+                    if np.all(u):
+                        continue
+                    if u[0] or u[-1]:
+                        v = u == 0
+                        b, e = b + v.argmax(), e - v[::-1].argmax()
                 q = e - b
                 if touch:
                     shared.prefaultPacked(g, b, e, rows=rows)
@@ -675,7 +670,7 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
         E,
         Q,
         run.get("m_chunk", defaults.SQP_MARKER_CHUNK),
-        run.get("n_chunk", defaults.SQP_SAMPLE_CHUNK),
+        run.get("n_chunk"),
         fixed=fixed,
         score=(
             y is None
@@ -876,11 +871,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
     T = None
 
     S = sqpState(
-        P,
-        Q,
-        run.get("m_chunk", defaults.SQP_MARKER_CHUNK),
-        run.get("n_chunk", defaults.SQP_SAMPLE_CHUNK),
-        fixed=fixed,
+        P, Q, run.get("m_chunk", defaults.SQP_MARKER_CHUNK), run.get("n_chunk"), fixed=fixed
     )
     S["Z"] = zalState(P[:0] if fixed else P, Q)
     S["tol"] = tole * nrm

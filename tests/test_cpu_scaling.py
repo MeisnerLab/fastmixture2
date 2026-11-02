@@ -16,6 +16,54 @@ from fastmixture2 import defaults, functions, kernels, plink, shared, sqp
 
 ### Compare tiled CPU maps across storage layouts
 class CpuScalingTest(unittest.TestCase):
+    def test_supervised_shards_skip_fixed_boundaries(self):
+        rng = np.random.default_rng(928)
+        p = rng.uniform(0.1, 0.9, (17, 3))
+        q = rng.dirichlet(np.ones(3), 19)
+        y = np.zeros(19, np.uint8)
+        y[:3], y[-4:] = 1, 2
+        kernels.superQ(q, y)
+        x = rng.integers(0, 3, (17, 19), dtype=np.uint8)
+        L = np.stack([1.0 + 9.0 * (x == k) for k in range(3)], axis=2).astype(np.float32)
+        L /= L.sum(axis=2, keepdims=True)
+        for g in (packGenotypes(x), kernels.likelihoodData(L)):
+            ref, out = np.empty_like(q), np.empty_like(q)
+            S = functions.sqpState(p, q, n_chunk=16, fixed=True)
+            functions.sqpMap(g, p, q, None, ref, S)
+            kernels.superQ(ref, y)
+            with patch.object(sqp, "updateBlas", wraps=sqp.updateBlas) as update:
+                functions.sqpMap(g, p, q, None, out, S, y)
+            self.assertEqual(sum(call.args[3].shape[0] for call in update.call_args_list), 12)
+            np.testing.assert_allclose(out, ref, atol=2e-10, rtol=2e-10)
+
+    def test_wider_default_shards_preserve_called_and_likelihood_maps(self):
+        rng = np.random.default_rng(927)
+        m, n, k = 41, 16_401, 5
+        p = rng.uniform(0.1, 0.9, (m, k))
+        q = rng.dirichlet(np.ones(k), n)
+        x = rng.integers(0, 3, (m, n), dtype=np.uint8)
+        L = np.full((m, n, 3), 0.025, dtype=np.float32)
+        np.put_along_axis(L, x[..., None], 0.95, axis=2)
+        L[0], L[:, 7] = np.float32(1 / 3), np.float32(1 / 3)
+        x[0], x[:, 7] = 9, 9
+        for g in (packGenotypes(x), kernels.likelihoodData(L)):
+            for fixed in (False, True):
+                for score in (False,) if kernels.isLikelihood(g) else (False, True):
+                    with self.subTest(likelihood=kernels.isLikelihood(g), fixed=fixed, score=score):
+                        pr, qr = None if fixed else np.empty_like(p), np.empty_like(q)
+                        pn, qn = None if fixed else np.empty_like(p), np.empty_like(q)
+                        ref = functions.sqpState(p, q, n_chunk=4096, fixed=fixed)
+                        cur = functions.sqpState(p, q, fixed=fixed, score=score)
+                        self.assertEqual(cur["n"], 16_384)
+                        functions.sqpMap(g, p, q, pr, qr, ref)
+                        ll = functions.sqpMap(g, p, q, pn, qn, cur, score=score)
+                        if not fixed:
+                            np.testing.assert_allclose(pn, pr, atol=2e-10, rtol=2e-10)
+                        np.testing.assert_allclose(qn, qr, atol=2e-10, rtol=2e-10)
+                        assertValid(p if fixed else pn, qn)
+                        if score:
+                            self.assertAlmostEqual(ll, kernels.loglikeMissing(g, p, q), delta=2e-8)
+
     def test_full_likelihood_em_matches_extended_precision_posteriors(self):
         m, n = 43, 137
         tiny = np.nextafter(np.float32(0), np.float32(1))
@@ -102,6 +150,30 @@ class CpuScalingTest(unittest.TestCase):
                                 )
                             np.testing.assert_array_equal(P, p.astype(float))
                             np.testing.assert_array_equal(Q, q.astype(float))
+
+    def test_tiled_em_preserves_repeated_updates_with_unbalanced_missingness(self):
+        rng = np.random.default_rng(712)
+        m, n, k = 389, 137, 5
+        x = rng.integers(0, 3, (m, n), dtype=np.uint8)
+        L = np.full((m, n, 3), 0.025, np.float32)
+        np.put_along_axis(L, x[..., None], 0.95, axis=2)
+        x[:, :68], x[127] = 9, 9
+        L[:, :68], L[127] = np.float32(1 / 3), np.float32(1 / 3)
+        P = rng.uniform(0.1, 0.9, (m, k))
+        Q = rng.dirichlet(np.ones(k), n)
+        t0 = rng.random(Q.shape)
+        for G in (packGenotypes(x), kernels.likelihoodData(L)):
+            for fixed in (False, True):
+                fn = kernels.stepQ if fixed else kernels.accelP
+                pr, tr = P.copy(), t0.copy()
+                with patch.object(defaults, "EM_TILED_MIN_SAMPLES", 10**9):
+                    fn(G, *(P, Q, tr) if fixed else (P, pr, Q, tr))
+                with patch.object(defaults, "EM_TILED_MIN_SAMPLES", 0):
+                    for _ in range(3):
+                        p, t = P.copy(), t0.copy()
+                        fn(G, *(P, Q, t) if fixed else (P, p, Q, t))
+                        np.testing.assert_allclose(p, pr, atol=1e-12, rtol=2e-13)
+                        np.testing.assert_allclose(t, tr, atol=1e-10, rtol=2e-13)
 
     def test_tiled_em_matches_marker_reduction(self):
         for K in (2, 5, 10, 16, 17, 64, 128):
@@ -803,7 +875,7 @@ class BlasTest(unittest.TestCase):
 
                         with patch.object(sqp, "updateBlas", side_effect=update):
                             functions.sqpMap(G, P, Q, p, q, S, y)
-                        self.assertEqual(qs, [] if full else [(32, 32)])
+                        self.assertEqual(qs, [] if full else [(33, 31)])
                         self.assertEqual(len(ps), 3)
                         np.testing.assert_array_equal(q[y > 0], Q[y > 0])
                         np.testing.assert_allclose(q, qr, atol=2e-11, rtol=2e-10)

@@ -306,6 +306,31 @@ class AdversarialIoTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid BIM row 1"):
                 utils.readPlink(pfx)
 
+    def test_plink_metadata_validates_unicode_block_boundaries_and_line_endings(self):
+        row = "α" * (1_048_576 + 1) + " b c d e f\n"
+        cases = (
+            (b"", 0),
+            (b"a b c d e f", 1),
+            (b"a b c d e f\r\na b c d e f\r", 2),
+            ("a\u2003b\t\vc\fd\u00a0e\u202ff\n".encode(), 1),
+            (row.encode(), 1),
+            (b"\n", "Invalid BIM row 1"),
+            (b"a b c d e f g\n", "Invalid BIM row 1"),
+            (b"a b c d e f\n  ", "Invalid BIM row 2"),
+            ((row + "a b c d e\n").encode(), "Invalid BIM row 2"),
+            (b"\xff", "Invalid text encoding"),
+        )
+        with tempfile.TemporaryDirectory() as dr:
+            pth = Path(dr) / "panel.bim"
+            for i, (data, want) in enumerate(cases):
+                with self.subTest(case=i):
+                    pth.write_bytes(data)
+                    if isinstance(want, int):
+                        self.assertEqual(utils._plinkRowCount(pth, 6, "BIM"), want)
+                    else:
+                        with self.assertRaisesRegex(ValueError, want):
+                            utils._plinkRowCount(pth, 6, "BIM")
+
     def test_plink_always_returns_packed_storage_with_exact_missing_counts(self):
         G = np.array([[0, 1, 2, 9, 1], [9, 9, 9, 9, 9], [2, 9, 0, 1, 2]], dtype=np.uint8)
         expected = 2.0 * np.sum(G != 9, axis=0)

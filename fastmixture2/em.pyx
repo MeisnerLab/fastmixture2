@@ -27,6 +27,10 @@ cdef extern from *:
     #include <stddef.h>
     #include <stdint.h>
 
+    static inline void fm_em_barrier(void) {
+        #pragma omp barrier
+    }
+
     // Select vectorized portable EM rows
     #if defined(FASTMIXTURE2_DISPATCH) && defined(__GLIBC__) && \
             (defined(__x86_64__) || defined(__i386__)) && \
@@ -511,6 +515,7 @@ cdef extern from *:
     void fm_q_weight_15(const f64*, const f64*, f64*, const u8*, size_t, u32) noexcept nogil
     void fm_q_weight_16(const f64*, const f64*, f64*, const u8*, size_t, u32) noexcept nogil
     size_t fm_em_workspace_bytes(size_t, size_t) noexcept nogil
+    void fm_em_barrier() noexcept nogil
 
 cdef const f64 PRO_MIN = 1e-5
 cdef const f64 PRO_MAX = 1.0 - 1e-5
@@ -1733,7 +1738,6 @@ cdef int _tiledEm(
         Py_ssize_t n_blk = min(4096, max(16, _EM_STATS_TILE_BYTES // (8 * K)))
         Py_ssize_t mb, nb, b, e, beg, end, j, marker, z, i, k, x, r
         int tid, n_thr, n_use
-        int used[1]
         bint fixed = P1 is None
         bint masked = fold >= 0
         bint weighted = weights is not None
@@ -1757,32 +1761,28 @@ cdef int _tiledEm(
     pa = pb = NULL
     n_use = min(N, omp.omp_get_max_threads())
     n_thr = n_use
-    used[0] = n_use
     g_all = <u8*>calloc(n_use * n_blk, sizeof(u8)) if not gl else NULL
     p_all = NULL if fixed else <f64*>calloc(n_use * c * 2 * K, sizeof(f64))
     if (not gl and g_all is NULL) or (not fixed and p_all is NULL):
         free(g_all)
         free(p_all)
         _memoryError()
-    for mb in range((M + c - 1) // c):
-        b = mb * c
-        e = min(b + c, M)
-        with nogil, parallel(num_threads=n_use):
-            tid = omp.omp_get_thread_num()
-            n_thr = omp.omp_get_num_threads()
-
-            # Initialize thread-local scratch before storage dispatch
-            g = NULL
-            g_buf = NULL
-            pa = pb = NULL
-            sa = sb = 0.0
-            if tid == 0:
-                used[0] = n_thr
-            beg = N * tid // n_thr
-            end = N * (tid + 1) // n_thr
-            if not gl:
-                g_buf = &g_all[tid * n_blk]
-                g = g_buf
+    with nogil, parallel(num_threads=n_use):
+        # Reuse workers and buffers across marker blocks
+        tid = omp.omp_get_thread_num()
+        n_thr = omp.omp_get_num_threads()
+        g = NULL
+        g_buf = NULL
+        pa = pb = NULL
+        sa = sb = 0.0
+        beg = N * tid // n_thr
+        end = N * (tid + 1) // n_thr
+        if not gl:
+            g_buf = &g_all[tid * n_blk]
+            g = g_buf
+        for mb in range((M + c - 1) // c):
+            b = mb * c
+            e = min(b + c, M)
             if not fixed:
                 for x in range(c * 2 * K):
                     p_all[tid * c * 2 * K + x] = 0.0
@@ -1846,16 +1846,21 @@ cdef int _tiledEm(
                             fm_em_partial_generic(
                                 &P[marker, 0], &Q[z, 0], &T[z, 0], g, r, pa, pb, w, K
                             )
-        if not fixed:
-            for j in prange(e - b, schedule="static", num_threads=min(n_use, e - b)):
-                marker = b + j if s is None else s[b + j]
-                for k in range(2 * K):
-                    for tid in range(1, used[0]):
-                        p_all[j * 2 * K + k] += p_all[(tid * c + j) * 2 * K + k]
-                _outerAccelP(
-                    &P[marker, 0], &P1[marker, 0],
-                    &p_all[j * 2 * K], &p_all[j * 2 * K + K], K
-                )
+            if not fixed:
+                # Reduce P in a fixed worker order
+                fm_em_barrier()
+                for j in range((e - b) * tid // n_thr, (e - b) * (tid + 1) // n_thr):
+                    marker = b + j if s is None else s[b + j]
+                    for k in range(2 * K):
+                        for i in range(1, n_thr):
+                            p_all[j * 2 * K + k] += p_all[(i * c + j) * 2 * K + k]
+                    _outerAccelP(
+                        &P[marker, 0], &P1[marker, 0],
+                        &p_all[j * 2 * K], &p_all[j * 2 * K + K], K
+                    )
+
+            # Keep sample shards on the same marker block
+            fm_em_barrier()
     free(g_all)
     free(p_all)
     return 0

@@ -100,6 +100,14 @@ def sqpMarkerChunk(M, K, chunk=SQP_MARKER_CHUNK):
     return max(1, min(M, chunk, SQP_MARKER_WORKSPACE_BYTES // b))
 
 
+### Bound CPU sample shards
+def sqpSampleChunk(N, K, chunk=None):
+    if chunk is None:
+        chunk = 16_384 if K <= 16 else SQP_SAMPLE_CHUNK
+    n = max(1, SQP_SAMPLE_WORKSPACE_BYTES // (8 * K * (K + 1)))
+    return min(N, chunk, n)
+
+
 ### Bound the CUDA tile size
 def gpuTileBytes(size, limit=GPU_TILE_BYTES):
     return min(limit, max(GPU_MIN_TILE_BYTES, size // 8))

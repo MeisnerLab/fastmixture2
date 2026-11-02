@@ -252,6 +252,13 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         self.assertEqual(defaults.K_MAX, 128)
         self.assertEqual(defaults.SQP_MARKER_CHUNK, 65_536)
         self.assertEqual(defaults.sqpMarkerChunk(1_000_000, 3), 65_536)
+        for k in (1, 5, 10, 16, 17, 32, 128):
+            n = 16_384 if k <= 16 else 4_096
+            self.assertEqual(defaults.sqpSampleChunk(100_000, k), n)
+            self.assertEqual(defaults.sqpSampleChunk(137, k), 137)
+            self.assertEqual(defaults.sqpSampleChunk(100_000, k, 73), 73)
+            n = defaults.sqpSampleChunk(1_000_000, k, 1_000_000)
+            self.assertLessEqual(n * 8 * k * (k + 1), defaults.SQP_SAMPLE_WORKSPACE_BYTES)
         for k in (3, 16, defaults.K_MAX):
             chunk = defaults.sqpMarkerChunk(1_000_000, k)
             b = (k * k + k) * 8

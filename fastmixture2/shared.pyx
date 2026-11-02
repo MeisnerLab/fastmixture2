@@ -5,6 +5,8 @@
 
 __author__ = "Jonas Meisner"
 
+from cpython.unicode cimport Py_UNICODE_ISSPACE
+
 cimport openmp as omp
 from cython.parallel import parallel, prange
 from libc.math cimport fabs, fmax, fmin, isfinite, log, pow
@@ -1955,3 +1957,27 @@ cpdef f64 loglikeWeighted(
             packedRow(B, rows, j), &P[j, 0], &Q[0, 0], N, K, j, fold, folds, seed
         )
     return total
+
+
+### Count metadata rows across Unicode blocks
+def textRows(str text not None, Py_ssize_t[::1] state not None, int fields):
+    if state.shape[0] != 3 or fields < 1:
+        raise ValueError("Invalid text-row state")
+    cdef:
+        Py_ssize_t row = state[0], n = state[1]
+        bint word = state[2]
+        Py_UCS4 c
+    for c in text:
+        if c == 10:
+            if n != fields:
+                return -row - 1
+            row += 1
+            n = 0
+            word = False
+        elif Py_UNICODE_ISSPACE(c):
+            word = False
+        elif not word:
+            n += 1
+            word = True
+    state[0], state[1], state[2] = row, n, word
+    return 0

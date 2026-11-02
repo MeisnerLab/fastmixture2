@@ -351,6 +351,67 @@ class GenotypesTest(unittest.TestCase):
             actual = np.loadtxt(output)
         np.testing.assert_allclose(actual, P, atol=5e-11, rtol=0.0)
 
+    def test_matrix_blocks_match_savetxt_bytes_at_rounding_and_storage_edges(self):
+        edge = np.array(
+            [
+                0.0,
+                -0.0,
+                1e-5,
+                1.0 - 1e-5,
+                0.12345678905,
+                np.nextafter(0.12345678905, 0.0),
+                np.nextafter(0.12345678905, 1.0),
+                np.finfo(float).tiny,
+                np.nextafter(0.0, 1.0),
+                np.finfo(float).max,
+                np.nan,
+                np.inf,
+                -np.inf,
+            ]
+        )
+        x = np.resize(edge, (2741, 3))
+        cases = (
+            x,
+            x.T,
+            x[::2, ::2],
+            x.astype(np.longdouble),
+            x[:0],
+            x[:3, :0],
+            x[:3, 0],
+            np.array([[0.0, -0.0, 0.1], [1e-5, 0.5, 1.0]], np.float32),
+            np.arange(12, dtype=np.int64).reshape(4, 3),
+            np.ma.array([[0.1, 0.2], [0.3, 0.4]], mask=[[True, False], [False, True]]),
+            np.array([[0.1 + 0.2j, -0.0 - 0.5j]]),
+        )
+        with tempfile.TemporaryDirectory() as dr:
+            for i, a in enumerate(cases):
+                expected = Path(dr) / "reference.txt"
+                np.savetxt(expected, a, fmt=defaults.OUTPUT_FORMAT)
+                for save in (utils.saveP, utils.saveQ):
+                    for chunk in (7, 65_536):
+                        with self.subTest(case=i, writer=save.__name__, chunk=chunk):
+                            path = Path(dr) / "matrix.txt"
+                            save(path, a, chunk=chunk)
+                            self.assertEqual(path.read_bytes(), expected.read_bytes())
+
+    def test_annotated_blocks_preserve_exact_text_and_streamed_metadata(self):
+        rng = np.random.default_rng(229)
+        x = rng.uniform(1e-5, 1.0 - 1e-5, (2741, 3))
+        x[:2] = [0.0, -0.0, 0.12345678905]
+        with tempfile.TemporaryDirectory() as dr:
+            for save, head in ((utils.saveP, ("SNP", "A1", "A2")), (utils.saveQ, ("FID", "IID"))):
+                rows = [tuple(f"{key}α{i}" for key in head) for i in range(len(x))]
+                fmt = "\t".join([defaults.OUTPUT_FORMAT] * x.shape[1]) + "\n"
+                ref = "\t".join((*head, "POP1", "POP2", "POP3")) + "\n"
+                ref += "".join("\t".join(row) + "\t" + fmt % tuple(a) for row, a in zip(rows, x))
+                expected = Path(dr) / "reference.txt"
+                expected.write_text(ref)
+                for chunk in (7, 65_536):
+                    with self.subTest(writer=save.__name__, chunk=chunk):
+                        path = Path(dr) / "matrix.txt"
+                        save(path, x, rows=iter(rows), chunk=chunk)
+                        self.assertEqual(path.read_bytes(), expected.read_bytes())
+
     def test_matrix_writers_use_fixed_precision_and_dimensions(self):
         q = np.array([[0.123456789123, 0.4, 0.476543210877], [1e-5, 0.5, 0.49999]])
         p = np.array([[1e-5, 0.123456789123, 0.5], [1.0 - 1e-5, 0.7, 0.3]])
@@ -390,6 +451,10 @@ class GenotypesTest(unittest.TestCase):
             rows = iter((("rs1", "A", "C"),))
             with self.assertRaisesRegex(ValueError, "metadata do not match"):
                 utils.saveP(pth, P[:2], rows=rows)
+            self.assertEqual(pth.read_text(), "accepted\n")
+            self.assertEqual(list(Path(dr).glob(".ancestry.P.*.tmp")), [])
+            with self.assertRaises(TypeError):
+                utils.saveP(pth, np.array([[0.1, "invalid"]], dtype=object))
             self.assertEqual(pth.read_text(), "accepted\n")
             self.assertEqual(list(Path(dr).glob(".ancestry.P.*.tmp")), [])
 

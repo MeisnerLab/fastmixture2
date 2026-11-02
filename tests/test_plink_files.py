@@ -48,6 +48,24 @@ class PlinkFilesTest(unittest.TestCase):
         self.root = Path(tmp.name)
         self.merged, self.paths, self.g = panel(self.root)
 
+    def test_identical_fam_validation_preserves_non_id_metadata_fallback(self):
+        a, an, _, _ = utils.readPlink(self.paths)
+        fam = self.paths[1].with_suffix(".fam")
+        rows = fam.read_text().splitlines()
+        row = rows[-1].split()
+        row[-1] = "1"
+        rows[-1] = " ".join(row)
+        fam.write_text("\n".join(rows) + "\n")
+        b, bn, _, _ = utils.readPlink(self.paths)
+        np.testing.assert_array_equal(an, bn)
+        np.testing.assert_array_equal(a["freq"], b["freq"])
+
+        # Identical malformed files still require a validated reference
+        for p in self.paths:
+            p.with_suffix(".fam").write_text("F I 0 0 0\n")
+        with self.assertRaisesRegex(ValueError, "Invalid FAM row 1"):
+            utils.readPlink(self.paths)
+
     def test_mapping_preserves_bytes_order_addresses_and_ownership(self):
         a, an, M, N = utils.readPlink(self.merged)
         b, bn, m, n = utils.readPlink(self.paths)

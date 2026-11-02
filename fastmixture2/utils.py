@@ -56,20 +56,34 @@ def _validateDimensions(M, N):
 
 ### Count and validate one PLINK metadata table
 def _plinkRowCount(pth, fields, name):
-    n = 0
+    state = np.zeros(3, dtype=np.intp)
+    last = "\n"
     try:
         with open(pth, "r", buffering=1024 * 1024) as src:
-            for i, line in enumerate(src, start=1):
-                if len(line.split(None, fields)) != fields:
-                    raise ValueError(f"Invalid {name} row {i}")
-                n += 1
+            while block := src.read(1 << 20):
+                bad = shared.textRows(block, state, fields)
+                if bad:
+                    raise ValueError(f"Invalid {name} row {-bad}")
+                last = block[-1]
+        if last != "\n":
+            bad = shared.textRows("\n", state, fields)
+            if bad:
+                raise ValueError(f"Invalid {name} row {-bad}")
     except UnicodeDecodeError as err:
         raise ValueError(f"Invalid text encoding in PLINK .{name.lower()} file") from err
-    return n
+    return int(state[0])
 
 
 ### Verify identical sample IDs and order without retaining FAM tables
 def _sameSamples(a, b):
+    # Skip reparsing identical copies of the validated FAM
+    with open(a, "rb") as ref, open(b, "rb") as src:
+        while block := ref.read(1 << 20):
+            if block != src.read(len(block)):
+                break
+        else:
+            if not src.read(1):
+                return
     with open(a) as ref, open(b) as src:
         for i, (x, y) in enumerate(zip_longest(ref, src), start=1):
             if x is None or y is None:
@@ -940,7 +954,7 @@ def _refineSubset(G, P, Q, s, run, fit, limit=None, order=None):
     if order is not None:
         Q = np.ascontiguousarray(Q[order])
         if N > 1:
-            sub["n_chunk"] = min(defaults.SQP_SAMPLE_CHUNK, N - N // 2)
+            sub["n_chunk"] = defaults.sqpSampleChunk(N - N // 2, Q.shape[1])
             y = Q[N - N // 2 :].copy()
     res = fit(X, P, Q, nrm, y, sub)
     if order is not None:
@@ -1057,23 +1071,34 @@ def _saveInfo(pth, X, rows, head, pops, chunk):
 ### Stream matrix rows and their identifiers to an open output
 def _writeInfo(out, X, rows, head, pops, chunk):
     miss = object()
-    fmt = "\t".join([defaults.OUTPUT_FORMAT] * X.shape[1]) + "\n"
     out.write("\t".join((*head, *pops)) + "\n")
-    for b in range(0, X.shape[0], chunk):
-        e = min(b + chunk, X.shape[0])
+    for text in _matrixText(X, "\t", chunk):
         buf = []
-        for x in X[b:e]:
+        for line in text.splitlines(keepends=True):
             row = next(rows, miss)
             if row is miss or len(row) != len(head):
                 raise ValueError("Output metadata do not match the matrix rows")
-            buf.append("\t".join(row) + "\t" + fmt % tuple(x))
+            buf.append("\t".join(row) + "\t" + line)
         out.writelines(buf)
     if next(rows, miss) is not miss:
         raise ValueError("Output metadata do not match the matrix rows")
 
 
-### Stream a plain matrix in bounded row chunks
+### Format matrix text in bounded blocks
+def _matrixText(X, sep, chunk):
+    fmt = sep.join([defaults.OUTPUT_FORMAT] * X.shape[1]) + "\n"
+    n = min(chunk, max(1, 8_192 // max(1, X.shape[1])))
+    for b in range(0, X.shape[0], n):
+        x = X[b : b + n]
+        yield (fmt * len(x)) % tuple(x.flat)
+
+
+### Stream a plain matrix in bounded scalar blocks
 def _writeMatrix(out, X, chunk):
+    X = np.asarray(X)
+    if X.ndim == 2 and not np.iscomplexobj(X):
+        out.writelines(_matrixText(X, " ", chunk))
+        return
     for b in range(0, X.shape[0], chunk):
         np.savetxt(out, X[b : b + chunk], fmt=defaults.OUTPUT_FORMAT)
 
@@ -1081,17 +1106,17 @@ def _writeMatrix(out, X, chunk):
 ### Write Q with optional FID/IID columns
 def saveQ(pth, Q, rows=None, pops=None, chunk=65_536):
     if rows is None:
-        _atomicText(pth, np.savetxt, Q, fmt=defaults.OUTPUT_FORMAT)
+        _atomicText(pth, _writeMatrix, Q, chunk)
     else:
         _saveInfo(pth, Q, rows, ("FID", "IID"), pops, chunk)
 
 
-### Write P in bounded marker chunks with optional SNP/allele columns
+### Write P with optional SNP/allele columns
 def saveP(pth, P, rows=None, pops=None, chunk=65_536):
-    if rows is not None:
+    if rows is None:
+        _atomicText(pth, _writeMatrix, P, chunk)
+    else:
         _saveInfo(pth, P, rows, ("SNP", "A1", "A2"), pops, chunk)
-        return
-    _atomicText(pth, _writeMatrix, P, chunk)
 
 
 ### Compute a thin SVD through its smaller Gram matrix

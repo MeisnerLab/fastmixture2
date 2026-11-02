@@ -1140,10 +1140,20 @@ __device__ void tile_weights_impl(
     }
     const T eps = sizeof(T) == 4 ? T(1e-7) : T(1e-10);
     const T h = min(max(score[z], eps), T(1) - eps);
-    const T a = g >= 1 ? T(g) / h : T(0);
-    const T b = g <= 1 ? T(2 - g) / (T(1) - h) : T(0);
-    score[z] = a - b;
-    weight[z] = a / h + b / (T(1) - h);
+    if constexpr (sizeof(T) == 4) {
+        // Reuse float reciprocals as in the resident mixed path.
+        const T x = g >= 1 ? T(1) / h : T(0);
+        const T y = g <= 1 ? T(1) / (T(1) - h) : T(0);
+        const T a = T(g) * x;
+        const T b = T(2 - g) * y;
+        score[z] = a - b;
+        weight[z] = a * x + b * y;
+    } else {
+        const T a = g >= 1 ? T(g) / h : T(0);
+        const T b = g <= 1 ? T(2 - g) / (T(1) - h) : T(0);
+        score[z] = a - b;
+        weight[z] = a / h + b / (T(1) - h);
+    }
 #else
     const float *gl = (const float *)data + ((long long)row * L + n) * 3;
     if (signbit(gl[0]) || gl_flat(gl)) {
