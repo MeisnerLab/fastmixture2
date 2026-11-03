@@ -13,6 +13,7 @@ from libc.math cimport fabs, fmax, fmin, isfinite, log, pow
 from libc.stddef cimport size_t
 from libc.stdint cimport uint8_t, uint32_t, uint64_t, uintptr_t
 from libc.stdlib cimport calloc, free, malloc
+from libc.string cimport memcpy
 from fastmixture2.packed cimport (
     packedRow, packedCount, decodePacked, entryFold, flatLikelihood, fm_simd_init, heldOut
 )
@@ -1011,6 +1012,28 @@ def splitSamples(
         row = packedRow(B, rows, s[j])
         fm_select_samples(row, &A[j, 0], &idx[0], n)
         fm_select_samples(row, &C[j, 0], &rest[0], nr)
+
+
+### Split likelihood triplets without an intermediate genotype tile
+def splitLikelihoodSamples(
+        const f32[:, :, ::1] L, f32[:, :, ::1] A, f32[:, :, ::1] C,
+        const u32[::1] s, const u32[::1] idx, const u32[::1] rest):
+    cdef:
+        Py_ssize_t j = 0, i = 0, n = idx.shape[0], nr = rest.shape[0], m = s.shape[0]
+        const f32 *row = NULL
+
+    if m < 1 or n < 1 or nr < 1 or A.shape[0] != m or C.shape[0] != m:
+        raise ValueError("Invalid split dimensions")
+    if L.shape[2] != 3 or A.shape[1] != n or C.shape[1] != nr:
+        raise ValueError("Invalid likelihood split shape")
+    if A.shape[2] != 3 or C.shape[2] != 3:
+        raise ValueError("Invalid likelihood split shape")
+    for j in prange(m, nogil=True, schedule="static"):
+        row = &L[s[j], 0, 0]
+        for i in range(n):
+            memcpy(&A[j, i, 0], &row[3 * <Py_ssize_t>idx[i]], 3 * sizeof(f32))
+        for i in range(nr):
+            memcpy(&C[j, i, 0], &row[3 * <Py_ssize_t>rest[i]], 3 * sizeof(f32))
 
 
 ### Count observed alleles in one packed pass

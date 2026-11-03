@@ -15,34 +15,40 @@ from helpers import _unpack, assertValid, loadCupy, makeEmFixture, packGenotypes
 from fastmixture2 import defaults, functions, gpu, kernels, plink, shared, utils
 
 
-### Compare the initializer with independently packed sample panels
-def checkCap(test, device, N, streamed=False):
-    M, m, K, n, seed = 139, 50, 5, 31, 42
-    G, _, _, _ = makeEmFixture("packed", M, N, K)
-    g = _unpack(G)
+### Compare the initializer with independently selected sample panels
+def checkCap(test, device, N, streamed=False, kind="packed", n=31):
+    gl = kind == "likelihood"
+    M, m, K, seed = 139, 50, 5, 42
+    draw = np.random.default_rng([seed, N, 0x53414D50, 0])
+    idx = np.sort(draw.choice(N, n, replace=False))
+    rest = np.setdiff1d(np.arange(N), idx)
+    G, _, _, _ = makeEmFixture(kind, M, N, K)
+    if gl:
+        G["data"][:, [idx[0], rest[0]]] = np.float32(1 / 3)
+    g = G["data"] if gl else _unpack(G)
     G["data"].flags.writeable = False
     f = np.empty(M, np.float32)
     kernels.estimateFreq(G, f)
     G["freq"] = f
     s = utils.initializationMarkers(M, m)
-    X = packGenotypes(g[s])
+    wrap = partial(kernels.likelihoodData, check=False) if gl else packGenotypes
+    X = wrap(g[s])
     X["freq"] = f[s].copy()
-    draw = np.random.default_rng(np.random.SeedSequence([seed, N, 0x53414D50, 0]))
-    idx = np.sort(draw.choice(N, n, replace=False))
-    rest = np.setdiff1d(np.arange(N), idx)
     module = gpu if device else functions
     init = gpu.initializeUnsupervised if device else utils.initializeUnsupervised
-    fit = module.sqpRun
+    name = "likelihoodRun" if gl else "sqpRun"
+    fit = getattr(module, name)
     run = {"seed": seed, "iter": 3, "tole": 0, "quiet": True, "check": 1, "gpu": device}
-    cap = 3 * ((n + 3) // 4 + (N - n + 3) // 4)
+    cap = 3 * (12 * N if gl else (n + 3) // 4 + (N - n + 3) // 4)
     seen = []
     select = gpu._selectBackend
 
     def backend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
         if not streamed:
             return select(cp, np, G, P, Q, run, gl=gl, fixed=fixed, y=y)
-        D = gpu._streamedBackend(
-            cp, np, G, P, Q, max_bytes=7 * G["data"].shape[1], exact=True, mixed=True, fixed=fixed
+        stream = gpu._likelihoodStreamedBackend if gl else gpu._streamedBackend
+        D = stream(
+            cp, np, G, P, Q, max_bytes=7 * G["data"][0].nbytes, exact=True, mixed=True, fixed=fixed
         )
         test.assertEqual(D["chunk"], 7)
         return gpu._prepareOptimizer(D, y, fixed)
@@ -55,7 +61,8 @@ def checkCap(test, device, N, streamed=False):
         test.assertIsNone(y)
         if fixed:
             test.assertIsNone(seen[0][2]())
-        np.testing.assert_array_equal(nrm, 2.0 * (_unpack(X) != 9).sum(axis=0))
+        expected = np.full(len(Q), 2.0 * m) if gl else 2.0 * (_unpack(X) != 9).sum(axis=0)
+        np.testing.assert_array_equal(nrm, expected)
         before = P.copy()
         res = fit(X, P, Q, nrm, y, opt, fixed=fixed, subset=subset)
         if fixed:
@@ -74,13 +81,14 @@ def checkCap(test, device, N, streamed=False):
         patch.object(gpu, "_selectBackend", new=backend),
     ):
         p0, q0 = init(X, K, np.random.default_rng(seed))
+        empty = q0[[idx[0], rest[0]]].copy() if gl else None
         for take, fixed in ((idx, False), (rest, True)):
-            sub = packGenotypes(g[s][:, take])
+            sub = wrap(np.ascontiguousarray(g[s][:, take]))
             q = np.ascontiguousarray(q0[take])
-            nrm = 2.0 * (g[s][:, take] != 9).sum(axis=0)
+            nrm = np.full(len(take), 2.0 * m) if gl else 2.0 * (g[s][:, take] != 9).sum(axis=0)
             fit(sub, p0, q, nrm, None, run.copy(), fixed=fixed, subset=True)
             q0[take] = q
-        exact = kernels.loglikeMissing(packGenotypes(g[s]), p0, q0)
+        exact = kernels.loglikeMissing(wrap(g[s]), p0, q0)
         ps = p0
         p0 = gpu.projectP(G, f, q0) if device else utils._projectP(G, f, q0)
         p0[s] = ps
@@ -88,7 +96,7 @@ def checkCap(test, device, N, streamed=False):
         run.update(
             log=messages.append, save=Mock(side_effect=AssertionError("Saved subset")), off=9
         )
-        with patch.object(module, "sqpRun", new=tracked):
+        with patch.object(module, name, new=tracked):
             p, q = init(G, K, np.random.default_rng(seed), run=run)
     test.assertEqual([(x[0], x[1]) for x in seen], [(n, False), (N - n, True)])
     test.assertTrue(all(ref() is None for _, _, ref in seen))
@@ -98,13 +106,37 @@ def checkCap(test, device, N, streamed=False):
     np.testing.assert_allclose(run["init"]["like"], exact, atol=1e-7, rtol=2e-13)
     np.testing.assert_allclose(p, p0, atol=3e-6 if device else 1e-12, rtol=0)
     np.testing.assert_allclose(q, q0, atol=3e-6 if device else 1e-12, rtol=0)
+    if gl:
+        np.testing.assert_allclose(q[[idx[0], rest[0]]], empty, atol=2e-12, rtol=0)
     test.assertIn(f"{n}/{N} joint samples", messages[-1])
     test.assertIn("Q iterations", messages[-1])
     assertValid(p, q)
 
 
-### Preserve packed bytes and bound both output buffers
+### Preserve input values and bound both output buffers
 class SampleStorageTest(unittest.TestCase):
+    def test_likelihood_samples_match_reference_in_memory_and_mapped(self):
+        for N in (87, 65_539):
+            G, _, _, rng = makeEmFixture("likelihood", 7, N, 3)
+            L = G["data"]
+            L[:, 0] = np.float32(1 / 3)
+            L.flags.writeable = False
+            s = np.array([6, 1, 4, 0], np.uint32)
+            for n in (1, 31, N - 1):
+                idx = np.sort(rng.choice(N, n, replace=False)).astype(np.uint32)
+                rest = np.setdiff1d(np.arange(N, dtype=np.uint32), idx)
+                row = 12 * N
+                for limit in (row, len(s) * row):
+                    with self.subTest(N=N, n=n, limit=limit):
+                        A, C = utils._sampleData(G, s, idx, rest, limit)
+                        np.testing.assert_array_equal(A["data"], L[s][:, idx])
+                        np.testing.assert_array_equal(C["data"], L[s][:, rest])
+                        self.assertTrue(kernels.isLikelihood(A) and kernels.isLikelihood(C))
+                        self.assertEqual(A["mapped"], limit < len(s) * row)
+                        self.assertEqual(C["mapped"], A["mapped"])
+                        self.assertEqual(A["data"].flags.writeable, not A["mapped"])
+                        self.assertEqual(C["data"].flags.writeable, not C["mapped"])
+
     def test_all_codes_tails_and_partitioned_rows_match_reference(self):
         rng = np.random.default_rng(791)
         B = np.tile(np.arange(256, dtype=np.uint8), (7, 1))
@@ -147,42 +179,44 @@ class SampleStorageTest(unittest.TestCase):
             np.testing.assert_array_equal(C["data"], packGenotypes(g[[2, 0]][:, rest])["data"])
 
     def test_copy_budget_and_temporary_cleanup_on_success_and_failure(self):
-        G, _, _, _ = makeEmFixture("packed", 29, 87, 3)
-        idx, rest = np.arange(31, dtype=np.uint32), np.arange(31, 87, dtype=np.uint32)
-        s = np.arange(29, dtype=np.uint32)
-        limit = 3 * (8 + 14)
-        temporary, split = tempfile.TemporaryFile, shared.splitSamples
-        for fail in (False, True):
-            files, sizes = [], []
-            with tempfile.TemporaryDirectory() as dr:
+        for kind in ("packed", "likelihood"):
+            G, _, _, _ = makeEmFixture(kind, 29, 87, 3)
+            idx, rest = np.arange(31, dtype=np.uint32), np.arange(31, 87, dtype=np.uint32)
+            s = np.arange(29, dtype=np.uint32)
+            limit = 3 * (12 * 87 if kind == "likelihood" else 8 + 14)
+            name = "splitLikelihoodSamples" if kind == "likelihood" else "splitSamples"
+            temporary, split = tempfile.TemporaryFile, getattr(shared, name)
+            for fail in (False, True):
+                files, sizes = [], []
+                with tempfile.TemporaryDirectory() as dr:
 
-                def out(*args, **kw):
-                    f = temporary(*args, dir=dr, **kw)
-                    files.append(f)
-                    return f
+                    def out(*args, **kw):
+                        f = temporary(*args, dir=dr, **kw)
+                        files.append(f)
+                        return f
 
-                def copy(B, A, C, *args, **kw):
-                    sizes.append(A.nbytes + C.nbytes)
-                    self.assertLessEqual(sizes[-1], limit)
-                    if fail and len(sizes) == 2:
-                        raise OSError("sample split failed")
-                    return split(B, A, C, *args, **kw)
+                    def copy(B, A, C, *args, **kw):
+                        sizes.append(A.nbytes + C.nbytes)
+                        self.assertLessEqual(sizes[-1], limit)
+                        if fail and len(sizes) == 2:
+                            raise OSError("sample split failed")
+                        return split(B, A, C, *args, **kw)
 
-                with (
-                    self.subTest(fail=fail),
-                    patch.object(utils.tempfile, "TemporaryFile", side_effect=out),
-                    patch.object(shared, "splitSamples", side_effect=copy),
-                ):
-                    if fail:
-                        with self.assertRaisesRegex(OSError, "sample split failed"):
-                            utils._sampleData(G, s, idx, rest, limit)
-                    else:
-                        A, C = utils._sampleData(G, s, idx, rest, limit)
-                        refs = [weakref.ref(x["data"].base) for x in (A, C)]
-                        del A, C
-                        self.assertTrue(all(ref() is None for ref in refs))
-                self.assertTrue(all(f.closed for f in files))
-                self.assertEqual(list(Path(dr).iterdir()), [])
+                    with (
+                        self.subTest(kind=kind, fail=fail),
+                        patch.object(utils.tempfile, "TemporaryFile", side_effect=out),
+                        patch.object(shared, name, side_effect=copy),
+                    ):
+                        if fail:
+                            with self.assertRaisesRegex(OSError, "sample split failed"):
+                                utils._sampleData(G, s, idx, rest, limit)
+                        else:
+                            A, C = utils._sampleData(G, s, idx, rest, limit)
+                            refs = [weakref.ref(x["data"].base) for x in (A, C)]
+                            del A, C
+                            self.assertTrue(all(ref() is None for ref in refs))
+                    self.assertTrue(all(f.closed for f in files))
+                    self.assertEqual(list(Path(dr).iterdir()), [])
 
 
 ### Check the shared CPU path and its activation boundaries
@@ -190,11 +224,19 @@ class SampleSubsetTest(unittest.TestCase):
     def test_initializer_matches_explicit_packed_pipeline(self):
         checkCap(self, False, 87)
 
-    def test_cap_preserves_gl_restart_and_small_panel_paths(self):
+    def test_initializer_matches_explicit_likelihood_pipeline(self):
+        checkCap(self, False, 87, kind="likelihood")
+
+    def test_likelihood_default_cap_preserves_a_small_projection_tail(self):
+        checkCap(self, False, 50_003, kind="likelihood", n=50_000)
+
+    def test_cap_preserves_restart_and_small_panel_paths(self):
         n = 31
         for kind, N, ordered, draw in (
             ("packed", n, False, True),
-            ("likelihood", 53, False, True),
+            ("likelihood", n, False, True),
+            ("likelihood", 53, True, True),
+            ("likelihood", 53, False, False),
             ("packed", 53, True, True),
             ("packed", 53, False, False),
         ):
@@ -240,55 +282,66 @@ class SampleSubsetTest(unittest.TestCase):
             np.testing.assert_array_equal(Q, q)
 
     def test_optimizer_errors_release_both_mapped_sample_panels(self):
-        G, p, q, rng = makeEmFixture("packed", 139, 87, 3)
-        for fail in (1, 2):
-            refs = []
+        for kind in ("packed", "likelihood"):
+            G, p, q, rng = makeEmFixture(kind, 139, 87, 3)
+            for fail in (1, 2):
+                refs = []
 
-            def fit(X, *args, **kw):
-                self.assertTrue(X["mapped"])
-                refs.append(weakref.ref(X["data"].base))
-                if len(refs) == fail:
-                    raise OSError("sample fit failed")
-                return {
-                    "like": 0.0,
-                    "iter": 1,
-                    "elapsed": 0.0,
-                    "conv": False,
-                    "status": "iteration limit",
-                }
+                def fit(X, *args, **kw):
+                    self.assertTrue(X["mapped"])
+                    refs.append(weakref.ref(X["data"].base))
+                    if len(refs) == fail:
+                        raise OSError("sample fit failed")
+                    return {
+                        "like": 0.0,
+                        "iter": 1,
+                        "elapsed": 0.0,
+                        "conv": False,
+                        "status": "iteration limit",
+                    }
 
-            with (
-                self.subTest(fail=fail),
-                patch.object(defaults, "INITIALIZATION_SAMPLES", 31),
-                self.assertRaisesRegex(OSError, "sample fit failed"),
-            ):
-                utils._refineSubset(
-                    G,
-                    p[:50].copy(),
-                    q.copy(),
-                    np.arange(50, dtype=np.uint32),
-                    {"seed": 42},
-                    fit,
-                    limit=66,
-                    rng=rng,
-                )
-            self.assertTrue(all(ref() is None for ref in refs))
+                with (
+                    self.subTest(kind=kind, fail=fail),
+                    patch.object(defaults, "INITIALIZATION_SAMPLES", 31),
+                    self.assertRaisesRegex(OSError, "sample fit failed"),
+                ):
+                    utils._refineSubset(
+                        G,
+                        p[:50].copy(),
+                        q.copy(),
+                        np.arange(50, dtype=np.uint32),
+                        {"seed": 42},
+                        fit,
+                        limit=66,
+                        rng=rng,
+                    )
+                self.assertTrue(all(ref() is None for ref in refs))
 
 
 ### Check both CUDA SVD dispatches and streamed Q projection
 class SampleSubsetCudaTest(unittest.TestCase):
+    def test_likelihood_default_cap_preserves_a_small_projection_tail(self):
+        cp = loadCupy()
+        try:
+            checkCap(self, True, 50_003, kind="likelihood", n=50_000)
+        finally:
+            gpu._releaseCuda(cp)
+
     def test_initializer_matches_explicit_pipeline_on_both_svd_backends(self):
         cp = loadCupy()
         try:
-            for N in (87, 269):
-                with self.subTest(N=N):
-                    checkCap(self, True, N)
+            for kind in ("packed", "likelihood"):
+                for N in (87, 269):
+                    with self.subTest(kind=kind, N=N):
+                        checkCap(self, True, N, kind=kind)
         finally:
             gpu._releaseCuda(cp)
 
     def test_streamed_sample_projection_matches_reference(self):
         cp = loadCupy()
         try:
-            checkCap(self, True, 269, streamed=True)
+            for kind in ("packed", "likelihood"):
+                with self.subTest(kind=kind):
+                    checkCap(self, True, 269, streamed=True, kind=kind)
         finally:
             gpu._releaseCuda(cp)

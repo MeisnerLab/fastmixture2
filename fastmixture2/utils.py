@@ -929,15 +929,21 @@ def _subsetData(G, s, limit, order=None):
     return packedGenotypes(X, G["samples"], mapped=mapped)
 
 
-### Split packed samples without expanding calls or exceeding the copy budget
+### Split both sample panels directly within the copy budget
 def _sampleData(G, s, idx, rest, limit):
-    a, b = (len(idx) + 3) // 4, (len(rest) + 3) // 4
+    gl = isLikelihood(G)
+    a, b = (len(idx), len(rest)) if gl else ((len(idx) + 3) // 4, (len(rest) + 3) // 4)
     m = len(s)
-    B, rows = nativeData(G), packedRows(G)
-    mapped = m * (a + b) > limit
+    tail, dt = ((3,), np.float32) if gl else ((), np.uint8)
+    row = (12 if gl else 1) * (a + b)
+    B = G["data"] if gl else nativeData(G)
+    split = (
+        shared.splitLikelihoodSamples if gl else partial(shared.splitSamples, rows=packedRows(G))
+    )
+    mapped = m * row > limit
     if mapped:
-        r = max(1, min(m, defaults.SVD_CHUNK_MARKERS, limit // (a + b)))
-        A, C = np.empty((r, a), np.uint8), np.empty((r, b), np.uint8)
+        r = max(1, min(m, defaults.SVD_CHUNK_MARKERS, limit // row))
+        A, C = np.empty((r, a, *tail), dt), np.empty((r, b, *tail), dt)
         with (
             tempfile.TemporaryFile(prefix=".fastmixture2-init-", buffering=0) as out,
             tempfile.TemporaryFile(prefix=".fastmixture2-init-", buffering=0) as other,
@@ -945,15 +951,19 @@ def _sampleData(G, s, idx, rest, limit):
             for j in range(0, m, r):
                 e = min(j + r, m)
                 x, z = A[: e - j], C[: e - j]
-                shared.splitSamples(B, x, z, s[j:e], idx, rest, rows=rows)
+                split(B, x, z, s[j:e], idx, rest)
                 x.tofile(out)
                 z.tofile(other)
             del A, C, x, z
-            A = np.memmap(out, mode="r", dtype=np.uint8, shape=(m, a))
-            C = np.memmap(other, mode="r", dtype=np.uint8, shape=(m, b))
+            A = np.memmap(out, mode="r", dtype=dt, shape=(m, a, *tail))
+            C = np.memmap(other, mode="r", dtype=dt, shape=(m, b, *tail))
     else:
-        A, C = np.empty((m, a), np.uint8), np.empty((m, b), np.uint8)
-        shared.splitSamples(B, A, C, s, idx, rest, rows=rows)
+        A, C = np.empty((m, a, *tail), dt), np.empty((m, b, *tail), dt)
+        split(B, A, C, s, idx, rest)
+    if gl:
+        return likelihoodData(A, mapped=mapped, check=False), likelihoodData(
+            C, mapped=mapped, check=False
+        )
     return packedGenotypes(A, len(idx), mapped), packedGenotypes(C, len(rest), mapped)
 
 
@@ -968,10 +978,11 @@ def _refineSamples(G, P, Q, s, fit, sub, limit, rng):
     del mask
     X, Z = _sampleData(G, s, idx, rest, limit)
     nrm = np.full(N, 2.0 * m)
-    shared.countPackedRows(X["data"], nrm[:n], n)
-    shared.countPackedRows(Z["data"], nrm[n:], N - n)
-    if np.min(nrm) == 0:
-        return
+    if not isLikelihood(G):
+        shared.countPackedRows(X["data"], nrm[:n], n)
+        shared.countPackedRows(Z["data"], nrm[n:], N - n)
+        if np.min(nrm) == 0:
+            return
     q = np.ascontiguousarray(Q[idx])
     res = fit(X, P, q, nrm[:n], None, sub)
     Q[idx] = q
@@ -1007,12 +1018,7 @@ def _refineSubset(G, P, Q, s, run, fit, limit=None, order=None, rng=None):
         "quiet": True,
         "gpu": opt.get("gpu", False),
     }
-    if (
-        rng is not None
-        and order is None
-        and not isLikelihood(G)
-        and N > defaults.INITIALIZATION_SAMPLES
-    ):
+    if rng is not None and order is None and N > defaults.INITIALIZATION_SAMPLES:
         if "seed" in opt:
             # Keep sample selection independent of SVD/ALS draws
             rng = np.random.default_rng([opt["seed"], N, 0x53414D50, 0])

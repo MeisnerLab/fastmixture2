@@ -121,8 +121,8 @@ CUDA keeps input data on the GPU when they fit and streams in blocks otherwise.
 Small CPU/GPU differences can arise from floating-point arithmetic.
 
 At K > 1, unsupervised fits use SVD/ALS on up to 50,000 genome-wide SNPs, with
-subset refinement for larger panels. For called genotypes, joint subset refinement
-uses up to 50,000 randomly selected individuals. The remaining Q rows are fitted
+subset refinement for larger panels. Joint subset refinement uses up to 50,000
+randomly selected individuals for both input formats. The remaining Q rows are fitted
 at fixed P before full-data fitting. All modes use safeguarded SQP/ZAL with EM/QN
 rescue and float64 likelihood checks. CPU fitting uses float64. CUDA uses
 mixed precision followed by float64 refinement.
