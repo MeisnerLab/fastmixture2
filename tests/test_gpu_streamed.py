@@ -15,6 +15,62 @@ from fastmixture2 import defaults, gpu, kernels, shared
 
 ### Check allocation bounds and low-memory fallback without CUDA
 class StreamedPlanTest(unittest.TestCase):
+    def test_full_q_span_reserves_both_buffers_and_keeps_the_stat_limit(self):
+        M, K, r, total, buf = 1_000_000, 32, 17, 16 << 30, 512 << 20
+        kp = K * (K + 1) // 2
+        scratch = 8 * r * ((K + 2) ** 2 + 2 * kp) + 16 * r * r
+        names = ("tile_weights", "tile_outer", "tile_solve")
+        for N in (126_000, 252_000):
+            need = 8 * N * (K + kp)
+            for gl in (False, True):
+                for fixed in (False, True):
+                    for room, cap, supervision in (
+                        (need + buf, defaults.GPU_SQP_FULL_STAT_BYTES, 0),
+                        (need + buf - 1, defaults.GPU_SQP_FULL_STAT_BYTES, 0),
+                        (need + buf, need - 1, 0),
+                        (need + buf, defaults.GPU_SQP_FULL_STAT_BYTES, 9 * N),
+                    ):
+                        reserve = gpu._optimizerBytes(M, N, K, fixed) + supervision
+                        reserve += max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
+                        free = [reserve + scratch + room]
+
+                        def empty(shape, dtype):
+                            size = int(np.prod(shape)) * np.dtype(dtype).itemsize
+                            free[0] -= size
+                            return SimpleNamespace(shape=shape, nbytes=size)
+
+                        cp = SimpleNamespace(
+                            empty=empty,
+                            float32=np.float32,
+                            float64=np.float64,
+                            cuda=SimpleNamespace(
+                                runtime=SimpleNamespace(memGetInfo=lambda: (free[0], total))
+                            ),
+                        )
+                        D = dict(
+                            cp=cp,
+                            M=M,
+                            N=N,
+                            K=K,
+                            gl=gl,
+                            fixed=fixed,
+                            mode="streamed",
+                            B=SimpleNamespace(nbytes=buf),
+                            supervision_bytes=supervision,
+                        )
+                        with (
+                            self.subTest(N=N, gl=gl, fixed=fixed, room=room, cap=cap),
+                            patch.object(defaults, "GPU_SQP_FULL_STAT_BYTES", cap),
+                        ):
+                            W = gpu._tiledWorkspace(D, dict.fromkeys(names), mixed=False, rows=r)
+                            full = not supervision and need <= cap and room >= need + buf
+                            self.assertEqual(W["qn"] == N, full)
+                            stats = W["g"].nbytes + W["h"].nbytes
+                            self.assertLessEqual(
+                                stats, cap if full else defaults.GPU_SQP_STAT_BYTES
+                            )
+                            self.assertGreaterEqual(free[0], reserve + (buf if full else 0))
+
     def test_fixed_q_products_use_only_spare_workspace(self):
         def empty(shape, dtype):
             size = int(np.prod(shape)) * np.dtype(dtype).itemsize
@@ -229,6 +285,69 @@ class StreamedPlanTest(unittest.TestCase):
 
 ### Check actual native and cuBLAS kernels with shards and tile tails
 class StreamedCudaTest(unittest.TestCase):
+    def test_full_q_span_preserves_mixed_exact_and_projection_maps(self):
+        cp = loadCupy()
+        try:
+            for gl in (False, True):
+                for fixed in (False, True):
+                    G, P, Q, _ = makeEmFixture("likelihood" if gl else "packed", 73, 53, 32)
+                    G["mapped"] = True
+                    G["data"].flags.writeable = False
+                    G = kernels.foldView(G, 1, 3, 429)
+                    before = G["data"].tobytes()
+                    ref = {}
+                    for full in (False, True):
+                        with (
+                            patch.object(gpu, "_tiledRows", return_value=17),
+                            patch.object(defaults, "GPU_SQP_STAT_BYTES", 34 * 8 * (32 + 528)),
+                            patch.object(
+                                defaults, "GPU_SQP_FULL_STAT_BYTES", (1 << 30) if full else 0
+                            ),
+                        ):
+                            build = gpu._likelihoodStreamedBackend if gl else gpu._streamedBackend
+                            D = build(
+                                cp,
+                                np,
+                                G,
+                                P,
+                                Q,
+                                max_bytes=11 * G["data"][0].nbytes,
+                                prefetch=True,
+                                exact=True,
+                                mixed=True,
+                                fixed=fixed,
+                            )
+                        self.assertEqual(D["tiled"]["qn"], 53 if full else 34)
+                        po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
+                        fn = (
+                            D["sqp_q" if fixed else "sqp"] if gl else D["map_q" if fixed else "map"]
+                        )
+                        for mixed in (True, False):
+                            with patch.object(
+                                gpu, "_backendTiles", wraps=gpu._backendTiles
+                            ) as tiles:
+                                if fixed:
+                                    fn(D, D["P"], D["Q"], qo, mixed)
+                                    cp.copyto(po, D["P"])
+                                else:
+                                    fn(D, D["P"], D["Q"], po, qo, mixed)
+                            p, q = cp.asnumpy(po), cp.asnumpy(qo)
+                            with self.subTest(gl=gl, fixed=fixed, full=full, mixed=mixed):
+                                self.assertEqual(
+                                    tiles.call_count, (1 if full else 2) + int(not fixed)
+                                )
+                                if full:
+                                    np.testing.assert_array_equal(p, ref[mixed][0])
+                                    np.testing.assert_array_equal(q, ref[mixed][1])
+                                else:
+                                    ref[mixed] = p, q
+                                assertValid(p, q)
+                                self.assertEqual(G["data"].tobytes(), before)
+                        del D, po, qo
+                        gpu._releaseCuda(cp)
+        finally:
+            gpu._releaseCuda(cp)
+
     def test_q_cast_reuse_preserves_shards_and_rotating_states(self):
         cp = loadCupy()
         try:
@@ -419,6 +538,7 @@ class StreamedCudaTest(unittest.TestCase):
                     self.subTest(K=K),
                     patch.object(gpu, "_tiledRows", return_value=17),
                     patch.object(defaults, "GPU_SQP_STAT_BYTES", 34 * 8 * (K + len(a))),
+                    patch.object(defaults, "GPU_SQP_FULL_STAT_BYTES", 0),
                 ):
                     D = gpu._likelihoodStreamedBackend(
                         cp,
@@ -497,6 +617,7 @@ class StreamedCudaTest(unittest.TestCase):
                     self.subTest(K=K),
                     patch.object(gpu, "_tiledRows", return_value=17),
                     patch.object(defaults, "GPU_SQP_STAT_BYTES", cap),
+                    patch.object(defaults, "GPU_SQP_FULL_STAT_BYTES", 0),
                 ):
                     D = gpu._streamedBackend(
                         cp,
@@ -549,6 +670,7 @@ class StreamedCudaTest(unittest.TestCase):
                         patch.object(
                             defaults, "GPU_SQP_STAT_BYTES", 34 * 8 * (K + K * (K + 1) // 2)
                         ),
+                        patch.object(defaults, "GPU_SQP_FULL_STAT_BYTES", 0),
                     ):
                         build = gpu._likelihoodStreamedBackend if gl else gpu._streamedBackend
                         D = build(

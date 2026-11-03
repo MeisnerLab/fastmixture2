@@ -10,6 +10,7 @@ from cpython.unicode cimport Py_UNICODE_ISSPACE
 cimport openmp as omp
 from cython.parallel import parallel, prange
 from libc.math cimport fabs, fmax, fmin, isfinite, log, pow
+from libc.stddef cimport size_t
 from libc.stdint cimport uint8_t, uint32_t, uint64_t, uintptr_t
 from libc.stdlib cimport calloc, free, malloc
 from fastmixture2.packed cimport (
@@ -963,6 +964,53 @@ cdef int _inspectPackedRows(
             q_nrm[i] -= 2.0 * miss_all[tid * N + i]
     free(miss_all)
     return 0
+
+
+cdef extern from *:
+    """
+    static inline void fm_select_samples(
+            const uint8_t *src, uint8_t *out, const uint32_t *idx, size_t n) {
+        size_t i = 0;
+        for (; i + 4 <= n; i += 4) {
+            const uint32_t a = idx[i], b = idx[i + 1];
+            const uint32_t c = idx[i + 2], d = idx[i + 3];
+            out[i >> 2] = ((src[a >> 2] >> (2 * (a & 3))) & 3)
+                | (((src[b >> 2] >> (2 * (b & 3))) & 3) << 2)
+                | (((src[c >> 2] >> (2 * (c & 3))) & 3) << 4)
+                | (((src[d >> 2] >> (2 * (d & 3))) & 3) << 6);
+        }
+        if (i < n) {
+            /* Pad unused calls as missing */
+            uint8_t v = 0x55;
+            for (size_t j = 0; i + j < n; ++j) {
+                const uint32_t a = idx[i + j];
+                const uint8_t c = (src[a >> 2] >> (2 * (a & 3))) & 3;
+                v = (v & ~(3U << (2 * j))) | (c << (2 * j));
+            }
+            out[i >> 2] = v;
+        }
+    }
+    """
+    void fm_select_samples(const u8*, u8*, const u32*, size_t) noexcept nogil
+
+
+### Split selected marker rows into two packed sample panels
+def splitSamples(
+        const u8[:, ::1] B, u8[:, ::1] A, u8[:, ::1] C,
+        const u32[::1] s, const u32[::1] idx, const u32[::1] rest,
+        const uintptr_t[::1] rows=None):
+    cdef:
+        Py_ssize_t j = 0, n = idx.shape[0], nr = rest.shape[0], m = s.shape[0]
+        const u8 *row = NULL
+
+    if m < 1 or n < 1 or nr < 1 or A.shape[0] != m or C.shape[0] != m:
+        raise ValueError("Invalid split dimensions")
+    if A.shape[1] != (n + 3) // 4 or C.shape[1] != (nr + 3) // 4:
+        raise ValueError("Invalid split row widths")
+    for j in prange(m, nogil=True, schedule="static"):
+        row = packedRow(B, rows, s[j])
+        fm_select_samples(row, &A[j, 0], &idx[0], n)
+        fm_select_samples(row, &C[j, 0], &rest[0], nr)
 
 
 ### Count observed alleles in one packed pass

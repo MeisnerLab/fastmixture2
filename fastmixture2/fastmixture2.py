@@ -958,7 +958,7 @@ def _run(args, stack):
     # Run fixed-P projection or joint P/Q estimation
     res = functions.hybridRun(G, P, Q, q_nrm, y, run, fixed=args.projection is not None)
     if args.restarts:
-        rs_rng = np.random.default_rng(np.random.SeedSequence([args.seed, 0x5253]))
+        rs_rng = np.random.default_rng([args.seed, 0x5253])
         res = functions.restartRun(G, P, Q, q_nrm, rs_rng, run, res, args.restarts)
         G.pop("freq", None)
 
@@ -970,7 +970,7 @@ def _run(args, stack):
         cv_run["tole"] = args.cv_tole
         cv_run["cv"] = args.cv
         cv_run["random_init"] = args.random_init
-        cv_rng = np.random.default_rng(np.random.SeedSequence([args.seed, 0x4356]))
+        cv_rng = np.random.default_rng([args.seed, 0x4356])
         P0, Q0 = (None, None) if args.exact_cv else (P, Q)
         cv_res = cvRun(G, P0, Q0, q_nrm, args.K, cv_rng, cv_run)
 
@@ -987,7 +987,7 @@ def _run(args, stack):
             "boot_tole": args.bootstrap_tole,
             "log": runtime.append,
         }
-        boot_rng = np.random.default_rng(np.random.SeedSequence([args.seed, 0x4253]))
+        boot_rng = np.random.default_rng([args.seed, 0x4253])
         Q_se = functions.bootRun(G, P, Q, y, boot_rng, boot_run)
 
     # Save estimates in physical input order

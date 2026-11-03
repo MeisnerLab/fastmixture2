@@ -848,7 +848,7 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
             from fastmixture2 import functions
 
             fit = partial(functions.likelihoodRun if gl else functions.sqpRun, subset=True)
-        _refineSubset(G, P, Q, s, run, fit, limit)
+        _refineSubset(G, P, Q, s, run, fit, limit, rng=rng)
         P0 = P
         P = _projectP(G, f, Q)
         P[s] = P0
@@ -929,18 +929,76 @@ def _subsetData(G, s, limit, order=None):
     return packedGenotypes(X, G["samples"], mapped=mapped)
 
 
+### Split packed samples without expanding calls or exceeding the copy budget
+def _sampleData(G, s, idx, rest, limit):
+    a, b = (len(idx) + 3) // 4, (len(rest) + 3) // 4
+    m = len(s)
+    B, rows = nativeData(G), packedRows(G)
+    mapped = m * (a + b) > limit
+    if mapped:
+        r = max(1, min(m, defaults.SVD_CHUNK_MARKERS, limit // (a + b)))
+        A, C = np.empty((r, a), np.uint8), np.empty((r, b), np.uint8)
+        with (
+            tempfile.TemporaryFile(prefix=".fastmixture2-init-", buffering=0) as out,
+            tempfile.TemporaryFile(prefix=".fastmixture2-init-", buffering=0) as other,
+        ):
+            for j in range(0, m, r):
+                e = min(j + r, m)
+                x, z = A[: e - j], C[: e - j]
+                shared.splitSamples(B, x, z, s[j:e], idx, rest, rows=rows)
+                x.tofile(out)
+                z.tofile(other)
+            del A, C, x, z
+            A = np.memmap(out, mode="r", dtype=np.uint8, shape=(m, a))
+            C = np.memmap(other, mode="r", dtype=np.uint8, shape=(m, b))
+    else:
+        A, C = np.empty((m, a), np.uint8), np.empty((m, b), np.uint8)
+        shared.splitSamples(B, A, C, s, idx, rest, rows=rows)
+    return packedGenotypes(A, len(idx), mapped), packedGenotypes(C, len(rest), mapped)
+
+
+### Refine selected individuals and project remaining Q at fixed P
+def _refineSamples(G, P, Q, s, fit, sub, limit, rng):
+    N, m = len(Q), len(s)
+    n = defaults.INITIALIZATION_SAMPLES
+    idx = np.sort(rng.choice(N, n, replace=False)).astype(np.uint32)
+    mask = np.ones(N, dtype=bool)
+    mask[idx] = False
+    rest = np.flatnonzero(mask).astype(np.uint32)
+    del mask
+    X, Z = _sampleData(G, s, idx, rest, limit)
+    nrm = np.full(N, 2.0 * m)
+    shared.countPackedRows(X["data"], nrm[:n], n)
+    shared.countPackedRows(Z["data"], nrm[n:], N - n)
+    if np.min(nrm) == 0:
+        return
+    q = np.ascontiguousarray(Q[idx])
+    res = fit(X, P, q, nrm[:n], None, sub)
+    Q[idx] = q
+    del X, q
+    q = np.ascontiguousarray(Q[rest])
+    proj = fit(Z, P, q, nrm[n:], None, sub, fixed=True)
+    Q[rest] = q
+    status = res["status"]
+    if status == "subset handoff" or proj["status"] == "numerical failure":
+        status = proj["status"]
+    return {
+        **res,
+        "like": res["like"] + proj["like"],
+        "elapsed": res["elapsed"] + proj["elapsed"],
+        "conv": res["conv"] and proj["conv"],
+        "status": status,
+        "samples": n,
+        "projection": proj,
+    }
+
+
 ### Refine subset P/Q with isolated fit settings
-def _refineSubset(G, P, Q, s, run, fit, limit=None, order=None):
+def _refineSubset(G, P, Q, s, run, fit, limit=None, order=None, rng=None):
     from fastmixture2.functions import logInfo
 
     N, m = Q.shape[0], len(s)
     limit = defaults.SVD_WORKSPACE_BYTES if limit is None else limit
-    X = _subsetData(G, s, limit, order=order)
-    nrm = np.full(N, 2.0 * m)
-    if not isLikelihood(G):
-        shared.countPackedRows(X["data"], nrm, N)
-        if np.min(nrm) == 0:
-            return
     opt = {} if run is None else run
     sub = {
         "iter": opt.get("iter", 1000),
@@ -949,23 +1007,45 @@ def _refineSubset(G, P, Q, s, run, fit, limit=None, order=None):
         "quiet": True,
         "gpu": opt.get("gpu", False),
     }
-    y = None
-    dst = Q
-    if order is not None:
-        Q = np.ascontiguousarray(Q[order])
-        if N > 1:
-            sub["n_chunk"] = defaults.sqpSampleChunk(N - N // 2, Q.shape[1])
-            y = Q[N - N // 2 :].copy()
-    res = fit(X, P, Q, nrm, y, sub)
-    if order is not None:
-        dst[order] = Q
-    del X
+    if (
+        rng is not None
+        and order is None
+        and not isLikelihood(G)
+        and N > defaults.INITIALIZATION_SAMPLES
+    ):
+        if "seed" in opt:
+            # Keep sample selection independent of SVD/ALS draws
+            rng = np.random.default_rng([opt["seed"], N, 0x53414D50, 0])
+        res = _refineSamples(G, P, Q, s, fit, sub, limit, rng)
+        if res is None:
+            return
+    else:
+        X = _subsetData(G, s, limit, order=order)
+        nrm = np.full(N, 2.0 * m)
+        if not isLikelihood(G):
+            shared.countPackedRows(X["data"], nrm, N)
+            if np.min(nrm) == 0:
+                return
+        y = None
+        dst = Q
+        if order is not None:
+            Q = np.ascontiguousarray(Q[order])
+            if N > 1:
+                sub["n_chunk"] = defaults.sqpSampleChunk(N - N // 2, Q.shape[1])
+                y = Q[N - N // 2 :].copy()
+        res = fit(X, P, Q, nrm, y, sub)
+        if order is not None:
+            dst[order] = Q
+        del X
     if run is not None:
         run["init"] = {**res, "markers": m}
+        msg = f"{res['iter']} SQP iterations"
+        if "projection" in res:
+            msg += (
+                f" + {res['projection']['iter']} Q iterations | {res['samples']}/{N} joint samples"
+            )
         logInfo(
-            run,
-            f"Subset refinement: {m} SNPs | {res['iter']} SQP iterations | "
-            f"{res['elapsed']:.1f} s | {res['status']}",
+            run, f"Subset refinement: {m} SNPs | {msg} | {res['elapsed']:.1f} s | {res['status']}"
         )
     return res
 

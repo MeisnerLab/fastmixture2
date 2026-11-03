@@ -38,6 +38,7 @@ def main():
         "test_genotypes.GenotypesTest.test_packed_svd_decoder_covers_all_bytes_and_sample_tails",
         "test_genotypes.GenotypesTest.test_packed_svd_decoder_preserves_simd_tails_unaligned_rows_and_zero_signs",
         "test_genotypes.GenotypesTest.test_packed_float64_decoder_matches_float32_bits_and_tile_offsets",
+        "test_sample_subset.SampleStorageTest.test_all_codes_tails_and_partitioned_rows_match_reference",
         "test_cpu_scaling.CpuScalingTest.test_full_likelihood_em_matches_extended_precision_posteriors",
         "test_cpu_scaling.BlasTest.test_called_statistics_cover_packed_bytes_offsets_and_scored_tails",
         "test_cpu_scaling.BlasTest.test_called_statistics_match_float64_algebra_at_clipped_bounds",

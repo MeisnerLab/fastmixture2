@@ -1044,9 +1044,7 @@ def restartRun(G, P, Q, q_nrm, rng, run, res, n):
             step = time()
             name = "merge/split" if t else "Q permutation"
             draw = (
-                np.random.default_rng(
-                    np.random.SeedSequence([run["seed"], K, i, 0x4D53 if t else 0x4652])
-                )
+                np.random.default_rng([run["seed"], K, i, 0x4D53 if t else 0x4652])
                 if "seed" in run
                 else rng
             )

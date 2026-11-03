@@ -30,8 +30,7 @@ python -m pip install .
 ```
 
 Source builds need a C compiler with OpenMP. On macOS, install OpenMP with
-`brew install libomp`. On HPC, build on the compute-node type used for your
-analyses.
+`brew install libomp`.
 
 With Conda, the [CPU](https://github.com/MeisnerLab/fastmixture2/blob/main/environment-cpu.yml)
 and [GPU](https://github.com/MeisnerLab/fastmixture2/blob/main/environment-gpu.yml)
@@ -122,17 +121,19 @@ CUDA keeps input data on the GPU when they fit and streams in blocks otherwise.
 Small CPU/GPU differences can arise from floating-point arithmetic.
 
 At K > 1, unsupervised fits use SVD/ALS on up to 50,000 genome-wide SNPs, with
-subset refinement for larger panels. All modes use safeguarded SQP/ZAL with EM/QN
+subset refinement for larger panels. For called genotypes, joint subset refinement
+uses up to 50,000 randomly selected individuals. The remaining Q rows are fitted
+at fixed P before full-data fitting. All modes use safeguarded SQP/ZAL with EM/QN
 rescue and float64 likelihood checks. CPU fitting uses float64. CUDA uses
 mixed precision followed by float64 refinement.
 
 Processing uses bounded tiles. Total memory still grows with panel size and K.
-Initialization subsets use memory-mapped temporary files when needed. Temporary
-files use `TMPDIR`. For large panels, point it to disk-backed scratch with
-sufficient space.
+Temporary files use `TMPDIR`. For large panels, use disk-backed scratch with
+enough space.
 
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-10`.
-`--threads` also controls CPU work during GPU fits.
+`--threads` also controls CPU work during GPU fits. On HPC, use the allocated
+CPU count.
 The optimizer scales the tolerance by observed genotypes or informative
 likelihood triplets. `--iter` and `--tole` apply to each refinement stage.
 Run `fastmixture2 --help` for the full CLI.
@@ -285,22 +286,9 @@ For `--out cohort --K 5 --seed 42`:
 | `cohort.K5.s42.Q_se` | Q standard errors when bootstrap is requested |
 | `cohort.K5.s42.log` | Settings, likelihood, convergence and CV/bootstrap summaries |
 
-Rows follow input order and columns correspond to components. Use
-`--write-info` for headers and sample or variant IDs, or `--no-freqs` to omit
-P. Projection does not write P. For PLINK, P is the frequency of BIM A1.
-For Beagle, it is the frequency of allele2.
-
-Matrices use ten decimal places. Logs retain full-precision likelihoods and
-iteration counts, including ALS when used.
-
-Outputs, checkpoints and caches use standard file permissions controlled by
-your umask.
-
-The log distinguishes convergence, iteration limits, stalled optimization and
-numerical failure. Unsuccessful fits retain the best accepted parameters.
-
-Parallel jobs should use distinct output prefixes. Build each likelihood cache
-with one job, then reuse it across fits, or use a separate cache path per job.
+Rows follow input order and columns correspond to components. `--write-info`
+adds headers and IDs. `--no-freqs` omits P, which is also omitted in projection.
+P is the frequency of BIM A1 for PLINK and allele2 for Beagle.
 
 ## Authors and license
 

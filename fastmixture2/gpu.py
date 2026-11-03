@@ -2876,7 +2876,7 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run=None):
     )
     del U, S, V
     if refine:
-        utils._refineSubset(G, P, Q, s, run, fit, defaults.GPU_SVD_WORKSPACE_BYTES)
+        utils._refineSubset(G, P, Q, s, run, fit, defaults.GPU_SVD_WORKSPACE_BYTES, rng=rng)
         T = _svdTiles(cp, np, G, f, K, defaults.GPU_SVD_WORKSPACE_BYTES)
         P0 = P
         P = _projectP(cp, np, utils, T, Q)
@@ -2950,6 +2950,14 @@ def _tiledWorkspace(D, kern, mixed=True, rows=None, fp64=True):
             free, _ = cp.cuda.runtime.memGetInfo()
             size = min(defaults.GPU_SQP_STAT_BYTES, max(0, free - reserve))
             qn = min(D["N"], max(r, size // (8 * (K + kp)) // r * r))
+            if qn < D["N"] and "B" in D and not D.get("supervision_bytes", 0):
+                # Avoid another scan while reserving the second input buffer
+                size = 8 * D["N"] * (K + kp)
+                if (
+                    size <= defaults.GPU_SQP_FULL_STAT_BYTES
+                    and size + D["B"].nbytes <= free - reserve
+                ):
+                    qn = D["N"]
         W["qn"] = qn
         W["g"] = cp.empty((max(r, qn), K), dtype=cp.float64)
         W["h"] = cp.empty((max(r, qn), kp), dtype=cp.float64)
