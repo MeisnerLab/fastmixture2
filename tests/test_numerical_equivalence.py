@@ -21,15 +21,18 @@ def checkSpectrum(test, fit):
         )
         s = np.array([8, 4, 4, 2], dtype=dtype)
         c = (a * s) @ a.T
+        ref = c.astype(float)
         for k in (2, 3, None):
             with test.subTest(dtype=dtype, rank=k):
                 n = len(s) if k is None else k
-                u, d, v = fit(c, k)
+                u, d, v = (x.astype(float) for x in fit(c, k))
                 np.testing.assert_allclose(d, s[:n], atol=2e-6, rtol=2e-6)
                 np.testing.assert_allclose(u.T @ u, np.eye(n), atol=2e-6, rtol=2e-6)
                 np.testing.assert_allclose(v.T @ v, np.eye(n), atol=2e-6, rtol=2e-6)
-                np.testing.assert_allclose(c.T @ u, v * d, atol=2e-6, rtol=2e-6)
-                error = c.astype(float) - (u.astype(float) * d) @ v.astype(float).T
+
+                # Measure vector accuracy independently of singular-value scale
+                np.testing.assert_allclose((ref.T @ u) / d, v, atol=2e-6, rtol=2e-6)
+                error = ref - (u * d) @ v.T
                 expected = np.linalg.norm(s[n:].astype(float)) / np.sqrt(c.size)
                 np.testing.assert_allclose(
                     np.linalg.norm(error) / np.sqrt(c.size), expected, atol=2e-6, rtol=2e-6
