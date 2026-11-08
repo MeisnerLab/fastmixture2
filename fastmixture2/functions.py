@@ -77,7 +77,7 @@ def finishRun(run, L, n, conv, status, sec):
     }
 
 
-### Form two joint or fixed-P full-data EM maps
+### Form two simultaneous EM maps or fixed-P Q updates
 def _emMaps(G, P0, Q0, T, P1, P2, Q1, Q2, y=None):
     fixed = P1 is None
     scan = kernels.stepQ if fixed else kernels.accelP
@@ -93,7 +93,7 @@ def _emMaps(G, P0, Q0, T, P1, P2, Q1, Q2, y=None):
             kernels.superQ(qo, y)
 
 
-### Apply two EM maps and one joint or fixed-P QN jump
+### Apply separate scalar QN extrapolations after two EM maps
 def quasi(G, P0, Q0, T, P1, P2, Q1, Q2, y=None):
     _emMaps(G, P0, Q0, T, P1, P2, Q1, Q2, y)
     if P1 is not None:
@@ -233,13 +233,15 @@ def bootRun(G, P0, Q0, y, rng, run):
         from fastmixture2 import gpu
 
         return gpu.bootRun(G, P0, Q0, y, rng, run)
-    defaults.validateK(Q0.shape[1])
-    M = genotypeShape(G)[0]
+    M, N = genotypeShape(G)
+    fixed = run.get("fixed", False)
+    kernels.validateOptimizerState(
+        G, P0, Q0, np.full(N, 2.0 * M), y, fixed=fixed, likelihood=isLikelihood(G), write=False
+    )
     if kernels.isFoldMasked(G):
         raise ValueError("Bootstrap and CV cannot be combined")
     if run["boot"] < 2:
         raise ValueError("Bootstrap uncertainty requires at least two replicates")
-    fixed = run.get("fixed", False)
     if fixed:
         P = P0
         P1 = P2 = None
@@ -503,19 +505,21 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
         if reuse:
             np.copyto(Q_out, S["q"])
         c = S["n"]
+        split = S.get("split", True)
         hint = not reuse and N > c
-        touch = (
-            hint
-            and not gl
+        mapped = (
+            not reuse
             and G.get("mapped", False)
             and markers is None
             and weights is None
             and (
-                not g.flags.writeable
+                not B.flags.writeable
                 if rows is None
                 else all(not x.flags.writeable for x in G["data"]["parts"])
             )
         )
+        ahead = defaults.CPU_READAHEAD_BYTES if mapped and split and sqp.PREFETCH else 0
+        touch = hint and not gl and mapped and not ahead
         if hint:
             plink.mappedAdvice(G["data"], np, "MADV_RANDOM")
         try:
@@ -554,6 +558,8 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
                     weights=weights,
                     score=score,
                     rows=rows,
+                    split=split,
+                    ahead=ahead,
                 )
                 if score:
                     ll += z
@@ -678,6 +684,7 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
             and Q.nbytes <= defaults.SQP_BLAS_WORKSPACE_BYTES
         ),
     )
+    S["split"] = not subset and P.shape[0] > defaults.INITIALIZATION_MARKERS
     score = partial(_sqpScore, S=S) if "q" in S else like
     Z = zalState(E, Q)
     L = like(G, P, Q) if L0 is None else L0
@@ -873,6 +880,7 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
     S = sqpState(
         P, Q, run.get("m_chunk", defaults.SQP_MARKER_CHUNK), run.get("n_chunk"), fixed=fixed
     )
+    S["split"] = not subset and P.shape[0] > defaults.INITIALIZATION_MARKERS
     S["Z"] = zalState(P[:0] if fixed else P, Q)
     S["tol"] = tole * nrm
 
@@ -1029,14 +1037,12 @@ def restartRun(G, P, Q, q_nrm, rng, run, res, n):
         f = np.empty(M, dtype=np.float32)
         kernels.estimateFreq(G, f, empty=-1.0)
         utils.prepareFrequencies(f, strict=False)
-    x = np.arange(m, dtype=np.int64)
-    lo, hi = x * M // m, (x + 1) * M // m
     for i in range(1, n + 1):
         lap = time()
         L0, cur = best["like"], None
 
         # Share each marker plan between the two tracks
-        s = rng.integers(lo, hi).astype(np.uint32)
+        s = utils.sampleMarkers(M, m, rng)
         j = rng.permutation(K)
         if np.all(j == np.arange(K)):
             j = np.roll(j, 1)

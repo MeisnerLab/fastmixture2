@@ -407,7 +407,7 @@ class PrecisionHostTest(unittest.TestCase):
                     d["likelihood"] = lambda *_args: 20.0
                     base = (a, b) if which == "saved" else (p1, q1) if which == "current" else None
                     result = gpu._likelihoodBacktrackProposal(
-                        d, p, q, p1, p2, q1, q2, 10.0, fixed, 0.0, base=base
+                        d, p, q, p1, p2, q1, q2, 10.0, fixed, base=base
                     )
                     self.assertEqual(result, (20.0, True))
                     self.assertEqual(

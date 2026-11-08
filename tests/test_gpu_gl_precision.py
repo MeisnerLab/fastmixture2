@@ -195,6 +195,77 @@ class GlDispatchTest(unittest.TestCase):
 
 
 class GlPrecisionCudaTest(unittest.TestCase):
+    def test_mixed_proposals_skip_exact_backtracking_buffers(self):
+        cp = loadCupy()
+        extrapolate = gpu._zalExtrapolate
+        for stream, fixed in ((False, False), (False, True), (True, False), (True, True)):
+            with self.subTest(stream=stream, fixed=fixed):
+                G, p, q = fixture(5, M=139)
+                if stream:
+                    D = gpu._likelihoodStreamedBackend(
+                        cp,
+                        np,
+                        G,
+                        p,
+                        q,
+                        max_bytes=11 * G["data"][0].nbytes,
+                        prefetch=False,
+                        exact=True,
+                        mixed=True,
+                        fixed=fixed,
+                    )
+                else:
+                    D = gpu._likelihoodResidentBackend(cp, np, G, p, q, mixed=True, fixed=fixed)
+                gpu._prepareOptimizer(D, None, fixed)
+
+                def check(*args, **kw):
+                    cache = kw["base"]
+                    if kw["mixed"]:
+                        self.assertIsNone(cache)
+                        return extrapolate(*args, **kw)
+                    self.assertIsNotNone(cache)
+                    p1, q1 = args[3].copy(), args[5].copy()
+                    ok = extrapolate(*args, **kw)
+                    self.assertTrue(ok)
+                    np.testing.assert_array_equal(cache[1].get(), q1.get())
+                    if not fixed:
+                        np.testing.assert_array_equal(cache[0].get(), p1.get())
+                    return ok
+
+                for mixed in (True, False):
+                    if not mixed:
+                        gpu._releaseMixed(D)
+                        gpu.zalRestart(D["Z"])
+                    L = D["likelihood"](D, D["P"], D["Q"])
+
+                    # Force a zero correction after the real CUDA maps
+                    with (
+                        patch.object(gpu, "_zalExtrapolate", side_effect=check) as call,
+                        patch.object(
+                            gpu,
+                            "_zalSolve",
+                            side_effect=lambda a, b: np.zeros_like(b, dtype=np.float32),
+                        ),
+                    ):
+                        gpu._sqpProposal(
+                            cp,
+                            D,
+                            D["P"],
+                            D["Q"],
+                            D["p1"],
+                            D["p2"],
+                            D["q1"],
+                            D["q2"],
+                            D["Z"],
+                            L,
+                            mixed,
+                            fixed,
+                        )
+                    call.assert_called_once()
+                    if mixed:
+                        self.assertNotIn("base", D)
+        gpu._releaseCuda(cp)
+
     def test_native_statistics_preserve_boundaries_and_signed_curvature(self):
         cp = loadCupy()
         for K in (2, 3, 4, 8, 16):
@@ -570,26 +641,29 @@ class GlPrecisionCudaTest(unittest.TestCase):
     def test_rejected_mixed_candidate_retries_exact_before_em(self):
         cp = loadCupy()
         G, p, q = fixture()
-        proposal, em = gpu._sqpProposal, gpu._gpuEmProposal
+        proposal, em = gpu._sqpProposal, gpu._emProposal
         seen = []
 
         def step(*args, **kwargs):
+            if seen and seen[-1][0] == "em":
+                self.assertEqual((args[8]["n"], args[8]["i"]), (0, 0))
             mixed = args[10]
             seen.append(("sqp", mixed))
             out = proposal(*args, **kwargs)
-            return (float("-inf"), False) if mixed else out
+            return (float("-inf"), False) if len(seen) <= 2 else out
 
         def rescue(*args, **kwargs):
             seen.append(("em", False))
+            args[0]["Z"]["n"], args[0]["Z"]["i"] = 3, 2
             return em(*args, **kwargs)
 
         run = {"iter": 5, "tole": 0.0, "check": 100, "quiet": True}
         with (
             patch.object(gpu, "_sqpProposal", side_effect=step),
-            patch.object(gpu, "_gpuEmProposal", side_effect=rescue),
+            patch.object(gpu, "_emProposal", side_effect=rescue),
         ):
             res = gpu.likelihoodRun(G, p, q, np.full(q.shape[0], 2.0 * p.shape[0]), None, run)
-        self.assertEqual(seen[:2], [("sqp", True), ("sqp", False)])
+        self.assertEqual(seen[:3], [("sqp", True), ("sqp", False), ("em", False)])
         self.assertTrue(all(not mixed for _, mixed in seen[1:]))
         self.assertTrue(np.isfinite(res["like"]))
         np.testing.assert_allclose(res["like"], kernels.loglikeMissing(G, p, q), atol=1e-7)

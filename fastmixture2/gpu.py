@@ -1528,7 +1528,7 @@ __device__ void zal_products_impl(
         float *uq, float *vq, long long jq,
         int depth, int sel, double *out, const unsigned int *w, int K,
         const double *p, const double *p1, const double *p2,
-        const double *q, const double *q1, const double *q2, int slot) {
+        const double *q, const double *q1, const double *q2, int slot, int mixed) {
     __shared__ double partial[12 * 256];
     double acc[12] = {0.0};
     const long long total = jp + jq;
@@ -1550,9 +1550,12 @@ __device__ void zal_products_impl(
         }
         const double ref = u[(long long)sel * width + j];
         for (int row = 0; row < depth; ++row) {
-            const double x = weighted && p_side
-                ? (double)w[j / K] * u[(long long)row * width + j]
-                : (double)u[(long long)row * width + j];
+            const long long pos = (long long)row * width + j;
+            double x = (double)u[pos];
+
+            // Stabilize mixed proposals with residual secants.
+            if (mixed) x += (double)(u[pos] - v[pos]);
+            if (weighted && p_side) x *= (double)w[j / K];
             acc[depth * depth + row] -= x * ref;
             for (int k = 0; k < depth; ++k) {
                 const long long idx = (long long)k * width + j;
@@ -1583,10 +1586,10 @@ extern "C" __global__ void zal_products(
         float *uq, float *vq, long long jq,
         int depth, int sel, double *out,
         const double *p, const double *p1, const double *p2,
-        const double *q, const double *q1, const double *q2, int slot) {
+        const double *q, const double *q1, const double *q2, int slot, int mixed) {
     zal_products_impl<false>(
         up, vp, jp, uq, vq, jq, depth, sel, out, nullptr, 0,
-        p, p1, p2, q, q1, q2, slot);
+        p, p1, p2, q, q1, q2, slot, mixed);
 }
 
 extern "C" __global__ void zal_products_w(
@@ -1594,10 +1597,10 @@ extern "C" __global__ void zal_products_w(
         float *uq, float *vq, long long jq,
         int depth, int sel, double *out, const unsigned int *w, int K,
         const double *p, const double *p1, const double *p2,
-        const double *q, const double *q1, const double *q2, int slot) {
+        const double *q, const double *q1, const double *q2, int slot, int mixed) {
     zal_products_impl<true>(
         up, vp, jp, uq, vq, jq, depth, sel, out, w, K,
-        p, p1, p2, q, q1, q2, slot);
+        p, p1, p2, q, q1, q2, slot, mixed);
 }
 
 // Correct and clamp one flattened P proposal.
@@ -2205,7 +2208,7 @@ extern "C" __global__ void deviance_fold_likelihood(
 
 
 ### Accumulate the device ZAL Gram system
-def _zalProducts(cp, up, vp, uq, vq, j, w=None, K=0, new=None):
+def _zalProducts(cp, up, vp, uq, vq, j, w=None, K=0, new=None, mixed=False):
     n = up.shape[0]
     nt = 256
     total = up.shape[1] + uq.shape[1]
@@ -2227,6 +2230,7 @@ def _zalProducts(cp, up, vp, uq, vq, j, w=None, K=0, new=None):
     if w is not None:
         args += (w, cp.int32(K))
     args += (cp.uint64(0),) * 6 + (cp.int32(-1),) if new is None else (*new, cp.int32(j))
+    args += (cp.int32(mixed),)
     kern["zal_products" if w is None else "zal_products_w"]((nb,), (nt,), args)
     res = out[-1]
     kern["sum_rows"]((1,), (32,), (out, cp.int32(nb), cp.int32(cols), res))
@@ -2253,8 +2257,8 @@ def _zalCorrect(cp, X, V, a, nrm=False):
     kern["zal_correct_p"]((nb,), (nt,), (x, V, a, cp.int64(x.size), cp.int32(V.shape[0])))
 
 
-### Form one resident ZAL proposal
-def _zalExtrapolate(cp, p, q, p1, p2, q1, q2, S, w=None, base=None):
+### Form one device ZAL proposal
+def _zalExtrapolate(cp, p, q, p1, p2, q1, q2, S, w=None, base=None, mixed=False):
     i = S["i"]
     S["i"] = (i + 1) % S["d"]
     S["n"] = min(S["n"] + 1, S["d"])
@@ -2264,7 +2268,9 @@ def _zalExtrapolate(cp, p, q, p1, p2, q1, q2, S, w=None, base=None):
     vp = S["vp"][:n].reshape(n, -1)
     uq = S["uq"][:n].reshape(n, -1)
     vq = S["vq"][:n].reshape(n, -1)
-    A, b = _zalProducts(cp, up, vp, uq, vq, min(i, n - 1), w, q.shape[1], (p, p1, p2, q, q1, q2))
+    A, b = _zalProducts(
+        cp, up, vp, uq, vq, min(i, n - 1), w, q.shape[1], (p, p1, p2, q, q1, q2), mixed
+    )
     a = _zalSolve(A, b)
     if a is None:
         zalRestart(S)
@@ -2839,7 +2845,8 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run=None):
     log = None if run is None else run.get("log")
     refine = utils._subsetMarkers(G, run)
     m = defaults.initializationMarkerCount(M)
-    s = utils.initializationMarkers(M, m) if m < M else None
+    seed = None if run is None else run.get("seed")
+    s = utils.initializationMarkers(M, m, rng, seed) if m < M else None
     if T is None:
         T = _svdTiles(cp, np, G, f, K, defaults.GPU_SVD_WORKSPACE_BYTES)
     U, S, V = _randomSVD(cp, np, T, s, K - 1, defaults.SVD_POWER_ITERATIONS, rng)
@@ -4225,7 +4232,7 @@ def _streamedEmQMap(D, p, q, q_out):
     _streamedEmMap(D, p, q, None, q_out)
 
 
-### Extrapolate Q and optional P without host synchronization
+### Extrapolate Q and optional P with separate device coefficients
 def _qn(cp, q, q1, q2, qo, p=None, p1=None, p2=None, po=None):
     nt = 256
     n_p = 0 if p is None else min(256, (p.size + nt - 1) // nt)
@@ -4500,8 +4507,8 @@ def _streamedPair(D, p, q, p1, p2, q1, q2):
 ### Form and exactly score one device proposal
 def _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False, tol=0.0):
     gl = D.get("gl", False)
-    if gl and "base" not in D:
-        # Allocate optional exact-map reuse only when SQP refinement begins
+    if gl and not mixed and "base" not in D:
+        # Retain the first map only for exact GL backtracking
         D["base"] = None
         size = q.nbytes + (0 if fixed else p.nbytes)
         free, total = cp.cuda.runtime.memGetInfo()
@@ -4514,7 +4521,7 @@ def _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False, tol=0.0)
                 D["base"] = a, cp.empty_like(q)
             except cp.cuda.memory.OutOfMemoryError:
                 a = None
-    base = D.get("base") if gl else None
+    base = D.get("base") if gl and not mixed else None
 
     # First and second SQP maps
     if fixed:
@@ -4522,20 +4529,20 @@ def _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False, tol=0.0)
         fn(D, p, q, q1, mixed)
         fn(D, p, q1, q2, mixed)
         E = Z["up"][0]
-        ok = _zalExtrapolate(cp, E, q, E, E, q1, q2, Z, base=base)
+        ok = _zalExtrapolate(cp, E, q, E, E, q1, q2, Z, base=base, mixed=mixed)
     else:
         fn = D["sqp"] if gl else D["map"]
         if not mixed or not _streamedPair(D, p, q, p1, p2, q1, q2):
             fn(D, p, q, p1, q1, mixed)
             fn(D, p1, q1, p2, q2, mixed)
-        ok = _zalExtrapolate(cp, p, q, p1, p2, q1, q2, Z, base=base)
+        ok = _zalExtrapolate(cp, p, q, p1, p2, q1, q2, Z, base=base, mixed=mixed)
 
     # ZAL extrapolation with exact scoring
     _superQ(D, q1)
     L1, first = _zalScore(D, p, p1, p2, q1, q2, Z, D["likelihood"], L, ok, tol)
     if gl and not mixed and not kernels.scoreImproves(L1, L):
         return _likelihoodBacktrackProposal(
-            D, p, q, p1, p2, q1, q2, L, fixed, tol, base=base if ok else (p1, q1)
+            D, p, q, p1, p2, q1, q2, L, fixed, base=base if ok else (p1, q1)
         )
     return L1, first
 
@@ -4579,7 +4586,8 @@ def _emBackend(D, fixed, kern=None):
 ### Keep exact EM/QN on CUDA with a CPU escape on allocation failure
 def _emProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed=False, tol=0.0):
     try:
-        if "em" not in D:
+        # GL backends already own exact EM maps
+        if not D.get("gl", False) and "em" not in D:
             D["em"] = _emBackend(D, fixed)
         return _gpuEmProposal(D, p, q, p1, p2, q1, q2, L, fixed, tol)
     except D["cp"].cuda.memory.OutOfMemoryError:
@@ -4652,7 +4660,7 @@ def _gpuEmProposal(D, p, q, p1, p2, q1, q2, L, fixed=False, tol=0.0):
 
 
 ### Form and exactly safeguard one SQP proposal
-def _likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, L, fixed, tol, base=None):
+def _likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, L, fixed, base=None):
     if base is not None:
         a, b = base
         if not fixed and a is not p1:
@@ -4676,9 +4684,7 @@ def _likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, L, fixed, tol, base=No
         L1 = D["likelihood"](D, p if fixed else p2, q2)
         if kernels.scoreImproves(L1, L):
             return L1, False
-    if D.get("subset", False):
-        return L1, False
-    return _gpuEmProposal(D, p, q, p1, p2, q1, q2, L, fixed, tol)
+    return L1, False
 
 
 ### Validate and run a CUDA fit, then release its buffers
@@ -4733,11 +4739,12 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
     n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
     mixed = D.get("mixed", D["mode"] == "resident")
     n_mixed = max(0, n_it - n_tail) if mixed and not off else 0
-    sub = D["subset"] = bool(run.get("subset", False))
+    sub = bool(run.get("subset", False))
     nrm = _fitNormalization(D, q_nrm, run)
     p, q = D["P"], D["Q"]
     L = D["likelihood"](D, p, q) if L0 is None or "y_idx" in D else float(L0)
     p1, p2, q1, q2 = D["p1"], D["p2"], D["q1"], D["q2"]
+    Z = D["Z"]
     save = run.get("save")
     last = -1
     if save is not None:
@@ -4759,21 +4766,25 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
         mixed = it <= n_mixed
         if not mixed:
             _releaseMixed(D)
-        L1, first = _sqpProposal(cp, D, p, q, p1, p2, q1, q2, D["Z"], L, mixed, fixed, tole * nrm)
+        L1, first = _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed, tole * nrm)
         if sub and not kernels.scoreImproves(L1, L):
             status = "subset handoff"
             break
 
         if mixed and not kernels.scoreImproves(L1, L):
             # Retry weak mixed proposals before exact EM/QN rescue
-            zalRestart(D["Z"])
+            zalRestart(Z)
             mixed = False
             n_mixed = it - 1
             _releaseMixed(D)
-            L1, first = _sqpProposal(
-                cp, D, p, q, p1, p2, q1, q2, D["Z"], L, False, fixed, tole * nrm
-            )
+            L1, first = _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, False, fixed, tole * nrm)
             logInfo(run, f"Iteration {off + it}: switching to float64 SQP statistics (no gain)")
+        if not kernels.scoreImproves(L1, L):
+            L1, first = _emProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed, tole * nrm)
+            if np.isfinite(L1) and L1 >= L:
+                zalRestart(Z)
+                if kernels.scoreImproves(L1, L):
+                    logInfo(run, f"Iteration {off + it}: accepted EM/QN rescue")
         if not np.isfinite(L1) or (L1 < L and kernels.scoreImproves(L, L1)):
             status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
             break
@@ -4801,7 +4812,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
             win_n = 0
             if dL <= tole * nrm:
                 n_mixed = it
-                zalRestart(D["Z"])
+                zalRestart(Z)
                 logInfo(
                     run, f"Iteration {off + it}: switching to float64 SQP statistics (small gain)"
                 )
@@ -4823,7 +4834,7 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
                             p, p1 = p1, p
                         q, q1 = q1, q
                         L = L1
-                        zalRestart(D["Z"])
+                        zalRestart(Z)
                         logInfo(run, f"Iteration {off + it}: accepted final EM improvement")
                     elif not np.isfinite(L1):
                         status = "numerical failure"
@@ -5515,8 +5526,16 @@ def bootRun(G, P, Q, y, rng, run):
 
     _bootSettings(run)
     M, N = kernels.genotypeShape(G)
-    _validateInputs(
-        G, P, Q, np.full(N, 2.0 * M), y, gl=kernels.isLikelihood(G), fixed=run.get("fixed", False)
+    kernels.validateOptimizerState(
+        G,
+        P,
+        Q,
+        np.full(N, 2.0 * M),
+        y,
+        fixed=run.get("fixed", False),
+        likelihood=kernels.isLikelihood(G),
+        label="CUDA",
+        write=False,
     )
     if kernels.isFoldMasked(G):
         raise ValueError("Bootstrap and CV cannot be combined")

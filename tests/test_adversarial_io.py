@@ -354,7 +354,7 @@ class AdversarialIoTest(unittest.TestCase):
 
     def test_initialization_rejects_oversized_kernel_dimensions(self):
         with self.assertRaisesRegex(ValueError, "signed 32-bit kernel limit"):
-            utils.initializationMarkers(1 << 33, 10)
+            utils.initializationMarkers(1 << 33, 10, np.random.default_rng(1))
 
     def test_checkpoint_rejects_vector_metadata_and_relative_q_error(self):
         P = np.full((2, 2), 0.5)

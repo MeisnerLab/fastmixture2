@@ -40,6 +40,7 @@ class ProjectionTest(unittest.TestCase):
                     svd.likelihoodChunk(L, x, f, b, fold, 3, 429)
                     svd.likelihoodChunk64(L, y[1:-1], f, b, fold, 3, 429)
                     z = y[1:-1]
+
                     # Compiled specializations can round FP32 centering differently
                     np.testing.assert_allclose(z, x, atol=4 * np.finfo(np.float32).eps, rtol=0)
                     np.testing.assert_array_equal(z[mask[b:e]].view(np.uint64), 0)
@@ -131,7 +132,7 @@ class SubsetPlanTest(unittest.TestCase):
         G = packGenotypes(rng.integers(0, 3, (M, N), dtype=np.uint8))
         f = np.empty(M, dtype=np.float32)
         kernels.estimateFreq(G, f)
-        s = utils.initializationMarkers(M, m)
+        s = utils.initializationMarkers(M, m, rng)
         U, S, V = utils.randomSVD(G, f, K - 1, m, chunk, 1, rng, s)
         full = rng.normal(size=(M, K - 1)).astype(np.float32)
         full[s] = U
@@ -228,7 +229,7 @@ class SubsetPlanTest(unittest.TestCase):
             patch.object(utils, "_projectP", new=project),
         ):
             p, q = utils.initializeUnsupervised(G, K, np.random.default_rng(1))
-        s = utils.initializationMarkers(M, m)
+        s = utils.initializationMarkers(M, m, np.random.default_rng(1))
         keep = np.ones(M, dtype=bool)
         keep[s] = False
         np.testing.assert_array_equal(p[s], want["P"])
@@ -455,7 +456,7 @@ class SubsetKernelTest(unittest.TestCase):
             G = packGenotypes(g)
             f = (g.mean(axis=1) * 0.5).astype(np.float32)
             G["freq"] = f
-            s = utils.initializationMarkers(M, m)
+            s = utils.initializationMarkers(M, m, np.random.default_rng(793))
             sub = packGenotypes(g[s])
             sub["freq"] = f[s].copy()
             r0, r1 = np.random.default_rng(793), np.random.default_rng(793)

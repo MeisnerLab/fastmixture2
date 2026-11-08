@@ -153,7 +153,7 @@ class SubsetPlanTest(unittest.TestCase):
         g = (np.arange(M * N).reshape(M, N) % 3).astype(np.uint8)
         G = packGenotypes(g)
         f = np.full(M, 0.5, dtype=np.float32)
-        s = utils.initializationMarkers(M, m)
+        s = utils.initializationMarkers(M, m, np.random.default_rng(1))
         p = np.full((m, K), 0.4)
         q = np.full((N, K), 1.0 / K)
         full = np.full((M, K), 0.6)
@@ -663,7 +663,7 @@ class SubsetCudaTest(unittest.TestCase):
                 G = packGenotypes(g)
                 f = (g.mean(axis=1) * 0.5).astype(np.float32)
                 G["freq"] = f
-                s = utils.initializationMarkers(M, m)
+                s = utils.initializationMarkers(M, m, np.random.default_rng(783))
                 sub = packGenotypes(g[s])
                 sub["freq"] = f[s].copy()
                 run = {"iter": it, "tole": 7e-10, "quiet": True, "check": 1}

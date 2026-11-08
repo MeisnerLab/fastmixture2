@@ -592,10 +592,17 @@ class CudaEquivalenceTest(unittest.TestCase):
             self.assertEqual(a.dtype, b.dtype)
             self.assertEqual(a.tobytes(), b.tobytes())
 
-        for k, depth, fixed, weighted, kind in product(
-            (1, 3, 128), (1, 2, 3), (False, True), (False, True), ("regular", "zero", "singular")
+        for k, depth, fixed, weighted, kind, mixed in product(
+            (1, 3, 128),
+            (1, 2, 3),
+            (False, True),
+            (False, True),
+            ("regular", "zero", "singular"),
+            (False, True),
         ):
-            with self.subTest(K=k, depth=depth, fixed=fixed, weighted=weighted, kind=kind):
+            with self.subTest(
+                K=k, depth=depth, fixed=fixed, weighted=weighted, kind=kind, mixed=mixed
+            ):
                 rng = np.random.default_rng(749)
                 p = rng.uniform(0.1, 0.9, (0 if fixed else 263, k))
                 q = rng.dirichlet(np.ones(k), 259)
@@ -626,7 +633,17 @@ class CudaEquivalenceTest(unittest.TestCase):
                     u = [h[key][:n].reshape(n, -1) for key in keys]
                     ud = [cp.asarray(v) for v in u]
                     ar, br = functions._zalProducts(*u, j, w)
-                    A, rhs = gpu._zalProducts(cp, *ud, j, wd, k)
+                    if mixed:
+                        ar, br = np.zeros((n, n), np.longdouble), np.zeros(n, np.longdouble)
+                        for up, vp, wt in (
+                            (u[0], u[1], np.repeat(w, k) if w is not None and not fixed else 1),
+                            (u[2], u[3], 1),
+                        ):
+                            d = (up - vp).astype(np.longdouble)
+                            r = up.astype(np.longdouble) + d
+                            ar += (r * wt) @ d.T
+                            br -= (r * wt) @ up[j].astype(np.longdouble)
+                    A, rhs = gpu._zalProducts(cp, *ud, j, wd, k, mixed=mixed)
                     np.testing.assert_allclose(A, ar, atol=1e-11, rtol=1e-12)
                     np.testing.assert_allclose(rhs, br, atol=1e-11, rtol=1e-12)
                     ref = solve(A.copy(), rhs.copy())
@@ -647,7 +664,9 @@ class CudaEquivalenceTest(unittest.TestCase):
                     pr, qr = cp.asarray(a), cp.asarray(x)
                     base = cp.full_like(pd, -1), cp.full_like(qd, -1)
                     with patch.object(gpu, "_zalSolve", side_effect=check) as call:
-                        ok = gpu._zalExtrapolate(cp, pd, qd, ad, bd, xd, yd, z, wd, base)
+                        ok = gpu._zalExtrapolate(
+                            cp, pd, qd, ad, bd, xd, yd, z, wd, base, mixed=mixed
+                        )
                     call.assert_called_once()
                     self.assertEqual(ok, ref is not None)
                     if ref is None:

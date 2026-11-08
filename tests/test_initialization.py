@@ -4,6 +4,7 @@ __author__ = "Jonas Meisner"
 
 import unittest
 import weakref
+from copy import deepcopy
 from unittest.mock import patch
 
 import numpy as np
@@ -141,18 +142,79 @@ class InitializationTest(unittest.TestCase):
     def test_initialization_markers_are_stratified_and_unique(self):
         M = 101
         subset = 23
-        selected = utils.initializationMarkers(M, subset)
+        selected = utils.initializationMarkers(M, subset, np.random.default_rng(42), seed=42)
         lower = np.arange(subset) * M // subset
         upper = (np.arange(subset) + 1) * M // subset
         self.assertEqual(selected.shape, (subset,))
         self.assertEqual(np.unique(selected).shape, (subset,))
         self.assertTrue(np.all(selected >= lower))
         self.assertTrue(np.all(selected < upper))
-        expected = ((2 * np.arange(subset) + 1) * M) // (2 * subset)
+        draw = np.random.default_rng([42, M, subset, 0x534E5053])
+        expected = draw.integers(lower, upper)
         np.testing.assert_array_equal(selected, expected)
         np.testing.assert_array_equal(
-            utils.initializationMarkers(subset, subset), np.arange(subset)
+            utils.initializationMarkers(subset, subset, np.random.default_rng(42)),
+            np.arange(subset),
         )
+
+    def test_marker_plans_cover_small_panels_tails_and_large_indices(self):
+        for M, m in (
+            (1, 1),
+            (7, 11),
+            (101, 23),
+            (65_539, 31),
+            (1_000_000, 50_000),
+            (2**31 - 1, 50_000),
+        ):
+            rng = np.random.default_rng(42)
+            s = utils.initializationMarkers(M, m, rng, seed=42)
+            self.assertEqual(s.dtype, np.uint32)
+            self.assertEqual(s.size, min(M, m))
+            self.assertTrue(np.all(np.diff(s.astype(np.int64)) > 0))
+            self.assertTrue(np.all(s < M))
+            if m >= M:
+                np.testing.assert_array_equal(s, np.arange(M))
+            else:
+                edges = np.arange(m + 1, dtype=np.int64) * M // m
+                self.assertTrue(np.all((s >= edges[:-1]) & (s < edges[1:])))
+            np.testing.assert_array_equal(s, utils.initializationMarkers(M, m, rng, seed=42))
+        a = utils.initializationMarkers(1_000_000, 50_000, rng, seed=42)
+        b = utils.initializationMarkers(1_000_000, 50_000, rng, seed=43)
+        self.assertFalse(np.array_equal(a, b))
+        for M, m in ((0, 5), (1 << 33, 5), (17, 0), (17, -1)):
+            with self.subTest(M=M, m=m), self.assertRaises(ValueError):
+                utils.sampleMarkers(M, m, rng)
+
+    def test_marker_selection_preserves_parent_generators(self):
+        for cls in (np.random.PCG64, np.random.MT19937, np.random.Philox, np.random.SFC64):
+            for seed in (None, 42):
+                with self.subTest(generator=cls.__name__, seed=seed):
+                    rng = np.random.Generator(cls(71))
+                    rng.integers(0, 100, size=7)
+                    ref = deepcopy(rng)
+                    s = utils.initializationMarkers(101, 23, rng, seed)
+                    if seed is None:
+                        np.testing.assert_array_equal(
+                            s, utils.sampleMarkers(101, 23, deepcopy(ref))
+                        )
+                    else:
+                        rng.integers(0, 100, size=13)
+                        ref.integers(0, 100, size=13)
+                        np.testing.assert_array_equal(
+                            s, utils.initializationMarkers(101, 23, rng, seed)
+                        )
+                    np.testing.assert_array_equal(
+                        rng.integers(0, 100, size=31), ref.integers(0, 100, size=31)
+                    )
+
+    def test_shared_sampler_preserves_restart_draws(self):
+        for M, m in ((29, 5), (29, 29), (29, 53), (100_003, 50_000)):
+            rng, ref = np.random.default_rng(73), np.random.default_rng(73)
+            n = min(M, m)
+            x = np.arange(n, dtype=np.int64)
+            expected = ref.integers(x * M // n, (x + 1) * M // n).astype(np.uint32)
+            np.testing.assert_array_equal(utils.sampleMarkers(M, m, rng), expected)
+            self.assertEqual(rng.bit_generator.state, ref.bit_generator.state)
 
     def test_subsampled_initialization_returns_genome_wide_parameters(self):
         with (
@@ -254,7 +316,7 @@ class InitializationTest(unittest.TestCase):
         packed = packGenotypes(G)
         f = np.empty(M, dtype=np.float32)
         kernels.estimateFreq(packed, f)
-        s = utils.initializationMarkers(M, 80)
+        s = utils.initializationMarkers(M, 80, np.random.default_rng(37))
         U, S, V = utils.randomSVD(packed, f, K - 1, s.size, 31, 1, np.random.default_rng(37), s)
         X = G.astype(np.float32) - 2.0 * f[:, None]
         X[G == 9] = 0.0
@@ -273,7 +335,7 @@ class InitializationTest(unittest.TestCase):
         packed = packGenotypes(G)
         f = np.empty(M, dtype=np.float32)
         kernels.estimateFreq(packed, f)
-        s = utils.initializationMarkers(M, 80)
+        s = utils.initializationMarkers(M, 80, np.random.default_rng(37))
         U, S, V = utils.randomSVD(packed, f, K - 1, s.size, 31, 1, np.random.default_rng(37), s)
         X = G.astype(np.float32) - 2.0 * f[:, None]
         X[G == 9] = 0.0

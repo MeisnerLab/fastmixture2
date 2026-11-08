@@ -15,7 +15,7 @@ from fastmixture2 import defaults, functions, gpu, kernels, shared, utils
 
 
 ### Compare real kernels with the explicit subset and projection sequence
-def checkPipeline(test, device, N, M=139, mapped=False, streamed=False):
+def checkPipeline(test, device, N, M=139, mapped=False, streamed=False, seed=None):
     K, m = 3, 50
     init = gpu.initializeUnsupervised if device else utils.initializeUnsupervised
     module = gpu if device else functions
@@ -26,7 +26,8 @@ def checkPipeline(test, device, N, M=139, mapped=False, streamed=False):
         kernels.estimateFreq(G, f, empty=-1.0)
         G["freq"] = f
         G["data"].setflags(write=False)
-        s = utils.initializationMarkers(M, m)
+        draw = 419 if seed is None else seed
+        s = utils.initializationMarkers(M, m, np.random.default_rng(draw), seed)
         X = (
             kernels.likelihoodData(G["data"][s], check=False)
             if kind == "likelihood"
@@ -37,7 +38,9 @@ def checkPipeline(test, device, N, M=139, mapped=False, streamed=False):
         if kind == "packed":
             shared.countPackedRows(X["data"], nrm, N)
         run = {"iter": 2, "tole": 0, "check": 1, "quiet": True, "gpu": device}
-        r0, r1 = np.random.default_rng(419), np.random.default_rng(419)
+        if seed is not None:
+            run["seed"] = seed
+        r0, r1 = np.random.default_rng(draw), np.random.default_rng(draw)
         limit = m * G["data"][0].nbytes - 1 if mapped else defaults.SVD_WORKSPACE_BYTES
         subset = utils._subsetData
 
@@ -166,6 +169,42 @@ def checkStorage(test, device, N):
             test.assertEqual(results[0][2:], results[1][2:])
             for a, b in zip(results[0][:2], results[1][:2], strict=True):
                 test.assertEqual(a.tobytes(), b.tobytes())
+
+
+### Hand tied GL subset proposals to the full fit without EM rescue
+def checkHandoff(test, device):
+    module = gpu if device else functions
+    name = "_sqpProposal" if device else "_likelihoodSqpCandidate"
+    em = "_emProposal" if device else "_emCandidate"
+    proposal = getattr(module, name)
+    for fixed in (False, True):
+        for n in (2, 5):
+            G, p, q, _ = makeEmFixture("likelihood", 139, 53, 5)
+            raw, p0, q0 = G["data"].copy(), p.copy(), q.copy()
+
+            def step(*args, **kw):
+                proposal(*args, **kw)
+                return args[9], False
+
+            opt = {"iter": n, "tole": 1e-10, "check": 100, "quiet": True}
+            before = opt.copy()
+            with (
+                test.subTest(device=device, fixed=fixed, iterations=n),
+                patch.object(module, name, side_effect=step) as calls,
+                patch.object(module, em, side_effect=AssertionError("Subset EM/QN")),
+            ):
+                res = module.likelihoodRun(
+                    G, p, q, np.full(53, 278.0), None, opt, fixed=fixed, subset=True
+                )
+            test.assertEqual(res["status"], "subset handoff")
+            test.assertEqual(res["iter"], 1)
+            test.assertFalse(res["conv"])
+            calls.assert_called_once()
+            test.assertEqual(opt, before)
+            np.testing.assert_array_equal(p, p0)
+            np.testing.assert_array_equal(q, q0)
+            np.testing.assert_array_equal(G["data"], raw)
+            np.testing.assert_allclose(res["like"], kernels.loglike(G, p, q), atol=1e-7, rtol=2e-13)
 
 
 ### Check bounded copying, row order and temporary-file cleanup
@@ -316,6 +355,12 @@ class SubsetStorageTest(unittest.TestCase):
 
 ### Check CPU projection arithmetic, subset counts and actual GL refinement
 class SubsetModesTest(unittest.TestCase):
+    def test_likelihood_subset_handoff_skips_em_like_called_genotypes(self):
+        checkHandoff(self, False)
+
+    def test_explicit_seed_preserves_svd_and_als_draws(self):
+        checkPipeline(self, False, 53, seed=42)
+
     def test_missing_calls_and_likelihoods_follow_the_shared_pipeline(self):
         checkPipeline(self, False, 53)
 
@@ -368,6 +413,21 @@ class SubsetModesTest(unittest.TestCase):
 
 ### Check CUDA refinement with CPU fallback and device SVD
 class SubsetModesCudaTest(unittest.TestCase):
+    def test_likelihood_subset_handoff_skips_em_like_called_genotypes(self):
+        cp = loadCupy()
+        try:
+            checkHandoff(self, True)
+        finally:
+            gpu._releaseCuda(cp)
+
+    def test_explicit_seed_preserves_draws_with_both_svd_backends(self):
+        cp = loadCupy()
+        try:
+            for N in (53, 269):
+                checkPipeline(self, True, N, seed=42)
+        finally:
+            gpu._releaseCuda(cp)
+
     def test_both_svd_backends_share_missing_and_likelihood_refinement(self):
         cp = loadCupy()
         try:

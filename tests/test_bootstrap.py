@@ -94,6 +94,40 @@ class BootstrapTest(unittest.TestCase):
             self.assertEqual(functions.bootRun(G, P, Q, None, rng, run), "CUDA")
         call.assert_called_once_with(G, P, Q, None, rng, run)
 
+    def test_bootstrap_validates_factors_before_allocating_refits(self):
+        for kind in ("packed", "likelihood"):
+            G, p, q, _ = makeEmFixture(kind, 31, 13, 3)
+            cases = (
+                (p[:-1].copy(), q, None, "dimensions"),
+                (p.astype(np.float32), q, None, "float64"),
+                (p, q * 2, None, "simplex"),
+                (p, p[:13], None, "overlap"),
+                (p, q, np.full(13, 4, np.uint8), "supervision"),
+            )
+            for device in (False, True):
+                for fixed in (False, True):
+                    for a, b, y, error in cases:
+                        with (
+                            self.subTest(kind=kind, device=device, fixed=fixed, error=error),
+                            patch.object(
+                                functions,
+                                "sqpState",
+                                side_effect=AssertionError("Refit allocation"),
+                            ),
+                            patch.object(
+                                gpu, "_loadCupy", side_effect=AssertionError("CUDA setup")
+                            ),
+                            self.assertRaisesRegex(ValueError, error),
+                        ):
+                            functions.bootRun(
+                                G,
+                                a,
+                                b,
+                                y,
+                                np.random.default_rng(5),
+                                {"boot": 2, "block": 7, "gpu": device, "fixed": fixed},
+                            )
+
     def test_bootstrap_controls_and_map_block_selection(self):
         parser = buildParser()
         with tempfile.TemporaryDirectory() as dr:
@@ -495,6 +529,7 @@ class BootstrapTest(unittest.TestCase):
 
     def test_bootstrap_run_is_online_and_preserves_estimates(self):
         p, q = P.copy(), Q.copy()
+        p.flags.writeable = q.flags.writeable = False
         run = {"boot": 3, "block": M, "log": [].append}
         with redirect_stdout(StringIO()):
             se = functions.bootRun(G, p, q, None, np.random.default_rng(223), run)
@@ -1073,6 +1108,7 @@ class CudaBootstrapTest(unittest.TestCase):
         y[:3] = [1, 2, 3]
         kernels.superQ(Q, y)
         p0, q0 = P.copy(), Q.copy()
+        P.flags.writeable = Q.flags.writeable = False
         for G in (packGenotypes(geno), kernels.likelihoodData(gl)):
             for fixed in (False, True):
                 for n_it in (3, 12):

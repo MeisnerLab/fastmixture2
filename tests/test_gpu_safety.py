@@ -806,7 +806,7 @@ class GpuSafetyTest(unittest.TestCase):
             ref = ["acc", "acc", "q", "super", "p", "p"] if stream else ["q", "super", "p"]
             self.assertEqual(calls, ref)
 
-    def test_gpu_sqp_tie_uses_scalar_fallback(self):
+    def test_gpu_sqp_tie_returns_control_to_the_optimizer(self):
         p = np.full((1, 2), 0.4)
         q = np.full((1, 2), 0.5)
         p1, p2 = np.empty_like(p), np.empty_like(p)
@@ -822,9 +822,9 @@ class GpuSafetyTest(unittest.TestCase):
             patch.object(gpu, "_auxKernels", new=cudaAux),
             patch.object(gpu, "_gpuEmProposal", return_value=(11.0, False)) as fallback,
         ):
-            out = gpu._likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, 10.0, False, 0.0)
-        self.assertEqual(out, (11.0, False))
-        fallback.assert_called_once()
+            out = gpu._likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, 10.0, False)
+        self.assertEqual(out, (10.0, False))
+        fallback.assert_not_called()
 
     def test_gpu_zal_tie_scores_base_map(self):
         p = np.full((1, 2), 0.4)

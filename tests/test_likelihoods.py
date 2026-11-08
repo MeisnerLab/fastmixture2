@@ -681,7 +681,7 @@ class LikelihoodsTest(unittest.TestCase):
         q1, q2 = np.empty_like(q), np.empty_like(q)
         D = {"cp": np, "sqp": step, "likelihood": likelihood}
         with patch.object(gpu, "_auxKernels", new=cudaAux):
-            val, first = _likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, -0.09, False, 0.0)
+            val, first = _likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, -0.09, False)
         self.assertFalse(first)
         np.testing.assert_array_equal(p2, [[0.5]])
         np.testing.assert_allclose(val, -0.04)

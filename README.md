@@ -85,10 +85,8 @@ fastmixture2 --beagle cohort.beagle.gz --K 5 --threads 8 --out cohort.gl
 ```
 
 - `--bfile` takes one or more ordered prefixes of SNP-major PLINK `.bed`, `.bim`
-  and `.fam` files. Genotypes stay packed on CPU and GPU. Missing genotypes are
-  supported.
-- `--beagle` takes a gzipped ANGSD Beagle file. Likelihood triplets are normalized
-  internally. Exactly uniform triplets contribute no ancestry information.
+  and `.fam` files. Missing genotypes are supported.
+- `--beagle` takes a gzipped ANGSD Beagle file.
 
 Per-chromosome inputs are memory-mapped and fitted jointly without a merged BED:
 
@@ -98,17 +96,15 @@ fastmixture2 --bfile chr{1..22} --K 5 --threads 8 --out cohort
 
 The shell expands `chr{1..22}` in chromosome order. Explicit prefixes also work,
 such as `--bfile chr1 chr2 chr3`. All FAM files must have identical FID/IID pairs
-in the same order. Marker rows, including annotated P output, follow the supplied
-file order. Per-chromosome input works on CPU and CUDA in all modes.
+in the same order. Variants follow the supplied file order.
 
 Perform sample and variant QC first. For each K, try several seeds and keep
 the converged fit with the highest log-likelihood. Component labels may change
 between runs, so align them before comparing Q or P.
 
-Add `--random-init` to draw Q and P randomly instead of using SVD/ALS or pooled
-frequencies. It uses `--seed` and works with either input format on CPU or CUDA
-in unsupervised mode. With `--exact-cv`, each fold also starts randomly.
-Resuming a checkpoint retains its saved estimates.
+Add `--random-init` for random Q/P initialization in unsupervised mode.
+It uses `--seed` and also applies to `--exact-cv` folds. Resuming retains the
+saved estimates.
 
 Add `--gpu` to use CUDA with either input format:
 
@@ -117,26 +113,19 @@ fastmixture2 --bfile cohort --K 5 --threads 8 --gpu --out cohort.gpu
 ```
 
 CPU and CUDA support `1 <= K <= 128` for both input formats in all modes.
-CUDA keeps input data on the GPU when they fit and streams in blocks otherwise.
-Small CPU/GPU differences can arise from floating-point arithmetic.
+Default initialization uses SVD/ALS, with subset refinement for larger panels,
+followed by safeguarded SQP/ZAL fitting. Small CPU/GPU differences can arise
+from floating-point arithmetic.
 
-At K > 1, unsupervised fits use SVD/ALS on up to 50,000 genome-wide SNPs, with
-subset refinement for larger panels. Joint subset refinement uses up to 50,000
-randomly selected individuals for both input formats. The remaining Q rows are fitted
-at fixed P before full-data fitting. All modes use safeguarded SQP/ZAL with EM/QN
-rescue and float64 likelihood checks. CPU fitting uses float64. CUDA uses
-mixed precision followed by float64 refinement.
-
-Processing uses bounded tiles. Total memory still grows with panel size and K.
-Temporary files use `TMPDIR`. For large panels, use disk-backed scratch with
-enough space.
+Large inputs are processed in blocks, but total memory still grows with panel
+size and K. Temporary files use `TMPDIR`. For large panels, use disk-backed
+scratch with enough space.
 
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-10`.
 `--threads` also controls CPU work during GPU fits. On HPC, use the allocated
-CPU count.
-The optimizer scales the tolerance by observed genotypes or informative
-likelihood triplets. `--iter` and `--tole` apply to each refinement stage.
-Run `fastmixture2 --help` for the full CLI.
+CPU count. The tolerance is a mean likelihood gain per informative entry.
+`--iter` and `--tole` apply to each refinement stage. Run `fastmixture2 --help`
+for all options.
 
 ### Beagle cache
 
@@ -147,9 +136,8 @@ fastmixture2 --beagle cohort.beagle.gz --K 5 --threads 8 \
   --gl-cache cohort.gl.npy --out cohort.gl
 ```
 
-The cache stores three normalized float32 likelihoods per sample and variant,
-using about `12 × variants × samples` bytes. An invalid or outdated cache is
-rebuilt. The cache is optional.
+The optional cache uses about `12 × variants × samples` bytes. Invalid or
+outdated caches are rebuilt.
 
 ### Supervised estimation
 
@@ -212,8 +200,7 @@ CV works with either input format in unsupervised mode. By default, each fold
 starts from the full-data fit, so held-out entries have influenced its starting
 point. Use `--exact-cv` to initialize each fold from its training entries.
 
-Use `--K 1` as a pooled-frequency baseline for CV verification. Q is all ones,
-and initialization skips SVD/ALS.
+Use `--K 1` as a pooled-frequency baseline for CV verification.
 
 PLINK CV reports one-half binomial deviance. Beagle CV withholds complete
 triplets and reports mean held-out negative log marginal likelihood over
@@ -230,11 +217,9 @@ fastmixture2 --bfile cohort --K 5 --threads 8 \
   --bootstrap 200 --bootstrap-block 1500 --out cohort
 ```
 
-`--bootstrap` defaults to 200 replicates. Each replicate starts from the
-full-data fit and takes up to three refinement iterations.
-Use `--bootstrap-iter` for longer refits. Add `--bootstrap-tole` to stop at a mean
-likelihood gain per informative entry, within that iteration limit. The log
-reports refit termination. Short refits give a local estimate of uncertainty.
+`--bootstrap` defaults to 200 replicates with up to three refinement iterations
+each. Use `--bootstrap-iter` for longer refits and `--bootstrap-tole` for early
+stopping. Short refits give a local estimate of uncertainty.
 
 For PLINK input, blocks stay within chromosomes. Without `--bootstrap-block`,
 block lengths average 10 cM using BIM genetic-map spans. Set a block length in
@@ -253,14 +238,10 @@ Try additional unsupervised fits with `--restarts N` (default 0):
 fastmixture2 --bfile cohort --K 5 --threads 8 --restarts 6 --out cohort
 ```
 
-Each round tries a Q-column permutation and a component merge/split mutation,
-followed by full-data refits. Panels above 50,000 SNPs use fresh subsets.
-For K >= 3, N rounds add up to 2N full-data fits. Outputs and checkpoints
-retain the best full-data fit.
-
-Restarts support both input formats on CPU and CUDA, use `--seed`, and keep
-the same `--iter` and `--tole` per stage. K = 2 uses only Q permutations.
-At K = 1 they have no effect.
+Each round perturbs the current estimates and refits, retaining the highest
+full-data likelihood. N rounds add up to 2N fits for K >= 3, or N fits for K = 2.
+Restarts have no effect at K = 1. They support both input formats on CPU and
+CUDA, use `--seed`, and keep the same `--iter` and `--tole` per stage.
 
 ### Checkpointing
 

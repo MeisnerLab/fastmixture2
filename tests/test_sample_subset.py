@@ -30,7 +30,7 @@ def checkCap(test, device, N, streamed=False, kind="packed", n=31):
     f = np.empty(M, np.float32)
     kernels.estimateFreq(G, f)
     G["freq"] = f
-    s = utils.initializationMarkers(M, m)
+    s = utils.initializationMarkers(M, m, np.random.default_rng(seed), seed=seed)
     wrap = partial(kernels.likelihoodData, check=False) if gl else packGenotypes
     X = wrap(g[s])
     X["freq"] = f[s].copy()

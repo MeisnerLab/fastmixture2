@@ -55,18 +55,22 @@ class EmPlanTest(unittest.TestCase):
             cuda=SimpleNamespace(memory=SimpleNamespace(OutOfMemoryError=MemoryError))
         )
         args = tuple(object() for _ in range(10))
-        for mode in ("resident", "streamed"):
-            D, E = {"cp": cp, "mode": mode}, {}
+        for mode, gl in ((mode, gl) for mode in ("resident", "streamed") for gl in (False, True)):
+            D, E = {"cp": cp, "mode": mode, "gl": gl}, {}
             with (
-                self.subTest(mode=mode),
+                self.subTest(mode=mode, gl=gl),
                 patch.object(gpu, "_emBackend", return_value=E) as setup,
                 patch.object(gpu, "_gpuEmProposal", return_value=(1.0, True)) as device,
                 patch.object(gpu, "_cpuEmProposal") as cpu,
             ):
                 for _ in range(2):
                     self.assertEqual(gpu._emProposal(D, *args, fixed=True), (1.0, True))
-                setup.assert_called_once_with(D, True)
-                self.assertIs(D["em"], E)
+                if gl:
+                    setup.assert_not_called()
+                    self.assertNotIn("em", D)
+                else:
+                    setup.assert_called_once_with(D, True)
+                    self.assertIs(D["em"], E)
                 self.assertEqual(device.call_count, 2)
                 cpu.assert_not_called()
 
@@ -76,10 +80,10 @@ class EmPlanTest(unittest.TestCase):
         )
         args = tuple(object() for _ in range(10))
         for mode in ("resident", "streamed"):
-            for setup_fails in (False, True):
-                D = {"cp": cp, "mode": mode}
+            for gl, setup_fails in ((False, False), (False, True), (True, False)):
+                D = {"cp": cp, "mode": mode, "gl": gl}
                 with (
-                    self.subTest(mode=mode, setup_fails=setup_fails),
+                    self.subTest(mode=mode, gl=gl, setup_fails=setup_fails),
                     patch.object(
                         gpu,
                         "_emBackend",

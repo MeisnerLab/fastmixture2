@@ -10,6 +10,7 @@ import tempfile
 import uuid
 import zlib
 from contextlib import suppress
+from copy import deepcopy
 from functools import partial
 from itertools import zip_longest
 from os.path import getsize
@@ -824,7 +825,8 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
     log = None if run is None else run.get("log")
     refine = _subsetMarkers(G, run)
     m = defaults.initializationMarkerCount(M)
-    s = initializationMarkers(M, m) if m < M else None
+    seed = None if run is None else run.get("seed")
+    s = initializationMarkers(M, m, rng, seed) if m < M else None
     c = defaults.svdMarkerChunk(N)
     U, S, V = randomSVD(G, f, K - 1, m, c, defaults.SVD_POWER_ITERATIONS, rng, s)
     if s is not None and not refine:
@@ -1101,13 +1103,21 @@ def _projectCoef(Q):
     return C
 
 
-### Select one deterministic midpoint marker per genome-wide stratum
-def initializationMarkers(M, B):
+### Draw one marker per ordered stratum
+def sampleMarkers(M, B, rng):
     _validateDimensions(M, 1)
+    if B < 1:
+        raise ValueError("Marker count must be positive")
     if B >= M:
         return np.arange(M, dtype=np.uint32)
-    x = np.arange(B, dtype=np.uint64)
-    return (((2 * x + 1) * M) // (2 * B)).astype(np.uint32)
+    x = np.arange(B + 1, dtype=np.int64) * M // B
+    return rng.integers(x[:-1], x[1:]).astype(np.uint32)
+
+
+### Select the initializer panel without consuming SVD/ALS draws
+def initializationMarkers(M, B, rng, seed=None):
+    draw = deepcopy(rng) if seed is None else np.random.default_rng([seed, M, B, 0x534E5053])
+    return sampleMarkers(M, B, draw)
 
 
 ### Decode and center one SVD marker tile

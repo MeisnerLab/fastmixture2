@@ -11,7 +11,7 @@ from cython.parallel import parallel, prange
 from libc.math cimport fabs, fmax, fmin
 from libc.stddef cimport size_t
 from libc.stdint cimport int64_t, uint8_t, uint32_t, uint64_t, uintptr_t
-from fastmixture2.packed cimport packedRow, decodePacked, flatLikelihood, fm_simd_init, heldOut
+from fastmixture2.packed cimport packedRow, decodePacked, flatLikelihood, fm_simd_init, heldOut, packedCount
 from fastmixture2.threads cimport fm_blas_init, fm_blas_restore, fm_blas_serial
 
 ctypedef uint8_t u8
@@ -41,6 +41,52 @@ cdef extern from *:
     #ifdef __APPLE__
     #include <Accelerate/Accelerate.h>
     #endif
+
+    #if defined(__unix__) || defined(__APPLE__)
+    #include <sys/mman.h>
+    #include <unistd.h>
+    #endif
+
+    static inline size_t fm_sqp_page(void) {
+        #ifdef MADV_WILLNEED
+        const long page = sysconf(_SC_PAGESIZE);
+        return page > 0 && !(page & (page - 1)) ? (size_t)page : 0;
+        #else
+        return 0;
+        #endif
+    }
+
+    static inline size_t fm_sqp_prefetch(
+            const uint8_t *data, const uintptr_t *rows, size_t stride,
+            ptrdiff_t b, ptrdiff_t e, size_t lo, size_t hi, size_t cap, size_t page) {
+        #ifdef MADV_WILLNEED
+        const size_t initial = cap;
+        uintptr_t first = 0, last = 0;
+        if (!page || cap < page || b >= e || lo >= hi) return 0;
+        const uintptr_t mask = ~(uintptr_t)(page - 1);
+        for (ptrdiff_t j = b; j <= e && cap >= page; ++j) {
+            const uintptr_t row = j == e ? 0
+                : rows ? rows[j] : (uintptr_t)(data + j * stride);
+            const uintptr_t x = j == e ? 0 : (row + lo) & mask;
+            const uintptr_t y = j == e ? 0 : (row + hi + page - 1) & mask;
+            if (last && j < e && x >= first && x <= last) {
+                if (y > last) last = y;
+                continue;
+            }
+            if (last) {
+                size_t n = last - first;
+                if (n > cap) n = cap & mask;
+                (void)madvise((void *)first, n, MADV_WILLNEED);
+                cap -= n;
+            }
+            first = x;
+            last = y;
+        }
+        return initial - cap;
+        #else
+        return 0;
+        #endif
+    }
 
     static inline void fm_sqp_barrier(void) {
         #pragma omp barrier
@@ -452,6 +498,33 @@ cdef extern from *:
     }
     """
     int fm_pdqp(const f64*, const f64*, f64*, int, int) noexcept nogil
+    size_t fm_sqp_page() noexcept nogil
+    size_t fm_sqp_prefetch(const u8*, const uintptr_t*, size_t, Py_ssize_t, Py_ssize_t,
+                         size_t, size_t, size_t, size_t) noexcept nogil
+
+cdef size_t _page = fm_sqp_page()
+PREFETCH = bool(_page)
+
+
+### Request sample-window pages within one combined range budget
+cpdef Py_ssize_t prefetch(
+        const u8[:, ::1] B, const f32[:, :, ::1] L, bint gl,
+        Py_ssize_t N, Py_ssize_t b, Py_ssize_t e,
+        Py_ssize_t lo, Py_ssize_t hi, Py_ssize_t limit,
+        const uintptr_t[::1] rows=None
+    ) except -1 nogil:
+    cdef Py_ssize_t M = L.shape[0] if gl else packedCount(B, rows)
+    if not 0 <= b <= e <= M or not 0 <= lo <= hi <= N or limit < 0:
+        raise ValueError("Invalid prefetch bounds")
+    if b == e or lo == hi:
+        return 0
+    if gl:
+        return fm_sqp_prefetch(<const u8*>&L[0, 0, 0], NULL, 12 * <size_t>N,
+                               b, e, 12 * <size_t>lo, 12 * <size_t>hi, limit, _page)
+    return fm_sqp_prefetch(NULL if rows is not None else &B[0, 0],
+                           &rows[0] if rows is not None else NULL,
+                           (N + 3) // 4, b, e, lo // 4, (hi + 3) // 4, limit, _page)
+
 
 
 ### Solve one bounded quadratic program
@@ -806,12 +879,17 @@ cdef inline void _tileValues(
         const uintptr_t[::1] rows=None
     ) noexcept nogil:
     cdef:
-        int j, i, idx
+        int j, i, idx, b
         u8 d
         f64 h, u, s1, s0, l0, l1, l2, a, den, z, inv, ih, ia
     if not gl and fold < 0:
         for j in range(jm):
-            fm_sqp_values(packedRow(G, rows, j0 + j), n0 + i0, ni, t + j * ni, w + j * ni)
+            for b in range(0, ni, 128):
+                idx = j * ni + b
+                fm_sqp_values(
+                    packedRow(G, rows, j0 + j), n0 + i0 + b,
+                    min(128, ni - b), t + idx, w + idx
+                )
         return
     for j in range(jm):
         for i in range(ni):
@@ -886,15 +964,17 @@ cdef inline f64 _tileValuesScored(
         const uintptr_t[::1] rows=None
     ) noexcept nogil:
     cdef:
-        int j, i, idx, row
+        int j, i, idx, row, b
         u8 d
         f64 h, u, s1, s0, inv, ih, ia
     if fold < 0:
         for j in range(jm):
-            idx = j * ni
-            fm_sqp_values_scored(
-                packedRow(G, rows, j0 + j), n0 + i0, ni, t + idx, w + idx, v + idx
-            )
+            for b in range(0, ni, 128):
+                idx = j * ni + b
+                fm_sqp_values_scored(
+                    packedRow(G, rows, j0 + j), n0 + i0 + b,
+                    min(128, ni - b), t + idx, w + idx, v + idx
+                )
         return fm_sqp_log_products(v, logs, jm, ni, 16)
     for j in range(jm):
         row = j0 + j
@@ -959,14 +1039,19 @@ def updateBlas(
         Py_ssize_t samples, Py_ssize_t n0=0, Py_ssize_t m0=0,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0, f64 radius=0.02,
         const u32[::1] markers=None, const u32[::1] weights=None, bint score=False,
-        const uintptr_t[::1] rows=None
+        const uintptr_t[::1] rows=None, bint split=True, Py_ssize_t ahead=0
     ):
     cdef:
         int M = P.shape[0], N = Q.shape[0], K = Q.shape[1], kp = K * (K + 1) // 2
         int tj = 64, ti = 128
         int nt = min(work.shape[0], omp.omp_get_max_threads())
         int tiles, owner, source, nr, pre, mode = 0
-        Py_ssize_t width
+        int ns = 1, nb, nm = 0, bi, nw, want, sp = 0, ja, batch = 1, producers
+        Py_ssize_t width, size, window = 0, cap = 0, nxt = 0, i1 = 0
+        bint wide = False, hint = False
+        f64[:, ::1] scratch = None
+        f64[:, :, ::1] hh = None
+        f64[:, :, ::1] gg = None
         f64* t = NULL
         f64* w = NULL
         f64* z = NULL
@@ -978,7 +1063,7 @@ def updateBlas(
         f64[::1] parts = None
         f64[:, ::1] prod = None
         const f64* zz = NULL
-        f64 ll, total = 0.0
+        f64 ll, val, total = 0.0
         const f64* p = NULL
         const u32* ms = NULL
         const u32* ws = NULL
@@ -1009,13 +1094,42 @@ def updateBlas(
         ms, ws = &markers[0], &weights[0]
     if q_side:
         ti = _sampleTile(N, nt)
+
+    # Wider Q tiles retain enough tasks through bounded marker splits
+    if split and q_side and ms == NULL and nt > 1 and _blas_parallel and M >= 64 and N >= 64:
+        want = max(1, (2 * nt + 7) // 8)
+        bi = max(64, min(1024, ((N // want + 7) // 8) * 8))
+        nb, nm = (N + bi - 1) // bi, (M + 63) // 64
+        ns = max(1, min(8, nm, (2 * nt + nb - 1) // nb))
+        nw = 2 * 64 * bi + 64 * kp
+        if score:
+            nw += 64 * bi + 64 * ((bi + 15) // 16)
+        size = (work.shape[0] * work.shape[1] + min(nt, nb * ns) * <Py_ssize_t>nw
+                + ns * <Py_ssize_t>N * (kp + K) + nb * ns) * 8
+        if size <= 64 << 20:
+            import numpy as np
+            try:
+                scratch = np.empty((min(nt, nb * ns), nw))
+                hh = np.empty((ns, N, kp))
+                gg = np.empty((ns, N, K))
+            except MemoryError:
+                scratch, hh, gg = None, None, None
+            else:
+                work = scratch
+                nt = work.shape[0]
+                ti = bi
+                wide = True
+        if not wide:
+            ns = 1
     owner = ti if q_side else tj
     source = tj if q_side else ti
-    tiles = ((<Py_ssize_t>N if q_side else <Py_ssize_t>M) + owner - 1) // owner
+    tiles = ((<Py_ssize_t>N if q_side else <Py_ssize_t>M) + owner - 1) // owner * ns
     if tiles == 0:
         return 0.0 if score else None
     nt = min(nt, tiles) if _blas_parallel else 1
-    width = 2 * tj * ti + source * kp + owner * (kp + K) + tj * K
+    width = 2 * tj * ti + source * kp
+    if not wide:
+        width += owner * (kp + K) + tj * K
     if score:
         width += tj * ti + tj * ((ti + 15) // 16)
         import numpy as np
@@ -1025,7 +1139,7 @@ def updateBlas(
 
     # Cache reused products within the worker memory budget
     nr = P.shape[0] if q_side else N
-    if tiles > 1 and (not q_side or (K >= 16 and ms == NULL)) and (
+    if not wide and tiles > 1 and (not q_side or (K >= 16 and ms == NULL)) and (
             8 * (nr * <Py_ssize_t>kp + work.shape[0] * work.shape[1]) <= 64 << 20
         ):
         import numpy as np
@@ -1033,6 +1147,14 @@ def updateBlas(
             prod = np.empty((nr, kp))
         except MemoryError:
             pass
+    if q_side and ahead > 0 and ms == NULL and _page:
+        # One producer prepares the samples in each worker wave
+        batch = max(1, nt // ns)
+        producers = ns * (((<Py_ssize_t>N + ti - 1) // ti + batch - 1) // batch)
+        cap = ahead // (2 * producers)
+        size = min(N, batch * ti)
+        size = 12 * size if gl else (size + 3) // 4
+        window = max(64, (cap // (size + 2 * _page) // 64) * 64)
     with nogil, parallel(num_threads=nt):
         mode = fm_blas_serial()
         if prod is not None:
@@ -1044,17 +1166,23 @@ def updateBlas(
         t = &work[omp.omp_get_thread_num(), 0]
         w = t + tj * ti
         z = w + tj * ti
-        hp = z + source * kp
-        gp = hp + owner * kp
-        pb = gp + owner * K
+        if not wide:
+            pb = z + source * kp + owner * (kp + K)
         if score:
-            v = pb + tj * K
+            v = z + source * kp if wide else pb + tj * K
             logs = v + tj * ti
         for blk in prange(tiles, schedule="dynamic", chunksize=1):
             ll = 0.0
-            beg = blk * owner
+            beg = (blk // ns) * owner
             end = min(beg + owner, N if q_side else M)
             count = end - beg
+            if wide:
+                sp = blk % ns
+                hp = &hh[sp, beg, 0]
+                gp = &gg[sp, beg, 0]
+            else:
+                hp = z + source * kp
+                gp = hp + owner * kp
             for idx in range(count * kp):
                 hp[idx] = 0.0
             for idx in range(count * K):
@@ -1062,9 +1190,20 @@ def updateBlas(
             if q_side:
                 i0 = beg
                 ni = count
-                for jb in range((<Py_ssize_t>M + tj - 1) // tj):
-                    j0 = jb * tj
-                    jm = min(tj, M - j0)
+                ja = (nm * sp // ns) * tj if wide else 0
+                jb = min(M, (nm * (sp + 1) // ns) * tj) if wide else M
+                hint = window > 0 and (i0 // owner) % batch == 0
+                if hint:
+                    i1 = n0 + min(N, i0 + batch * owner)
+                    nxt = ja
+                    prefetch(G, L, gl, samples, ja, min(ja + window, jb),
+                             n0 + i0, i1, cap, rows)
+                for j0 in range(ja, jb, 64):
+                    if hint and j0 == nxt:
+                        prefetch(G, L, gl, samples, min(j0 + window, jb), min(j0 + 2 * window, jb),
+                                 n0 + i0, i1, cap, rows)
+                        nxt = j0 + window
+                    jm = min(tj, jb - j0)
                     if ms == NULL:
                         p = &P[j0, 0]
                     else:
@@ -1124,6 +1263,8 @@ def updateBlas(
                     _gemm('N', 'N', jm, kp, ni, w, ni, zz, kp, 1.0, hp, kp)
             if score:
                 parts[blk] = ll
+            if wide:
+                continue
             for idx in range(count):
                 row = beg + idx if q_side or ms == NULL else ms[beg + idx] - m0
                 if not q_side and ws != NULL and ws[beg + idx] == 0:
@@ -1145,6 +1286,25 @@ def updateBlas(
                         _trustRow(&P[row, 0], &out[row, 0], K, radius)
                         for k in range(K):
                             out[row, k] = fmin(fmax(out[row, k], 1e-5), 1.0 - 1e-5)
+        if wide:
+            fm_sqp_barrier()
+            for row in prange(N, schedule="static"):
+                for k in range(K):
+                    val = gg[0, row, k]
+                    for sp in range(1, ns):
+                        val = val + gg[sp, row, k]
+                    grad[row, k] = val
+                c = 0
+                for k in range(K):
+                    for l in range(k, K):
+                        val = hh[0, row, c]
+                        for sp in range(1, ns):
+                            val = val + hh[sp, row, c]
+                        hess[row, k, l] = hess[row, l, k] = val
+                        c = c + 1
+                _solveQRow(Q, out, hess, grad, basis, row, K, not gl)
+                if gl:
+                    _trustSimplexRow(&Q[row, 0], &out[row, 0], K, radius, 1e-5)
         fm_blas_restore(mode)
     if score:
         for blk in range(tiles):

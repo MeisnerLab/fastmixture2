@@ -160,7 +160,9 @@ def validateStorage(G, likelihood=None, label="Optimizer"):
 
 
 ### Validate optimizer arrays and labels
-def validateOptimizerState(G, P, Q, q_nrm, y, fixed=False, likelihood=False, label="Optimizer"):
+def validateOptimizerState(
+    G, P, Q, q_nrm, y, fixed=False, likelihood=False, label="Optimizer", write=True
+):
     M, N, _ = validateStorage(G, likelihood, label)
     for X, name in ((P, "P"), (Q, "Q")):
         if (
@@ -173,7 +175,7 @@ def validateOptimizerState(G, P, Q, q_nrm, y, fixed=False, likelihood=False, lab
     K = defaults.validateK(Q.shape[1])
     if P.shape != (M, K) or Q.shape != (N, K):
         raise ValueError(f"{label} P/Q dimensions do not match the genotype matrix")
-    if not Q.flags.writeable or (not fixed and not P.flags.writeable):
+    if write and (not Q.flags.writeable or (not fixed and not P.flags.writeable)):
         raise ValueError(f"{label} output arrays must be writable")
     if np.shares_memory(P, Q):
         raise ValueError(f"{label} P and Q arrays must not overlap")
