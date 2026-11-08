@@ -15,9 +15,9 @@ from helpers import (
     assertValid,
     loadCupy,
     makeEmFixture,
-    makeLikelihoodFixture,
     packGenotypes,
     sharedAls,
+    sharedCenter,
 )
 
 from fastmixture2 import defaults, functions, gpu, kernels, plink, shared, utils
@@ -30,13 +30,9 @@ def checkCap(test, device, N, streamed=False, kind="packed", n=31):
     draw = np.random.default_rng([seed, N, 0x53414D50, 0])
     idx = np.sort(draw.choice(N, n, replace=False))
     rest = np.setdiff1d(np.arange(N), idx)
+    G, _, _, _ = makeEmFixture(kind, M, N, K)
     if gl:
-        # Separate the retained SVD subspace from random GL noise
-        _, G, _, _ = makeLikelihoodFixture(M, N, K)
-        G["data"][::5, ::3] = np.float32(1 / 3)
         G["data"][:, [idx[0], rest[0]]] = np.float32(1 / 3)
-    else:
-        G, _, _, _ = makeEmFixture(kind, M, N, K)
     g = G["data"] if gl else _unpack(G)
     G["data"].flags.writeable = False
     f = np.empty(M, np.float32)
@@ -89,6 +85,7 @@ def checkCap(test, device, N, streamed=False, kind="packed", n=31):
         patch.object(defaults, "ALS_MAX_ITERATIONS", 3),
         patch.object(defaults, "SVD_WORKSPACE_BYTES", cap),
         patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", cap),
+        patch.object(utils, "_centeredChunk", new=sharedCenter(X)),
         patch.object(utils, "factorALS", side_effect=sharedAls()),
         patch.object(gpu, "_selectBackend", new=backend),
     ):
@@ -247,9 +244,22 @@ class SampleSubsetTest(unittest.TestCase):
             if s is not None:
                 np.nextafter(X, np.float32(np.inf), out=X)
 
-        # Exercise one-ULP decoder differences without relaxing the SVD check
         with patch.object(utils, "_centeredChunk", side_effect=decode):
             checkCap(self, False, 50_003, kind="likelihood", n=50_000)
+
+    def test_likelihood_sample_pipeline_rejects_inaccurate_centering(self):
+        center = utils._centeredChunk
+
+        def decode(G, X, f, b, s=None):
+            center(G, X, f, b, s)
+            if s is not None:
+                X[0, 0] += np.float32(1e-3)
+
+        with (
+            patch.object(utils, "_centeredChunk", side_effect=decode),
+            self.assertRaises(AssertionError),
+        ):
+            checkCap(self, False, 87, kind="likelihood")
 
     def test_cap_preserves_restart_and_small_panel_paths(self):
         n = 31

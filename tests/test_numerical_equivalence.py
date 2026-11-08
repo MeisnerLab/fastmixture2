@@ -13,8 +13,34 @@ from helpers import assertSvd, cpuSqp, foldMask, loadCupy, makeFixture, packGeno
 from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp, utils
 
 
+### Check a repeated SVD cutoff without choosing one of its valid bases
+def checkSpectrum(test, fit):
+    for dtype in (np.float32, np.float64):
+        a = 0.5 * np.array(
+            [[1, 1, 1, 1], [1, -1, 1, -1], [1, 1, -1, -1], [1, -1, -1, 1]], dtype=dtype
+        )
+        s = np.array([8, 4, 4, 2], dtype=dtype)
+        c = (a * s) @ a.T
+        for k in (2, 3, None):
+            with test.subTest(dtype=dtype, rank=k):
+                n = len(s) if k is None else k
+                u, d, v = fit(c, k)
+                np.testing.assert_allclose(d, s[:n], atol=2e-6, rtol=2e-6)
+                np.testing.assert_allclose(u.T @ u, np.eye(n), atol=2e-6, rtol=2e-6)
+                np.testing.assert_allclose(v.T @ v, np.eye(n), atol=2e-6, rtol=2e-6)
+                np.testing.assert_allclose(c.T @ u, v * d, atol=2e-6, rtol=2e-6)
+                error = c.astype(float) - (u.astype(float) * d) @ v.astype(float).T
+                expected = np.linalg.norm(s[n:].astype(float)) / np.sqrt(c.size)
+                np.testing.assert_allclose(
+                    np.linalg.norm(error) / np.sqrt(c.size), expected, atol=2e-6, rtol=2e-6
+                )
+
+
 ### Check native arithmetic and bounded initialization
 class CpuEquivalenceTest(unittest.TestCase):
+    def test_repeated_svd_cutoff_preserves_spectrum_and_optimal_residual(self):
+        checkSpectrum(self, utils.eigSVD)
+
     def test_svd_checks_allow_equivalent_bases_and_reject_corruption(self):
         rng = np.random.default_rng(710)
         u, _ = np.linalg.qr(rng.normal(size=(29, 3)))
@@ -302,6 +328,10 @@ class CudaEquivalenceTest(unittest.TestCase):
         cls.cp = loadCupy()
 
     setUpClass = classmethod(setUpClass)
+
+    def test_repeated_svd_cutoff_preserves_spectrum_and_optimal_residual(self):
+        cp = self.cp
+        checkSpectrum(self, lambda x, k: tuple(a.get() for a in gpu._eigSVD(cp, cp.asarray(x), k)))
 
     def test_native_called_derivatives_preserve_fp64_at_probability_bounds(self):
         cp = self.cp

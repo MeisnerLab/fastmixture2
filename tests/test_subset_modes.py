@@ -9,7 +9,15 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
-from helpers import _unpack, assertValid, loadCupy, makeEmFixture, packGenotypes, sharedAls
+from helpers import (
+    _unpack,
+    assertValid,
+    loadCupy,
+    makeEmFixture,
+    packGenotypes,
+    sharedAls,
+    sharedCenter,
+)
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, utils
 
@@ -68,6 +76,7 @@ def checkPipeline(test, device, N, M=139, mapped=False, streamed=False, seed=Non
             patch.object(defaults, "ALS_MAX_ITERATIONS", 3),
             patch.object(defaults, "SVD_WORKSPACE_BYTES", limit),
             patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", limit),
+            patch.object(utils, "_centeredChunk", new=sharedCenter(X)),
             patch.object(utils, "factorALS", side_effect=sharedAls()) as factor_run,
             patch.object(utils, "_subsetData", side_effect=data) as copy,
             patch.object(gpu, "_selectBackend", side_effect=backend),
@@ -374,10 +383,15 @@ class SubsetModesTest(unittest.TestCase):
         def decode(G, X, f, b, s=None):
             center(G, X, f, b, s)
             if kernels.isLikelihood(G) and s is not None:
-                np.nextafter(X, np.float32(np.inf), out=X)
+                np.nextafter(X, np.float32(direction), out=X)
 
-        with patch.object(utils, "_centeredChunk", side_effect=decode):
-            checkPipeline(self, False, 53, M=73, mapped=True)
+        for mapped in (False, True):
+            for direction in (-np.inf, np.inf):
+                with (
+                    self.subTest(mapped=mapped, direction=direction),
+                    patch.object(utils, "_centeredChunk", side_effect=decode),
+                ):
+                    checkPipeline(self, False, 53, M=73, mapped=mapped)
 
     def test_full_small_panels_refine_once(self):
         checkFull(self, False, 53)

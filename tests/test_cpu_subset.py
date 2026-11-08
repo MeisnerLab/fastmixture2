@@ -21,6 +21,32 @@ from fastmixture2.main import buildParser
 
 ### Check native decoding, least squares and bounded projection tiles
 class ProjectionTest(unittest.TestCase):
+    def test_indexed_likelihood_centering_matches_large_materialized_panels(self):
+        s = np.array([6, 1, 4, 0], np.uint32)
+        for n in (50_000, 50_003):
+            G, _, _, _ = makeEmFixture("likelihood", 7, n, 3)
+            G["data"][:, -3:] = np.float32(1 / 3)
+            f = np.empty(7, np.float32)
+            kernels.estimateFreq(G, f)
+            L = np.ascontiguousarray(G["data"][s])
+            p = f[s].astype(float)[:, None]
+            x = L.astype(float)
+            w = x * np.stack(np.broadcast_arrays((1 - p) ** 2, 2 * p * (1 - p), p**2), axis=2)
+            ref = (w[..., 1] + 2 * w[..., 2]) / w.sum(axis=2) - 2 * p
+            flat = np.ptp(L, axis=2) == 0
+            ref[flat] = 0.0
+            for b, e in ((0, 3), (1, 4)):
+                a, c = (np.full((e - b + 2, n), 12345.0, np.float32) for _ in range(2))
+                svd.likelihoodChunkIndexed(G["data"], a[1:-1], s, f, b)
+                svd.likelihoodChunk(L, c[1:-1], f[s], b)
+                with self.subTest(samples=n, span=(b, e)):
+                    for out in (a, c):
+                        np.testing.assert_allclose(
+                            out[1:-1], ref[b:e], atol=4 * np.finfo(np.float32).eps, rtol=0
+                        )
+                        np.testing.assert_array_equal(out[1:-1][flat[b:e]], 0.0)
+                        np.testing.assert_array_equal(out[[0, -1]], 12345.0)
+
     def test_likelihood_widening_preserves_float32_values_and_masks(self):
         G, _, _, _ = makeEmFixture("likelihood", 139, 53, 5)
         L = G["data"]

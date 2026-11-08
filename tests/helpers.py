@@ -131,6 +131,21 @@ def assertSvd(a, b, atol=2e-6, rtol=2e-6):
     np.testing.assert_allclose((u * s) @ v.T, (u0 * s0) @ v0.T, atol=atol, rtol=rtol)
 
 
+### Check indexed GL rounding before sharing centered SVD input
+def sharedCenter(G):
+    center = utils._centeredChunk
+
+    def decode(X, out, f, b, s=None):
+        center(X, out, f, b, s)
+        if kernels.isLikelihood(X) and s is not None:
+            ref = np.empty_like(out)
+            center(G, ref, G["freq"], b)
+            np.testing.assert_allclose(out, ref, atol=4 * np.finfo(np.float32).eps, rtol=0)
+            np.copyto(out, ref)
+
+    return decode
+
+
 ### Check independent FP32 SVDs before sharing inputs to real ALS maps
 def sharedAls():
     als, factors = utils.factorALS, []
