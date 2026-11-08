@@ -13,6 +13,7 @@ from fastmixture2.main import setThreads
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--simd", type=int, choices=(0, 1), required=True)
+    parser.add_argument("--check-only", action="store_true", help="Only check SIMD dispatch")
     args = parser.parse_args()
     setThreads(1)
 
@@ -28,6 +29,8 @@ def main():
         raise RuntimeError(f"Expected packed SIMD {args.simd}, got SVD/SQP {selected}")
     print(f"Installed package: {package}", flush=True)
     print(f"Packed SIMD: {args.simd}", flush=True)
+    if args.check_only:
+        return
     names = (
         "test_bootstrap.BootstrapTest.test_weighted_bootstrap_map_matches_materialized_markers",
         "test_genotypes.GenotypesTest.test_specialized_and_generic_em_maps_match_reference",

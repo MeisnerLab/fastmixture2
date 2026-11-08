@@ -111,7 +111,7 @@ jobs:
           # Match the Homebrew OpenMP runtime target
           CIBW_ENVIRONMENT_MACOS: FASTMIXTURE2_PORTABLE=1 MACOSX_DEPLOYMENT_TARGET=15.0
           CIBW_TEST_COMMAND: >-
-            python {project}/tests/check_portable.py --simd 1 &&
+            python {project}/tests/check_portable.py --simd 1 --check-only &&
             python {project}/tests/run_tests.py --threads 1 &&
             python {project}/tests/run_tests.py --threads 2
       - name: Validate wheel contents

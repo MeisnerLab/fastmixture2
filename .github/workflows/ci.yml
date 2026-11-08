@@ -60,7 +60,7 @@ jobs:
           python -m pip install dist/*.whl
       - name: Check SIMD dispatch
         working-directory: ${{ runner.temp }}
-        run: python "${GITHUB_WORKSPACE}/tests/check_portable.py" --simd 1
+        run: python "${GITHUB_WORKSPACE}/tests/check_portable.py" --simd 1 --check-only
       - name: Check emulated scalar and AVX2 paths
         if: matrix.os == 'ubuntu-24.04' && matrix.python == '3.14'
         working-directory: ${{ runner.temp }}
