@@ -581,8 +581,6 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
                     functions.logInfo(run, f"CV fold {f + 1}: {val}")
 
                 opt = {"log": log}
-                if run.get("progress") is not None:
-                    opt["progress"] = functions.initializationProgress(log)
                 P, Q = utils.initializeUnsupervised(X, K, rng, strict=False, run=opt)
         f_run = dict(run)
         f_run.pop("log", None)
@@ -771,7 +769,6 @@ def _run(args, stack):
         "gpu": use_gpu,
         "log": runtime.append,
         "scratch": out_dir,
-        "progress": functions.initializationProgress(runtime.append),
     }
 
     # Load packed genotypes or likelihoods

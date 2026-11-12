@@ -19,7 +19,7 @@ import numpy as np
 import run_tests
 from helpers import makeFixture, makeLikelihoodFixture, packGenotypes, writeBeagle, writePlink
 
-from fastmixture2 import __version__, defaults, functions, kernels, utils
+from fastmixture2 import __version__, defaults, functions, gpu, kernels, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import THREAD_ENV, buildParser
 
@@ -634,41 +634,89 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             ],
         )
 
-    def test_genotype_progress_reports_per_iteration_time(self):
-        p, q = P.copy(), Q.copy()
-
-        ### Return one controlled improving SQP candidate
+    def test_progress_and_summaries_match_across_inputs_and_backends(self):
         def candidate(_G, p0, q0, p1, _p2, q1, _q2, *_args):
             p1[:] = p0
             q1[:] = q0
-            return candidate.L + 1.0, True
+            candidate.L += 1.0
+            return candidate.L, True
 
-        candidate.L = 0.0
+        def proposal(_cp, _D, *args):
+            return candidate(None, *args)
 
-        ### Advance the controlled likelihood
-        def advancing(*args, **_kwargs):
-            out = candidate(*args)
-            candidate.L = out[0]
-            return out
+        def finish(_D, _P, _Q, _p, _q, L, n, conv, status, ts, _save, _last, _fixed, run):
+            return functions.finishRun(run, L, n, conv, status, gpu.perf_counter() - ts)
 
-        calls = []
-        with (
-            patch.object(functions, "_sqpCandidate", side_effect=advancing),
-            patch.object(functions, "time", side_effect=(0.0, 1.0, 3.0, 6.0, 10.0)),
-            patch.object(functions, "printProgress", side_effect=lambda *x: calls.append(x)),
-            redirect_stdout(StringIO()),
-        ):
-            functions.sqpRun(
-                packGenotypes(G),
-                p,
-                q,
-                np.full(N, 2.0 * M),
-                None,
-                {"iter": 3, "tole": 0.0, "check": 1},
-                L0=0.0,
-            )
-        self.assertEqual([x[0] for x in calls], [1, 2, 3])
-        self.assertEqual([x[2] for x in calls], [1.0, 2.0, 3.0])
+        report = functions.printProgress
+
+        def record(*args):
+            calls.append(args)
+            report(*args)
+
+        expected = {}
+        for cuda in (False, True):
+            for gl in (False, True):
+                X = packGenotypes(G)
+                if gl:
+                    L = np.full((M, N, 3), 0.1, np.float32)
+                    L[..., 0] = 0.8
+                    X = kernels.likelihoodData(L)
+                for check, count, steps in (
+                    (1, 3, [1, 2, 3]),
+                    (2, 3, [1, 2]),
+                    (5, 10, [1, 5, 10]),
+                    (2, 3, []),
+                ):
+                    quiet = not steps
+                    p, q = P.copy(), Q.copy()
+                    calls, lines, out = [], [], StringIO()
+                    candidate.L = 0.0
+                    ticks = (0.0, 1.0, 3.0, 6.0, 10.0)
+                    D = dict(
+                        P=p,
+                        Q=q,
+                        p1=p.copy(),
+                        p2=p.copy(),
+                        q1=q.copy(),
+                        q2=q.copy(),
+                        Z=functions.zalState(p, q),
+                        mode="resident",
+                        mixed=False,
+                    )
+                    run = dict(iter=count, tole=0.0, check=check, quiet=quiet, log=lines.append)
+                    with (
+                        self.subTest(cuda=cuda, gl=gl, check=check, quiet=quiet),
+                        patch.object(functions, "_sqpCandidate", side_effect=candidate),
+                        patch.object(functions, "_likelihoodSqpCandidate", side_effect=candidate),
+                        patch.object(functions, "time", side_effect=ticks),
+                        patch.object(functions, "printProgress", side_effect=record),
+                        patch.object(gpu, "printProgress", side_effect=record),
+                        patch.object(gpu, "_selectBackend", return_value=D),
+                        patch.object(gpu, "_fitNormalization", return_value=M * N),
+                        patch.object(gpu, "_superQ"),
+                        patch.object(gpu, "_cudaInfo"),
+                        patch.object(gpu, "_releaseMixed"),
+                        patch.object(gpu, "_sqpProposal", side_effect=proposal),
+                        patch.object(gpu, "_finishCuda", side_effect=finish),
+                        patch.object(
+                            gpu, "perf_counter", side_effect=(0.0, *ticks) if gl else ticks
+                        ),
+                        redirect_stdout(out),
+                    ):
+                        nrm = np.full(N, 2.0 * M)
+                        if cuda:
+                            fn = gpu._likelihoodRun if gl else gpu._sqpRun
+                            fn(np, np, X, p, q, nrm, None, run, 0.0, False)
+                        else:
+                            fn = functions.likelihoodRun if gl else functions.sqpRun
+                            fn(X, p, q, nrm, None, run, L0=0.0)
+                    self.assertEqual([x[0] for x in calls], steps)
+                    self.assertEqual([x[2] for x in calls], [1.0, 2.0, 3.0][: len(steps)])
+                    text = out.getvalue().replace("CUDA", "CPU")
+                    key = check, quiet
+                    if key not in expected:
+                        expected[key] = text, lines
+                    self.assertEqual((text, lines), expected[key])
 
     def test_sqp_checkpoint_callback_receives_restored_best_estimate(self):
         p = P.copy()

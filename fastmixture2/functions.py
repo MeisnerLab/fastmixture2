@@ -24,21 +24,6 @@ def printProgress(it, L, sec):
     printTiming(f"({it})\tLog-like: {L:.6f}", sec)
 
 
-### Log initialization stages and throttle repeated counters
-def initializationProgress(log):
-    phase, lap = None, 0.0
-
-    def report(name, n=None, total=None):
-        nonlocal phase, lap
-        now = time()
-        if name == phase and n is not None and n < total and now - lap < 5.0:
-            return
-        phase, lap = name, now
-        log(name if n is None else f"{name}: {n}/{total}")
-
-    return report
-
-
 ### Append a runtime detail to the log
 def logInfo(run, val):
     out = run.get("log")
@@ -795,12 +780,9 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
         if save is not None and n % defaults.CHECKPOINT_INTERVAL == 0:
             save(P, Q, L, n)
             last = n
-        if it == 1 or it % check == 0:
+        if not quiet and (it == 1 or it % check == 0):
             now = time()
-            if not quiet:
-                printProgress(n, L, now - lap)
-            elif "phase" in run and run.get("progress") is not None:
-                run["progress"](run["phase"], it, n_it)
+            printProgress(n, L, now - lap)
             lap = now
         if dL <= tole * nrm:
             conv = True
@@ -1004,12 +986,9 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
         if save is not None and n % defaults.CHECKPOINT_INTERVAL == 0:
             save(P, Q, L, n)
             last = n
-        if it % check == 0:
+        if not quiet and (it == 1 or it % check == 0):
             now = time()
-            if not quiet:
-                printProgress(n, L, now - lap)
-            elif "phase" in run and run.get("progress") is not None:
-                run["progress"](run["phase"], it, n_it)
+            printProgress(n, L, now - lap)
             lap = now
 
         if conv:

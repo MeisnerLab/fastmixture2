@@ -217,7 +217,6 @@ class CrossValidationTest(unittest.TestCase):
                     "m_chunk": 64,
                     "n_chunk": 13,
                     "log": runtime.append,
-                    "progress": functions.initializationProgress(runtime.append),
                 },
             )
         text = console.getvalue()
@@ -225,13 +224,13 @@ class CrossValidationTest(unittest.TestCase):
         self.assertIn("CV initialization: Independent masked SVD/ALS (leakage-free).", text)
         self.assertNotIn("Allele frequencies", text)
         self.assertNotIn("SVD passes:", text)
-        self.assertIn("CV fold 1: Allele frequencies", runtime)
-        self.assertTrue(any(row.startswith("CV fold 1: SVD passes:") for row in runtime))
         self.assertIn("Cross-validation error (SD):", text)
         self.assertNotIn("Initial log-likelihood:", text)
         self.assertNotIn("Mini-batch QN warm-up", text)
         self.assertTrue(any((row.startswith("CV fold 1:") for row in runtime)))
         for fold in range(1, 4):
+            self.assertNotIn(f"CV fold {fold}: Allele frequencies", runtime)
+            self.assertFalse(any(row.startswith(f"CV fold {fold}: SVD ") for row in runtime))
             self.assertEqual(
                 sum(row.startswith(f"CV fold {fold}: ALS iterations: ") for row in runtime), 1
             )

@@ -12,31 +12,14 @@ from unittest.mock import patch
 import numpy as np
 from helpers import assertSvd, assertValid, makeEmFixture, makeFixture, packGenotypes
 
-from fastmixture2 import defaults, functions, gpu, kernels, svd, utils
+from fastmixture2 import defaults, gpu, kernels, svd, utils
 
 M, N, K, G, P, Q, BLOCK = makeFixture()
 
 
 ### Check initialization
 class InitializationTest(unittest.TestCase):
-    def test_progress_is_throttled_and_kept_only_in_the_log(self):
-        lines, out = [], StringIO()
-        with (
-            redirect_stdout(out),
-            patch.object(functions, "time", side_effect=(0.0, 1.0, 6.0, 6.1, 6.2)),
-        ):
-            report = functions.initializationProgress(lines.append)
-            report("SVD passes", 0, 10)
-            report("SVD passes", 1, 10)
-            report("SVD passes", 2, 10)
-            report("SVD passes", 10, 10)
-            report("ALS")
-        self.assertEqual(
-            lines, ["SVD passes: 0/10", "SVD passes: 2/10", "SVD passes: 10/10", "ALS"]
-        )
-        self.assertEqual(out.getvalue(), "")
-
-    def test_initialization_progress_preserves_factors_rng_and_subset_stages(self):
+    def test_initialization_logging_preserves_factors_rng_and_subset_summaries(self):
         for kind in ("packed", "likelihood"):
             g, _, _, _ = makeEmFixture(kind, 139, 87, 3)
             for m, n in ((139, 87), (43, 87), (43, 31)):
@@ -50,43 +33,27 @@ class InitializationTest(unittest.TestCase):
                     r0, r1 = np.random.default_rng(81), np.random.default_rng(81)
                     run = dict(iter=2, tole=1e-10, check=1, quiet=True, seed=81)
                     ref = utils.initializeUnsupervised(g, 3, r0, run=run.copy(), limit=512)
-                    seen = []
-                    run["progress"] = lambda *args: seen.append(args)
+                    lines = []
+                    run["log"] = lines.append
                     out = utils.initializeUnsupervised(g, 3, r1, run=run, limit=512)
                     for a, b in zip(out, ref, strict=True):
                         # SVD/ALS use float32 before the final float64 fit
                         np.testing.assert_allclose(a, b, atol=3e-6, rtol=0)
                     self.assertEqual(r0.bit_generator.state, r1.bit_generator.state)
-                    names = [x[0] for x in seen]
-                    self.assertEqual(sum(x.startswith("ALS iterations:") for x in names), 1)
-                    for name in (
-                        "Allele frequencies",
-                        "SVD setup",
-                        "SVD range",
-                        "SVD passes",
-                        "SVD factors",
-                        "ALS",
-                    ):
-                        self.assertIn(name, names)
-                    self.assertEqual("Subset copy" in names, m < 139)
-                    self.assertEqual("Full-marker projection" in names, m < 139)
-                    self.assertEqual("Sample projection" in names, n < 87)
-                    if m < 139:
-                        self.assertIn(("Subset copy", m, m), seen)
-                        self.assertIn("Subset SQP", names)
-                    else:
-                        self.assertFalse(any(x.startswith("Scratch:") for x in names))
+                    self.assertEqual(sum(x.startswith("ALS iterations:") for x in lines), 1)
+                    self.assertEqual(
+                        any(x.startswith("Subset refinement:") for x in lines), m < 139
+                    )
+                    self.assertEqual(any(x.startswith("Scratch:") for x in lines), m < 139)
 
-    def test_gpu_initialization_forwards_shared_progress_with_and_without_cpu_fallback(self):
+    def test_gpu_initialization_shares_summaries_with_cpu_fallback(self):
         for kind in ("packed", "likelihood"):
             g, _, _, _ = makeEmFixture(kind, 43, 87, 3)
             f = np.empty(43, np.float32)
             kernels.estimateFreq(g, f)
 
-            def svdMap(cp, np, tiles, s, k, power, rng, **kw):
-                return utils.randomSVD(
-                    g, f, k, 43, defaults.svdMarkerChunk(87), power, rng, s, **kw
-                )
+            def svdMap(cp, np, tiles, s, k, power, rng):
+                return utils.randomSVD(g, f, k, 43, defaults.svdMarkerChunk(87), power, rng, s)
 
             for minimum in (1, 88):
                 lines, out = [], StringIO()
@@ -100,17 +67,12 @@ class InitializationTest(unittest.TestCase):
                     patch.object(gpu, "_randomSVD", side_effect=svdMap) as svdMapCall,
                     patch.object(gpu, "_releaseCuda"),
                 ):
-                    run = dict(
-                        iter=0,
-                        log=lines.append,
-                        progress=functions.initializationProgress(lines.append),
-                    )
+                    run = dict(iter=0, log=lines.append)
                     p, q = gpu._initializeUnsupervised(
                         None, np, utils, g, 3, np.random.default_rng(81), True, f, run
                     )
                     self.assertEqual(svdMapCall.call_count, int(minimum == 1))
-                    self.assertIn("SVD passes: 1/1", lines)
-                    self.assertIn("ALS", lines)
+                    self.assertEqual(len(lines), 1)
                     self.assertEqual(sum(x.startswith("ALS iterations:") for x in lines), 1)
                     self.assertEqual(out.getvalue(), "")
                     assertValid(p, q)

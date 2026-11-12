@@ -140,13 +140,7 @@ class RestartTest(unittest.TestCase):
         for mode in ("main", "override", "disabled"):
             lines, other = [], []
             run = dict(
-                iter=1,
-                tole=1e-10,
-                check=1,
-                quiet=True,
-                scratch="analysis",
-                progress=lambda *_: None,
-                log=lines.append,
+                iter=1, tole=1e-10, check=1, quiet=True, scratch="analysis", log=lines.append
             )
             if mode != "main":
                 run["scratch_log"] = other.append if mode == "override" else None
@@ -162,7 +156,6 @@ class RestartTest(unittest.TestCase):
                 self.assertEqual(call.args[4]["scratch"], "analysis")
                 self.assertEqual(call.args[4].get("scratch_log"), log)
                 self.assertNotIn("log", call.args[4])
-                self.assertNotIn("progress", call.args[4])
 
     def test_cli_defaults_and_invalid_modes(self):
         parser = buildParser()

@@ -197,12 +197,9 @@ class ScratchTest(unittest.TestCase):
         self.assertTrue(files[0].closed)
 
     def test_scratch_details_use_only_the_selected_log_callback(self):
-        def fail(*args):
-            raise AssertionError("Scratch reached console progress")
-
         for mode in ("main", "override", "disabled"):
             lines, other = [], []
-            run = {"log": lines.append, "progress": fail}
+            run = {"log": lines.append}
             if mode != "main":
                 run["scratch_log"] = other.append if mode == "override" else None
             with self.subTest(mode=mode), utils._scratchFile(1024, run):
@@ -213,7 +210,7 @@ class ScratchTest(unittest.TestCase):
                         (lines + other)[0].startswith(f"Scratch: {self.dirs['cwd']} | ")
                     )
 
-    def test_cli_places_subset_scratch_in_analysis_and_logs_each_stage(self):
+    def test_cli_keeps_scratch_and_initialization_summaries_in_log(self):
         src, out = self.root / "input", Path(self.dirs["analysis"]) / "fit"
         writePlink(src, np.random.default_rng(83).integers(0, 3, (139, 87), dtype=np.uint8))
         os.environ["TMPDIR"] = self.dirs["configured"]
@@ -238,16 +235,34 @@ class ScratchTest(unittest.TestCase):
         text = console.getvalue()
         log = Path(f"{out}.K3.s42.log").read_text()
         for name in (
+            "Allele frequencies",
+            "SVD setup",
             "SVD range",
+            "SVD passes:",
+            "SVD factors",
             "ALS iterations:",
-            "Subset copy: 43/43",
+            "Subset copy:",
             "Subset SQP",
             "Sample projection",
             "Full-marker projection",
         ):
             self.assertNotIn(name, text)
-            self.assertIn(name, log)
+        for name in (
+            "Allele frequencies",
+            "SVD setup",
+            "SVD range",
+            "SVD factors",
+            "ALS",
+            "Subset SQP",
+            "Sample projection",
+            "Full-marker projection",
+        ):
+            self.assertNotIn(f"\t{name}", log.splitlines())
+        for name in ("SVD passes:", "ALS:", "Subset copy:", "Subset SQP:", "Sample projection:"):
+            self.assertNotIn(name, log)
         self.assertIn("SVD/ALS and subset refinement.", text)
+        self.assertIn("SVD/ALS and subset refinement:", log)
+        self.assertIn("Subset refinement: 43 SNPs", log)
         self.assertNotIn("Scratch:", text)
         self.assertIn(f"Scratch: {self.dirs['analysis']}", log)
         self.assertEqual(log.count("ALS iterations:"), 1)
@@ -274,7 +289,8 @@ class ScratchTest(unittest.TestCase):
         self.assertNotIn("Allele frequencies", console.getvalue())
         log = Path(f"{out}.K1.s42.log").read_text()
         self.assertIn("Scratch:", log)
-        self.assertIn("\tAllele frequencies", log.splitlines())
+        self.assertNotIn("\tAllele frequencies", log.splitlines())
+        self.assertIn("Pooled-frequency initialization:", log)
 
     def test_mount_detection_uses_nested_boundaries_and_escaped_paths(self):
         text = (

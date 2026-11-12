@@ -1114,7 +1114,6 @@ class LikelihoodsTest(unittest.TestCase):
             text = console.getvalue()
             self.assertIn("Unsupervised mode\nK=3, seed=42, threads=1, device=CPU", text)
             self.assertNotIn("\nDevice:", text)
-            self.assertNotIn("(1)\tLog-like:", text)
             log = Path(f"{out}.K3.s42.log").read_text()
             self.assertIn("\tOptimizer: Bounded SQP/ZAL | Q and P | EM/QN rescue\n", log)
             self.assertFalse(Path(f"{out}.gl.npy").exists())
@@ -1419,29 +1418,6 @@ class LikelihoodsTest(unittest.TestCase):
             )
         self.assertEqual(res["iter"], 11)
         self.assertFalse(res["conv"])
-
-    def test_likelihood_progress_reports_per_checkpoint_time(self):
-        _, G, P, Q = makeLikelihoodFixture(M=20, N=10)
-        q_nrm = np.full(Q.shape[0], 2.0 * P.shape[0])
-
-        ### Return one controlled improving likelihood proposal
-        def candidate(_G, p, q, p1, _p2, q1, _q2, _S, _like, L, _y, _fixed):
-            p1[:] = p
-            q1[:] = q
-            return L + 1.0, True
-
-        calls = []
-        with (
-            patch.object(functions, "_likelihoodSqpCandidate", side_effect=candidate),
-            patch.object(functions, "time", side_effect=(0.0, 5.0, 11.0, 12.0)),
-            patch.object(functions, "printProgress", side_effect=lambda *x: calls.append(x)),
-            redirect_stdout(StringIO()),
-        ):
-            functions.likelihoodRun(
-                G, P, Q, q_nrm, None, {"iter": 10, "tole": 0.0, "check": 5}, L0=0.0
-            )
-        self.assertEqual([x[0] for x in calls], [5, 10])
-        self.assertEqual([x[2] for x in calls], [5.0, 6.0])
 
     def test_cli_selects_one_input_backend(self):
         parser = buildParser()

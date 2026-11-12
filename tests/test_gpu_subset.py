@@ -164,7 +164,7 @@ class SubsetPlanTest(unittest.TestCase):
             refs.append(weakref.ref(a))
             return {"M": X["data"].shape[0], "N": N, "chunk": 2, "X": a, "f_host": freq}
 
-        def svd(_cp, _np, T, selected, rank, _power, _rng, progress=None):
+        def svd(_cp, _np, T, selected, rank, _power, _rng):
             n = T["M"] if selected is None else len(selected)
             self.assertEqual(n, m)
             self.assertEqual(rank, K - 1)
@@ -280,12 +280,12 @@ class SubsetPlanTest(unittest.TestCase):
         p, q = np.full((M, K), 0.4), np.full((N, K), 1.0 / K)
         seen = []
 
-        def svd(_cp, _np, T, s, rank, power, _rng, progress=None):
+        def svd(_cp, _np, T, s, rank, power, _rng):
             n = M if s is None else len(s)
             seen.append((mode, n, power))
             return np.ones((n, rank)), np.ones(rank), np.ones((N, rank))
 
-        def cpu_svd(X, freq, rank, markers, chunk, power, rng, s, progress=None):
+        def cpu_svd(X, freq, rank, markers, chunk, power, rng, s):
             seen.append((mode, markers, power))
             return np.ones((markers, rank)), np.ones(rank), np.ones((N, rank))
 
@@ -369,7 +369,7 @@ class SubsetPlanTest(unittest.TestCase):
             p = np.full((M, K), 0.4)
             q = np.full((N, K), 1.0 / K)
 
-            def svd(_cp, _np, T, s, rank, _power, _rng, progress=None):
+            def svd(_cp, _np, T, s, rank, _power, _rng):
                 n = M if s is None else len(s)
                 self.assertEqual(n, markers if refine else defaults.initializationMarkerCount(M))
                 self.assertEqual(_power, defaults.SVD_POWER_ITERATIONS)
@@ -431,7 +431,7 @@ class SubsetPlanTest(unittest.TestCase):
 
 ### Check actual packed decoding and cuBLAS projection with marker tails
 class SubsetCudaTest(unittest.TestCase):
-    def test_initialization_progress_preserves_cuda_fits_and_projection(self):
+    def test_initialization_logging_preserves_cuda_fits_and_projection(self):
         loadCupy()
         for kind in ("packed", "likelihood"):
             G, _, _, _ = makeEmFixture(kind, 139, 321, 3)
@@ -446,19 +446,12 @@ class SubsetCudaTest(unittest.TestCase):
                 patch.object(utils, "factorALS", side_effect=sharedAls()),
             ):
                 ref = gpu.initializeUnsupervised(G, 3, np.random.default_rng(81), run=run.copy())
-                run["progress"] = lambda *args: seen.append(args)
+                run["log"] = seen.append
                 out = gpu.initializeUnsupervised(G, 3, np.random.default_rng(81), run=run)
                 for a, b in zip(out, ref, strict=True):
                     np.testing.assert_allclose(a, b, atol=3e-6, rtol=3e-6)
-                for name in (
-                    "SVD passes",
-                    "ALS",
-                    "Subset copy",
-                    "Subset SQP",
-                    "Sample projection",
-                    "Full-marker projection",
-                ):
-                    self.assertTrue(any(x[0] == name for x in seen))
+                self.assertEqual(sum(x.startswith("ALS iterations:") for x in seen), 1)
+                self.assertTrue(any(x.startswith("Subset refinement:") for x in seen))
 
     def test_subset_handoff_keeps_accepted_state_without_em_maps(self):
         cp = loadCupy()

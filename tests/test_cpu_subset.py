@@ -221,7 +221,7 @@ class SubsetPlanTest(unittest.TestCase):
         G = packGenotypes(np.ones((M, N), dtype=np.uint8))
         refs, want = {}, {}
 
-        def svd(*args, progress=None):
+        def svd(*args):
             out = (np.ones((m, K - 1)), np.ones(K - 1), np.ones((N, K - 1)))
             refs.update((name, weakref.ref(a)) for name, a in zip(("U", "S", "V"), out))
             return out
@@ -304,7 +304,7 @@ class SubsetPlanTest(unittest.TestCase):
         for mode, G in cases:
             seen = []
 
-            def svd(X, f, rank, B, chunk, powers, rng, s, progress=None):
+            def svd(X, f, rank, B, chunk, powers, rng, s):
                 seen.append((B, powers))
                 return np.ones((B, rank)), np.ones(rank), np.ones((N, rank))
 

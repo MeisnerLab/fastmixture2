@@ -268,7 +268,7 @@ class GpuSafetyTest(unittest.TestCase):
                     refs.append(weakref.ref(a))
                     return {"X": a}
 
-                def svd(*_args, progress=None):
+                def svd(*_args):
                     self.assertIsNotNone(refs[0]())
                     return np.ones((m, K - 1)), np.ones(K - 1), np.ones((N, K - 1))
 

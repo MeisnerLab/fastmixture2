@@ -2743,7 +2743,7 @@ def _eigSVD(cp, X, K=None):
 
 
 ### Compute tiled randomized SVD with cuBLAS
-def _randomSVD(cp, np, tiles, s, K, power, rng, progress=None):
+def _randomSVD(cp, np, tiles, s, K, power, rng):
     M = tiles["M"] if s is None else s.shape[0]
     W = defaults.svdWidth(M, tiles["N"], K)
     R = cp.asarray(rng.standard_normal(size=(M, W), dtype=np.float32))
@@ -2782,8 +2782,6 @@ def _randomSVD(cp, np, tiles, s, K, power, rng, progress=None):
                 e = min(b + tiles["chunk"], M)
                 _svdCopy(tiles, B[0][b:e], B[1][b:e], b, e, s)
 
-    if progress is not None:
-        progress("SVD range")
     for b, e, X in _svdRows(tiles, s, B):
         cp.matmul(X.T, R[b:e], out=T)
         A += T
@@ -2791,9 +2789,7 @@ def _randomSVD(cp, np, tiles, s, K, power, rng, progress=None):
     A.fill(0.0)
     shift = 0.0
 
-    if progress is not None and power:
-        progress("SVD passes", 0, power)
-    for it in range(power):
+    for _ in range(power):
         for b, e, X in _svdRows(tiles, s, B):
             C = R[b:e]
             cp.matmul(X, V, out=C)
@@ -2807,11 +2803,7 @@ def _randomSVD(cp, np, tiles, s, K, power, rng, progress=None):
         v = float(S[-1].get())
         if v > shift:
             shift = 0.5 * (v + shift)
-        if progress is not None:
-            progress("SVD passes", it + 1, power)
 
-    if progress is not None:
-        progress("SVD factors")
     for b, e, X in _svdRows(tiles, s, B):
         cp.matmul(X, V, out=R[b:e])
     del A, T, B, X
@@ -2992,9 +2984,6 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run=None):
             G, K, rng, strict=strict, run=run, fit=fit, limit=defaults.GPU_SVD_WORKSPACE_BYTES
         )
 
-    progress = None if run is None else run.get("progress")
-    if progress is not None:
-        progress("Allele frequencies")
     T = None
     if gl and f is None:
         T = _svdTiles(cp, np, G, None, K, defaults.GPU_SVD_WORKSPACE_BYTES)
@@ -3014,14 +3003,10 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run=None):
     m = defaults.initializationMarkerCount(M)
     seed = None if run is None else run.get("seed")
     s = utils.initializationMarkers(M, m, rng, seed) if m < M else None
-    if progress is not None:
-        progress("SVD setup")
     if T is None:
         T = _svdTiles(cp, np, G, f, K, defaults.GPU_SVD_WORKSPACE_BYTES)
-    U, S, V = _randomSVD(cp, np, T, s, K - 1, defaults.SVD_POWER_ITERATIONS, rng, progress=progress)
+    U, S, V = _randomSVD(cp, np, T, s, K - 1, defaults.SVD_POWER_ITERATIONS, rng)
     if s is not None and not refine:
-        if progress is not None:
-            progress("Full-marker projection")
         U1 = _projectSVD(cp, np, T, S, V)
         del T
         _releaseCuda(cp, sync=False)
@@ -3038,7 +3023,6 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run=None):
             rng,
             gl=gl,
             log=log,
-            progress=progress,
         )
     del T
     _releaseCuda(cp, sync=False)
@@ -3052,13 +3036,10 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run=None):
         rng,
         gl=gl,
         log=log,
-        progress=progress,
     )
     del U, S, V
     if refine:
         utils._refineSubset(G, P, Q, s, run, fit, defaults.GPU_SVD_WORKSPACE_BYTES, rng=rng)
-        if progress is not None:
-            progress("Full-marker projection")
         T = _svdTiles(cp, np, G, f, K, defaults.GPU_SVD_WORKSPACE_BYTES)
         P0 = P
         P = _projectP(cp, np, utils, T, Q)
@@ -5179,12 +5160,9 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
             q.get(out=Q)
             save(P, Q, L, n)
             last = n
-        if it % check == 0:
+        if not quiet and (it == 1 or it % check == 0):
             now = perf_counter()
-            if not quiet:
-                printProgress(n, L, now - lap)
-            elif "phase" in run and run.get("progress") is not None:
-                run["progress"](run["phase"], it, n_it)
+            printProgress(n, L, now - lap)
             lap = now
         if conv:
             break
@@ -5315,12 +5293,9 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
             q.get(out=Q)
             save(P, Q, L, n)
             last = n
-        if it == 1 or it % check == 0:
+        if not quiet and (it == 1 or it % check == 0):
             now = perf_counter()
-            if not quiet:
-                printProgress(n, L, now - lap)
-            elif "phase" in run and run.get("progress") is not None:
-                run["progress"](run["phase"], it, n_it)
+            printProgress(n, L, now - lap)
             lap = now
         below = dL <= tole * nrm
         if mixed:

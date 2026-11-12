@@ -896,9 +896,6 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
         raise ValueError("K exceeds the data matrix dimensions")
     if run is not None:
         run.pop("init", None)
-    progress = None if run is None else run.get("progress")
-    if progress is not None:
-        progress("Allele frequencies")
     f = np.empty(M, dtype=np.float32)
     kernels.estimateFreq(G, f, empty=-1.0)
     _saveFrequencyCache(G, f)
@@ -912,21 +909,10 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
     seed = None if run is None else run.get("seed")
     s = initializationMarkers(M, m, rng, seed) if m < M else None
     c = defaults.svdMarkerChunk(N)
-    U, S, V = randomSVD(G, f, K - 1, m, c, defaults.SVD_POWER_ITERATIONS, rng, s, progress=progress)
+    U, S, V = randomSVD(G, f, K - 1, m, c, defaults.SVD_POWER_ITERATIONS, rng, s)
     if s is not None and not refine:
         return factorSubStream(
-            G,
-            U,
-            S,
-            V,
-            f,
-            s,
-            c,
-            defaults.ALS_MAX_ITERATIONS,
-            defaults.ALS_TOLERANCE,
-            rng,
-            log=log,
-            progress=progress,
+            G, U, S, V, f, s, c, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng, log=log
         )
     P, Q = factorALS(
         U,
@@ -938,7 +924,6 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
         rng,
         gl=gl,
         log=log,
-        progress=progress,
     )
     del U, S, V
     if refine:
@@ -947,8 +932,6 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
 
             fit = partial(functions.likelihoodRun if gl else functions.sqpRun, subset=True)
         _refineSubset(G, P, Q, s, run, fit, limit, rng=rng)
-        if progress is not None:
-            progress("Full-marker projection")
         P0 = P
         P = _projectP(G, f, Q)
         P[s] = P0
@@ -984,9 +967,6 @@ def _mergeSplit(P, Q, rng, i):
 
 ### Gather selected rows within the copy budget
 def _subsetData(G, s, limit, order=None, run=None):
-    progress = None if run is None else run.get("progress")
-    if progress is not None:
-        progress("Subset copy", 0, len(s))
     X = G["data"]
     gl = isLikelihood(G)
     shape, dt, size = plink.layout(X)
@@ -1025,16 +1005,12 @@ def _subsetData(G, s, limit, order=None, run=None):
                 else:
                     Y[b:e] = x
                 del x
-                if progress is not None:
-                    progress("Subset copy", e, len(s))
             X = np.memmap(out, mode="r", dtype=dt, shape=shape) if mapped else Y
         finally:
             if out is not None:
                 out.close()
     else:
         X = plink.takeRows(X, s)
-        if progress is not None:
-            progress("Subset copy", len(s), len(s))
     if gl:
         return likelihoodData(X, mapped=mapped, check=False)
     return packedGenotypes(X, G["samples"], mapped=mapped)
@@ -1042,9 +1018,6 @@ def _subsetData(G, s, limit, order=None, run=None):
 
 ### Split both sample panels directly within the copy budget
 def _sampleData(G, s, idx, rest, limit, run=None):
-    progress = None if run is None else run.get("progress")
-    if progress is not None:
-        progress("Subset copy", 0, len(s))
     gl = isLikelihood(G)
     a, b = (len(idx), len(rest)) if gl else ((len(idx) + 3) // 4, (len(rest) + 3) // 4)
     m = len(s)
@@ -1071,16 +1044,12 @@ def _sampleData(G, s, idx, rest, limit, run=None):
                 split(B, x, z, s[j:e], idx, rest)
                 x.tofile(out)
                 z.tofile(other)
-                if progress is not None:
-                    progress("Subset copy", e, m)
             del A, C, x, z
             A = np.memmap(out, mode="r", dtype=dt, shape=(m, a, *tail))
             C = np.memmap(other, mode="r", dtype=dt, shape=(m, b, *tail))
     else:
         A, C = np.empty((m, a, *tail), dt), np.empty((m, b, *tail), dt)
         split(B, A, C, s, idx, rest)
-        if progress is not None:
-            progress("Subset copy", m, m)
     if gl:
         return likelihoodData(A, mapped=mapped, check=False), likelihoodData(
             C, mapped=mapped, check=False
@@ -1105,16 +1074,10 @@ def _refineSamples(G, P, Q, s, fit, sub, limit, rng):
         if np.min(nrm) == 0:
             return
     q = np.ascontiguousarray(Q[idx])
-    progress = sub.get("progress")
-    if progress is not None:
-        progress("Subset SQP")
     res = fit(X, P, q, nrm[:n], None, sub)
     Q[idx] = q
     del X, q
     q = np.ascontiguousarray(Q[rest])
-    if progress is not None:
-        sub["phase"] = "Sample projection"
-        progress(sub["phase"])
     proj = fit(Z, P, q, nrm[n:], None, sub, fixed=True)
     Q[rest] = q
     status = res["status"]
@@ -1145,13 +1108,10 @@ def _refineSubset(G, P, Q, s, run, fit, limit=None, order=None, rng=None):
         "quiet": True,
         "gpu": opt.get("gpu", False),
     }
-    for key in ("scratch", "progress"):
-        if key in opt:
-            sub[key] = opt[key]
+    if "scratch" in opt:
+        sub["scratch"] = opt["scratch"]
     if (log := opt.get("scratch_log", opt.get("log"))) is not None:
         sub["scratch_log"] = log
-    if "progress" in sub:
-        sub["phase"] = "Subset SQP"
     if rng is not None and order is None and N > defaults.INITIALIZATION_SAMPLES:
         if "seed" in opt:
             # Keep sample selection independent of SVD/ALS draws
@@ -1173,9 +1133,6 @@ def _refineSubset(G, P, Q, s, run, fit, limit=None, order=None, rng=None):
             if N > 1:
                 sub["n_chunk"] = defaults.sqpSampleChunk(N - N // 2, Q.shape[1])
                 y = Q[N - N // 2 :].copy()
-        progress = sub.get("progress")
-        if progress is not None:
-            progress("Subset SQP")
         res = fit(X, P, Q, nrm, y, sub)
         if order is not None:
             dst[order] = Q
@@ -1404,9 +1361,7 @@ def eigSVD(C, K=None):
 
 
 ### Compute a bounded randomized SVD of centered genotypes
-def randomSVD(G, f, K, M, chunk, power, rng, s=None, progress=None):
-    if progress is not None:
-        progress("SVD setup")
+def randomSVD(G, f, K, M, chunk, power, rng, s=None):
     N = genotypeShape(G)[1]
     W = (M + chunk - 1) // chunk
     a = 0.0
@@ -1432,8 +1387,6 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None, progress=None):
     A = rng.standard_normal(size=(M, L), dtype=np.float32)
 
     # Prime the randomized range finder
-    if progress is not None:
-        progress("SVD range")
     Xw = Aw = None
     if work is not None:
         svd.packedProducts(nativeData(G), f, A, H, H, work, 0, idx=s, rows=packedRows(G))
@@ -1450,9 +1403,7 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None, progress=None):
     H.fill(0.0)
 
     # Refine the sample-space basis with dynamic shifts
-    if progress is not None and power:
-        progress("SVD passes", 0, power)
-    for it in range(power):
+    for _ in range(power):
         if work is not None:
             svd.packedProducts(nativeData(G), f, A, Q, H, work, 1, idx=s, rows=packedRows(G))
         else:
@@ -1473,13 +1424,9 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None, progress=None):
         H.fill(0.0)
         if S[-1] > a:
             a = 0.5 * (S[-1] + a)
-        if progress is not None:
-            progress("SVD passes", it + 1, power)
     del H, Ht
 
     # Extract the requested singular vectors
-    if progress is not None:
-        progress("SVD factors")
     if work is not None:
         svd.packedProducts(nativeData(G), f, A, Q, None, work, 2, idx=s, rows=packedRows(G))
     else:
@@ -1599,9 +1546,7 @@ def _finishALS(P, Q, gl=False):
 
 
 ### Alternate the two augmented least-squares maps
-def _factorALS(X, W, iter, tole, rng, log=None, progress=None):
-    if progress is not None:
-        progress("ALS")
+def _factorALS(X, W, iter, tole, rng, log=None):
     # Reuse float64 factors across sweeps within the memory limit
     if X.size + W.size <= defaults.ALS_CACHE_BYTES // 8:
         try:
@@ -1618,28 +1563,25 @@ def _factorALS(X, W, iter, tole, rng, log=None, progress=None):
         P = _alsStep(Q, X, W, svd.projectP)
         Q = _alsStep(P, W, X, svd.projectQ)
 
-        if progress is not None:
-            progress("ALS", n, iter)
         if svd.rmseQ(Q, Q0) < tole:
             break
-    report = log if log is not None else progress
-    if report is not None:
-        report(f"ALS iterations: {n}")
+    if log is not None:
+        log(f"ALS iterations: {n}")
     return P, Q
 
 
 ### Factor one randomized SVD into ancestry parameters
-def factorALS(U, S, V, f, iter, tole, rng, gl=False, log=None, progress=None):
+def factorALS(U, S, V, f, iter, tole, rng, gl=False, log=None):
     X, W = _alsFactors(U, S, V, f)
-    P, Q = _factorALS(X, W, iter, tole, rng, log=log, progress=progress)
+    P, Q = _factorALS(X, W, iter, tole, rng, log=log)
     del X, W
     return _finishALS(P, Q, gl)
 
 
 ### Fit the SVD subset before one order-preserving full ALS sweep
-def factorSub(U0, U, S, V, f, s, iter, tole, rng, gl=False, log=None, progress=None):
+def factorSub(U0, U, S, V, f, s, iter, tole, rng, gl=False, log=None):
     X, W = _alsFactors(U0, S, V, f[s])
-    P0, Q = _factorALS(X, W, iter, tole, rng, log=log, progress=progress)
+    P0, Q = _factorALS(X, W, iter, tole, rng, log=log)
     del X, P0
 
     X = (U, 0.5 * S.astype(np.float64), f)
@@ -1650,15 +1592,13 @@ def factorSub(U0, U, S, V, f, s, iter, tole, rng, gl=False, log=None, progress=N
 
 
 ### Stream the full-marker SVD projection into one final ALS sweep
-def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng, log=None, progress=None):
+def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng, log=None):
     gl = isLikelihood(G)
     M, N = genotypeShape(G)
     r = U.shape[1]
     X0, W = _alsFactors(U, S, V, f[s])
-    P0, Q = _factorALS(X0, W, iter, tole, rng, log=log, progress=progress)
+    P0, Q = _factorALS(X0, W, iter, tole, rng, log=log)
     del X0, P0
-    if progress is not None:
-        progress("Full-marker projection")
 
     A = _alsRegression(Q, W).T
     Z = np.ascontiguousarray(V * (1.0 / S))
