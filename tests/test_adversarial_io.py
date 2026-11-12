@@ -193,7 +193,7 @@ class ScratchTest(unittest.TestCase):
                         (lines + other)[0].startswith(f"Scratch: {self.dirs['cwd']} | ")
                     )
 
-    def test_cli_places_subset_scratch_in_analysis_and_reports_each_stage(self):
+    def test_cli_places_subset_scratch_in_analysis_and_logs_each_stage(self):
         src, out = self.root / "input", Path(self.dirs["analysis"]) / "fit"
         writePlink(src, np.random.default_rng(83).integers(0, 3, (139, 87), dtype=np.uint8))
         os.environ["TMPDIR"] = self.dirs["configured"]
@@ -219,16 +219,19 @@ class ScratchTest(unittest.TestCase):
         log = Path(f"{out}.K3.s42.log").read_text()
         for name in (
             "SVD range",
-            "ALS complete",
+            "ALS iterations:",
             "Subset copy: 43/43",
             "Subset SQP",
             "Sample projection",
             "Full-marker projection",
         ):
-            self.assertIn(name, text)
+            self.assertNotIn(name, text)
             self.assertIn(name, log)
+        self.assertIn("SVD/ALS and subset refinement.", text)
         self.assertNotIn("Scratch:", text)
         self.assertIn(f"Scratch: {self.dirs['analysis']}", log)
+        self.assertEqual(log.count("ALS iterations:"), 1)
+        self.assertNotIn("ALS complete", log)
         self.assertEqual(sorted(p.suffix for p in out.parent.iterdir()), [".P", ".Q", ".log"])
 
     def test_beagle_metadata_and_likelihood_streams_avoid_ram_backed_scratch(self):
@@ -248,7 +251,10 @@ class ScratchTest(unittest.TestCase):
         )
         self.assertEqual(sorted(p.suffix for p in out.parent.iterdir()), [".P", ".Q", ".log"])
         self.assertNotIn("Scratch:", console.getvalue())
-        self.assertIn("Scratch:", Path(f"{out}.K1.s42.log").read_text())
+        self.assertNotIn("Allele frequencies", console.getvalue())
+        log = Path(f"{out}.K1.s42.log").read_text()
+        self.assertIn("Scratch:", log)
+        self.assertIn("\tAllele frequencies", log.splitlines())
 
     def test_mount_detection_uses_nested_boundaries_and_escaped_paths(self):
         text = (

@@ -560,8 +560,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     Q = np.empty_like(Q0) if hot else None
     for f in range(n):
         lap = time()
-        staged = not hot and not run.get("random_init", False) and K > 1 and "progress" in run
-        print(f"Fold {f + 1}/{n}", end="\n" if staged else "", flush=True)
+        print(f"Fold {f + 1}/{n}", end="", flush=True)
         if gpu_cv:
             X = kernels.foldView(G, f, n, seed)
             q_nrm = q_nrm0
@@ -582,7 +581,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
                     functions.logInfo(run, f"CV fold {f + 1}: {val}")
 
                 opt = {"log": log}
-                if staged:
+                if run.get("progress") is not None:
                     opt["progress"] = functions.initializationProgress(log)
                 P, Q = utils.initializeUnsupervised(X, K, rng, strict=False, run=opt)
         f_run = dict(run)
@@ -606,7 +605,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
             raise ValueError("A CV fold contains no held-out entries")
         scores[f] = dev / count
         sec = time() - lap
-        functions.printTiming(f"Fold {f + 1}/{n}", sec, replace=not staged)
+        functions.printTiming(f"Fold {f + 1}/{n}", sec, replace=True)
         functions.logInfo(
             run,
             f"CV fold {f + 1}: {metric.capitalize()} {scores[f]:.5f} | {sec:.1f} s | "
@@ -777,7 +776,7 @@ def _run(args, stack):
 
     # Load packed genotypes or likelihoods
     src = args.beagle if gl else plink.label(args.bfile)
-    print("Reading data...", flush=True)
+    print("Reading data...", end="", flush=True)
     ts = time()
     rng = np.random.default_rng(args.seed)
     p_info = args.projection is not None and utils.projectionAnnotated(args.projection)
@@ -811,7 +810,7 @@ def _run(args, stack):
         storage = "memory-mapped packed 2-bit" if mapped else "packed 2-bit"
     sec = time() - ts
     loaded = "Loaded Beagle file." if gl else "Loaded PLINK files."
-    functions.printTiming(loaded, sec)
+    functions.printTiming(loaded, sec, replace=True)
     print(f"Data size: {N} samples, {M} SNPs.")
     with open(log_tmp, "a") as log:
         _writeSection(
@@ -912,7 +911,7 @@ def _run(args, stack):
                 if args.K == 1
                 else "SVD/ALS initialization"
             )
-            print(f"{label}.", flush=True)
+            print(f"{label}.", end="", flush=True)
             ts = time()
             if args.random_init:
                 P, Q = utils.initializeRandom(G, args.K, rng)
@@ -925,7 +924,7 @@ def _run(args, stack):
             sec = time() - ts
             if "init" in run:
                 label = "SVD/ALS and subset refinement"
-            functions.printTiming(f"{label}.", sec)
+            functions.printTiming(f"{label}.", sec, replace=True)
             runtime.append(f"{label}: {sec:.1f} s")
         else:
             P, Q = resumed[:2]

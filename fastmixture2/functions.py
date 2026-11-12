@@ -24,7 +24,7 @@ def printProgress(it, L, sec):
     printTiming(f"({it})\tLog-like: {L:.6f}", sec)
 
 
-### Report initialization stages and throttle repeated counters
+### Log initialization stages and throttle repeated counters
 def initializationProgress(log):
     phase, lap = None, 0.0
 
@@ -34,9 +34,7 @@ def initializationProgress(log):
         if name == phase and n is not None and n < total and now - lap < 5.0:
             return
         phase, lap = name, now
-        text = f"{name}..." if n is None else f"{name}: {n}/{total}"
-        print(text, flush=True)
-        log(text)
+        log(name if n is None else f"{name}: {n}/{total}")
 
     return report
 

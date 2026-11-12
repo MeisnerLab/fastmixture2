@@ -19,12 +19,11 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check initialization
 class InitializationTest(unittest.TestCase):
-    def test_progress_is_flushed_throttled_and_kept_in_the_log(self):
+    def test_progress_is_throttled_and_kept_only_in_the_log(self):
         lines, out = [], StringIO()
         with (
             redirect_stdout(out),
             patch.object(functions, "time", side_effect=(0.0, 1.0, 6.0, 6.1, 6.2)),
-            patch("builtins.print", wraps=print) as write,
         ):
             report = functions.initializationProgress(lines.append)
             report("SVD passes", 0, 10)
@@ -33,10 +32,9 @@ class InitializationTest(unittest.TestCase):
             report("SVD passes", 10, 10)
             report("ALS")
         self.assertEqual(
-            lines, ["SVD passes: 0/10", "SVD passes: 2/10", "SVD passes: 10/10", "ALS..."]
+            lines, ["SVD passes: 0/10", "SVD passes: 2/10", "SVD passes: 10/10", "ALS"]
         )
-        self.assertEqual(out.getvalue().splitlines(), lines)
-        self.assertTrue(all(c.kwargs.get("flush") for c in write.call_args_list))
+        self.assertEqual(out.getvalue(), "")
 
     def test_initialization_progress_preserves_factors_rng_and_subset_stages(self):
         for kind in ("packed", "likelihood"):
@@ -60,6 +58,7 @@ class InitializationTest(unittest.TestCase):
                         np.testing.assert_allclose(a, b, atol=3e-6, rtol=0)
                     self.assertEqual(r0.bit_generator.state, r1.bit_generator.state)
                     names = [x[0] for x in seen]
+                    self.assertEqual(sum(x.startswith("ALS iterations:") for x in names), 1)
                     for name in (
                         "Allele frequencies",
                         "SVD setup",
@@ -90,9 +89,10 @@ class InitializationTest(unittest.TestCase):
                 )
 
             for minimum in (1, 88):
-                seen = []
+                lines, out = [], StringIO()
                 with (
                     self.subTest(kind=kind, minimum=minimum),
+                    redirect_stdout(out),
                     patch.object(defaults, "GPU_SVD_MIN_SAMPLES", minimum),
                     patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
                     patch.object(defaults, "ALS_MAX_ITERATIONS", 2),
@@ -100,13 +100,19 @@ class InitializationTest(unittest.TestCase):
                     patch.object(gpu, "_randomSVD", side_effect=svdMap) as svdMapCall,
                     patch.object(gpu, "_releaseCuda"),
                 ):
-                    run = dict(iter=0, progress=lambda *args: seen.append(args))
+                    run = dict(
+                        iter=0,
+                        log=lines.append,
+                        progress=functions.initializationProgress(lines.append),
+                    )
                     p, q = gpu._initializeUnsupervised(
                         None, np, utils, g, 3, np.random.default_rng(81), True, f, run
                     )
                     self.assertEqual(svdMapCall.call_count, int(minimum == 1))
-                    self.assertIn(("SVD passes", 1, 1), seen)
-                    self.assertIn(("ALS",), seen)
+                    self.assertIn("SVD passes: 1/1", lines)
+                    self.assertIn("ALS", lines)
+                    self.assertEqual(sum(x.startswith("ALS iterations:") for x in lines), 1)
+                    self.assertEqual(out.getvalue(), "")
                     assertValid(p, q)
 
     def test_als_logs_completed_sweeps_without_changing_results_or_rng(self):

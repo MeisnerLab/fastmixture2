@@ -1621,10 +1621,9 @@ def _factorALS(X, W, iter, tole, rng, log=None, progress=None):
             progress("ALS", n, iter)
         if svd.rmseQ(Q, Q0) < tole:
             break
-    if progress is not None:
-        progress(f"ALS complete ({n} iterations)")
-    if log is not None:
-        log(f"ALS iterations: {n}")
+    report = log if log is not None else progress
+    if report is not None:
+        report(f"ALS iterations: {n}")
     return P, Q
 
 

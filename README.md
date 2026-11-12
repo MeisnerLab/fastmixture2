@@ -122,8 +122,8 @@ size and K. Scratch files are placed automatically, preferring `TMPDIR` or
 `SLURM_TMPDIR`, then the analysis directory and system temporary storage.
 Known bucket mounts and large or unbounded RAM-backed scratch are skipped on
 Linux. Available space is checked before known-size copies.
-Initialization reports each stage. Scratch locations and sizes are recorded
-only in the log.
+Detailed initialization progress and scratch information are recorded only in
+the log.
 
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-10`.
 `--threads` also controls CPU work during GPU fits. On HPC, use the allocated
