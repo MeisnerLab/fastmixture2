@@ -5,6 +5,7 @@ __author__ = "Jonas Meisner"
 import gzip
 import json
 import os
+import shutil
 import struct
 import tempfile
 import uuid
@@ -31,6 +32,85 @@ from fastmixture2.kernels import (
 
 _BASE_COMPLEMENT = {"A": "T", "T": "A", "C": "G", "G": "C"}
 _KERNEL_DIMENSION_LIMIT = np.iinfo(np.int32).max
+
+
+### Identify the filesystem containing one scratch candidate on Linux
+def _scratchKind(dr):
+    kind, length = "", -1
+    try:
+        with open("/proc/self/mountinfo") as src:
+            for line in src:
+                info, sep, fs = line.partition(" - ")
+                if not sep:
+                    continue
+                mount = info.split()[4]
+                for code, val in (
+                    (r"\040", " "),
+                    (r"\011", "\t"),
+                    (r"\012", "\n"),
+                    (r"\134", "\\"),
+                ):
+                    mount = mount.replace(code, val)
+                if (dr == mount or dr.startswith(mount.rstrip("/") + "/")) and len(mount) > length:
+                    kind, length = fs.split()[0], len(mount)
+    except OSError:
+        pass
+    return kind
+
+
+### Select scratch storage and check available space
+def _scratchFile(size=0, run=None, reserve=0, **kw):
+    opt = {} if run is None else run
+    dirs = (
+        os.environ.get("TMPDIR"),
+        os.environ.get("SLURM_TMPDIR"),
+        opt.get("scratch"),
+        os.getcwd,
+        tempfile.gettempdir,
+        "/var/tmp",
+        partial(os.path.expanduser, "~"),
+    )
+    seen, errors = set(), []
+    need = (0 if size is None else size) + reserve + (64 << 20)
+    for entry in dirs:
+        if not entry:
+            continue
+        name = getattr(entry, "__name__", "home") if callable(entry) else os.fspath(entry)
+        try:
+            dr = os.path.realpath(entry() if callable(entry) else entry)
+            name = dr
+            if dr in seen:
+                continue
+            seen.add(dr)
+            kind = _scratchKind(dr)
+            if any(
+                x in kind for x in ("gcsfuse", "s3fs", "goofys", "rclone", "blobfuse", "geesefs")
+            ):
+                errors.append(f"{dr} (bucket mount)")
+                continue
+            if kind in ("tmpfs", "ramfs") and (size is None or size > 64 << 20):
+                errors.append(f"{dr} (RAM-backed storage)")
+                continue
+            if shutil.disk_usage(dr).free < need:
+                errors.append(f"{dr} (insufficient space)")
+                continue
+            out = tempfile.TemporaryFile(dir=dr, **kw)
+        except OSError as err:
+            errors.append(f"{name} ({err.strerror or err})")
+            continue
+        log = opt.get("scratch_log", opt.get("log"))
+        if log is not None and size != 0:
+            msg = f"Scratch: {dr}"
+            if size is not None:
+                msg += f" | {size / (1 << 30):.2f} GiB"
+            try:
+                log(msg)
+            except BaseException:
+                out.close()
+                raise
+        return out
+    space = "" if size is None else f" for {need / (1 << 30):.2f} GiB"
+    raise OSError(f"No usable scratch storage{space}. Tried: " + " | ".join(errors))
 
 
 ### Reserve a temporary file with standard permissions beside its target
@@ -497,8 +577,8 @@ def _writeBeagleData(beagle, out, meta=None):
 
 
 ### Parse Beagle input into temporary binary storage
-def _temporaryBeagle(beagle, meta=None):
-    with tempfile.TemporaryFile(prefix=".fastmixture2-gl-", buffering=0) as out:
+def _temporaryBeagle(beagle, meta=None, run=None):
+    with _scratchFile(None, run, prefix=".fastmixture2-gl-", buffering=0) as out:
         M, N = _writeBeagleData(beagle, out, meta)
         out.flush()
         L = np.memmap(
@@ -536,7 +616,7 @@ def _cacheBeagle(beagle, cache, meta=None):
 
 
 ### Read one gzipped ANGSD Beagle dataset with an optional cache
-def readBeagle(beagle, cache=None, meta=None):
+def readBeagle(beagle, cache=None, meta=None, run=None):
     try:
         if meta is not None:
             meta.seek(0)
@@ -547,7 +627,7 @@ def readBeagle(beagle, cache=None, meta=None):
         cached = L is not None
         if L is None:
             if cache is None:
-                L, M, N = _temporaryBeagle(beagle, meta)
+                L, M, N = _temporaryBeagle(beagle, meta, run)
             else:
                 L, M, N = _cacheBeagle(beagle, cache, meta)
             if cache is not None:
@@ -815,6 +895,9 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
         raise ValueError("K exceeds the data matrix dimensions")
     if run is not None:
         run.pop("init", None)
+    progress = None if run is None else run.get("progress")
+    if progress is not None:
+        progress("Allele frequencies")
     f = np.empty(M, dtype=np.float32)
     kernels.estimateFreq(G, f, empty=-1.0)
     _saveFrequencyCache(G, f)
@@ -828,10 +911,21 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
     seed = None if run is None else run.get("seed")
     s = initializationMarkers(M, m, rng, seed) if m < M else None
     c = defaults.svdMarkerChunk(N)
-    U, S, V = randomSVD(G, f, K - 1, m, c, defaults.SVD_POWER_ITERATIONS, rng, s)
+    U, S, V = randomSVD(G, f, K - 1, m, c, defaults.SVD_POWER_ITERATIONS, rng, s, progress=progress)
     if s is not None and not refine:
         return factorSubStream(
-            G, U, S, V, f, s, c, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng, log=log
+            G,
+            U,
+            S,
+            V,
+            f,
+            s,
+            c,
+            defaults.ALS_MAX_ITERATIONS,
+            defaults.ALS_TOLERANCE,
+            rng,
+            log=log,
+            progress=progress,
         )
     P, Q = factorALS(
         U,
@@ -843,6 +937,7 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
         rng,
         gl=gl,
         log=log,
+        progress=progress,
     )
     del U, S, V
     if refine:
@@ -851,6 +946,8 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
 
             fit = partial(functions.likelihoodRun if gl else functions.sqpRun, subset=True)
         _refineSubset(G, P, Q, s, run, fit, limit, rng=rng)
+        if progress is not None:
+            progress("Full-marker projection")
         P0 = P
         P = _projectP(G, f, Q)
         P[s] = P0
@@ -885,7 +982,10 @@ def _mergeSplit(P, Q, rng, i):
 
 
 ### Gather selected rows within the copy budget
-def _subsetData(G, s, limit, order=None):
+def _subsetData(G, s, limit, order=None, run=None):
+    progress = None if run is None else run.get("progress")
+    if progress is not None:
+        progress("Subset copy", 0, len(s))
     X = G["data"]
     gl = isLikelihood(G)
     shape, dt, size = plink.layout(X)
@@ -896,7 +996,11 @@ def _subsetData(G, s, limit, order=None):
         r = max(
             1, min(defaults.SVD_CHUNK_MARKERS, limit // ((8 if order is not None else 1) * row))
         )
-        out = tempfile.TemporaryFile(prefix=".fastmixture2-init-", buffering=0) if mapped else None
+        out = (
+            _scratchFile(len(s) * row, run, prefix=".fastmixture2-init-", buffering=0)
+            if mapped
+            else None
+        )
         try:
             Y = None if mapped else np.empty(shape, dtype=dt)
             for b in range(0, len(s), r):
@@ -920,19 +1024,26 @@ def _subsetData(G, s, limit, order=None):
                 else:
                     Y[b:e] = x
                 del x
+                if progress is not None:
+                    progress("Subset copy", e, len(s))
             X = np.memmap(out, mode="r", dtype=dt, shape=shape) if mapped else Y
         finally:
             if out is not None:
                 out.close()
     else:
         X = plink.takeRows(X, s)
+        if progress is not None:
+            progress("Subset copy", len(s), len(s))
     if gl:
         return likelihoodData(X, mapped=mapped, check=False)
     return packedGenotypes(X, G["samples"], mapped=mapped)
 
 
 ### Split both sample panels directly within the copy budget
-def _sampleData(G, s, idx, rest, limit):
+def _sampleData(G, s, idx, rest, limit, run=None):
+    progress = None if run is None else run.get("progress")
+    if progress is not None:
+        progress("Subset copy", 0, len(s))
     gl = isLikelihood(G)
     a, b = (len(idx), len(rest)) if gl else ((len(idx) + 3) // 4, (len(rest) + 3) // 4)
     m = len(s)
@@ -946,9 +1057,12 @@ def _sampleData(G, s, idx, rest, limit):
     if mapped:
         r = max(1, min(m, defaults.SVD_CHUNK_MARKERS, limit // row))
         A, C = np.empty((r, a, *tail), dt), np.empty((r, b, *tail), dt)
+        size = m * b * (12 if gl else 1)
         with (
-            tempfile.TemporaryFile(prefix=".fastmixture2-init-", buffering=0) as out,
-            tempfile.TemporaryFile(prefix=".fastmixture2-init-", buffering=0) as other,
+            _scratchFile(
+                m * row - size, run, reserve=size, prefix=".fastmixture2-init-", buffering=0
+            ) as out,
+            _scratchFile(size, run, prefix=".fastmixture2-init-", buffering=0) as other,
         ):
             for j in range(0, m, r):
                 e = min(j + r, m)
@@ -956,12 +1070,16 @@ def _sampleData(G, s, idx, rest, limit):
                 split(B, x, z, s[j:e], idx, rest)
                 x.tofile(out)
                 z.tofile(other)
+                if progress is not None:
+                    progress("Subset copy", e, m)
             del A, C, x, z
             A = np.memmap(out, mode="r", dtype=dt, shape=(m, a, *tail))
             C = np.memmap(other, mode="r", dtype=dt, shape=(m, b, *tail))
     else:
         A, C = np.empty((m, a, *tail), dt), np.empty((m, b, *tail), dt)
         split(B, A, C, s, idx, rest)
+        if progress is not None:
+            progress("Subset copy", m, m)
     if gl:
         return likelihoodData(A, mapped=mapped, check=False), likelihoodData(
             C, mapped=mapped, check=False
@@ -978,7 +1096,7 @@ def _refineSamples(G, P, Q, s, fit, sub, limit, rng):
     mask[idx] = False
     rest = np.flatnonzero(mask).astype(np.uint32)
     del mask
-    X, Z = _sampleData(G, s, idx, rest, limit)
+    X, Z = _sampleData(G, s, idx, rest, limit, run=sub)
     nrm = np.full(N, 2.0 * m)
     if not isLikelihood(G):
         shared.countPackedRows(X["data"], nrm[:n], n)
@@ -986,10 +1104,16 @@ def _refineSamples(G, P, Q, s, fit, sub, limit, rng):
         if np.min(nrm) == 0:
             return
     q = np.ascontiguousarray(Q[idx])
+    progress = sub.get("progress")
+    if progress is not None:
+        progress("Subset SQP")
     res = fit(X, P, q, nrm[:n], None, sub)
     Q[idx] = q
     del X, q
     q = np.ascontiguousarray(Q[rest])
+    if progress is not None:
+        sub["phase"] = "Sample projection"
+        progress(sub["phase"])
     proj = fit(Z, P, q, nrm[n:], None, sub, fixed=True)
     Q[rest] = q
     status = res["status"]
@@ -1020,6 +1144,13 @@ def _refineSubset(G, P, Q, s, run, fit, limit=None, order=None, rng=None):
         "quiet": True,
         "gpu": opt.get("gpu", False),
     }
+    for key in ("scratch", "progress"):
+        if key in opt:
+            sub[key] = opt[key]
+    if (log := opt.get("scratch_log", opt.get("log"))) is not None:
+        sub["scratch_log"] = log
+    if "progress" in sub:
+        sub["phase"] = "Subset SQP"
     if rng is not None and order is None and N > defaults.INITIALIZATION_SAMPLES:
         if "seed" in opt:
             # Keep sample selection independent of SVD/ALS draws
@@ -1028,7 +1159,7 @@ def _refineSubset(G, P, Q, s, run, fit, limit=None, order=None, rng=None):
         if res is None:
             return
     else:
-        X = _subsetData(G, s, limit, order=order)
+        X = _subsetData(G, s, limit, order=order, run=sub)
         nrm = np.full(N, 2.0 * m)
         if not isLikelihood(G):
             shared.countPackedRows(X["data"], nrm, N)
@@ -1041,6 +1172,9 @@ def _refineSubset(G, P, Q, s, run, fit, limit=None, order=None, rng=None):
             if N > 1:
                 sub["n_chunk"] = defaults.sqpSampleChunk(N - N // 2, Q.shape[1])
                 y = Q[N - N // 2 :].copy()
+        progress = sub.get("progress")
+        if progress is not None:
+            progress("Subset SQP")
         res = fit(X, P, Q, nrm, y, sub)
         if order is not None:
             dst[order] = Q
@@ -1075,6 +1209,18 @@ def _projectP(G, f, Q):
     A = np.ascontiguousarray(_projectCoef(Q).T)
     gl = isLikelihood(G)
     r = max(1, min(M, defaults.SVD_CHUNK_MARKERS, defaults.SVD_WORKSPACE_BYTES // (8 * N)))
+    work = (
+        None
+        if gl
+        else svd.packedWorkspace(M, N, Q.shape[1], True, 8 * r * N, defaults.SVD_WORKSPACE_BYTES)
+    )
+    if work is not None:
+        P = np.empty((M, Q.shape[1]), dtype=np.float64)
+        svd.packedProducts(nativeData(G), f, P, A, None, work, 2, rows=packedRows(G))
+        P *= 0.5
+        P += f[:, None]
+        np.clip(P, 1e-5, 1.0 - 1e-5, out=P)
+        return P
     X = np.empty((r, N), dtype=np.float64)
     P = np.empty((M, Q.shape[1]), dtype=np.float64)
     B, rows = nativeData(G), packedRows(G)
@@ -1168,6 +1314,7 @@ def _saveInfo(pth, X, rows, head, pops, chunk):
 def _writeInfo(out, X, rows, head, pops, chunk):
     miss = object()
     out.write("\t".join((*head, *pops)) + "\n")
+    chunk = min(chunk, max(1, 8_192 // max(1, X.shape[1])))
     for text in _matrixText(X, "\t", chunk):
         buf = []
         for line in text.splitlines(keepends=True):
@@ -1184,6 +1331,24 @@ def _writeInfo(out, X, rows, head, pops, chunk):
 def _matrixText(X, sep, chunk):
     fmt = sep.join([defaults.OUTPUT_FORMAT] * X.shape[1]) + "\n"
     n = min(chunk, max(1, 8_192 // max(1, X.shape[1])))
+    if (
+        shared.FIXED_TEXT
+        and defaults.OUTPUT_FORMAT == "%.10f"
+        and sep in (" ", "\t")
+        and X.dtype == np.float64
+        and X.shape[1]
+    ):
+        step = min(chunk, max(1, (4 << 20) // (13 * X.shape[1])))
+        for b in range(0, X.shape[0], step):
+            x = X[b : b + step]
+            text = shared.fixedText(np.ascontiguousarray(x), sep == "\t")
+            if text is not None:
+                yield text
+            else:
+                for c in range(0, len(x), n):
+                    z = x[c : c + n]
+                    yield (fmt * len(z)) % tuple(z.flat)
+        return
     for b in range(0, X.shape[0], n):
         x = X[b : b + n]
         yield (fmt * len(x)) % tuple(x.flat)
@@ -1238,7 +1403,9 @@ def eigSVD(C, K=None):
 
 
 ### Compute a bounded randomized SVD of centered genotypes
-def randomSVD(G, f, K, M, chunk, power, rng, s=None):
+def randomSVD(G, f, K, M, chunk, power, rng, s=None, progress=None):
+    if progress is not None:
+        progress("SVD setup")
     N = genotypeShape(G)[1]
     W = (M + chunk - 1) // chunk
     a = 0.0
@@ -1248,30 +1415,73 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None):
 
     # Retain centered rows within the SVD budget
     r = M if 4 * (M * N + L * (M + 3 * N)) <= defaults.SVD_WORKSPACE_BYTES else min(chunk, M)
-    try:
-        X = np.empty((r, N), dtype=np.float32)
-    except MemoryError:
-        if r <= chunk:
-            raise
-        r = min(chunk, M)
-        X = np.empty((r, N), dtype=np.float32)
+    work = None
+    if r < M and not isLikelihood(G) and not isFoldMasked(G):
+        work = svd.packedWorkspace(M, N, L, False, 4 * r * N, defaults.SVD_WORKSPACE_BYTES, True)
+    X = None
+    if work is None:
+        try:
+            X = np.empty((r, N), dtype=np.float32)
+        except MemoryError:
+            if r <= chunk:
+                raise
+            r = min(chunk, M)
+            X = np.empty((r, N), dtype=np.float32)
     cached = r == M
     A = rng.standard_normal(size=(M, L), dtype=np.float32)
 
     # Prime the randomized range finder
-    for w in range(W):
-        m = w * chunk
-        n = min(chunk, M - m)
-        Xw = X[m : m + n] if cached else X[:n]
-        Aw = A[m : m + n]
-        _centeredChunk(G, Xw, f, m, s)
-        np.dot(Xw.T, Aw, out=Ht)
-        H += Ht
+    if progress is not None:
+        progress("SVD range")
+    Xw = Aw = None
+    if work is not None:
+        svd.packedProducts(nativeData(G), f, A, H, H, work, 0, idx=s, rows=packedRows(G))
+    else:
+        for w in range(W):
+            m = w * chunk
+            n = min(chunk, M - m)
+            Xw = X[m : m + n] if cached else X[:n]
+            Aw = A[m : m + n]
+            _centeredChunk(G, Xw, f, m, s)
+            np.dot(Xw.T, Aw, out=Ht)
+            H += Ht
     Q, _, _ = eigSVD(H)
     H.fill(0.0)
 
     # Refine the sample-space basis with dynamic shifts
-    for _ in range(power):
+    if progress is not None and power:
+        progress("SVD passes", 0, power)
+    for it in range(power):
+        if work is not None:
+            svd.packedProducts(nativeData(G), f, A, Q, H, work, 1, idx=s, rows=packedRows(G))
+        else:
+            for w in range(W):
+                m = w * chunk
+                n = min(chunk, M - m)
+                Xw = X[m : m + n] if cached else X[:n]
+                Aw = A[m : m + n]
+                if not cached:
+                    _centeredChunk(G, Xw, f, m, s)
+                np.dot(Xw, Q, out=Aw)
+                np.dot(Xw.T, Aw, out=Ht)
+                H += Ht
+        if a:
+            np.multiply(Q, a, out=Ht)
+            H -= Ht
+        Q, S, _ = eigSVD(H)
+        H.fill(0.0)
+        if S[-1] > a:
+            a = 0.5 * (S[-1] + a)
+        if progress is not None:
+            progress("SVD passes", it + 1, power)
+    del H, Ht
+
+    # Extract the requested singular vectors
+    if progress is not None:
+        progress("SVD factors")
+    if work is not None:
+        svd.packedProducts(nativeData(G), f, A, Q, None, work, 2, idx=s, rows=packedRows(G))
+    else:
         for w in range(W):
             m = w * chunk
             n = min(chunk, M - m)
@@ -1280,27 +1490,7 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None):
             if not cached:
                 _centeredChunk(G, Xw, f, m, s)
             np.dot(Xw, Q, out=Aw)
-            np.dot(Xw.T, Aw, out=Ht)
-            H += Ht
-        if a:
-            np.multiply(Q, a, out=Ht)
-            H -= Ht
-        Q, S, _ = eigSVD(H)
-        H.fill(0.0)
-        if S[-1] > a:
-            a = 0.5 * (S[-1] + a)
-    del H, Ht
-
-    # Extract the requested singular vectors
-    for w in range(W):
-        m = w * chunk
-        n = min(chunk, M - m)
-        Xw = X[m : m + n] if cached else X[:n]
-        Aw = A[m : m + n]
-        if not cached:
-            _centeredChunk(G, Xw, f, m, s)
-        np.dot(Xw, Q, out=Aw)
-    del X, Xw, Aw
+    del X, Xw, Aw, work
     U, S, V = eigSVD(A, K)
     del A
     V = np.ascontiguousarray(np.dot(Q, V))
@@ -1408,7 +1598,9 @@ def _finishALS(P, Q, gl=False):
 
 
 ### Alternate the two augmented least-squares maps
-def _factorALS(X, W, iter, tole, rng, log=None):
+def _factorALS(X, W, iter, tole, rng, log=None, progress=None):
+    if progress is not None:
+        progress("ALS")
     # Reuse float64 factors across sweeps within the memory limit
     if X.size + W.size <= defaults.ALS_CACHE_BYTES // 8:
         try:
@@ -1425,25 +1617,29 @@ def _factorALS(X, W, iter, tole, rng, log=None):
         P = _alsStep(Q, X, W, svd.projectP)
         Q = _alsStep(P, W, X, svd.projectQ)
 
+        if progress is not None:
+            progress("ALS", n, iter)
         if svd.rmseQ(Q, Q0) < tole:
             break
+    if progress is not None:
+        progress(f"ALS complete ({n} iterations)")
     if log is not None:
         log(f"ALS iterations: {n}")
     return P, Q
 
 
 ### Factor one randomized SVD into ancestry parameters
-def factorALS(U, S, V, f, iter, tole, rng, gl=False, log=None):
+def factorALS(U, S, V, f, iter, tole, rng, gl=False, log=None, progress=None):
     X, W = _alsFactors(U, S, V, f)
-    P, Q = _factorALS(X, W, iter, tole, rng, log=log)
+    P, Q = _factorALS(X, W, iter, tole, rng, log=log, progress=progress)
     del X, W
     return _finishALS(P, Q, gl)
 
 
 ### Fit the SVD subset before one order-preserving full ALS sweep
-def factorSub(U0, U, S, V, f, s, iter, tole, rng, gl=False, log=None):
+def factorSub(U0, U, S, V, f, s, iter, tole, rng, gl=False, log=None, progress=None):
     X, W = _alsFactors(U0, S, V, f[s])
-    P0, Q = _factorALS(X, W, iter, tole, rng, log=log)
+    P0, Q = _factorALS(X, W, iter, tole, rng, log=log, progress=progress)
     del X, P0
 
     X = (U, 0.5 * S.astype(np.float64), f)
@@ -1454,13 +1650,15 @@ def factorSub(U0, U, S, V, f, s, iter, tole, rng, gl=False, log=None):
 
 
 ### Stream the full-marker SVD projection into one final ALS sweep
-def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng, log=None):
+def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng, log=None, progress=None):
     gl = isLikelihood(G)
     M, N = genotypeShape(G)
     r = U.shape[1]
     X0, W = _alsFactors(U, S, V, f[s])
-    P0, Q = _factorALS(X0, W, iter, tole, rng, log=log)
+    P0, Q = _factorALS(X0, W, iter, tole, rng, log=log, progress=progress)
     del X0, P0
+    if progress is not None:
+        progress("Full-marker projection")
 
     A = _alsRegression(Q, W).T
     Z = np.ascontiguousarray(V * (1.0 / S))

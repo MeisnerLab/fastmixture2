@@ -463,7 +463,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
 
     def test_streamed_pair_preserves_rotations_tails_and_frozen_rows(self):
         cp = loadCupy()
-        for K in (4, 5, 8, 10):
+        for K in (4, 5, 8, 10, 16):
             G, p, q = fixture(K, M=257, N=141)
             G["data"][::17, ::19, 0] *= -1
             G["data"][3], G["data"][:, 4] = np.float32(1 / 3), np.float32(1 / 3)
@@ -479,9 +479,17 @@ class GlPrecisionCudaTest(unittest.TestCase):
                 exact=True,
                 mixed=True,
             )
+            W = D["tiled"]
+            for key in ("s", "w", "z", "t"):
+                self.assertNotIn(key, W)
+                self.assertEqual(W[key + "32"].dtype, cp.float32)
+            self.assertEqual(W["g"].dtype, cp.float64)
+            self.assertEqual(W["h"].dtype, cp.float64)
+            del W
             ny = 80 if K == 8 else 3
             D = gpu._prepareOptimizer(D, q[-ny:], False)
-            D["tiled"]["m"], D["tiled"]["n"] = 32, 64
+            r = min(32, p.size // (K + K * (K + 1) // 2))
+            D["tiled"]["m"], D["tiled"]["n"] = r, 64
             p, q, p1, p2, q1, q2 = (D[key] for key in ("P", "Q", "p1", "p2", "q1", "q2"))
             for rot in range(3):
                 with self.subTest(K=K, rotation=rot):
@@ -809,7 +817,7 @@ class GlTiledPlanTest(unittest.TestCase):
                     if tile:
                         self.assertFalse(cooperative.call_args.kwargs["mixed"])
 
-    def test_compiler_caches_native_and_tiled_families_separately(self):
+    def test_compiler_reuses_compatible_tiled_modules(self):
         def module(code, **_kw):
             tiled = "void tile_solve(" in code
             return SimpleNamespace(get_function=lambda name: (tiled, name))
@@ -834,10 +842,13 @@ class GlTiledPlanTest(unittest.TestCase):
                         kern, _ = gpu._compileKernels(
                             cp, K, gpu._kernelConfiguration(K)[0], [kernel], gl=gl, opt=opt
                         )
-                        tiled = (not gl or opt) and (K > 16 or kernel.startswith("tile_"))
+                        tiled = (not gl or opt) and (
+                            K > 16 or kernel.startswith("tile_") or reverse
+                        )
                         self.assertEqual(kern[kernel], (tiled, kernel))
                     self.assertEqual(
-                        cp.RawModule.call_count, 2 if K <= 16 and (not gl or opt) else 1
+                        cp.RawModule.call_count,
+                        2 if K <= 16 and (not gl or opt) and not reverse else 1,
                     )
 
 

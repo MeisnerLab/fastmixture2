@@ -7,7 +7,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +29,240 @@ def _writeBeagle(pth, M=4, N=3):
         vals = " ".join("0.8 0.1 0.1" for _ in range(N))
         for j in range(M):
             out.write(f"m{j} A C {vals}\n")
+
+
+### Check scratch placement without writing large files
+class ScratchTest(unittest.TestCase):
+    def setUp(self):
+        self.mountKind = utils._scratchKind
+        self.temporary = tempfile.TemporaryFile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.dirs = {}
+        for name in ("configured", "slurm", "analysis", "cwd", "system", "home"):
+            dr = self.root / name
+            dr.mkdir()
+            self.dirs[name] = str(dr)
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch.dict(os.environ, {}, clear=True))
+        stack.enter_context(patch.object(utils.os, "getcwd", return_value=self.dirs["cwd"]))
+        stack.enter_context(
+            patch.object(utils.os.path, "expanduser", return_value=self.dirs["home"])
+        )
+        stack.enter_context(
+            patch.object(utils.tempfile, "gettempdir", return_value=self.dirs["system"])
+        )
+        self.kind = stack.enter_context(patch.object(utils, "_scratchKind", return_value="ext4"))
+        self.space = stack.enter_context(
+            patch.object(utils.shutil, "disk_usage", return_value=SimpleNamespace(free=1 << 40))
+        )
+        self.create = stack.enter_context(
+            patch.object(utils.tempfile, "TemporaryFile", wraps=self.temporary)
+        )
+
+    def test_configured_scratch_and_capacity_fallback_preserve_cleanup(self):
+        os.environ.update(TMPDIR=self.dirs["configured"], SLURM_TMPDIR=self.dirs["slurm"])
+        for count, name in enumerate(("configured", "slurm", "analysis")):
+            full = {self.dirs[k] for k in ("configured", "slurm")[:count]}
+            self.space.side_effect = lambda p: SimpleNamespace(free=0 if p in full else 1 << 40)
+            with (
+                self.subTest(directory=name),
+                utils._scratchFile(1 << 30, {"scratch": self.dirs["analysis"]}) as out,
+            ):
+                out.write(b"scratch")
+                out.seek(0)
+                self.assertEqual(out.read(), b"scratch")
+                self.assertEqual(self.create.call_args.kwargs["dir"], self.dirs[name])
+            self.assertTrue(out.closed)
+            self.assertTrue(all(not list(Path(p).iterdir()) for p in self.dirs.values()))
+
+    def test_bucket_and_large_ram_backed_scratch_are_skipped(self):
+        os.environ.update(TMPDIR=self.dirs["configured"], SLURM_TMPDIR=self.dirs["slurm"])
+        self.kind.side_effect = lambda p: {
+            self.dirs["configured"]: "fuse.gcsfuse",
+            self.dirs["slurm"]: "tmpfs",
+        }.get(p, "ext4")
+        for size, name in ((1 << 30, "analysis"), (None, "analysis"), (0, "slurm")):
+            with (
+                self.subTest(size=size),
+                utils._scratchFile(size, {"scratch": self.dirs["analysis"]}),
+            ):
+                self.assertEqual(self.create.call_args.kwargs["dir"], self.dirs[name])
+
+    def test_creation_failure_uses_the_next_directory(self):
+        os.environ["TMPDIR"] = self.dirs["configured"]
+
+        def openFile(*args, **kw):
+            if kw["dir"] == self.dirs["configured"]:
+                raise PermissionError("read-only scratch")
+            return self.temporary(*args, **kw)
+
+        self.create.side_effect = openFile
+        with utils._scratchFile(1024, {"scratch": self.dirs["analysis"]}):
+            self.assertEqual(self.create.call_args.kwargs["dir"], self.dirs["analysis"])
+        self.assertEqual(os.environ["TMPDIR"], self.dirs["configured"])
+
+    def test_split_panels_check_the_combined_capacity_before_copying(self):
+        os.environ["TMPDIR"] = self.dirs["configured"]
+        self.space.side_effect = lambda p: SimpleNamespace(
+            free=(64 << 20) + 29 * 8 if p == self.dirs["configured"] else 1 << 40
+        )
+        G = packGenotypes(np.ones((29, 87), np.uint8))
+        A, C = utils._sampleData(
+            G,
+            np.arange(29, dtype=np.uint32),
+            np.arange(31, dtype=np.uint32),
+            np.arange(31, 87, dtype=np.uint32),
+            128,
+            {"scratch": self.dirs["analysis"]},
+        )
+        self.assertTrue(
+            all(c.kwargs["dir"] == self.dirs["analysis"] for c in self.create.call_args_list)
+        )
+        np.testing.assert_array_equal(_unpack(A), 1)
+        np.testing.assert_array_equal(_unpack(C), 1)
+
+    def test_working_scratch_does_not_probe_unneeded_fallbacks(self):
+        for configured in (False, True):
+            os.environ["TMPDIR"] = self.dirs["configured"] if configured else ""
+            name = "configured" if configured else "analysis"
+            with (
+                self.subTest(configured=configured),
+                patch.object(
+                    utils.os, "getcwd", side_effect=AssertionError("working directory probe")
+                ),
+                patch.object(
+                    utils.tempfile, "gettempdir", side_effect=AssertionError("system temp probe")
+                ),
+                utils._scratchFile(1024, {"scratch": self.dirs["analysis"]}),
+            ):
+                self.assertEqual(self.create.call_args.kwargs["dir"], self.dirs[name])
+
+    def test_unavailable_working_and_system_directories_allow_home_fallback(self):
+        self.space.side_effect = lambda p: SimpleNamespace(
+            free=1 << 40 if p == self.dirs["home"] else 0
+        )
+        with (
+            patch.object(
+                utils.os, "getcwd", side_effect=FileNotFoundError("working directory removed")
+            ),
+            patch.object(utils.tempfile, "gettempdir", side_effect=OSError("no system temp")),
+            utils._scratchFile(1024),
+        ):
+            self.assertEqual(self.create.call_args.kwargs["dir"], self.dirs["home"])
+
+    def test_insufficient_capacity_fails_before_creating_a_file(self):
+        self.space.return_value.free = 0
+        with self.assertRaisesRegex(OSError, "No usable scratch storage.*GiB.*insufficient space"):
+            utils._scratchFile(1 << 30, {"scratch": self.dirs["analysis"]})
+        self.create.assert_not_called()
+
+    def test_failed_log_closes_the_scratch_file(self):
+        files = []
+
+        def openFile(*args, **kw):
+            out = self.temporary(*args, **kw)
+            files.append(out)
+            return out
+
+        self.create.side_effect = openFile
+
+        def fail(*args):
+            raise RuntimeError("report failed")
+
+        with self.assertRaisesRegex(RuntimeError, "report failed"):
+            utils._scratchFile(1024, {"log": fail})
+        self.assertTrue(files[0].closed)
+
+    def test_scratch_details_use_only_the_selected_log_callback(self):
+        def fail(*args):
+            raise AssertionError("Scratch reached console progress")
+
+        for mode in ("main", "override", "disabled"):
+            lines, other = [], []
+            run = {"log": lines.append, "progress": fail}
+            if mode != "main":
+                run["scratch_log"] = other.append if mode == "override" else None
+            with self.subTest(mode=mode), utils._scratchFile(1024, run):
+                self.assertEqual(len(lines), int(mode == "main"))
+                self.assertEqual(len(other), int(mode == "override"))
+                if mode != "disabled":
+                    self.assertTrue(
+                        (lines + other)[0].startswith(f"Scratch: {self.dirs['cwd']} | ")
+                    )
+
+    def test_cli_places_subset_scratch_in_analysis_and_reports_each_stage(self):
+        src, out = self.root / "input", Path(self.dirs["analysis"]) / "fit"
+        writePlink(src, np.random.default_rng(83).integers(0, 3, (139, 87), dtype=np.uint8))
+        os.environ["TMPDIR"] = self.dirs["configured"]
+        self.kind.side_effect = lambda p: "fuse.gcsfuse" if p == self.dirs["configured"] else "ext4"
+        console = StringIO()
+        args = buildParser().parse_args(
+            ["--bfile", str(src), "--K", "3", "--iter", "1", "--out", str(out)]
+        )
+        with (
+            patch.object(defaults, "INITIALIZATION_MARKERS", 43),
+            patch.object(defaults, "INITIALIZATION_SAMPLES", 31),
+            patch.object(defaults, "SVD_WORKSPACE_BYTES", 512),
+            patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+            patch.object(defaults, "ALS_MAX_ITERATIONS", 2),
+            redirect_stdout(console),
+        ):
+            app.main(args)
+        self.assertEqual(self.create.call_count, 2)
+        self.assertTrue(
+            all(c.kwargs["dir"] == self.dirs["analysis"] for c in self.create.call_args_list)
+        )
+        text = console.getvalue()
+        log = Path(f"{out}.K3.s42.log").read_text()
+        for name in (
+            "SVD range",
+            "ALS complete",
+            "Subset copy: 43/43",
+            "Subset SQP",
+            "Sample projection",
+            "Full-marker projection",
+        ):
+            self.assertIn(name, text)
+            self.assertIn(name, log)
+        self.assertNotIn("Scratch:", text)
+        self.assertIn(f"Scratch: {self.dirs['analysis']}", log)
+        self.assertEqual(sorted(p.suffix for p in out.parent.iterdir()), [".P", ".Q", ".log"])
+
+    def test_beagle_metadata_and_likelihood_streams_avoid_ram_backed_scratch(self):
+        src, out = self.root / "input.beagle.gz", Path(self.dirs["analysis"]) / "fit"
+        _writeBeagle(src)
+        os.environ["TMPDIR"] = self.dirs["configured"]
+        self.kind.side_effect = lambda p: "tmpfs" if p == self.dirs["configured"] else "ext4"
+        args = buildParser().parse_args(
+            ["--beagle", str(src), "--K", "1", "--iter", "1", "--write-info", "--out", str(out)]
+        )
+        console = StringIO()
+        with redirect_stdout(console):
+            app.main(args)
+        self.assertEqual(self.create.call_count, 2)
+        self.assertTrue(
+            all(c.kwargs["dir"] == self.dirs["analysis"] for c in self.create.call_args_list)
+        )
+        self.assertEqual(sorted(p.suffix for p in out.parent.iterdir()), [".P", ".Q", ".log"])
+        self.assertNotIn("Scratch:", console.getvalue())
+        self.assertIn("Scratch:", Path(f"{out}.K1.s42.log").read_text())
+
+    def test_mount_detection_uses_nested_boundaries_and_escaped_paths(self):
+        text = (
+            "1 0 0:1 / / rw - ext4 disk rw\n"
+            "2 1 0:2 / /work\\040space rw - fuse.gcsfuse bucket rw\n"
+            "3 2 0:3 / /work\\040space/local rw - xfs disk rw\n"
+        )
+        for path, kind in (
+            ("/work space/run", "fuse.gcsfuse"),
+            ("/work space/local/job", "xfs"),
+            ("/work spaces", "ext4"),
+        ):
+            with self.subTest(path=path), patch("builtins.open", return_value=StringIO(text)):
+                self.assertEqual(self.mountKind(path), kind)
 
 
 ### Check adversarial io

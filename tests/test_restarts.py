@@ -128,6 +128,42 @@ def _checkCli(test, cuda):
 
 ### Check selection, isolation and actual CPU refits
 class RestartTest(unittest.TestCase):
+    def test_restarts_keep_scratch_placement_without_initialization_progress(self):
+        G, p, q, rng = makeEmFixture("packed", 73, 37, 3)
+        res = dict(
+            like=kernels.loglikeMissing(G, p, q),
+            iter=1,
+            conv=False,
+            status="iteration limit",
+            elapsed=0.0,
+        )
+        for mode in ("main", "override", "disabled"):
+            lines, other = [], []
+            run = dict(
+                iter=1,
+                tole=1e-10,
+                check=1,
+                quiet=True,
+                scratch="analysis",
+                progress=lambda *_: None,
+                log=lines.append,
+            )
+            if mode != "main":
+                run["scratch_log"] = other.append if mode == "override" else None
+            log = run.get("scratch_log", run["log"])
+            with (
+                self.subTest(mode=mode),
+                patch.object(defaults, "INITIALIZATION_MARKERS", 31),
+                patch.object(utils, "_refineSubset", return_value=None) as refine,
+            ):
+                functions.restartRun(G, p, q, np.full(37, 146.0), rng, run, res, 1)
+            self.assertEqual(refine.call_count, 2)
+            for call in refine.call_args_list:
+                self.assertEqual(call.args[4]["scratch"], "analysis")
+                self.assertEqual(call.args[4].get("scratch_log"), log)
+                self.assertNotIn("log", call.args[4])
+                self.assertNotIn("progress", call.args[4])
+
     def test_cli_defaults_and_invalid_modes(self):
         parser = buildParser()
         args = ["--bfile", "absent", "--K", "3"]

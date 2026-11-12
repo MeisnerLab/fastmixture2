@@ -221,7 +221,7 @@ class SubsetPlanTest(unittest.TestCase):
         G = packGenotypes(np.ones((M, N), dtype=np.uint8))
         refs, want = {}, {}
 
-        def svd(*args):
+        def svd(*args, progress=None):
             out = (np.ones((m, K - 1)), np.ones(K - 1), np.ones((N, K - 1)))
             refs.update((name, weakref.ref(a)) for name, a in zip(("U", "S", "V"), out))
             return out
@@ -304,7 +304,7 @@ class SubsetPlanTest(unittest.TestCase):
         for mode, G in cases:
             seen = []
 
-            def svd(X, f, rank, B, chunk, powers, rng, s):
+            def svd(X, f, rank, B, chunk, powers, rng, s, progress=None):
                 seen.append((B, powers))
                 return np.ones((B, rank)), np.ones(rank), np.ones((N, rank))
 
@@ -502,7 +502,15 @@ class SubsetKernelTest(unittest.TestCase):
             def refine(X, P, Q, nrm, y, opts, subset=False):
                 self.assertTrue(subset)
                 self.assertEqual(
-                    opts, {"iter": it, "tole": 7e-10, "check": 1, "quiet": True, "gpu": False}
+                    opts,
+                    {
+                        "iter": it,
+                        "tole": 7e-10,
+                        "check": 1,
+                        "quiet": True,
+                        "gpu": False,
+                        "scratch_log": messages.append,
+                    },
                 )
                 self.assertIsNone(y)
                 np.testing.assert_array_equal(X["data"], sub["data"])

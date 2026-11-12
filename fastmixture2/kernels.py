@@ -313,8 +313,42 @@ def _tiledEM(G, P, P1, Q, T, s=None, w=None):
     )
 
 
+### Use narrow FP64 products when they beat the small-K SIMD map
+def _blasEM(G, P, P1, Q, T, s=None, w=None):
+    M = P.shape[0] if s is None else len(s)
+    N, K = Q.shape
+    if K < (8 if P1 is None else 5) or min(M, N) < 64 or M * N < 1 << 20:
+        return False
+    from fastmixture2 import sqp
+
+    state = sqp.emWorkspace(K, M, N, P1 is None, defaults.SQP_BLAS_WORKSPACE_BYTES)
+    if state is None:
+        return False
+    pool, work, sums, qc = state
+    gl = isLikelihood(G)
+    with pool.limit(limits=1, user_api="blas"):
+        sqp.updateEm(
+            None if gl else nativeData(G),
+            G["data"] if gl else None,
+            P,
+            P1,
+            Q,
+            T,
+            work,
+            sums,
+            qc,
+            s,
+            w,
+            *_mask(G),
+            rows=None if gl else packedRows(G),
+        )
+    return True
+
+
 ### Dispatch one full-data EM P update
 def accelP(G, *a):
+    if _blasEM(G, *a):
+        return
     if G["samples"] >= defaults.EM_TILED_MIN_SAMPLES:
         return _tiledEM(G, *a)
     if isLikelihood(G):
@@ -324,6 +358,8 @@ def accelP(G, *a):
 
 ### Dispatch a weighted marker-bootstrap EM update
 def batchW(G, *a):
+    if _blasEM(G, *a):
+        return
     if G["samples"] >= defaults.EM_TILED_MIN_SAMPLES:
         return _tiledEM(G, *a)
     if isLikelihood(G):
@@ -333,6 +369,8 @@ def batchW(G, *a):
 
 ### Dispatch one full-data fixed-P Q scan
 def stepQ(G, *a):
+    if _blasEM(G, a[0], None, *a[1:]):
+        return
     if G["samples"] >= defaults.EM_TILED_MIN_SAMPLES:
         return _tiledEM(G, a[0], None, *a[1:])
     if isLikelihood(G):
@@ -342,6 +380,8 @@ def stepQ(G, *a):
 
 ### Dispatch a weighted fixed-P bootstrap Q scan
 def stepBatchW(G, *a):
+    if _blasEM(G, a[0], None, *a[1:]):
+        return
     if G["samples"] >= defaults.EM_TILED_MIN_SAMPLES:
         return _tiledEM(G, a[0], None, *a[1:])
     if isLikelihood(G):
@@ -379,7 +419,7 @@ def loglikeWeighted(G, P, Q, markers, weights):
     )
 
 
-### Evaluate the full-data binomial likelihood
+### Evaluate the matching full-data likelihood
 def loglike(G, P, Q):
     if isLikelihood(G):
         return _shared.loglikeLikelihood(G["data"], P, Q, *_mask(G))

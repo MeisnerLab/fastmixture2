@@ -5,6 +5,7 @@ __author__ = "Jonas Meisner"
 import os
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing, nullcontext
+from contextvars import ContextVar
 from functools import partial
 from math import isfinite
 from time import perf_counter
@@ -1062,6 +1063,78 @@ extern "C" __global__ void packed_loglike(
     }
 }
 
+#if FM_K == 16
+// Share Q across four independent marker reductions.
+extern "C" __global__ void packed_loglike_shared(
+        const unsigned char *B, int M, int N, int L,
+        const double *P, const double *Q, double *L_row) {
+    const int first = blockIdx.x * 4;
+    if (first >= M) return;
+    const int tid = threadIdx.x %% FM_BLOCK;
+    const int group = threadIdx.x / FM_BLOCK;
+    const int m = first + group;
+    __shared__ double ps[4 * FM_K];
+    __shared__ double qs[FM_K * FM_BLOCK];
+    for (int i = threadIdx.x; i < 4 * FM_K; i += 4 * FM_BLOCK) {
+        ps[i] = first + i / FM_K < M ? P[(long long)first * FM_K + i] : 0.0;
+    }
+    __syncthreads();
+    const double *p = ps + group * FM_K;
+    double val = 0.0, prod = 1.0;
+    int count = 0;
+    for (int n0 = 0; n0 < N; n0 += FM_BLOCK) {
+        for (int i = threadIdx.x; i < FM_BLOCK * FM_K; i += 4 * FM_BLOCK) {
+            const int n = n0 + i / FM_K;
+            qs[(i %% FM_K) * FM_BLOCK + i / FM_K] =
+                n < N ? Q[(long long)n * FM_K + i %% FM_K] : 0.0;
+        }
+        __syncthreads();
+        const int n = n0 + tid;
+        if (m < M && n < N) {
+            const int geno = decode_geno(B + (long long)m * L, n);
+            if (geno != 9) {
+                double prob = 0.0;
+                #pragma unroll
+                for (int k = 0; k < FM_K; k += 4) {
+                    prob += p[k] * qs[k * FM_BLOCK + tid];
+                    prob += p[k + 1] * qs[(k + 1) * FM_BLOCK + tid];
+                    prob += p[k + 2] * qs[(k + 2) * FM_BLOCK + tid];
+                    prob += p[k + 3] * qs[(k + 3) * FM_BLOCK + tid];
+                }
+                prob = fmax(fmin(prob, 1.0 - 1e-10), 1e-10);
+                if (N <= FM_BLOCK) {
+                    const double v = geno == 0 ? 1.0 - prob
+                        : geno == 2 ? prob : prob * (1.0 - prob);
+                    val += (geno == 1 ? 1.0 : 2.0) * log(v);
+                } else {
+                    const double u = 1.0 - prob;
+                    prod *= geno == 0 ? u * u : geno == 2 ? prob * prob : prob * u;
+                    if (++count == 15) {
+                        val += log(prod);
+                        prod = 1.0;
+                        count = 0;
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (count) val += log(prod);
+    for (int d = 16; d > 0; d >>= 1) val += __shfl_down_sync(0xffffffff, val, d);
+    extern __shared__ double shared[];
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    constexpr int warps = FM_BLOCK / 32;
+    if (lane == 0) shared[group * warps + warp] = val;
+    __syncthreads();
+    if (warp == 0) {
+        val = lane < warps ? shared[group * warps + lane] : 0.0;
+        for (int d = 16; d > 0; d >>= 1) val += __shfl_down_sync(0xffffffff, val, d);
+        if (lane == 0 && m < M) L_row[m] = val;
+    }
+}
+#endif
+
 // Evaluate held-out packed-genotype deviance rows.
 extern "C" __global__ void deviance_fold_packed(
         const unsigned char *B, int M, int N, int L, long long m0,
@@ -1210,7 +1283,7 @@ extern "C" __global__ void tile_cast_outer32(
     for (int l = k; l < FM_K; ++l) z[hess_idx(k, l)] = x[k] * x[l];
 }
 
-// Sweep a global tableau cooperatively and cache scaled pivots.
+// Sweep a tableau cooperatively and cache scaled pivots.
 __device__ void tile_sweep(
         double *tab, int n, int piv, double *tmp, double *v, bool undo) {
     const double inv = 1.0 / tab[piv * n + piv];
@@ -1296,7 +1369,7 @@ __device__ __forceinline__ void tile_step(
 #endif
 }
 
-// Share one active-set solve across a block and reuse bounded global tables.
+// Share one active-set solve across a block with bounded tableau storage.
 extern "C" __global__ void tile_solve(
         int N, int q_side, const double *X, const double *basis,
         const double *grad, const double *hess, double *tables, double *out) {
@@ -1308,7 +1381,12 @@ extern "C" __global__ void tile_solve(
     const double *x = X + (long long)row * FM_K;
     const double *h = hess + (long long)row * FM_HESSIAN;
     const double *g = grad + (long long)row * FM_K;
+#if FM_K >= 24 && FM_K <= 56
+    __shared__ double storage[FM_Q_SIZE * FM_Q_SIZE];
+    double *tab = storage;
+#else
     double *tab = tables + (long long)row * FM_Q_SIZE * FM_Q_SIZE;
+#endif
     double *o = out + (long long)row * FM_K;
     __shared__ double diag[FM_Q_SIZE], tmp[FM_Q_SIZE], dlt[FM_K], a[FM_Q_SIZE];
     __shared__ unsigned char swept[FM_K];
@@ -1798,6 +1876,7 @@ extern "C" __global__ void super_q(
 
 _AUX_KERNELS = {}
 _CUDA_MODULES = {}
+_CUDA_SCOPE = ContextVar("fastmixture2_cuda", default=None)
 
 
 _LIKELIHOOD_CUDA_SOURCE = r"""
@@ -2093,6 +2172,39 @@ extern "C" __global__ void solve_q_em(
     em_normalize(Q + z, stat + z, 1, Q_out + z);
 }
 
+// Form bounded float64 EM ratio tiles for either input type.
+extern "C" __global__ void em_tile_weights(
+        const void *G, int L, int m0, int n0, int M, int N,
+        double *a, double *b) {
+    const long long z = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (z >= (long long)M * N) return;
+    const int m = z / N, n = n0 + z %% N;
+#if %(likelihood)d
+    const float *gl = (const float *)G + ((long long)(m0 + m) * L + n) * 3;
+    gl_ratios(gl, gl_clamp(a[z]), a[z], b[z]);
+#else
+    const int d = decode_geno((const unsigned char *)G + (long long)(m0 + m) * L, n);
+    if (d == 9) {
+        a[z] = b[z] = 0.0;
+    } else {
+        const double h = a[z];
+        const double inv = 1.0 / (h * (1.0 - h));
+        a[z] = d * (1.0 - h) * inv;
+        b[z] = (2.0 - d) * h * inv;
+    }
+#endif
+}
+
+// Finish ancestral frequencies from float64 EM sums.
+extern "C" __global__ void em_tile_p(
+        int M, const double *P, const double *a, const double *b, double *out) {
+    const long long z = (long long)blockIdx.x * blockDim.x + threadIdx.x;
+    if (z >= (long long)M * FM_K) return;
+    const double x = P[z];
+    const double den = x * (a[z] - b[z]) + b[z];
+    out[z] = den > 0.0 ? gl_clamp(x * a[z] / den) : x;
+}
+
 // Evaluate exact genotype-likelihood log-likelihood rows.
 extern "C" __global__ void likelihood_loglike(
         const float *gl, int M, int N, const double *P,
@@ -2304,7 +2416,39 @@ def _loadCupy():
     return cp
 
 
-### Release cached CUDA allocations
+### Reuse bounded host buffers and workers within one analysis
+def _cudaScope(cp, stack, n):
+    state = {}
+    token = _CUDA_SCOPE.set(state)
+    stack.callback(_closeCudaScope, cp, state, token)
+    if n > 1:
+        state["pool"] = stack.enter_context(ThreadPoolExecutor(max_workers=n - 1))
+
+
+### Drop retained buffers after workers have stopped
+def _closeCudaScope(cp, state, token):
+    _releaseCuda(cp)
+    _CUDA_SCOPE.reset(token)
+    state.clear()
+    _releaseCuda(cp, sync=False)
+
+
+### Retain at most one input buffer pair within the tile limit
+def _pinnedPair(cp, size):
+    state = _CUDA_SCOPE.get()
+    if state is None or size > defaults.GPU_TILE_BYTES:
+        return cp.cuda.alloc_pinned_memory(size), cp.cuda.alloc_pinned_memory(size)
+    pin = state.get("pin")
+    if pin is None or pin[0] < size:
+        state.pop("pin", None)
+        pin = None
+        cp.get_default_pinned_memory_pool().free_all_blocks()
+        pin = size, (cp.cuda.alloc_pinned_memory(size), cp.cuda.alloc_pinned_memory(size))
+        state["pin"] = pin
+    return pin[1]
+
+
+### Release unused CUDA allocations while preserving live scoped buffers
 def _releaseCuda(cp, sync=True):
     if sync:
         try:
@@ -2392,10 +2536,12 @@ def _compileKernels(cp, K, block, names, gl=False, opt=False, aux=False):
     names = tuple(names)
     dev = cp.cuda.Device().id
     tiled = (not gl or opt) and (K > 16 or any(name.startswith("tile_") for name in names))
-    key = (id(cp), dev, K, block, bool(gl), bool(opt), tiled, defaults.LIKELIHOOD_TRUST_RADIUS)
+    key = (id(cp), dev, K, block, bool(gl), bool(opt), defaults.LIKELIHOOD_TRUST_RADIUS)
     ts = perf_counter()
     try:
-        cached = _CUDA_MODULES.get(key)
+        cached = _CUDA_MODULES.get((*key, tiled))
+        if cached is None and not tiled:
+            cached = _CUDA_MODULES.get((*key, True))
         mod = cached[1] if cached is not None and cached[0] is cp else None
         if mod is None:
             src = _CUDA_SOURCE + _LIKELIHOOD_CUDA_SOURCE
@@ -2407,7 +2553,7 @@ def _compileKernels(cp, K, block, names, gl=False, opt=False, aux=False):
 
             # Reuse each K-specialized module across CV folds and optimizer phases
             mod = cp.RawModule(code=src, options=("--std=c++17",))
-            _CUDA_MODULES[key] = (cp, mod)
+            _CUDA_MODULES[(*key, tiled)] = (cp, mod)
         kern = {name: mod.get_function(name) for name in names}
     except Exception as err:
         raise ValueError(f"CuPy could not compile the fastmixture2 CUDA kernels: {err}") from err
@@ -2587,7 +2733,7 @@ def _eigSVD(cp, X, K=None):
 
 
 ### Compute tiled randomized SVD with cuBLAS
-def _randomSVD(cp, np, tiles, s, K, power, rng):
+def _randomSVD(cp, np, tiles, s, K, power, rng, progress=None):
     M = tiles["M"] if s is None else s.shape[0]
     W = defaults.svdWidth(M, tiles["N"], K)
     R = cp.asarray(rng.standard_normal(size=(M, W), dtype=np.float32))
@@ -2626,6 +2772,8 @@ def _randomSVD(cp, np, tiles, s, K, power, rng):
                 e = min(b + tiles["chunk"], M)
                 _svdCopy(tiles, B[0][b:e], B[1][b:e], b, e, s)
 
+    if progress is not None:
+        progress("SVD range")
     for b, e, X in _svdRows(tiles, s, B):
         cp.matmul(X.T, R[b:e], out=T)
         A += T
@@ -2633,7 +2781,9 @@ def _randomSVD(cp, np, tiles, s, K, power, rng):
     A.fill(0.0)
     shift = 0.0
 
-    for _ in range(power):
+    if progress is not None and power:
+        progress("SVD passes", 0, power)
+    for it in range(power):
         for b, e, X in _svdRows(tiles, s, B):
             C = R[b:e]
             cp.matmul(X, V, out=C)
@@ -2647,7 +2797,11 @@ def _randomSVD(cp, np, tiles, s, K, power, rng):
         v = float(S[-1].get())
         if v > shift:
             shift = 0.5 * (v + shift)
+        if progress is not None:
+            progress("SVD passes", it + 1, power)
 
+    if progress is not None:
+        progress("SVD factors")
     for b, e, X in _svdRows(tiles, s, B):
         cp.matmul(X, V, out=R[b:e])
     del A, T, B, X
@@ -2828,6 +2982,9 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run=None):
             G, K, rng, strict=strict, run=run, fit=fit, limit=defaults.GPU_SVD_WORKSPACE_BYTES
         )
 
+    progress = None if run is None else run.get("progress")
+    if progress is not None:
+        progress("Allele frequencies")
     T = None
     if gl and f is None:
         T = _svdTiles(cp, np, G, None, K, defaults.GPU_SVD_WORKSPACE_BYTES)
@@ -2847,10 +3004,14 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run=None):
     m = defaults.initializationMarkerCount(M)
     seed = None if run is None else run.get("seed")
     s = utils.initializationMarkers(M, m, rng, seed) if m < M else None
+    if progress is not None:
+        progress("SVD setup")
     if T is None:
         T = _svdTiles(cp, np, G, f, K, defaults.GPU_SVD_WORKSPACE_BYTES)
-    U, S, V = _randomSVD(cp, np, T, s, K - 1, defaults.SVD_POWER_ITERATIONS, rng)
+    U, S, V = _randomSVD(cp, np, T, s, K - 1, defaults.SVD_POWER_ITERATIONS, rng, progress=progress)
     if s is not None and not refine:
+        if progress is not None:
+            progress("Full-marker projection")
         U1 = _projectSVD(cp, np, T, S, V)
         del T
         _releaseCuda(cp, sync=False)
@@ -2867,6 +3028,7 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run=None):
             rng,
             gl=gl,
             log=log,
+            progress=progress,
         )
     del T
     _releaseCuda(cp, sync=False)
@@ -2880,10 +3042,13 @@ def _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run=None):
         rng,
         gl=gl,
         log=log,
+        progress=progress,
     )
     del U, S, V
     if refine:
         utils._refineSubset(G, P, Q, s, run, fit, defaults.GPU_SVD_WORKSPACE_BYTES, rng=rng)
+        if progress is not None:
+            progress("Full-marker projection")
         T = _svdTiles(cp, np, G, f, K, defaults.GPU_SVD_WORKSPACE_BYTES)
         P0 = P
         P = _projectP(cp, np, utils, T, Q)
@@ -2907,7 +3072,7 @@ def _tiledRows(M, N, K, fp32=True, limit=None, rows=1024):
     return r
 
 
-### Allocate bounded cuBLAS statistics and global active-set tables
+### Allocate bounded cuBLAS statistics and active-set storage
 def _tiledWorkspace(D, kern, mixed=True, rows=None, fp64=True):
     cp, K = D["cp"], D["K"]
     streamed = D.get("mode") == "streamed"
@@ -2932,7 +3097,7 @@ def _tiledWorkspace(D, kern, mixed=True, rows=None, fp64=True):
     W = {
         "m": min(r, D.get("chunk", D["M"])),
         "n": r,
-        "tab": cp.empty((r, K + 2, K + 2), dtype=cp.float64),
+        "tab": cp.empty((1,) if 24 <= K <= 56 else (r, K + 2, K + 2), dtype=cp.float64),
         "solve": kern["tile_solve"],
     }
     mn = W["m"] * min(r, D["N"])
@@ -2961,7 +3126,7 @@ def _tiledWorkspace(D, kern, mixed=True, rows=None, fp64=True):
                 # Avoid another scan while reserving the second input buffer
                 size = 8 * D["N"] * (K + kp)
                 if (
-                    size <= defaults.GPU_SQP_FULL_STAT_BYTES
+                    size <= min(defaults.GPU_SQP_FULL_STAT_BYTES, max(1 << 30, free // 4))
                     and size + D["B"].nbytes <= free - reserve
                 ):
                     qn = D["N"]
@@ -3505,11 +3670,30 @@ def _blasMap(D, p, q, out, q_side, copy_p=True):
         blas.setMathMode(handle, math)
 
 
+### Score one data tile with the matching marker batch
+def _scoreTile(D, B, p, q, out):
+    gl = D.get("gl", False)
+    fn, rows = D["like"], 1
+    if not gl and D["K"] == 16 and D["N"] >= 1024:
+        if "like_shared" not in D:
+            kern, _ = _compileKernels(D["cp"], D["K"], D["block"], ("packed_loglike_shared",))
+            D["like_shared"] = kern["packed_loglike_shared"]
+        fn, rows = D["like_shared"], 4
+    np, m = D["np"], out.size
+    dims = (np.int32(m), np.int32(D["N"]))
+    if not gl:
+        dims += (np.int32(D["L"]),)
+    fn(
+        ((m + rows - 1) // rows,),
+        (D["block"] * rows,),
+        (B, *dims, p, q, out),
+        shared_mem=D["like_mem"],
+    )
+
+
 ### Evaluate one resident data likelihood
 def _residentLikelihood(D, p, q):
-    D["like"](
-        (D["M"],), (D["block"],), (D["G"], *D["dims"], p, q, D["L_row"]), shared_mem=D["like_mem"]
-    )
+    _scoreTile(D, D["G"], p, q, D["L_row"])
     return float(D["cp"].sum(D["L_row"]).get())
 
 
@@ -3539,7 +3723,7 @@ def _prepareAsyncTiles(D, cache=True):
     try:
         size = int(np.prod(B.shape, dtype=np.int64))
         n_bytes = B.nbytes
-        mem = (cp.cuda.alloc_pinned_memory(n_bytes), cp.cuda.alloc_pinned_memory(n_bytes))
+        mem = _pinnedPair(cp, n_bytes)
         host = tuple(np.frombuffer(x, dtype=B.dtype, count=size).reshape(B.shape) for x in mem)
         D.update(
             {
@@ -3589,6 +3773,9 @@ def _prepareAsyncTiles(D, cache=True):
             D.pop(key, None)
         D["B"] = B
         D["B_host"] = None
+        scope = _CUDA_SCOPE.get()
+        if scope is not None:
+            scope.pop("pin", None)
         mem = host = None
         _releaseCuda(cp, sync=False)
 
@@ -3620,7 +3807,8 @@ def _asyncDeviceTiles(D, start=0, fill_cache=False, stage=None):
     bounds = range(start, M, chunk)
     cur = cp.cuda.get_current_stream()
     n = int(os.environ.get("OMP_NUM_THREADS", "1"))
-    pool = D.get("copy_pool") if n > 1 else None
+    scope = _CUDA_SCOPE.get() or {}
+    pool = (D.get("copy_pool") or scope.get("pool")) if n > 1 else None
     ctx = nullcontext(pool) if pool is not None or n < 2 else ThreadPoolExecutor(max_workers=n - 1)
     with ctx as pool:
         b = bounds[0]
@@ -3978,12 +4166,7 @@ def _streamedLikelihood(D, p, q):
     L = D["cp"].zeros((), dtype=D["cp"].float64)
     for b, e, m, B in _backendTiles(D):
         rows = D["L_row"][:m]
-        D["like"](
-            (m,),
-            (D["block"],),
-            (B, D["np"].int32(m), *D["dims"], p[b:e], q, rows),
-            shared_mem=D["like_mem"],
-        )
+        _scoreTile(D, B, p[b:e], q, rows)
         L += D["cp"].sum(rows)
     return float(L.get())
 
@@ -4139,16 +4322,7 @@ def _likelihoodStreamedBackend(
         names.extend(("update_p_likelihood", "sqp_p_likelihood"))
     blas = mixed and _useBlas(K)
     if blas:
-        names.extend(
-            (
-                "tile_weights",
-                "tile_outer",
-                "tile_solve",
-                "likelihood_weights32",
-                "tile_outer32",
-                "tile_cast_outer32",
-            )
-        )
+        names.extend(("tile_solve", "likelihood_weights32", "tile_outer32", "tile_cast_outer32"))
     elif mixed:
         names.append("accumulate_q_sqp_likelihood_fp32")
         if not fixed:
@@ -4202,7 +4376,7 @@ def _likelihoodStreamedBackend(
         )
     D.update(_emBackend(D, fixed, kern))
     if blas:
-        D["tiled"] = _tiledWorkspace(D, kern, mixed=True)
+        D["tiled"] = _tiledWorkspace(D, kern, mixed=True, fp64=False)
     _prepareFold(D, G, kern)
     if prefetch:
         _prepareAsyncTiles(D)
@@ -4409,10 +4583,10 @@ def _cudaInfo(cp, D, run):
 ### Fuse streamed mixed maps within shared statistics buffers
 def _streamedPair(D, p, q, p1, p2, q1, q2):
     W = D.get("tiled")
-    if D.get("mode") != "streamed" or "H_q" not in D:
+    if D.get("mode") != "streamed":
         return False
     if W is None:
-        if D.get("p_map32") is None:
+        if "H_q" not in D or D.get("p_map32") is None:
             return False
         _streamedQMap(D, p, q, q1, True)
         D["g_q"].fill(0)
@@ -4450,7 +4624,7 @@ def _streamedPair(D, p, q, p1, p2, q1, q2):
     work = p2.reshape(-1)
     pg = work[: r * K].reshape(r, K)
     ph = work[r * K : r * (K + kp)].reshape(r, kp)
-    g2, h2 = D["g_q"], D["H_q"]
+    g2, h2 = W["g"], W["h"]
     _streamedQMap(D, p, q, q1, True)
     prod = _pProducts(D, q1)
     g2.fill(0)
@@ -4547,9 +4721,109 @@ def _sqpProposal(cp, D, p, q, p1, p2, q1, q2, Z, L, mixed, fixed=False, tol=0.0)
     return L1, first
 
 
+### Allocate bounded float64 EM contractions
+def _emWorkspace(D):
+    cp, K = D["cp"], D["K"]
+    n = min(D["N"], 4096)
+    size = defaults.SQP_BLAS_WORKSPACE_BYTES - 8 * n * (K + 1)
+    m = min(D["M"], 2048, max(1, size // (16 * n + 32 * K)))
+    m = m // 32 * 32 if m >= 32 else m
+    kern, _ = _compileKernels(
+        cp,
+        K,
+        D["block"],
+        ("em_tile_weights", "em_tile_p", "solve_q_em"),
+        gl=D.get("gl", False),
+        opt=D.get("gl", False),
+    )
+    return {
+        "m": m,
+        "n": n,
+        "a": cp.empty(m * n, dtype=cp.float64),
+        "b": cp.empty(m * n, dtype=cp.float64),
+        "pa": cp.empty((m, K), dtype=cp.float64),
+        "pb": cp.empty((m, K), dtype=cp.float64),
+        "ta": cp.empty((m, K), dtype=cp.float64),
+        "tb": cp.empty((m, K), dtype=cp.float64),
+        "tq": cp.empty((n, K), dtype=cp.float64),
+        "sum": cp.empty(n, dtype=cp.float64),
+        **kern,
+    }
+
+
+### Share probability tiles between exact P and Q EM updates
+def _blasEmMap(D, p, q, p_out, q_out):
+    cp, np = D["cp"], D["np"]
+    E = D.get("em", D)
+    if "em_blas" not in E:
+        E["em_blas"] = _emWorkspace(D)
+    W = E["em_blas"]
+    if D["mode"] == "resident":
+        tiles = ((0, D["M"], D["M"], D["G"]),)
+    else:
+        tiles = _backendTiles(D)
+    q_out.fill(0.0)
+    for b, e, _, B in tiles:
+        for i in range(b, e, W["m"]):
+            j = min(e, i + W["m"])
+            pt = p[i:j]
+            pa, pb = W["pa"][: j - i], W["pb"][: j - i]
+            if p_out is not None:
+                pa.fill(0.0)
+                pb.fill(0.0)
+            for n0 in range(0, D["N"], W["n"]):
+                n1 = min(D["N"], n0 + W["n"])
+                qt = q[n0:n1]
+                size = (j - i) * (n1 - n0)
+                a = W["a"][:size].reshape(j - i, n1 - n0)
+                c = W["b"][:size].reshape(a.shape)
+                cp.matmul(pt, qt.T, out=a)
+                W["em_tile_weights"](
+                    ((size + 255) // 256,),
+                    (256,),
+                    (
+                        B,
+                        np.int32(D["L"]),
+                        np.int32(i - b),
+                        np.int32(n0),
+                        np.int32(j - i),
+                        np.int32(n1 - n0),
+                        a,
+                        c,
+                    ),
+                )
+                if p_out is not None:
+                    ta, tb = W["ta"][: j - i], W["tb"][: j - i]
+                    cp.matmul(a, qt, out=ta)
+                    cp.matmul(c, qt, out=tb)
+                    pa += ta
+                    pb += tb
+                s, t = W["sum"][: n1 - n0], W["tq"][: n1 - n0]
+                cp.sum(c, axis=0, out=s)
+                a -= c
+                cp.matmul(a.T, pt, out=t)
+                t += s[:, None]
+                q_out[n0:n1] += t
+            if p_out is not None:
+                W["em_tile_p"](
+                    ((pa.size + 255) // 256,), (256,), (np.int32(j - i), pt, pa, pb, p_out[i:j])
+                )
+    W["solve_q_em"](((D["N"] + 63) // 64,), (64,), (np.int32(D["N"]), q, q_out, q_out))
+
+
+### Project Q at fixed P using the shared exact EM tiles
+def _blasEmQMap(D, p, q, q_out):
+    _blasEmMap(D, p, q, None, q_out)
+
+
 ### Prepare EM kernels with shared input and proposal buffers
 def _emBackend(D, fixed, kern=None):
     cp, K, block = D["cp"], D["K"], D["block"]
+    if K > 16 and D["M"] * D["N"] >= 1 << 20:
+        E = {"map_q": _blasEmQMap}
+        if not fixed:
+            E["map"] = _blasEmMap
+        return E
     resident = D["mode"] == "resident"
     gl = D.get("gl", False)
     sfx = "likelihood" if gl else "packed_em"
@@ -4592,6 +4866,7 @@ def _emProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed=False, tol=0.0):
         return _gpuEmProposal(D, p, q, p1, p2, q1, q2, L, fixed, tol)
     except D["cp"].cuda.memory.OutOfMemoryError:
         D.pop("em", None)
+        D.pop("em_blas", None)
         _releaseCuda(D["cp"])
     return _cpuEmProposal(D, G, P, p, q, p1, p2, q1, q2, L, y, fixed, tol)
 
@@ -4697,7 +4972,12 @@ def _cudaRun(fn, G, P, Q, q_nrm, y, run, L0, fixed, gl=False):
     cp = _loadCupy()
     try:
         n = int(os.environ.get("OMP_NUM_THREADS", "1"))
-        ctx = nullcontext() if n < 2 else ThreadPoolExecutor(max_workers=n - 1)
+        pool = (_CUDA_SCOPE.get() or {}).get("pool") if n > 1 else None
+        ctx = (
+            nullcontext(pool)
+            if pool is not None or n < 2
+            else ThreadPoolExecutor(max_workers=n - 1)
+        )
         with ctx as pool:
             run = {**run, "_copy_pool": pool}
             return fn(cp, np, G, P, Q, q_nrm, y, run, L0, fixed)
@@ -4854,6 +5134,8 @@ def _likelihoodRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
             now = perf_counter()
             if not quiet:
                 printProgress(n, L, now - lap)
+            elif "phase" in run and run.get("progress") is not None:
+                run["progress"](run["phase"], it, n_it)
             lap = now
         if conv:
             break
@@ -4988,6 +5270,8 @@ def _sqpRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed):
             now = perf_counter()
             if not quiet:
                 printProgress(n, L, now - lap)
+            elif "phase" in run and run.get("progress") is not None:
+                run["progress"](run["phase"], it, n_it)
             lap = now
         below = dL <= tole * nrm
         if mixed:

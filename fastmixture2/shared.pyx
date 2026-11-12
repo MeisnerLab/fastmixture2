@@ -5,7 +5,7 @@
 
 __author__ = "Jonas Meisner"
 
-from cpython.unicode cimport Py_UNICODE_ISSPACE
+from cpython.unicode cimport Py_UNICODE_ISSPACE, PyUnicode_New, PyUnicode_1BYTE_DATA
 
 cimport openmp as omp
 from cython.parallel import parallel, prange
@@ -45,6 +45,67 @@ cdef extern from *:
     #include <stddef.h>
     #include <stdint.h>
     #include <string.h>
+
+    static inline int fm_fixed_supported(void) {
+        #ifdef __SIZEOF_INT128__
+        return 1;
+        #else
+        return 0;
+        #endif
+    }
+
+    static inline int fm_fixed_valid(const double *x, size_t n) {
+        uint64_t bad = 0;
+        #pragma omp simd reduction(|:bad)
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t bits;
+            memcpy(&bits, x + i, sizeof(bits));
+            bad |= bits > UINT64_C(0x3ff0000000000000);
+        }
+        return bad == 0;
+    }
+
+    // Round stored unit doubles exactly before emitting decimal pairs.
+    static inline void fm_fixed_value(double x, uint8_t *out) {
+        #ifdef __SIZEOF_INT128__
+        static const char digits[] =
+            "00010203040506070809101112131415161718192021222324"
+            "25262728293031323334353637383940414243444546474849"
+            "50515253545556575859606162636465666768697071727374"
+            "75767778798081828384858687888990919293949596979899";
+        uint64_t bits, value = 0;
+        memcpy(&bits, &x, sizeof(bits));
+        const int shift = 1075 - (int)((bits >> 52) & 2047);
+        if (shift < 128) {
+            const uint64_t sig = (bits & UINT64_C(0xfffffffffffff))
+                    | UINT64_C(0x10000000000000);
+            const __uint128_t p = (__uint128_t)sig * UINT64_C(10000000000);
+            const __uint128_t half = (__uint128_t)1 << (shift - 1);
+            value = (uint64_t)(p >> shift);
+            const __uint128_t rem = p - ((__uint128_t)value << shift);
+            value += rem > half || (rem == half && (value & 1));
+        }
+        out[0] = value == UINT64_C(10000000000) ? '1' : '0';
+        out[1] = '.';
+        if (out[0] == '1') value = 0;
+        for (int j = 10; j >= 2; j -= 2) {
+            const unsigned pair = value % 100;
+            value /= 100;
+            memcpy(out + j, digits + 2 * pair, 2);
+        }
+        #else
+        (void)x;
+        (void)out;
+        #endif
+    }
+
+    static inline void fm_fixed_row(
+            const double *x, uint8_t *out, size_t k, uint8_t sep) {
+        for (size_t j = 0; j < k; ++j) {
+            fm_fixed_value(x[j], out + 13 * j);
+            out[13 * j + 12] = j + 1 == k ? 10 : sep;
+        }
+    }
 
     // Sum 128 packed calls per vector block
     #if FM_AVX2
@@ -196,35 +257,15 @@ cdef extern from *:
 
     #ifdef __APPLE__
     #include <Accelerate/Accelerate.h>
-    static inline int fm_vector_log_available(void) { return 1; }
-    static FM_LOG_TARGET void fm_vector_logs(
-            double *h, double *log_h, double *log_c, size_t n) {
-        const int count = (int)n;
-        vvlog(log_h, h, &count);
-        for (size_t i = 0; i < n; ++i) h[i] = 1.0 - h[i];
-        vvlog(log_c, h, &count);
-    }
-    #elif defined(__linux__)
-    static inline int fm_vector_log_available(void) { return 1; }
-    static FM_LOG_TARGET void fm_vector_logs(
-            double *h, double *log_h, double *log_c, size_t n) {
-        #pragma omp simd
-        for (size_t i = 0; i < n; ++i) log_h[i] = log(h[i]);
-        #pragma omp simd
-        for (size_t i = 0; i < n; ++i) {
-            log_c[i] = log(1.0 - h[i]);
-        }
-    }
-    #else
-    static inline int fm_vector_log_available(void) { return 0; }
-    static FM_LOG_TARGET void fm_vector_logs(
-            double *h, double *log_h, double *log_c, size_t n) {
-        (void)h;
-        (void)log_h;
-        (void)log_c;
-        (void)n;
-    }
     #endif
+
+    static inline int fm_vector_log_available(void) {
+        #if defined(__APPLE__) || defined(__linux__)
+        return 1;
+        #else
+        return 0;
+        #endif
+    }
 
     static FM_LOG_TARGET void fm_log_values(const double *x, double *out, size_t n) {
         #ifdef __APPLE__
@@ -254,6 +295,99 @@ cdef extern from *:
         }
         fm_log_values(x, out, count);
         for (size_t i = 0; i < count; ++i) extra += out[i];
+        return extra;
+    }
+
+    // Form one binomial probability without a missing-call branch.
+    static inline double fm_call_factor(int c, double h) {
+        const double u = 1.0 - h;
+        return c == 1 ? 1.0 : (c == 0 ? h : u) * (c == 3 ? u : h);
+    }
+
+    static FM_LOG_TARGET int fm_call_factors(
+            const uint8_t *__restrict row, size_t start, size_t n,
+            const double *__restrict h, double *__restrict out) {
+        size_t i = 0;
+        int bad = 0;
+        for (; i < n && ((start + i) & 3); ++i) {
+            const int c = (row[(start + i) >> 2] >> (((start + i) & 3) * 2)) & 3;
+            out[i] = fm_call_factor(c, h[i]);
+            bad |= (c == 1) | (((h[i] <= 0.0) | (h[i] >= 1.0)) << 1);
+        }
+        for (; i + 4 <= n; i += 4) {
+            const uint8_t b = row[(start + i) >> 2];
+            const int c0 = b & 3, c1 = (b >> 2) & 3, c2 = (b >> 4) & 3, c3 = b >> 6;
+            out[i] = fm_call_factor(c0, h[i]);
+            out[i + 1] = fm_call_factor(c1, h[i + 1]);
+            out[i + 2] = fm_call_factor(c2, h[i + 2]);
+            out[i + 3] = fm_call_factor(c3, h[i + 3]);
+            bad |= (c0 == 1) | (c1 == 1) | (c2 == 1) | (c3 == 1);
+            bad |= ((h[i] <= 0.0) | (h[i] >= 1.0)
+                    | (h[i + 1] <= 0.0) | (h[i + 1] >= 1.0)
+                    | (h[i + 2] <= 0.0) | (h[i + 2] >= 1.0)
+                    | (h[i + 3] <= 0.0) | (h[i + 3] >= 1.0)) << 1;
+        }
+        for (; i < n; ++i) {
+            const int c = (row[(start + i) >> 2] >> (((start + i) & 3) * 2)) & 3;
+            out[i] = fm_call_factor(c, h[i]);
+            bad |= (c == 1) | (((h[i] <= 0.0) | (h[i] >= 1.0)) << 1);
+        }
+        return bad;
+    }
+
+    // Keep original log arguments for near-one or tiny products.
+    static inline double fm_packed_products(
+            const uint8_t *row, size_t start, double *h, double *v,
+            double *out, size_t n, const uint8_t *mask) {
+        static const double dosage[4] = {2.0, 9.0, 1.0, 0.0};
+        size_t count = 0;
+        double extra = 0.0, err = 0.0;
+
+        // Preserve compensated sums under fast-math.
+        volatile double y, t, z;
+        for (size_t i = 0; i < n; i += 16) {
+            const size_t end = i + 16 < n ? i + 16 : n;
+            double prod = 1.0;
+            for (size_t j = i; j < end; ++j) prod *= v[j];
+            if (prod < 1e-280) {
+                double sum = 0.0;
+                for (size_t j = i; j < end; ++j) {
+                    const int c = (row[(start + j) >> 2] >> (((start + j) & 3) * 2)) & 3;
+                    if (c == 1 || (mask && mask[j])) continue;
+                    const double d = dosage[c];
+                    sum += d * log(h[j]) + (2.0 - d) * log(1.0 - h[j]);
+                }
+                y = sum - err;
+                t = extra + y;
+                z = t - extra;
+                err = z - y;
+                extra = t;
+            } else if (prod > 0.5) {
+                for (size_t j = i; j < end; ++j) {
+                    const int c = (row[(start + j) >> 2] >> (((start + j) & 3) * 2)) & 3;
+                    v[count] = c == 1 || (mask && mask[j])
+                            ? 1.0 : c == 0 ? h[j] : 1.0 - h[j];
+                    h[count++] = 2.0;
+                }
+            } else {
+                v[count] = prod;
+                h[count++] = 1.0;
+            }
+        }
+
+        // Compact arguments and weights share the consumed input buffers.
+        if (count) fm_log_values(v, out, count);
+        for (size_t i = 0; i < count; i += 64) {
+            const size_t end = i + 64 < count ? i + 64 : count;
+            double sum = 0.0;
+            #pragma omp simd reduction(+:sum)
+            for (size_t j = i; j < end; ++j) sum += h[j] * out[j];
+            y = sum - err;
+            t = extra + y;
+            z = t - extra;
+            err = z - y;
+            extra = t;
+        }
         return extra;
     }
 
@@ -301,6 +435,9 @@ cdef extern from *:
     FM_DEFINE_ZAL_PRODUCTS(fm_zal_products_w, 1)
     #undef FM_DEFINE_ZAL_PRODUCTS
     """
+    int fm_fixed_supported() noexcept nogil
+    int fm_fixed_valid(const f64*, size_t) noexcept nogil
+    void fm_fixed_row(const f64*, u8*, size_t, u8) noexcept nogil
     Py_ssize_t fm_freq(
         const u8*, u32*, const u8*, Py_ssize_t, uint64_t*, uint64_t*
     ) noexcept nogil
@@ -324,9 +461,10 @@ cdef extern from *:
     void fm_h_row_15(const f64*, const f64*, f64*, size_t) noexcept nogil
     void fm_h_row_16(const f64*, const f64*, f64*, size_t) noexcept nogil
     int fm_vector_log_available() noexcept nogil
-    void fm_vector_logs(f64*, f64*, f64*, size_t) noexcept nogil
     void fm_log_values(const f64*, f64*, size_t) noexcept nogil
     f64 fm_log_products(f64*, f64*, size_t, size_t) noexcept nogil
+    int fm_call_factors(const u8*, size_t, size_t, const f64*, f64*) noexcept nogil
+    f64 fm_packed_products(const u8*, size_t, f64*, f64*, f64*, size_t, const u8*) noexcept nogil
     void fm_zal_products(
         const f32*, const f32*, size_t, const f32*, const f32*, size_t,
         int, int, f64*, f64*, const u32*, size_t
@@ -364,7 +502,7 @@ cdef const f64 PRO_MAX = 1.0 - 1e-5
 cdef const f64 DEV_MIN = 1e-10
 
 # Keep blocks divisible by four for packed byte offsets
-cdef const Py_ssize_t LIKELIHOOD_SAMPLE_BLOCK = 65_536
+cdef const Py_ssize_t LIKELIHOOD_SAMPLE_BLOCK = 16_384
 cdef const size_t SHARED_SCRATCH_BYTES = 536_870_912
 
 
@@ -640,135 +778,37 @@ cdef inline f64 _computeI(const f64* p, const f64* q, const Py_ssize_t K) noexce
     return h
 
 
-### Compute one vectorized packed likelihood row
-cdef inline f64 _packedVectorL(
-        const u8* row, f64* h, f64* log_h, f64* log_c,
-        const Py_ssize_t N
+### Score grouped binomial probabilities from exact native frequencies
+cdef inline f64 _packedVector(
+        const u8* row, f64* h, f64* a, f64* v,
+        const Py_ssize_t n, const bint missing
     ) noexcept nogil:
-    cdef:
-        u8[4] recode = [2, 9, 1, 0]
-        u8 byte
-        Py_ssize_t i = 0
-        Py_ssize_t b
-        f64 res = 0.0
-        f64 d
-    fm_vector_logs(h, log_h, log_c, N)
-    for b in range(N >> 2):
-        byte = row[b]
-        d = <f64>recode[byte & 3]
-        res += d * log_h[i] + (2.0 - d) * log_c[i]
-        d = <f64>recode[(byte >> 2) & 3]
-        res += d * log_h[i + 1] + (2.0 - d) * log_c[i + 1]
-        d = <f64>recode[(byte >> 4) & 3]
-        res += d * log_h[i + 2] + (2.0 - d) * log_c[i + 2]
-        d = <f64>recode[byte >> 6]
-        res += d * log_h[i + 3] + (2.0 - d) * log_c[i + 3]
-        i += 4
-    if i < N:
-        byte = row[N >> 2]
-        while i < N:
-            d = <f64>recode[byte & 3]
-            res += d * log_h[i] + (2.0 - d) * log_c[i]
-            i += 1
-            byte >>= 2
-    return res
+    cdef int bad = fm_call_factors(row, 0, n, h, v)
+    if (bad & 2) or (not missing and (bad & 1)):
+        return _packedLikelihood(row, h, n, missing)
+    return fm_packed_products(row, 0, h, v, a, n, NULL)
 
 
-### Compute one missing-aware packed vector row
-cdef inline f64 _packedVectorM(
-        const u8* row, f64* h, f64* log_h, f64* log_c,
-        const Py_ssize_t N
-    ) noexcept nogil:
-    cdef:
-        u8[4] recode = [2, 9, 1, 0]
-        u8 byte, geno
-        Py_ssize_t i = 0
-        Py_ssize_t b
-        f64 res = 0.0
-        f64 d
-    fm_vector_logs(h, log_h, log_c, N)
-    for b in range(N >> 2):
-        byte = row[b]
-        geno = recode[byte & 3]
-        if geno != 9:
-            d = <f64>geno
-            res += d * log_h[i] + (2.0 - d) * log_c[i]
-        geno = recode[(byte >> 2) & 3]
-        if geno != 9:
-            d = <f64>geno
-            res += d * log_h[i + 1] + (2.0 - d) * log_c[i + 1]
-        geno = recode[(byte >> 4) & 3]
-        if geno != 9:
-            d = <f64>geno
-            res += d * log_h[i + 2] + (2.0 - d) * log_c[i + 2]
-        geno = recode[byte >> 6]
-        if geno != 9:
-            d = <f64>geno
-            res += d * log_h[i + 3] + (2.0 - d) * log_c[i + 3]
-        i += 4
-    if i < N:
-        byte = row[N >> 2]
-        while i < N:
-            geno = recode[byte & 3]
-            if geno != 9:
-                d = <f64>geno
-                res += d * log_h[i] + (2.0 - d) * log_c[i]
-            i += 1
-            byte >>= 2
-    return res
-
-
-### Evaluate one vectorized fold-masked range
+### Score grouped probabilities outside the held-out fold
 cdef inline f64 _packedVectorFoldRange(
-        const u8* row, f64* h, f64* log_h, f64* log_c,
+        const u8* row, f64* h, f64* a, f64* v,
         const Py_ssize_t marker,
         const Py_ssize_t n0, const Py_ssize_t n,
         const Py_ssize_t N, const Py_ssize_t fold,
         const Py_ssize_t folds, const uint64_t seed
     ) noexcept nogil:
     cdef:
-        u8[4] recode = [2, 9, 1, 0]
-        u8 byte, geno
-        Py_ssize_t off = 0
-        Py_ssize_t s = n0
-        f64 res = 0.0
-        f64 d
-    fm_vector_logs(h, log_h, log_c, n)
-    while off < n and (s & 3):
-        geno = decodePacked(row, s)
-        if geno != 9 and not heldOut(marker, s, N, fold, folds, seed):
-            d = <f64>geno
-            res += d * log_h[off] + (2.0 - d) * log_c[off]
-        off += 1
-        s += 1
-    while off + 4 <= n:
-        byte = row[s >> 2]
-        geno = recode[byte & 3]
-        if geno != 9 and not heldOut(marker, s, N, fold, folds, seed):
-            d = <f64>geno
-            res += d * log_h[off] + (2.0 - d) * log_c[off]
-        geno = recode[(byte >> 2) & 3]
-        if geno != 9 and not heldOut(marker, s + 1, N, fold, folds, seed):
-            d = <f64>geno
-            res += d * log_h[off + 1] + (2.0 - d) * log_c[off + 1]
-        geno = recode[(byte >> 4) & 3]
-        if geno != 9 and not heldOut(marker, s + 2, N, fold, folds, seed):
-            d = <f64>geno
-            res += d * log_h[off + 2] + (2.0 - d) * log_c[off + 2]
-        geno = recode[byte >> 6]
-        if geno != 9 and not heldOut(marker, s + 3, N, fold, folds, seed):
-            d = <f64>geno
-            res += d * log_h[off + 3] + (2.0 - d) * log_c[off + 3]
-        off += 4
-        s += 4
-    while off < n:
-        geno = decodePacked(row, s)
-        if geno != 9 and not heldOut(marker, s, N, fold, folds, seed):
-            d = <f64>geno
-            res += d * log_h[off] + (2.0 - d) * log_c[off]
-        off += 1
-        s += 1
-    return res
+        Py_ssize_t i
+        u8* mask = <u8*>a
+    if fm_call_factors(row, n0, n, h, v) & 2:
+        return _packedLikelihoodFoldRange(row, h, marker, n0, n, N, fold, folds, seed)
+
+    # Reuse the log buffer until all fold masks have been consumed
+    for i in range(n):
+        mask[i] = heldOut(marker, n0 + i, N, fold, folds, seed)
+        if mask[i]:
+            v[i] = 1.0
+    return fm_packed_products(row, n0, h, v, a, n, mask)
 
 
 ### Evaluate one scalar fold-masked sample range
@@ -839,10 +879,7 @@ cdef inline f64 _packedLoglikeBlocked(
         if not _specializedH(&Q[beg * K], p, h, n, K):
             _computeH(&Q[beg * K], p, h, n, K)
         if vec:
-            if missing:
-                res += _packedVectorM(&row[beg >> 2], h, log_h, log_c, n)
-            else:
-                res += _packedVectorL(&row[beg >> 2], h, log_h, log_c, n)
+            res += _packedVector(&row[beg >> 2], h, log_h, log_c, n, missing)
         else:
             res += _packedLikelihood(&row[beg >> 2], h, n, missing)
         beg += blk
@@ -981,7 +1018,7 @@ cdef extern from *:
                 | (((src[d >> 2] >> (2 * (d & 3))) & 3) << 6);
         }
         if (i < n) {
-            /* Pad unused calls as missing */
+            // Pad unused calls as missing
             uint8_t v = 0x55;
             for (size_t j = 0; i + j < n; ++j) {
                 const uint32_t a = idx[i + j];
@@ -1466,14 +1503,9 @@ cpdef f64 loglikePacked(
                 if not _specializedH(&Q[0, 0], &P[j, 0], h, N, K):
                     _computeH(&Q[0, 0], &P[j, 0], h, N, K)
                 if vec:
-                    if missing:
-                        r += _packedVectorM(
-                            packedRow(B, rows, j), h, log_h, log_c, N
-                        )
-                    else:
-                        r += _packedVectorL(
-                            packedRow(B, rows, j), h, log_h, log_c, N
-                        )
+                    r += _packedVector(
+                        packedRow(B, rows, j), h, log_h, log_c, N, missing
+                    )
                 else:
                     r += _packedLikelihood(packedRow(B, rows, j), h, N, missing)
                 continue
@@ -1997,7 +2029,7 @@ cdef inline f64 _weightedCallRow(
             )
         else:
             r += (
-                _packedVectorM(&row[b >> 2], h, a, c, n)
+                _packedVector(&row[b >> 2], h, a, c, n, True)
                 if vec else _packedLikelihood(&row[b >> 2], h, n, True)
             )
     return r
@@ -2052,3 +2084,33 @@ def textRows(str text not None, Py_ssize_t[::1] state not None, int fields):
             word = True
     state[0], state[1], state[2] = row, n, word
     return 0
+
+
+
+FIXED_TEXT = bool(fm_fixed_supported())
+
+
+### Format nonnegative unit doubles with exact fixed precision
+cpdef fixedText(const f64[:, ::1] X, bint tab=False):
+    cdef:
+        Py_ssize_t M = X.shape[0], K = X.shape[1]
+        Py_ssize_t size, i
+        int nt
+        u8 sep = 9 if tab else 32
+        unicode text
+        u8* out
+    if not FIXED_TEXT or M < 1 or K < 1 or K > (64 << 20) // 13:
+        return None
+    if M > (64 << 20) // (13 * K):
+        return None
+    if not fm_fixed_valid(&X[0, 0], M * K):
+        return None
+    size = 13 * M * K
+    text = PyUnicode_New(size, 127)
+    out = <u8*>PyUnicode_1BYTE_DATA(text)
+    nt = omp.omp_get_max_threads() if M * K >= 8192 else 1
+    if nt > M:
+        nt = <int>M
+    for i in prange(M, nogil=True, schedule="static", num_threads=nt, use_threads_if=nt > 1):
+        fm_fixed_row(&X[i, 0], out + i * 13 * K, K, sep)
+    return text

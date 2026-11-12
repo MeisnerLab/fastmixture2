@@ -18,7 +18,7 @@ class StreamedPlanTest(unittest.TestCase):
     def test_full_q_span_reserves_both_buffers_and_keeps_the_stat_limit(self):
         M, K, r, total, buf = 1_000_000, 32, 17, 16 << 30, 512 << 20
         kp = K * (K + 1) // 2
-        scratch = 8 * r * ((K + 2) ** 2 + 2 * kp) + 16 * r * r
+        scratch = 8 + 16 * r * kp + 16 * r * r
         names = ("tile_weights", "tile_outer", "tile_solve")
         for N in (126_000, 252_000):
             need = 8 * N * (K + kp)
@@ -63,13 +63,54 @@ class StreamedPlanTest(unittest.TestCase):
                             patch.object(defaults, "GPU_SQP_FULL_STAT_BYTES", cap),
                         ):
                             W = gpu._tiledWorkspace(D, dict.fromkeys(names), mixed=False, rows=r)
-                            full = not supervision and need <= cap and room >= need + buf
+                            budget = min(cap, max(1 << 30, (reserve + room) // 4))
+                            full = not supervision and need <= budget and room >= need + buf
                             self.assertEqual(W["qn"] == N, full)
                             stats = W["g"].nbytes + W["h"].nbytes
                             self.assertLessEqual(
                                 stats, cap if full else defaults.GPU_SQP_STAT_BYTES
                             )
                             self.assertGreaterEqual(free[0], reserve + (buf if full else 0))
+
+    def test_full_q_cap_tracks_free_vram_without_spending_reserved_memory(self):
+        M, K, r, buf = 1_000_000, 32, 17, 512 << 20
+        kp = K * (K + 1) // 2
+        scratch = 8 + 16 * r * kp + 16 * r * r
+        names = ("tile_weights", "tile_outer", "tile_solve")
+        for N, total, room, full in (
+            (400_000, 16 << 30, 6 << 30, False),
+            (400_000, 16 << 30, 8 << 30, True),
+            (400_000, 24 << 30, 8 << 30, True),
+            (900_000, 80 << 30, 64 << 30, True),
+            (1_000_000, 80 << 30, 64 << 30, False),
+        ):
+            free = [room + scratch]
+
+            def empty(shape, dtype):
+                size = int(np.prod(shape)) * np.dtype(dtype).itemsize
+                free[0] -= size
+                return SimpleNamespace(shape=shape, nbytes=size)
+
+            cp = SimpleNamespace(
+                empty=empty,
+                float32=np.float32,
+                float64=np.float64,
+                cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (free[0], total))),
+            )
+            D = dict(
+                cp=cp, M=M, N=N, K=K, fixed=False, mode="streamed", B=SimpleNamespace(nbytes=buf)
+            )
+            with self.subTest(N=N, total=total, free=room):
+                W = gpu._tiledWorkspace(D, dict.fromkeys(names), mixed=False, rows=r)
+                self.assertEqual(W["qn"] == N, full)
+                cap = min(defaults.GPU_SQP_FULL_STAT_BYTES, max(1 << 30, room // 4))
+                self.assertLessEqual(
+                    W["g"].nbytes + W["h"].nbytes, cap if full else defaults.GPU_SQP_STAT_BYTES
+                )
+                reserve = gpu._optimizerBytes(M, N, K, False) + max(
+                    defaults.GPU_MEMORY_RESERVE_BYTES, total // 10
+                )
+                self.assertGreaterEqual(free[0], reserve + (buf if full else 0))
 
     def test_fixed_q_products_use_only_spare_workspace(self):
         def empty(shape, dtype):
@@ -243,7 +284,7 @@ class StreamedPlanTest(unittest.TestCase):
             "tile_outer32",
             "tile_cast_outer32",
         )
-        for K in (17, 32, 64, 128):
+        for K in (17, 24, 32, 56, 57, 64, 128):
             shapes = []
             for N in (500_000, 1_000_000):
                 D = {"cp": cp, "M": 1_000_000, "N": N, "K": K, "mode": "streamed", "fixed": False}
@@ -255,6 +296,7 @@ class StreamedPlanTest(unittest.TestCase):
                 self.assertLessEqual(stats, defaults.GPU_SQP_STAT_BYTES)
                 self.assertLessEqual(scratch, defaults.GPU_SQP_WORKSPACE_BYTES)
                 self.assertEqual(W["h"].dtype, np.float64)
+                self.assertEqual(W["tab"].shape, (1,) if 24 <= K <= 56 else (W["n"], K + 2, K + 2))
                 self.assertLess(W["qn"], N)
                 shapes.append((W["g"].shape, W["h"].shape))
             self.assertEqual(*shapes)
@@ -285,6 +327,59 @@ class StreamedPlanTest(unittest.TestCase):
 
 ### Check actual native and cuBLAS kernels with shards and tile tails
 class StreamedCudaTest(unittest.TestCase):
+    def test_high_k_pair_reuses_full_statistics_and_preserves_maps(self):
+        cp = loadCupy()
+        for K, r in ((32, 7), (56, 5)):
+            for gl in (False, True):
+                for fold in (False, True):
+                    G, P, Q, _ = makeEmFixture("likelihood" if gl else "packed", 257, 73, K)
+                    X = kernels.foldView(G, 1, 3, 493) if fold else G
+                    y = Q[-7:].copy() if fold else None
+                    build = gpu._likelihoodStreamedBackend if gl else gpu._streamedBackend
+                    with patch.object(gpu, "_tiledRows", return_value=r):
+                        D = build(
+                            cp,
+                            np,
+                            X,
+                            P,
+                            Q,
+                            max_bytes=19 * G["data"][0].nbytes,
+                            prefetch=False,
+                            exact=True,
+                            mixed=True,
+                        )
+                    gpu._prepareOptimizer(D, y, False)
+                    gpu._superQ(D, D["Q"])
+                    self.assertNotIn("H_q", D)
+                    self.assertEqual(D["tiled"]["qn"], len(Q))
+                    p, q, p1, p2, q1, q2 = (D[key] for key in ("P", "Q", "p1", "p2", "q1", "q2"))
+                    step = D["sqp"] if gl else D["map"]
+                    for rot in range(2):
+                        with self.subTest(K=K, gl=gl, fold=fold, rotation=rot):
+                            with patch.object(
+                                gpu, "_backendTiles", wraps=gpu._backendTiles
+                            ) as tiles:
+                                step(D, p, q, p1, q1, True)
+                                step(D, p1, q1, p2, q2, True)
+                            self.assertEqual(tiles.call_count, 4)
+                            ref = [x.get().view(np.uint64) for x in (p1, p2, q1, q2)]
+                            p2.fill(cp.nan)
+                            gc.collect()
+                            size = cp.get_default_memory_pool().used_bytes()
+                            with patch.object(
+                                gpu, "_backendTiles", wraps=gpu._backendTiles
+                            ) as tiles:
+                                self.assertTrue(gpu._streamedPair(D, p, q, p1, p2, q1, q2))
+                            self.assertEqual(tiles.call_count, 3)
+                            for x, expected in zip((p1, p2, q1, q2), ref, strict=True):
+                                np.testing.assert_array_equal(x.get().view(np.uint64), expected)
+                            self.assertEqual(cp.get_default_memory_pool().used_bytes(), size)
+                            assertValid(p2.get(), q2.get())
+                            p, p1, p2 = p2, p, p1
+                            q, q1, q2 = q2, q, q1
+                    del D, p, q, p1, p2, q1, q2, step, x
+                    gpu._releaseCuda(cp)
+
     def test_full_q_span_preserves_mixed_exact_and_projection_maps(self):
         cp = loadCupy()
         try:

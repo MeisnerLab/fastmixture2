@@ -8,7 +8,7 @@ from itertools import product
 from unittest.mock import patch
 
 import numpy as np
-from helpers import assertSvd, cpuSqp, foldMask, loadCupy, makeFixture, packGenotypes
+from helpers import assertSvd, cpuSqp, foldMask, loadCupy, makeFixture, packGenotypes, sharedAls
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp, utils
 
@@ -31,6 +31,7 @@ def checkSpectrum(test, fit):
                 np.testing.assert_allclose(v.T @ v, np.eye(n), atol=2e-6, rtol=2e-6)
 
                 # Measure vector accuracy independently of singular-value scale
+                np.testing.assert_allclose((ref @ v) / d, u, atol=2e-6, rtol=2e-6)
                 np.testing.assert_allclose((ref.T @ u) / d, v, atol=2e-6, rtol=2e-6)
                 error = ref - (u * d) @ v.T
                 expected = np.linalg.norm(s[n:].astype(float)) / np.sqrt(c.size)
@@ -64,6 +65,36 @@ class CpuEquivalenceTest(unittest.TestCase):
         ):
             with self.subTest(spectrum=b), self.assertRaises(AssertionError):
                 assertSvd((a, b, c), ref)
+
+    def test_svd_checks_preserve_reordered_repeated_components_at_large_scale(self):
+        rng = np.random.default_rng(710)
+        u, _ = np.linalg.qr(rng.normal(size=(129, 16)))
+        v, _ = np.linalg.qr(rng.normal(size=(137, 16)))
+        u, v = u.astype(np.float32), v.astype(np.float32)
+        s = np.full(16, 1024, np.float32)
+        ref = u, s, v
+        out = u[:, ::-1], s[::-1], v[:, ::-1]
+        assertSvd(out, ref)
+        with patch.object(utils, "factorALS", return_value=None) as fit:
+            factor = sharedAls()
+            factor(*ref)
+            factor(*out)
+            for a, b in zip(fit.call_args.args, ref, strict=True):
+                np.testing.assert_array_equal(a, b)
+                self.assertEqual(a.dtype, b.dtype)
+            for bad in ((u + 0.01, s, v), (u, s + 0.01, v), (u, s, -v)):
+                with self.subTest(spectrum=bad[1]), self.assertRaises(AssertionError):
+                    factor(*bad)
+            self.assertEqual(fit.call_count, 2)
+
+    def test_svd_checks_reject_nonfinite_references(self):
+        u, v = np.eye(4, dtype=np.float32), np.eye(3, dtype=np.float32)
+        for value in (np.nan, np.inf):
+            for idx in range(3):
+                factors = [u[:, :3].copy(), np.ones(3, np.float32), v.copy()]
+                factors[idx].flat[0] = value
+                with self.subTest(value=value, factor=idx), self.assertRaises(AssertionError):
+                    assertSvd(factors, factors)
 
     def test_called_scores_match_extended_precision_across_groups_and_tiles(self):
         rng = np.random.default_rng(711)
@@ -105,12 +136,54 @@ class CpuEquivalenceTest(unittest.TestCase):
                         )
 
     def test_grouped_called_scores_preserve_tiny_products(self):
-        g = np.full((3, 513), 2, dtype=np.uint8)
-        p, q = np.full((3, 3), 1e-12), np.full((513, 3), 1 / 3)
-        ref = 2 * g.size * np.log(np.longdouble(p[0, 0]))
-        np.testing.assert_allclose(
-            kernels.loglike(packGenotypes(g), p, q), ref, atol=1e-8, rtol=3e-14
-        )
+        for n in (64, 513, 65_537):
+            q = np.ones((n, 1))
+            for h in (1e-160, 1e-12, 1e-5, 1 - 1e-5, 1 - 1e-12):
+                p = np.array([[h]])
+                for call in (0, 2):
+                    g = np.full((1, n), call, dtype=np.uint8)
+                    for missing in (False, True):
+                        if missing:
+                            g[:, ::7] = 9
+                        d = g[g != 9]
+                        ref = np.sum(
+                            d * np.log(np.longdouble(h)) + (2 - d) * np.log1p(-np.longdouble(h)),
+                            dtype=np.longdouble,
+                        )
+                        like = kernels.loglikeMissing if missing else kernels.loglike
+                        with self.subTest(N=n, h=h, call=call, missing=missing):
+                            np.testing.assert_allclose(
+                                like(packGenotypes(g), p, q),
+                                ref,
+                                atol=1e-15 if h > 0.5 and call == 2 else 1e-8,
+                                rtol=3e-14,
+                            )
+
+    def test_grouped_called_scores_cover_bytes_fold_masks_and_block_tails(self):
+        recode = np.array([2, 9, 1, 0], dtype=np.uint8)
+        for n in (63, 64, 65, 16_383, 16_384, 16_385):
+            width = (n + 3) // 4
+            raw = np.full(7 * width + 2, 0x55, dtype=np.uint8)
+            b = raw[1:-1].reshape(7, width)
+            b[:] = np.arange(b.size, dtype=np.uint32).reshape(b.shape) % 256
+            b.flags.writeable = False
+            g = recode[(b[:, np.arange(n) >> 2] >> (2 * (np.arange(n) & 3))) & 3]
+            p = np.array([[1e-5], [1 - 1e-5], [1e-160], [0.75], [0.5], [0.01], [0.99]])
+            q = np.ones((n, 1))
+            data = kernels.packedGenotypes(b, n)
+            for fold in (False, True):
+                mask = foldMask(g.shape, 1, 5, 73) if fold else np.zeros(g.shape, dtype=bool)
+                obs = (g != 9) & ~mask
+                h = np.broadcast_to(p.astype(np.longdouble), g.shape)
+                ref = np.sum(
+                    g[obs] * np.log(h[obs]) + (2 - g[obs]) * np.log1p(-h[obs]), dtype=np.longdouble
+                )
+                view = kernels.foldView(data, 1, 5, 73) if fold else data
+                with self.subTest(N=n, fold=fold):
+                    np.testing.assert_allclose(
+                        kernels.loglikeMissing(view, p, q), ref, atol=1e-8, rtol=3e-14
+                    )
+                    np.testing.assert_array_equal(raw[[0, -1]], 0x55)
 
     def test_weighted_scores_match_extended_precision_across_tiles(self):
         rng = np.random.default_rng(709)

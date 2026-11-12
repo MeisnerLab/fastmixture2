@@ -78,8 +78,12 @@ def reference(x, h, g):
 ### Compile the original sequential tableau arithmetic as a bitwise reference
 def cudaReference(cp, k, gl):
     src = gpu._CUDA_SOURCE + (gpu._LIKELIHOOD_CUDA_SOURCE if gl else "")
-    src += gpu._TILED_CUDA_SOURCE.replace("#if FM_K >= 8\n", "#if 0\n").replace(
-        "tab[z] -= v[z %% n] * tmp[z / n];", "tab[z] -= (inv * tmp[z %% n]) * tmp[z / n];", 1
+    src += (
+        gpu._TILED_CUDA_SOURCE.replace("#if FM_K >= 24 && FM_K <= 56\n", "#if 0\n")
+        .replace("#if FM_K >= 8\n", "#if 0\n")
+        .replace(
+            "tab[z] -= v[z %% n] * tmp[z / n];", "tab[z] -= (inv * tmp[z %% n]) * tmp[z / n];", 1
+        )
     )
     mod = cp.RawModule(code=gpu._kernelSource(src, k, 128, gl), options=("--std=c++17",))
     return mod.get_function("tile_solve")
@@ -206,6 +210,55 @@ class SqpSolverTest(unittest.TestCase):
 
 
 class CudaSolverTest(unittest.TestCase):
+    def test_shared_tableaux_preserve_global_solutions_at_storage_boundaries(self):
+        cp = loadCupy()
+        rng = np.random.default_rng(632)
+        tiled = gpu._TILED_CUDA_SOURCE.replace("#if FM_K >= 24 && FM_K <= 56\n", "#if 0\n")
+        for k in (23, 24, 25, 31, 32, 48, 56, 57):
+            for gl in (False, True):
+                src = gpu._CUDA_SOURCE + (gpu._LIKELIHOOD_CUDA_SOURCE if gl else "") + tiled
+                mod = cp.RawModule(
+                    code=gpu._kernelSource(src, k, 128, gl), options=("--std=c++17",)
+                )
+                ref = mod.get_function("tile_solve")
+                kern, _ = gpu._compileKernels(cp, k, 128, ["tile_solve"], gl=gl, opt=gl)
+                for eq in (False, True):
+                    x = rng.dirichlet(np.ones(k), 17) if eq else rng.uniform(0.0, 1.0, (17, k))
+                    a = rng.normal(size=(17, k, k))
+                    h = a @ a.transpose(0, 2, 1) + np.eye(k)
+                    g = rng.normal(size=x.shape) * 10.0
+                    h[0], h[1], h[2], h[3] = 0.0, -np.eye(k), 1.0, np.eye(k)
+                    g[0], g[3] = 0.0, np.where(np.arange(k) % 2, -1.0, 1.0)
+                    h[4:7] *= 1e-15
+                    g[4:7] *= 1e-15
+                    h[7:10] *= 1e15
+                    g[7:10] *= 1e15
+                    expected = cudaSolve(cp, ref, x, h, g, eq)
+                    xd, gd = cp.asarray(x), cp.asarray(g)
+                    hd = cp.asarray(h[:, *np.triu_indices(k)], order="C")
+                    tab = cp.empty((1,) if 24 <= k <= 56 else (17, k + 2, k + 2))
+                    out = cp.empty_like(xd)
+                    with self.subTest(K=k, gl=gl, eq=eq):
+                        kern["tile_solve"](
+                            (17,),
+                            (128,),
+                            (
+                                np.int32(17),
+                                np.int32(eq),
+                                xd,
+                                cp.asarray(functions.simplexBasis(k)),
+                                gd,
+                                hd,
+                                tab,
+                                out,
+                            ),
+                        )
+                        np.testing.assert_array_equal(out.get(), expected)
+                        np.testing.assert_array_equal(xd.get(), x)
+                        np.testing.assert_array_equal(gd.get(), g)
+                        np.testing.assert_array_equal(hd.get(), h[:, *np.triu_indices(k)])
+        gpu._releaseCuda(cp)
+
     def test_coupled_quadratics_match_independent_interior_and_bound_optima(self):
         cp = loadCupy()
         rng = np.random.default_rng(627)
@@ -254,7 +307,7 @@ class CudaSolverTest(unittest.TestCase):
     def test_tiled_solver_preserves_called_and_likelihood_maps(self):
         cp = loadCupy()
         rng = np.random.default_rng(629)
-        for k in (64, 128):
+        for k in (24, 32, 48, 56, 64, 128):
             p = rng.uniform(0.1, 0.9, (151, k))
             q = rng.dirichlet(np.ones(k), 157)
             x = rng.binomial(2, p @ q.T).astype(np.uint8)
@@ -275,7 +328,8 @@ class CudaSolverTest(unittest.TestCase):
                 for mixed in (False, True):
                     gpu._tiledMap(d, pp, qq, po, qo, mixed)
                     expected = po.get(), qo.get()
-                    with self.subTest(K=k, gl=gl, mixed=mixed), patch.dict(w, solve=ref):
+                    tab = cp.empty((w["n"], k + 2, k + 2))
+                    with self.subTest(K=k, gl=gl, mixed=mixed), patch.dict(w, solve=ref, tab=tab):
                         gpu._tiledMap(d, pp, qq, po, qo, mixed)
                         np.testing.assert_array_equal(po.get(), expected[0])
                         np.testing.assert_array_equal(qo.get(), expected[1])

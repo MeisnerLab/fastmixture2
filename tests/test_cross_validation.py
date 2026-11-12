@@ -217,11 +217,14 @@ class CrossValidationTest(unittest.TestCase):
                     "m_chunk": 64,
                     "n_chunk": 13,
                     "log": runtime.append,
+                    "progress": functions.initializationProgress(runtime.append),
                 },
             )
         text = console.getvalue()
         self.assertIn("Cross-validation using 3 folds.", text)
         self.assertIn("CV initialization: Independent masked SVD/ALS (leakage-free).", text)
+        self.assertIn("Fold 1/3\nAllele frequencies...", text)
+        self.assertIn("SVD passes:", text)
         self.assertIn("Cross-validation error (SD):", text)
         self.assertNotIn("Initial log-likelihood:", text)
         self.assertNotIn("Mini-batch QN warm-up", text)

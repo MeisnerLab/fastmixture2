@@ -123,12 +123,21 @@ def assertValid(p, q):
 
 ### Compare SVD spectra, subspaces and reconstruction without fixing vector signs
 def assertSvd(a, b, atol=2e-6, rtol=2e-6):
-    u, s, v = a
-    u0, s0, v0 = b
+    u, s, v = (np.asarray(x, dtype=np.float64) for x in a)
+    u0, s0, v0 = (np.asarray(x, dtype=np.float64) for x in b)
+    a, b = svdProduct((u, s, v)), svdProduct((u0, s0, v0))
     np.testing.assert_allclose(s, s0, atol=atol, rtol=rtol)
     for x, y in ((u, u0), (v, v0)):
         np.testing.assert_allclose(x @ x.T, y @ y.T, atol=atol, rtol=rtol)
-    np.testing.assert_allclose((u * s) @ v.T, (u0 * s0) @ v0.T, atol=atol, rtol=rtol)
+    np.testing.assert_allclose(a, b, atol=atol, rtol=rtol)
+
+
+### Reconstruct stored SVD factors without adding FP32 product rounding
+def svdProduct(factors):
+    u, s, v = (np.asarray(x, dtype=np.float64) for x in factors)
+    if not all(np.all(np.isfinite(x)) for x in (u, s, v)):
+        raise AssertionError("SVD factors must be finite")
+    return (u * s) @ v.T
 
 
 ### Check indexed GL rounding before sharing centered SVD input
@@ -153,7 +162,7 @@ def sharedAls():
     def factor(U, S, V, *args, **kw):
         if factors:
             np.testing.assert_allclose(
-                (U * S) @ V.T, (factors[0] * factors[1]) @ factors[2].T, atol=2e-6, rtol=2e-6
+                svdProduct((U, S, V)), svdProduct(factors), atol=2e-6, rtol=2e-6
             )
         else:
             factors.extend((U.copy(), S.copy(), V.copy()))

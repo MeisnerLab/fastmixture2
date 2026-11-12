@@ -6,6 +6,7 @@ import os
 import tempfile
 import unittest
 import weakref
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -41,6 +42,73 @@ def _cupy(free=0, total=16 << 30):
 
 ### Check GPU validation and allocation fallbacks
 class GpuSafetyTest(unittest.TestCase):
+    def test_cuda_scope_bounds_pinned_storage_and_cleans_up_after_errors(self):
+        for n in (1, 3):
+            for fail in (False, True):
+                cp, _, _ = _cupy(free=64 << 30, total=64 << 30)
+                cp.cuda.alloc_pinned_memory = MagicMock(
+                    side_effect=lambda size: np.empty(size, np.uint8)
+                )
+                ctx = self.assertRaisesRegex(ValueError, "scope failed") if fail else nullcontext()
+                with (
+                    self.subTest(threads=n, error=fail),
+                    patch.object(defaults, "GPU_TILE_BYTES", 128),
+                    ctx,
+                ):
+                    with ExitStack() as stack:
+                        gpu._cudaScope(cp, stack, n)
+                        scope = gpu._CUDA_SCOPE.get()
+                        pool = scope.get("pool")
+                        a = gpu._pinnedPair(cp, 64)
+                        refs = [weakref.ref(x) for x in a]
+                        self.assertIs(gpu._pinnedPair(cp, 32), a)
+                        del a
+                        b = gpu._pinnedPair(cp, 128)
+                        self.assertTrue(all(ref() is None for ref in refs))
+                        self.assertIs(gpu._pinnedPair(cp, 64), b)
+                        outside = gpu._pinnedPair(cp, 129)
+                        self.assertIs(scope["pin"][1], b)
+                        self.assertEqual(scope["pin"][0], 128)
+                        self.assertEqual(cp.cuda.alloc_pinned_memory.call_count, 6)
+                        refs = [weakref.ref(x) for x in b]
+                        del b, outside
+                        cp.empty_like = MagicMock(side_effect=MemoryError("Device buffer"))
+                        D = dict(
+                            cp=cp, np=np, M=10, N=28, K=3, fixed=False, B=np.empty((3, 7), np.uint8)
+                        )
+                        gpu._prepareAsyncTiles(D, cache=False)
+                        self.assertNotIn("pin", scope)
+                        self.assertNotIn("async_tiles", D)
+                        self.assertIsNone(D["B_host"])
+                        if fail:
+                            raise ValueError("scope failed")
+                self.assertIsNone(gpu._CUDA_SCOPE.get())
+                self.assertEqual(scope, {})
+                self.assertTrue(all(ref() is None for ref in refs))
+                if pool is not None:
+                    self.assertTrue(pool._shutdown)
+
+    def test_cuda_calls_reuse_scoped_workers_without_closing_the_pool(self):
+        cp, _, _ = _cupy()
+        G, P, Q, nrm = _state()
+        with (
+            patch.dict(os.environ, OMP_NUM_THREADS="3"),
+            patch.object(gpu, "_loadCupy", return_value=cp),
+        ):
+            with ExitStack() as stack:
+                gpu._cudaScope(cp, stack, 3)
+                pool = gpu._CUDA_SCOPE.get()["pool"]
+
+                def fit(*args):
+                    self.assertIs(args[7]["_copy_pool"], pool)
+                    return pool.submit(lambda: 42).result()
+
+                for _ in range(2):
+                    self.assertEqual(gpu._cudaRun(fit, G, P, Q, nrm, None, {}, None, False), 42)
+                    self.assertFalse(pool._shutdown)
+            self.assertTrue(pool._shutdown)
+        self.assertIsNone(gpu._CUDA_SCOPE.get())
+
     def test_gpu_mixed_release_preserves_exact_buffers_and_drops_owners(self):
         cp = object()
         drop = ("s32", "w32", "z32", "t32", "p32", "q32", "weights32", "outer32", "cast_outer")
@@ -200,7 +268,7 @@ class GpuSafetyTest(unittest.TestCase):
                     refs.append(weakref.ref(a))
                     return {"X": a}
 
-                def svd(*_args):
+                def svd(*_args, progress=None):
                     self.assertIsNotNone(refs[0]())
                     return np.ones((m, K - 1)), np.ones(K - 1), np.ones((N, K - 1))
 

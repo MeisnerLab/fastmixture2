@@ -4,6 +4,7 @@ __author__ = "Jonas Meisner"
 
 import ctypes as ct
 import mmap
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -580,6 +581,39 @@ class CpuScalingTest(unittest.TestCase):
 
 ### Check BLAS statistics, workspaces and threading
 class BlasTest(unittest.TestCase):
+    def test_wide_called_tiles_match_reference_with_two_threads(self):
+        from fastmixture2.main import setThreads
+
+        old = int(os.environ.get("OMP_NUM_THREADS", "1"))
+        rng = np.random.default_rng(9021)
+        m, n, k = 193, 1031, 3
+        x = rng.integers(0, 3, (m, n + 3), dtype=np.uint8)
+        x[::5, ::11] = 9
+        g = packGenotypes(x)
+        p = rng.uniform(0.2, 0.8, (m, k))
+        q = rng.dirichlet(np.ones(k), n)
+        h = p @ q.T
+        obs = x[:, 3:] != 9
+        d = np.where(obs, x[:, 3:], 0)
+        s = np.where(obs, d / h - (2 - d) / (1 - h), 0)
+        w = np.where(obs, d / h**2 + (2 - d) / (1 - h) ** 2, 0)
+        ref_g = s.T @ p
+        ref_h = np.einsum("ji,jk,jl->ikl", w, p, p)
+        ref_l = np.sum(np.where(obs, d * np.log(h) + (2 - d) * np.log1p(-h), 0))
+        try:
+            setThreads(2)
+            for scored in (False, True):
+                out = np.empty_like(q)
+                hh, gg = np.empty((n, k, k)), np.empty_like(q)
+                ll = cpuSqp(g["data"], p, q, out, hh, gg, True, samples=n + 3, n0=3, score=scored)
+                with self.subTest(scored=scored):
+                    np.testing.assert_allclose(gg, ref_g, atol=3e-13, rtol=3e-13)
+                    np.testing.assert_allclose(hh, ref_h, atol=3e-13, rtol=3e-13)
+                    if scored:
+                        np.testing.assert_allclose(ll, ref_l, atol=2e-8, rtol=2e-13)
+        finally:
+            setThreads(old)
+
     def test_mapped_read_ahead_preserves_maps_and_unsupported_fallback(self):
         for kind in ("packed", "likelihood"):
             G, P, Q, _ = makeEmFixture(kind, 139, 137, 5)
@@ -887,6 +921,85 @@ class BlasTest(unittest.TestCase):
                                     out[active], ref[active], atol=3e-12, rtol=3e-12
                                 )
                         P.flags.writeable = Q.flags.writeable = True
+
+    def test_large_p_product_cache_is_bounded_exact_and_fresh(self):
+        for kind in ("packed", "likelihood"):
+            for k, n in ((64, 4099), (128, 1031)):
+                G, P, Q, _ = makeEmFixture(kind, 67, n, k)
+                G["data"].flags.writeable = False
+                gl = kernels.isLikelihood(G)
+                data = (None, G["data"]) if gl else (G["data"], None)
+                pool, work = sqp.blasWorkspace(k, len(P), n, limit=512 << 20)
+                B = functions.simplexBasis(k)
+                ids = np.arange(len(P), dtype=np.uint32)
+                weights = ids % 4
+                P[weights == 0] = np.nan
+                P.flags.writeable = False
+                active = weights > 0
+                for changed in (False, True):
+                    if changed:
+                        Q = np.roll(Q, 1, axis=1)
+                    Q.flags.writeable = False
+                    ref = None
+                    for limit in (64 << 20, 512 << 20, work.nbytes):
+                        out = P.copy()
+                        H, g = np.full((len(P), k, k), np.nan), np.full_like(P, np.nan)
+                        with (
+                            self.subTest(kind=kind, K=k, changed=changed, limit=limit),
+                            pool.limit(limits=1, user_api="blas"),
+                            patch.object(np, "empty", wraps=np.empty) as alloc,
+                        ):
+                            sqp.updateBlas(
+                                *data,
+                                P,
+                                Q,
+                                out,
+                                H,
+                                g,
+                                B,
+                                work,
+                                False,
+                                gl,
+                                n,
+                                markers=ids,
+                                weights=weights,
+                                limit=limit,
+                                fold=1,
+                                folds=3,
+                                seed=71,
+                            )
+                        self.assertEqual(alloc.call_count, int(limit == 512 << 20))
+                        if alloc.call_count:
+                            shape = alloc.call_args.args[0]
+                            self.assertEqual(shape, (n, k * (k + 1) // 2))
+                            self.assertLessEqual(work.nbytes + np.prod(shape) * 8, limit)
+                        values = out[active], H[active], g[active]
+                        for a in values:
+                            self.assertTrue(np.isfinite(a).all())
+                        if ref is None:
+                            ref = tuple(a.copy() for a in values)
+                        else:
+                            for a, b in zip(values, ref, strict=True):
+                                np.testing.assert_allclose(a, b, atol=3e-12, rtol=3e-12)
+                        np.testing.assert_array_equal(out[~active], P[~active])
+
+    def test_maps_select_product_budgets_without_changing_projection(self):
+        for kind in ("packed", "likelihood"):
+            for k in (5, 32, 64):
+                G, P, Q, _ = makeEmFixture(kind, 67, 73, k)
+                for fixed in (False, True):
+                    S = functions.sqpState(P[:0] if fixed else P, Q, 17, 13, fixed=fixed)
+                    out = None if fixed else np.empty_like(P)
+                    with (
+                        self.subTest(kind=kind, K=k, fixed=fixed),
+                        patch.object(sqp, "updateBlas", wraps=sqp.updateBlas) as update,
+                    ):
+                        functions.sqpMap(G, P, Q, out, np.empty_like(Q), S)
+                    calls = [c for c in update.call_args_list if not c.args[9]]
+                    self.assertEqual(bool(calls), not fixed)
+                    for c in calls:
+                        limit = 512 << 20 if k >= 64 else 64 << 20
+                        self.assertEqual(c.kwargs["limit"], limit)
 
     def test_single_tile_skips_unused_product_cache(self):
         for k in (5, 16):

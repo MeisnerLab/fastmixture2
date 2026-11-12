@@ -12,13 +12,15 @@ from fastmixture2.main import THREAD_ENV
 
 ### Isolate native runtime settings from the rest of the suite
 class ThreadsTest(unittest.TestCase):
-    def runCode(self, code, nested=None):
+    def runCode(self, code, nested=None, limit=None):
         env = os.environ.copy()
         for key in THREAD_ENV:
             env[key] = "8"
         env["OMP_MAX_ACTIVE_LEVELS"] = "4"
         env["OMP_DYNAMIC"] = "TRUE"
         env.pop("OMP_NESTED", None)
+        if limit is not None:
+            env["OMP_THREAD_LIMIT"] = str(limit)
         if nested is not None:
             # Import-order checks initialize OpenMP after setThreads
             env.pop("LD_PRELOAD", None)
@@ -26,6 +28,30 @@ class ThreadsTest(unittest.TestCase):
         res = subprocess.run([sys.executable, "-c", code], env=env, text=True, capture_output=True)
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertNotIn("OMP: Info #268", res.stderr)
+
+    def test_packed_svd_reduces_only_the_actual_worker_team(self):
+        self.runCode(
+            """
+import numpy as np
+from fastmixture2 import shared, svd
+
+shared.setThreads(4)
+m, n, k = 257, 1031, 3
+b = np.arange(m * ((n + 3) // 4), dtype=np.uint32).astype(np.uint8).reshape(m, -1)
+f = np.full(m, 0.25, np.float32)
+x = np.empty((m, n), np.float32)
+svd.plinkChunkPacked(b, x, f, n, 0)
+a = np.random.default_rng(8754).standard_normal((m, k), dtype=np.float32)
+h = np.empty((n, k), np.float32)
+work = svd.packedWorkspace(m, n, k, False, 1 << 30, 64 << 20, True)
+assert work is not None and work.shape[0] in (1, 4)
+work.fill(np.nan)
+svd.packedProducts(b, f, a, np.empty_like(h), h, work, 0)
+np.testing.assert_allclose(h, x.astype(float).T @ a.astype(float), atol=3e-5, rtol=3e-6)
+assert np.isnan(work[1:]).all()
+""",
+            limit=1,
+        )
 
     def test_deprecated_nesting_setting_is_removed_before_native_imports(self):
         code = """

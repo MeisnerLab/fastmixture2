@@ -36,6 +36,38 @@ M, N, K, G, P, Q, BLOCK = makeFixture()
 
 ### Check GPU planning with CPU test doubles
 class GpuCalledTest(unittest.TestCase):
+    def test_shared_scores_preserve_native_routes_and_reuse_symbols(self):
+        for K, N, gl in ((5, 4099, False), (16, 73, False), (16, 4099, False), (16, 4099, True)):
+            base, tiled = MagicMock(), MagicMock()
+            block = gpu._kernelConfiguration(K)[0]
+            D = {
+                "cp": object(),
+                "np": np,
+                "K": K,
+                "N": N,
+                "L": (N + 3) // 4,
+                "gl": gl,
+                "block": block,
+                "like_mem": block * 8,
+                "like": base,
+            }
+            P, Q, out = np.empty((7, K)), np.empty((N, K)), np.empty(7)
+            with (
+                self.subTest(K=K, N=N, gl=gl),
+                patch.object(
+                    gpu, "_compileKernels", return_value=({"packed_loglike_shared": tiled}, 0.0)
+                ) as compile,
+            ):
+                for _ in range(2):
+                    gpu._scoreTile(D, None, P, Q, out)
+                shared = K == 16 and N >= 1024 and not gl
+                self.assertEqual(compile.call_count, int(shared))
+                self.assertEqual(tiled.call_count, 2 if shared else 0)
+                self.assertEqual(base.call_count, 0 if shared else 2)
+                fn = tiled if shared else base
+                self.assertEqual(fn.call_args.args[0], (2,) if shared else (7,))
+                self.assertEqual(fn.call_args.args[1], (block * (4 if shared else 1),))
+
     def test_gpu_small_resident_blas_dispatch_depends_only_on_k_and_precision(self):
         cp = SimpleNamespace(
             asarray=np.asarray,
@@ -792,6 +824,54 @@ class GpuCalledTest(unittest.TestCase):
 
 ### Compare called-genotype CUDA and CPU results
 class CudaCalledTest(unittest.TestCase):
+    def test_shared_scores_preserve_resident_and_streamed_cv_rows(self):
+        cp = loadCupy()
+        M, N, K = 67, 1099, 16
+        rng = np.random.default_rng(31951)
+        x = rng.integers(0, 3, (M, N), dtype=np.uint8)
+        x[2::13], x[:, 7] = 9, 9
+        G = kernels.foldView(packGenotypes(x), 1, 3, 31951)
+        P = rng.uniform(0.1, 0.9, (M, K))
+        Q = rng.dirichlet(np.ones(K), N)
+        ref = kernels.loglikeMissing(G, P, Q)
+        for mode in ("resident", "streamed"):
+            if mode == "resident":
+                D = gpu._residentBackend(cp, np, G, P, Q)
+            else:
+                D = gpu._streamedBackend(
+                    cp, np, G, P, Q, max_bytes=5 * G["data"][0].nbytes, exact=True, prefetch=False
+                )
+            with self.subTest(mode=mode):
+                L = D["likelihood"](D, D["P"], D["Q"])
+                self.assertIn("like_shared", D)
+                np.testing.assert_allclose(L, ref, atol=1e-8, rtol=3e-14)
+
+    def test_shared_scores_preserve_grouping_bounds_missing_calls_and_tails(self):
+        cp = loadCupy()
+        K, block = 16, gpu._kernelConfiguration(16)[0]
+        names = ("packed_loglike", "packed_loglike_shared")
+        kern, _ = gpu._compileKernels(cp, K, block, names)
+        rng = np.random.default_rng(31241)
+        for M, N in ((1, 1), (3, 31), (4, 32), (5, 33), (7, 257), (17, 1024), (19, 4101)):
+            P = rng.uniform(0.1, 0.9, (M, K))
+            P[0] = 1e-5
+            if M > 1:
+                P[1] = 1.0 - 1e-5
+            Q = rng.dirichlet(np.ones(K), N)
+            x = rng.integers(0, 3, (M, N), dtype=np.uint8)
+            x[2::7] = 9
+            x[::3, ::13] = 9
+            G = packGenotypes(x)
+            with self.subTest(M=M, N=N), cp.cuda.Stream(non_blocking=True):
+                p, q, B = cp.asarray(P), cp.asarray(Q), cp.asarray(G["data"])
+                ref, out = cp.empty(M), cp.empty(M)
+                args = (B, np.int32(M), np.int32(N), np.int32(G["data"].shape[1]), p, q)
+                kern["packed_loglike"]((M,), (block,), (*args, ref), shared_mem=block * 8)
+                kern["packed_loglike_shared"](
+                    ((M + 3) // 4,), (block * 4,), (*args, out), shared_mem=block * 8
+                )
+                np.testing.assert_array_equal(out.get(), ref.get())
+
     def test_cuda_grouped_scores_allow_stationary_called_convergence(self):
         loadCupy()
         m, n, k = 7, 4099, 5

@@ -24,6 +24,23 @@ def printProgress(it, L, sec):
     printTiming(f"({it})\tLog-like: {L:.6f}", sec)
 
 
+### Report initialization stages and throttle repeated counters
+def initializationProgress(log):
+    phase, lap = None, 0.0
+
+    def report(name, n=None, total=None):
+        nonlocal phase, lap
+        now = time()
+        if name == phase and n is not None and n < total and now - lap < 5.0:
+            return
+        phase, lap = name, now
+        text = f"{name}..." if n is None else f"{name}: {n}/{total}"
+        print(text, flush=True)
+        log(text)
+
+    return report
+
+
 ### Append a runtime detail to the log
 def logInfo(run, val):
     out = run.get("log")
@@ -468,7 +485,13 @@ def sqpState(P, Q, m_chunk=defaults.SQP_MARKER_CHUNK, n_chunk=None, fixed=False,
         "gq": np.empty((n_chunk, K)),
     }
     if score:
-        S["q"] = np.empty_like(Q)
+        # Cached Q is consumed before P statistics are reused
+        h = S["hp"]
+        S["q"] = (
+            h.reshape(-1)[: Q.size].reshape(Q.shape)
+            if h is not None and h.size >= Q.size
+            else np.empty_like(Q)
+        )
     return S
 
 
@@ -571,6 +594,12 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
         if P_out is None:
             return ll if score else None
 
+        # Cache large outer-product tiles within the marker budget
+        limit = (
+            defaults.SQP_MARKER_WORKSPACE_BYTES
+            if Q.shape[1] >= 64
+            else defaults.SQP_BLAS_WORKSPACE_BYTES
+        )
         c = S["m"]
         for b in range(0, P.shape[0], c):
             e = min(b + c, P.shape[0])
@@ -602,6 +631,7 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
                 markers=u,
                 weights=w,
                 rows=rows if markers is not None or rows is None else rows[b:e],
+                limit=limit,
             )
         return ll if score else None
 
@@ -681,7 +711,7 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
         score=(
             y is None
             and Q.shape[1] < sqp.CHOLESKY_MIN_COMPONENTS
-            and Q.nbytes <= defaults.SQP_BLAS_WORKSPACE_BYTES
+            and Q.nbytes <= defaults.SQP_MARKER_WORKSPACE_BYTES
         ),
     )
     S["split"] = not subset and P.shape[0] > defaults.INITIALIZATION_MARKERS
@@ -771,6 +801,8 @@ def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
             now = time()
             if not quiet:
                 printProgress(n, L, now - lap)
+            elif "phase" in run and run.get("progress") is not None:
+                run["progress"](run["phase"], it, n_it)
             lap = now
         if dL <= tole * nrm:
             conv = True
@@ -978,6 +1010,8 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
             now = time()
             if not quiet:
                 printProgress(n, L, now - lap)
+            elif "phase" in run and run.get("progress") is not None:
+                run["progress"](run["phase"], it, n_it)
             lap = now
 
         if conv:
@@ -1023,7 +1057,9 @@ def restartRun(G, P, Q, q_nrm, rng, run, res, n):
 
         limit = defaults.GPU_SVD_WORKSPACE_BYTES
         project = gpu.projectP
-    opt = {key: run[key] for key in ("iter", "tole", "check", "gpu") if key in run}
+    opt = {key: run[key] for key in ("iter", "tole", "check", "gpu", "scratch") if key in run}
+    if (log := run.get("scratch_log", run.get("log"))) is not None:
+        opt["scratch_log"] = log
     opt["quiet"] = True
     keep = [(P, Q, res["like"])] * (2 if K >= 3 else 1)
     best, win, choice = res, None, "original fit"

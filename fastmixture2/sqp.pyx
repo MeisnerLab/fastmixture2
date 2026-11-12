@@ -1,7 +1,7 @@
 # cython: language_level=3
 # cython: boundscheck=False, wraparound=False, initializedcheck=False
 # cython: cdivision=True
-"""Bounded SQP statistics and quadratic-program kernels."""
+"""Bounded CPU statistics, EM maps and quadratic programs."""
 
 __author__ = "Jonas Meisner"
 
@@ -229,6 +229,30 @@ cdef extern from *:
     #endif
     #endif
 
+    // Bound scalar scratch even when Q tiles span more than 128 samples.
+    static inline void fm_sqp_scalar(
+            const uint8_t *row, ptrdiff_t start, int n,
+            double *t, double *w, double *v, int scored) {
+        double d[128], a[128];
+        for (int b = 0; b < n; b += 128) {
+            const int size = n - b < 128 ? n - b : 128;
+            fm_sqp_decode(row, start + b, size, d, a);
+            #pragma omp simd
+            for (int i = 0; i < size; ++i) {
+                const int j = b + i;
+                double h = t[j], u = 1.0 - h;
+                if (scored) v[j] = d[i] + a[i] > 0.0
+                        ? (d[i] > 0.0 ? h : u) * (d[i] > 1.0 ? h : u) : 1.0;
+                h = fmin(fmax(h, 1e-10), 1.0 - 1e-10);
+                u = 1.0 - h;
+                const double inv = 1.0 / (h * u), ih = u * inv, ia = h * inv;
+                const double s1 = d[i] * ih, s0 = a[i] * ia;
+                t[j] = s1 - s0;
+                w[j] = s1 * ih + s0 * ia;
+            }
+        }
+    }
+
     static inline void fm_sqp_values(
             const uint8_t *row, ptrdiff_t start, int n,
             double *t, double *w) {
@@ -241,18 +265,7 @@ cdef extern from *:
             return;
         }
         #endif
-        double d[128], a[128];
-        fm_sqp_decode(row, start, n, d, a);
-        #pragma omp simd
-        for (int i = 0; i < n; ++i) {
-            const double h = fmin(fmax(t[i], 1e-10), 1.0 - 1e-10);
-            const double u = 1.0 - h;
-            const double inv = 1.0 / (h * u);
-            const double ih = u * inv, ia = h * inv;
-            const double s1 = d[i] * ih, s0 = a[i] * ia;
-            t[i] = s1 - s0;
-            w[i] = s1 * ih + s0 * ia;
-        }
+        fm_sqp_scalar(row, start, n, t, w, NULL, 0);
         #endif
     }
 
@@ -268,21 +281,7 @@ cdef extern from *:
             return;
         }
         #endif
-        double d[128], a[128];
-        fm_sqp_decode(row, start, n, d, a);
-        #pragma omp simd
-        for (int i = 0; i < n; ++i) {
-            double h = t[i], u = 1.0 - h;
-            v[i] = d[i] + a[i] > 0.0
-                    ? (d[i] > 0.0 ? h : u) * (d[i] > 1.0 ? h : u) : 1.0;
-            h = fmin(fmax(h, 1e-10), 1.0 - 1e-10);
-            u = 1.0 - h;
-            const double inv = 1.0 / (h * u);
-            const double ih = u * inv, ia = h * inv;
-            const double s1 = d[i] * ih, s0 = a[i] * ia;
-            t[i] = s1 - s0;
-            w[i] = s1 * ih + s0 * ia;
-        }
+        fm_sqp_scalar(row, start, n, t, w, v, 1);
         #endif
     }
 
@@ -796,31 +795,10 @@ cdef inline int _sampleTile(Py_ssize_t N, int nt) noexcept nogil:
     return min(64, max(8, ((N + n - 1) // n + 7) // 8 * 8))
 
 
-### Bind SciPy BLAS lazily and bound the tile scratch across workers
-def blasWorkspace(
-        int K, int M, int N, bint fixed=False,
-        Py_ssize_t limit=64 << 20, bint score=False
-    ):
+### Bind portable BLAS once for SQP and EM
+cdef void _bindBlas() except *:
     global _blas32, _blas64, _blas_pool, _blas_parallel
-    import numpy as np
-
-    if not 1 <= K <= K_MAX or N <= 0 or M < 0:
-        raise ValueError("Invalid BLAS workspace dimensions")
-    cdef:
-        int kp = K * (K + 1) // 2
-        int nt = max(1, omp.omp_get_max_threads())
-        int ti = _sampleTile(N, nt)
-        int tiles = (<Py_ssize_t>N + ti - 1) // ti
-        Py_ssize_t width = 2 * 64 * 64 + 64 * kp + 64 * (kp + K) + 64 * K
-        object cap, info
-    if not fixed:
-        tiles = max(tiles, (<Py_ssize_t>M + 63) // 64)
-        width = max(width, 2 * 64 * 128 + 128 * kp + 64 * (kp + K) + 64 * K)
-    if score and fixed:
-        width += 64 * 64 * 17 // 16
-    if limit < width * 8:
-        raise ValueError("BLAS workspace limit cannot hold one tile")
-    nt = min(nt, max(1, tiles), limit // (width * 8))
+    cdef object cap, info
     if _blas_pool is None:
         import ctypes
         import scipy
@@ -845,6 +823,38 @@ def blasWorkspace(
 
         # Older Accelerate versions cannot disable inner BLAS teams
         _blas_parallel = fm_blas_init() != 0
+
+
+### Share the serial BLAS controller with initialization kernels
+def blasPool():
+    _bindBlas()
+    return _blas_pool
+
+
+### Bind SciPy BLAS lazily and bound the tile scratch across workers
+def blasWorkspace(
+        int K, int M, int N, bint fixed=False,
+        Py_ssize_t limit=64 << 20, bint score=False
+    ):
+    import numpy as np
+
+    if not 1 <= K <= K_MAX or N <= 0 or M < 0:
+        raise ValueError("Invalid BLAS workspace dimensions")
+    cdef:
+        int kp = K * (K + 1) // 2
+        int nt = max(1, omp.omp_get_max_threads())
+        int ti = _sampleTile(N, nt)
+        int tiles = (<Py_ssize_t>N + ti - 1) // ti
+        Py_ssize_t width = 2 * 64 * 64 + 64 * kp + 64 * (kp + K) + 64 * K
+    if not fixed:
+        tiles = max(tiles, (<Py_ssize_t>M + 63) // 64)
+        width = max(width, 2 * 64 * 128 + 128 * kp + 64 * (kp + K) + 64 * K)
+    if score and fixed:
+        width += 64 * 64 * 17 // 16
+    if limit < width * 8:
+        raise ValueError("BLAS workspace limit cannot hold one tile")
+    nt = min(nt, max(1, tiles), limit // (width * 8))
+    _bindBlas()
     return _blas_pool, np.empty((nt, width))
 
 
@@ -1039,7 +1049,8 @@ def updateBlas(
         Py_ssize_t samples, Py_ssize_t n0=0, Py_ssize_t m0=0,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0, f64 radius=0.02,
         const u32[::1] markers=None, const u32[::1] weights=None, bint score=False,
-        const uintptr_t[::1] rows=None, bint split=True, Py_ssize_t ahead=0
+        const uintptr_t[::1] rows=None, bint split=True, Py_ssize_t ahead=0,
+        Py_ssize_t limit=64 << 20
     ):
     cdef:
         int M = P.shape[0], N = Q.shape[0], K = Q.shape[1], kp = K * (K + 1) // 2
@@ -1140,7 +1151,7 @@ def updateBlas(
     # Cache reused products within the worker memory budget
     nr = P.shape[0] if q_side else N
     if not wide and tiles > 1 and (not q_side or (K >= 16 and ms == NULL)) and (
-            8 * (nr * <Py_ssize_t>kp + work.shape[0] * work.shape[1]) <= 64 << 20
+            8 * (nr * <Py_ssize_t>kp + work.shape[0] * work.shape[1]) <= limit
         ):
         import numpy as np
         try:
@@ -1310,3 +1321,377 @@ def updateBlas(
         for blk in range(tiles):
             total += parts[blk]
         return total
+
+
+cdef extern from *:
+    """
+    // Retain the low bits of each Q sum under fast-math.
+    static inline double fm_em_qc(const double *q, int k) {
+        double sum = 0.0, c = 0.0;
+        volatile double y, t, z;
+        for (int i = 0; i < k; ++i) {
+            y = q[i] - c;
+            t = sum + y;
+            z = t - sum;
+            c = z - y;
+            sum = t;
+        }
+        return (1.0 - sum) + c;
+    }
+
+    // Avoid cancellation in one minus a frequency near one.
+    static inline void fm_em_complement(
+            const double *p, const double *q, const double *qc, int k,
+            int n, const double *h, double *u) {
+        for (int i = 0; i < n; ++i) {
+            double v = 1.0 - h[i];
+            if (v < 1e-3) {
+                v = qc[i];
+                for (int j = 0; j < k; ++j) v += (1.0 - p[j]) * q[i * k + j];
+            }
+            u[i] = v;
+        }
+    }
+
+    #if FM_AVX2
+    static inline FM_TARGET_AVX2 int fm_em_values_avx2(
+            int n, double *s, double *a, double *b, double *bias, double w, const double *u) {
+        const __m256d wt = _mm256_set1_pd(w);
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            const __m256d h = _mm256_loadu_pd(s + i);
+            const __m256d x = _mm256_div_pd(_mm256_loadu_pd(a + i), h);
+            const __m256d y = _mm256_div_pd(_mm256_loadu_pd(b + i), _mm256_loadu_pd(u + i));
+            _mm256_storeu_pd(a + i, x);
+            _mm256_storeu_pd(b + i, y);
+            _mm256_storeu_pd(s + i, _mm256_mul_pd(wt, _mm256_sub_pd(x, y)));
+            _mm256_storeu_pd(bias + i, _mm256_add_pd(_mm256_loadu_pd(bias + i), _mm256_mul_pd(wt, y)));
+        }
+        return i;
+    }
+    #endif
+    #if FM_NEON
+    static inline int fm_em_values_neon(
+            int n, double *s, double *a, double *b, double *bias, double w, const double *u) {
+        const float64x2_t wt = vdupq_n_f64(w);
+        int i = 0;
+        for (; i + 2 <= n; i += 2) {
+            const float64x2_t h = vld1q_f64(s + i);
+            const float64x2_t x = vdivq_f64(vld1q_f64(a + i), h);
+            const float64x2_t y = vdivq_f64(vld1q_f64(b + i), vld1q_f64(u + i));
+            vst1q_f64(a + i, x);
+            vst1q_f64(b + i, y);
+            vst1q_f64(s + i, vmulq_f64(wt, vsubq_f64(x, y)));
+            vst1q_f64(bias + i, vaddq_f64(vld1q_f64(bias + i), vmulq_f64(wt, y)));
+        }
+        return i;
+    }
+    #endif
+
+    // Decode dosage and its complement before vector float64 reciprocals.
+    static inline void fm_em_values(
+            const uint8_t *row, ptrdiff_t start, int n,
+            double *s, double *a, double *b, double *bias, double w, const double *u) {
+        fm_sqp_decode(row, start, n, a, b);
+        int i = 0;
+        #if FM_AVX2
+        if (fm_avx2) i = fm_em_values_avx2(n, s, a, b, bias, w, u);
+        #elif FM_NEON
+        i = fm_em_values_neon(n, s, a, b, bias, w, u);
+        #endif
+        for (; i < n; ++i) {
+            const double h = s[i];
+            a[i] /= h;
+            b[i] /= u[i];
+            s[i] = w * (a[i] - b[i]);
+            bias[i] += w * b[i];
+        }
+    }
+
+    // Preserve the native posterior ratios at the current frequency.
+    static inline void fm_em_gl_ratio(const float *gl, double h, double u, double *a, double *b) {
+        const double l0 = gl[0], l1 = gl[1], l2 = gl[2];
+        const double w1 = 2.0 * l1 * h * u, w2 = l2 * h * h;
+        const double den = l0 * u * u + w1 + w2;
+        if (den < 1e-300) {
+            const double d = (w1 + 2.0 * w2) / 1e-300;
+            *a = d / h;
+            *b = (2.0 - d) / u;
+        } else {
+            const double inv = 2.0 / den;
+            *a = (l1 * u + l2 * h) * inv;
+            *b = (l0 * u + l1 * h) * inv;
+        }
+    }
+
+    static inline void fm_em_gl_values(
+            const float *gl, int n, double *s, double *a,
+            double *b, double *bias, double w, const double *u) {
+        for (int i = 0; i < n; ++i) {
+            const float *x = gl + 3 * i;
+            if (x[0] == x[1] && x[1] == x[2]) {
+                a[i] = b[i] = s[i] = 0.0;
+            } else {
+                const double h = fmin(fmax(s[i], 1e-5), 1.0 - 1e-5);
+                fm_em_gl_ratio(x, h, h == s[i] ? u[i] : 1.0 - h, a + i, b + i);
+                s[i] = w * (a[i] - b[i]);
+                bias[i] += w * b[i];
+            }
+        }
+    }
+    """
+    f64 fm_em_qc(const f64*, int) noexcept nogil
+    void fm_em_complement(
+        const f64*, const f64*, const f64*, int, int, const f64*, f64*
+    ) noexcept nogil
+    void fm_em_values(
+        const u8*, Py_ssize_t, int, f64*, f64*, f64*, f64*, f64, const f64*
+    ) noexcept nogil
+    void fm_em_gl_ratio(const f32*, f64, f64, f64*, f64*) noexcept nogil
+    void fm_em_gl_values(
+        const f32*, int, f64*, f64*, f64*, f64*, f64, const f64*
+    ) noexcept nogil
+
+
+### Share FP64 BLAS and bound simultaneous EM scratch
+def emWorkspace(
+        int K, Py_ssize_t M, Py_ssize_t N, bint fixed=False,
+        Py_ssize_t limit=64 << 20
+    ):
+    import numpy as np
+    cdef:
+        int nt = min(omp.omp_get_max_threads(), N)
+        Py_ssize_t width = 3 * 128 * 128 + (1 if fixed else 3) * 128 * K + 128
+        Py_ssize_t span = N * (K + 1)
+        bint private
+    if not 1 <= K <= K_MAX or M <= 0 or N <= 0 or nt < 1:
+        raise ValueError("Invalid EM workspace dimensions")
+    _bindBlas()
+    if not _blas_parallel:
+        return None
+    private = M >= 128 * nt and 8 * (nt * (width + span) + N) <= limit
+    if not private:
+        nt = min(nt, max(0, (limit - 16 * N) // (8 * width)))
+        if nt == 0:
+            return None
+    sums = np.empty((nt, span)) if private else np.empty((1, N))
+    return _blas_pool, np.empty((nt, width)), sums, np.empty(N)
+
+
+### Pack selected factors while ignoring zero marker counts
+cdef inline const f64* _emBasis(
+        const f64[:, ::1] P, int j0, int jm, f64* buf,
+        const u32[::1] markers, const u32[::1] weights
+    ) noexcept nogil:
+    cdef int j, k, row, K = P.shape[1]
+    if markers is None and weights is None:
+        return &P[j0, 0]
+    for j in range(jm):
+        row = j0 + j if markers is None else markers[j0 + j]
+        for k in range(K):
+            buf[j * K + k] = (
+                0.0 if weights is not None and weights[j0 + j] == 0 else P[row, k]
+            )
+    return buf
+
+
+### Form likelihood ratios with the original missing and CV masks
+cdef inline void _emValues(
+        const u8[:, ::1] G, const f32[:, :, ::1] L,
+        int j0, int i0, int jm, int ni, int N,
+        f64* s, f64* ab, f64* bias, const f64* p, const f64* q,
+        const f64* qc, int K, f64* u, const u32[::1] markers,
+        const u32[::1] weights, Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
+        const uintptr_t[::1] rows
+    ) noexcept nogil:
+    cdef:
+        int j, i, marker
+        u32 w = 1
+        bint gl = L is not None
+        f64 h, v, a = 0.0, b = 0.0
+        f64* aa
+        f64* bb
+        f64* ss
+        u8 d
+    for j in range(jm):
+        marker = j0 + j if markers is None else markers[j0 + j]
+        w = 1 if weights is None else weights[j0 + j]
+        aa, bb, ss = ab + j * ni, ab + (jm + j) * ni, s + j * ni
+        if w == 0:
+            for i in range(ni):
+                aa[i] = bb[i] = ss[i] = 0.0
+            continue
+        fm_em_complement(p + j * K, q, qc, K, ni, ss, u)
+        if fold < 0:
+            if gl:
+                fm_em_gl_values(&L[marker, i0, 0], ni, ss, aa, bb, bias, w, u)
+            else:
+                fm_em_values(packedRow(G, rows, marker), i0, ni, ss, aa, bb, bias, w, u)
+        else:
+            for i in range(ni):
+                if heldOut(marker, i0 + i, N, fold, folds, seed):
+                    aa[i] = bb[i] = ss[i] = 0.0
+                    continue
+                h = ss[i]
+                if gl:
+                    if flatLikelihood(
+                            L[marker, i0 + i, 0], L[marker, i0 + i, 1],
+                            L[marker, i0 + i, 2]
+                        ):
+                        aa[i] = bb[i] = ss[i] = 0.0
+                        continue
+                    v = min(max(h, 1e-5), 1.0 - 1e-5)
+                    fm_em_gl_ratio(
+                        &L[marker, i0 + i, 0], v, u[i] if h == v else 1.0 - v, &a, &b
+                    )
+                else:
+                    d = decodePacked(packedRow(G, rows, marker), i0 + i)
+                    if d == 9:
+                        aa[i] = bb[i] = ss[i] = 0.0
+                        continue
+                    a, b = d / h, (2.0 - d) / u[i]
+                aa[i], bb[i], ss[i] = a, b, w * (a - b)
+                bias[i] += w * b
+
+
+### Multiply one simultaneous EM tile without Hessian products
+cdef inline void _emTile(
+        const u8[:, ::1] G, const f32[:, :, ::1] L,
+        const f64* p, const f64[:, ::1] Q, int j0, int i0, int jm, int ni,
+        f64* h, f64* ab, f64* bias, f64* qt, f64* stat,
+        bint fixed, f64 beta, const f64* qc, f64* u,
+        const u32[::1] markers, const u32[::1] weights,
+        Py_ssize_t fold, Py_ssize_t folds, uint64_t seed, const uintptr_t[::1] rows
+    ) noexcept nogil:
+    cdef int K = Q.shape[1]
+    _gemm('N', 'T', jm, ni, K, p, K, &Q[i0, 0], K, 0.0, h, ni)
+    _emValues(
+        G, L, j0, i0, jm, ni, Q.shape[0], h, ab, bias, p, &Q[i0, 0],
+        qc, K, u, markers, weights, fold, folds, seed, rows
+    )
+    _gemm('T', 'N', ni, K, jm, h, ni, p, K, 1.0, qt, K)
+    if not fixed:
+        _gemm('N', 'N', 2 * jm, K, ni, ab, ni, &Q[i0, 0], K, beta, stat, K)
+
+
+### Finish selected P rows from their two posterior sums
+cdef inline void _emP(
+        const f64[:, ::1] P, f64[:, ::1] out, int j0, int jm,
+        const f64* stat, int span, const u32[::1] markers, const u32[::1] weights
+    ) noexcept nogil:
+    cdef int j, k, row, K = P.shape[1]
+    cdef f64 p, a, b, den
+    for j in range(jm):
+        if weights is not None and weights[j0 + j] == 0:
+            continue
+        row = j0 + j if markers is None else markers[j0 + j]
+        for k in range(K):
+            p = P[row, k]
+            a, b = stat[j * K + k], stat[(span + j) * K + k]
+            den = p * a + (1.0 - p) * b
+            out[row, k] = min(max(p * a / den, 1e-5), 1.0 - 1e-5) if den > 0.0 else p
+
+
+### Apply bounded simultaneous EM with sample or marker ownership
+def updateEm(
+        const u8[:, ::1] G, const f32[:, :, ::1] L,
+        const f64[:, ::1] P, f64[:, ::1] out, const f64[:, ::1] Q, f64[:, ::1] T,
+        f64[:, ::1] work, f64[:, ::1] sums, f64[::1] qc, const u32[::1] markers=None,
+        const u32[::1] weights=None, Py_ssize_t fold=-1, Py_ssize_t folds=1,
+        uint64_t seed=0, const uintptr_t[::1] rows=None
+    ):
+    cdef:
+        int M = P.shape[0] if markers is None else markers.shape[0]
+        int N = Q.shape[0], K = Q.shape[1]
+        int tj = 128, ti = 128, off = 3 * 128 * 128
+        int nt = work.shape[0]
+        int tid = 0, threads = 0, mode = 0, blk = 0, nb = 0, j0 = 0, i0 = 0
+        int blocks = (M + tj - 1) // tj
+        int team[1]
+        int jm = 0, ni = 0, beg = 0, end = 0, j = 0, k = 0, t = 0
+        bint fixed = out is None, sample = sums.shape[1] == N
+        const f64* p = NULL
+        f64* h = NULL
+        f64* ab = NULL
+        f64* stat = NULL
+        f64* qt = NULL
+        f64* bias = NULL
+        f64* buf = NULL
+        f64* u = NULL
+        f64 beta = 0.0
+    if _blas32 == NULL and _blas64 == NULL:
+        raise RuntimeError("Create the EM workspace before updating")
+    if nt < 1 or work.shape[1] < off + (1 if fixed else 3) * tj * K + ti:
+        raise ValueError("Invalid EM workspace")
+    with nogil, parallel(num_threads=nt):
+        mode = fm_blas_serial()
+        tid = omp.omp_get_thread_num()
+        threads = omp.omp_get_num_threads()
+        if tid == 0:
+            team[0] = threads
+        h = &work[tid, 0]
+        ab = h + tj * ti
+        stat = ab + 2 * tj * ti
+        buf = stat if fixed else stat + 2 * tj * K
+        u = buf + tj * K
+        beg, end = N * tid // threads, N * (tid + 1) // threads
+        for i0 in range(beg, end):
+            qc[i0] = fm_em_qc(&Q[i0, 0], K)
+        fm_sqp_barrier()
+        if sample:
+            beg, end = N * tid // threads, N * (tid + 1) // threads
+            bias = &sums[0, 0]
+            for i0 in range(beg, end):
+                bias[i0] = 0.0
+            for blk in range((M + tj - 1) // tj):
+                j0 = blk * tj
+                jm = min(tj, M - j0)
+                p = _emBasis(P, j0, jm, buf, markers, weights)
+                beta = 0.0
+                for nb in range((end - beg + ti - 1) // ti):
+                    i0 = beg + nb * ti
+                    ni = min(ti, end - i0)
+                    _emTile(
+                        G, L, p, Q, j0, i0, jm, ni, h, ab, bias + i0, &T[i0, 0],
+                        stat, fixed, beta, &qc[i0], u, markers, weights, fold, folds, seed, rows
+                    )
+                    beta = 1.0
+                if not fixed:
+                    fm_sqp_barrier()
+                    for j in range(jm * tid // threads, jm * (tid + 1) // threads):
+                        for k in range(K):
+                            for t in range(1, threads):
+                                work[0, off + j * K + k] += work[t, off + j * K + k]
+                                work[0, off + (jm + j) * K + k] += work[t, off + (jm + j) * K + k]
+                        _emP(P, out, j0 + j, 1, &work[0, off + j * K], jm, markers, weights)
+                fm_sqp_barrier()
+            for i0 in range(beg, end):
+                for k in range(K):
+                    T[i0, k] += bias[i0]
+        else:
+            qt = &sums[tid, 0]
+            bias = qt + N * K
+            for nb in range(N * (K + 1)):
+                qt[nb] = 0.0
+            for blk in range(blocks * tid // threads, blocks * (tid + 1) // threads):
+                j0 = blk * tj
+                jm = min(tj, M - j0)
+                p = _emBasis(P, j0, jm, buf, markers, weights)
+                beta = 0.0
+                for nb in range((N + ti - 1) // ti):
+                    i0 = nb * ti
+                    ni = min(ti, N - i0)
+                    _emTile(
+                        G, L, p, Q, j0, i0, jm, ni, h, ab, bias + i0, qt + i0 * K,
+                        stat, fixed, beta, &qc[i0], u, markers, weights, fold, folds, seed, rows
+                    )
+                    beta = 1.0
+                if not fixed:
+                    _emP(P, out, j0, jm, stat, jm, markers, weights)
+        fm_blas_restore(mode)
+    if not sample:
+        with nogil:
+            for i0 in prange(N, schedule='static'):
+                for k in range(K):
+                    for t in range(team[0]):
+                        T[i0, k] += sums[t, i0 * K + k] + sums[t, N * K + i0]

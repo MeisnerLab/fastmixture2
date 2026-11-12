@@ -8,7 +8,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import _unpack, cpuSqp, foldMask, makeEmFixture, packGenotypes
 
-from fastmixture2 import functions, kernels, sqp
+from fastmixture2 import defaults, functions, kernels, sqp
 
 
 ### Include bounds, missing calls and difficult likelihood triplets
@@ -71,6 +71,59 @@ def update(g, p, q, score, cols, fold=(-1, 1, 0)):
 
 
 class SqpScoringTest(unittest.TestCase):
+    def test_score_cache_borrows_p_statistics_and_is_consumed_before_overwrite(self):
+        _, g, p, q = fixture("packed")
+        for fixed, m in ((False, 73), (False, 11), (True, 73)):
+            with self.subTest(fixed=fixed, m=m):
+                a = p[:0] if fixed else p
+                s = functions.sqpState(a, q, m, 17, fixed=fixed, score=True)
+                ref = functions.sqpState(a, q, m, 17, fixed=fixed)
+                self.assertEqual(np.shares_memory(s["q"], s["hp"]), not fixed and m == 73)
+                pr, p1 = (None, None) if fixed else (np.empty_like(p), np.empty_like(p))
+                qr, q1 = np.empty_like(q), np.empty_like(q)
+                for _ in range(2):
+                    ll = functions._sqpScore(g, p, q, s)
+                    np.testing.assert_allclose(
+                        ll, kernels.loglikeMissing(g, p, q), atol=2e-8, rtol=2e-13
+                    )
+                    self.assertFalse(np.shares_memory(s["q"], q1))
+                    functions.sqpMap(g, p, q, pr, qr, ref)
+                    with patch.object(sqp, "updateBlas", wraps=sqp.updateBlas) as update:
+                        functions.sqpMap(g, p, q, p1, q1, s)
+                    self.assertFalse(any(c.args[9] for c in update.call_args_list))
+                    self.assertNotIn("src", s)
+                    np.testing.assert_allclose(q1, qr, atol=2e-10, rtol=2e-12)
+                    if not fixed:
+                        np.testing.assert_allclose(p1, pr, atol=2e-10, rtol=2e-12)
+                        p, p1 = p1, p
+                    q, q1 = q1, q
+
+    def test_run_bounds_the_score_cache_separately_from_tile_scratch(self):
+        x, _, p, q = fixture("packed")
+        x[0, 11] = 1
+        g = packGenotypes(x)
+        nrm = 2.0 * (x != 9).sum(axis=0)
+        state = functions.sqpState
+        full = defaults.SQP_MARKER_WORKSPACE_BYTES
+        for limit in (q.nbytes - 1, q.nbytes, full):
+            calls = []
+
+            def allocate(*args, **kw):
+                calls.append(kw["score"])
+                with patch.object(defaults, "SQP_MARKER_WORKSPACE_BYTES", full):
+                    return state(*args, **kw)
+
+            with (
+                self.subTest(limit=limit),
+                patch.object(defaults, "SQP_BLAS_WORKSPACE_BYTES", 64),
+                patch.object(defaults, "SQP_MARKER_WORKSPACE_BYTES", limit),
+                patch.object(functions, "sqpState", side_effect=allocate),
+            ):
+                run = dict(iter=1, tole=1e-10, check=1, quiet=True)
+                result = functions.sqpRun(g, p.copy(), q.copy(), nrm, None, run)
+            self.assertEqual(calls, [q.nbytes <= limit])
+            self.assertTrue(np.isfinite(result["like"]))
+
     def test_scoring_preserves_statistics_and_matches_exact_objective(self):
         cols = slice(3, 135)
         for k in (3, 8):

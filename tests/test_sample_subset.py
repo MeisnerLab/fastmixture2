@@ -15,6 +15,7 @@ from helpers import (
     assertValid,
     loadCupy,
     makeEmFixture,
+    makeLikelihoodFixture,
     packGenotypes,
     sharedAls,
     sharedCenter,
@@ -24,13 +25,14 @@ from fastmixture2 import defaults, functions, gpu, kernels, plink, shared, utils
 
 
 ### Compare the initializer with independently selected sample panels
-def checkCap(test, device, N, streamed=False, kind="packed", n=31):
+def checkCap(test, device, N, streamed=False, kind="packed", n=31, G=None):
     gl = kind == "likelihood"
     M, m, K, seed = 139, 50, 5, 42
     draw = np.random.default_rng([seed, N, 0x53414D50, 0])
     idx = np.sort(draw.choice(N, n, replace=False))
     rest = np.setdiff1d(np.arange(N), idx)
-    G, _, _, _ = makeEmFixture(kind, M, N, K)
+    if G is None:
+        G, _, _, _ = makeEmFixture(kind, M, N, K)
     if gl:
         G["data"][:, [idx[0], rest[0]]] = np.float32(1 / 3)
     g = G["data"] if gl else _unpack(G)
@@ -105,7 +107,10 @@ def checkCap(test, device, N, streamed=False, kind="packed", n=31):
         run.update(
             log=messages.append, save=Mock(side_effect=AssertionError("Saved subset")), off=9
         )
-        with patch.object(module, name, new=tracked):
+        with (
+            patch.object(module, name, new=tracked),
+            patch.object(utils, "_subsetData", side_effect=AssertionError("Intermediate subset")),
+        ):
             p, q = init(G, K, np.random.default_rng(seed), run=run)
     test.assertEqual([(x[0], x[1]) for x in seen], [(n, False), (N - n, True)])
     test.assertTrue(all(ref() is None for _, _, ref in seen))
@@ -200,7 +205,8 @@ class SampleStorageTest(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as dr:
 
                     def out(*args, **kw):
-                        f = temporary(*args, dir=dr, **kw)
+                        kw["dir"] = dr
+                        f = temporary(*args, **kw)
                         files.append(f)
                         return f
 
@@ -237,6 +243,18 @@ class SampleSubsetTest(unittest.TestCase):
         checkCap(self, False, 87, kind="likelihood")
 
     def test_likelihood_default_cap_preserves_a_small_projection_tail(self):
+        G = makeLikelihoodFixture(139, 50_003, 5)[1]
+
+        # Keep the cap/tail check away from a nearly tied SVD cutoff
+        f = np.empty(139, np.float32)
+        kernels.estimateFreq(G, f)
+        s = utils.initializationMarkers(139, 50, np.random.default_rng(42), seed=42)
+        x = np.empty((50, 50_003), np.float32)
+        utils._centeredChunk(G, x, f, 0, s)
+        x = x.astype(np.float64)
+        d = np.linalg.eigvalsh(x @ x.T)
+        self.assertGreater(d[-4] - d[-5], 0.1 * d[-4])
+        del x
         center = utils._centeredChunk
 
         def decode(G, X, f, b, s=None):
@@ -245,7 +263,7 @@ class SampleSubsetTest(unittest.TestCase):
                 np.nextafter(X, np.float32(np.inf), out=X)
 
         with patch.object(utils, "_centeredChunk", side_effect=decode):
-            checkCap(self, False, 50_003, kind="likelihood", n=50_000)
+            checkCap(self, False, 50_003, kind="likelihood", n=50_000, G=G)
 
     def test_likelihood_sample_pipeline_rejects_inaccurate_centering(self):
         center = utils._centeredChunk

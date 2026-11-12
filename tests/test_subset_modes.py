@@ -155,9 +155,9 @@ def checkStorage(test, device, N):
             results = []
             for mapped in (False, True):
 
-                def storage(G, s, limit, order=None):
+                def storage(G, s, limit, order=None, run=None):
                     limit = 3 * G["data"][0].nbytes if mapped else G["data"].nbytes
-                    X = subset(G, s, limit, order=order)
+                    X = subset(G, s, limit, order=order, run=run)
                     test.assertEqual(X["mapped"], mapped)
                     return X
 
@@ -292,7 +292,8 @@ class SubsetStorageTest(unittest.TestCase):
                 with tempfile.TemporaryDirectory() as dr:
 
                     def out(*args, **kw):
-                        f = temporary(*args, dir=dr, **kw)
+                        kw["dir"] = dr
+                        f = temporary(*args, **kw)
                         files.append(f)
                         return f
 
@@ -347,7 +348,8 @@ class SubsetStorageTest(unittest.TestCase):
             with tempfile.TemporaryDirectory() as dr:
 
                 def out(*args, **kw):
-                    f = temporary(*args, dir=dr, **kw)
+                    kw["dir"] = dr
+                    f = temporary(*args, **kw)
                     files.append(f)
                     return f
 

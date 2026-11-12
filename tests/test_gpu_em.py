@@ -22,7 +22,15 @@ class EmPlanTest(unittest.TestCase):
             for gl in (False, True):
                 for mode in ("resident", "streamed"):
                     for fixed in (False, True):
-                        D = {"cp": cp, "K": K, "block": 128, "gl": gl, "mode": mode}
+                        D = {
+                            "cp": cp,
+                            "K": K,
+                            "block": 128,
+                            "gl": gl,
+                            "mode": mode,
+                            "M": 10_000,
+                            "N": 1000,
+                        }
                         sfx = "likelihood" if gl else "packed_em"
                         q_name = ("update_q_" if mode == "resident" else "accumulate_q_") + sfx
                         p_name = "update_p_" + sfx
@@ -33,7 +41,13 @@ class EmPlanTest(unittest.TestCase):
                         ):
                             E = gpu._emBackend(D, fixed, kern)
                             compile.assert_not_called()
-                            self.assertEqual(E["q_mem"], K * (4 if K > 16 else 128) * 8)
+                            if K > 16:
+                                self.assertIs(E["map_q"], gpu._blasEmQMap)
+                                self.assertEqual(set(E), {"map_q"} if fixed else {"map", "map_q"})
+                                if not fixed:
+                                    self.assertIs(E["map"], gpu._blasEmMap)
+                                continue
+                            self.assertEqual(E["q_mem"], K * 128 * 8)
                             self.assertEqual("map" in E, not fixed)
                             self.assertEqual("p_mem" in E, not fixed)
                             self.assertEqual("q_stream" in E, mode == "resident" and not fixed)
@@ -49,6 +63,36 @@ class EmPlanTest(unittest.TestCase):
                                 self.assertIs(
                                     E["p_map" if mode == "resident" else "p_em"], kern[p_name]
                                 )
+
+    def test_rescue_symbols_reuse_the_tiled_module(self):
+        mods = []
+
+        def module(**kwargs):
+            mod = SimpleNamespace(get_function=lambda name: (len(mods), name))
+            mods.append(mod)
+            return mod
+
+        cp = SimpleNamespace(
+            RawModule=module, cuda=SimpleNamespace(Device=lambda: SimpleNamespace(id=0))
+        )
+        with patch.dict(gpu._CUDA_MODULES, clear=True):
+            gpu._compileKernels(cp, 10, 64, ("tile_solve",))
+            gpu._compileKernels(cp, 10, 64, ("update_q_packed_em",))
+            self.assertEqual(len(mods), 1)
+            gpu._compileKernels(cp, 10, 64, ("update_q_likelihood",), gl=True, opt=True)
+            self.assertEqual(len(mods), 2)
+
+    def test_exact_em_workspace_is_bounded_at_sample_shards(self):
+        for M, N, K in ((139, 137, 17), (1_000_000, 400_000, 32), (1_000_000, 400_000, 128)):
+            with (
+                self.subTest(M=M, N=N, K=K),
+                patch.object(gpu, "_compileKernels", return_value=({}, 0.0)),
+            ):
+                W = gpu._emWorkspace({"cp": np, "M": M, "N": N, "K": K, "block": 128})
+            size = sum(x.nbytes for x in W.values() if isinstance(x, np.ndarray))
+            self.assertLessEqual(size, gpu.defaults.SQP_BLAS_WORKSPACE_BYTES)
+            self.assertLessEqual(W["n"], min(N, 4096))
+            self.assertLessEqual(W["m"], min(M, 2048))
 
     def test_device_rescue_reuses_its_setup(self):
         cp = SimpleNamespace(
@@ -81,7 +125,7 @@ class EmPlanTest(unittest.TestCase):
         args = tuple(object() for _ in range(10))
         for mode in ("resident", "streamed"):
             for gl, setup_fails in ((False, False), (False, True), (True, False)):
-                D = {"cp": cp, "mode": mode, "gl": gl}
+                D = {"cp": cp, "mode": mode, "gl": gl, "em_blas": object()}
                 with (
                     self.subTest(mode=mode, gl=gl, setup_fails=setup_fails),
                     patch.object(
@@ -96,6 +140,7 @@ class EmPlanTest(unittest.TestCase):
                 ):
                     self.assertEqual(gpu._emProposal(D, *args), (1.0, False))
                     self.assertNotIn("em", D)
+                    self.assertNotIn("em_blas", D)
                     cpu.assert_called_once_with(D, *args, False, 0.0)
                     release.assert_called_once_with(cp)
 
@@ -136,6 +181,52 @@ class CudaEmTest(unittest.TestCase):
         cls.cp = loadCupy()
 
     setUpClass = classmethod(setUpClass)
+
+    def test_exact_em_covers_marker_and_sample_tile_tails(self):
+        cp = self.cp
+        M, N, K = 263, 4101, 17
+        rng = np.random.default_rng(27431)
+        P = rng.uniform(0.1, 0.9, (M, K))
+        P[0], P[1] = 1e-5, 1 - 1e-5
+        Q = rng.dirichlet(np.ones(K), N)
+        x = rng.integers(0, 3, (M, N), dtype=np.uint8)
+        x[3], x[:, -1] = 9, 9
+        x[::13, ::11] = 9
+        L = rng.uniform(0.01, 1.0, (M, N, 3)).astype(np.float32)
+        L /= L.sum(axis=2, keepdims=True)
+        L[3], L[:, -1] = np.float32(1 / 3), np.float32(1 / 3)
+        a, b = np.empty_like(P), np.empty_like(P)
+        c, d = np.empty_like(Q), np.empty_like(Q)
+        for gl in (False, True):
+            G = kernels.likelihoodData(L) if gl else packGenotypes(x)
+            G = kernels.foldView(G, 2, 5, 27431)
+            functions._emMaps(G, P, Q, np.zeros_like(Q), a, b, c, d, None)
+            for mode in ("resident", "streamed"):
+                if mode == "resident":
+                    make = gpu._likelihoodResidentBackend if gl else gpu._residentBackend
+                    D = make(cp, np, G, P, Q)
+                else:
+                    make = gpu._likelihoodStreamedBackend if gl else gpu._streamedBackend
+                    D = make(
+                        cp,
+                        np,
+                        G,
+                        P,
+                        Q,
+                        max_bytes=31 * G["data"][0].nbytes,
+                        exact=True,
+                        prefetch=False,
+                    )
+                gpu._prepareOptimizer(D, None, False)
+                E = D["em"] = gpu._emBackend(D, False)
+                with self.subTest(mode=mode, gl=gl):
+                    E["map"](D, D["P"], D["Q"], D["p1"], D["q1"])
+                    np.testing.assert_allclose(D["p1"].get(), a, atol=2e-12, rtol=1e-12)
+                    np.testing.assert_allclose(D["q1"].get(), c, atol=2e-12, rtol=1e-12)
+                    E["map_q"](D, D["P"], D["Q"], D["q1"])
+                    np.testing.assert_allclose(D["q1"].get(), c, atol=2e-12, rtol=1e-12)
+                    size = sum(v.nbytes for v in E["em_blas"].values() if isinstance(v, cp.ndarray))
+                    self.assertLessEqual(size, gpu.defaults.SQP_BLAS_WORKSPACE_BYTES)
 
     def test_maps_preserve_precision_modes_masks_and_missing_rows(self):
         cp = self.cp

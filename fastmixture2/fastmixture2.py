@@ -9,7 +9,6 @@ import shlex
 import shutil
 import stat
 import sys
-import tempfile
 import uuid
 import zipfile
 from contextlib import ExitStack, suppress
@@ -561,7 +560,8 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     Q = np.empty_like(Q0) if hot else None
     for f in range(n):
         lap = time()
-        print(f"Fold {f + 1}/{n}", end="", flush=True)
+        staged = not hot and not run.get("random_init", False) and K > 1 and "progress" in run
+        print(f"Fold {f + 1}/{n}", end="\n" if staged else "", flush=True)
         if gpu_cv:
             X = kernels.foldView(G, f, n, seed)
             q_nrm = q_nrm0
@@ -581,7 +581,10 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
                 def log(val):
                     functions.logInfo(run, f"CV fold {f + 1}: {val}")
 
-                P, Q = utils.initializeUnsupervised(X, K, rng, strict=False, run={"log": log})
+                opt = {"log": log}
+                if staged:
+                    opt["progress"] = functions.initializationProgress(log)
+                P, Q = utils.initializeUnsupervised(X, K, rng, strict=False, run=opt)
         f_run = dict(run)
         f_run.pop("log", None)
         f_run["quiet"] = True
@@ -603,7 +606,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
             raise ValueError("A CV fold contains no held-out entries")
         scores[f] = dev / count
         sec = time() - lap
-        functions.printTiming(f"Fold {f + 1}/{n}", sec, replace=True)
+        functions.printTiming(f"Fold {f + 1}/{n}", sec, replace=not staged)
         functions.logInfo(
             run,
             f"CV fold {f + 1}: {metric.capitalize()} {scores[f]:.5f} | {sec:.1f} s | "
@@ -708,7 +711,7 @@ def _run(args, stack):
         # Check CUDA before reading inputs
         from fastmixture2 import gpu
 
-        gpu._loadCupy()
+        gpu._cudaScope(gpu._loadCupy(), stack, args.threads)
     src_key = inputKey(args)
     mode = (
         "supervised"
@@ -761,9 +764,20 @@ def _run(args, stack):
 
     from fastmixture2 import functions, kernels, utils
 
+    run = {
+        "seed": args.seed,
+        "iter": args.iter,
+        "tole": args.tole,
+        "check": check,
+        "gpu": use_gpu,
+        "log": runtime.append,
+        "scratch": out_dir,
+        "progress": functions.initializationProgress(runtime.append),
+    }
+
     # Load packed genotypes or likelihoods
     src = args.beagle if gl else plink.label(args.bfile)
-    print("Reading data...", end="", flush=True)
+    print("Reading data...", flush=True)
     ts = time()
     rng = np.random.default_rng(args.seed)
     p_info = args.projection is not None and utils.projectionAnnotated(args.projection)
@@ -771,12 +785,12 @@ def _run(args, stack):
         raise ValueError("--allow-ambiguous requires an annotated --projection file")
     need_v = gl and (p_info or (args.write_info and save_p))
     v_meta = (
-        stack.enter_context(tempfile.TemporaryFile(mode="w+b", buffering=8 * 1024 * 1024))
+        stack.enter_context(utils._scratchFile(None, run, mode="w+b", buffering=8 * 1024 * 1024))
         if need_v
         else None
     )
     if gl:
-        G, q_nrm, M, N, cached = utils.readBeagle(args.beagle, cache, v_meta)
+        G, q_nrm, M, N, cached = utils.readBeagle(args.beagle, cache, v_meta, run=run)
     else:
         G, q_nrm, M, N = utils.readPlink(args.bfile)
         cached = False
@@ -797,7 +811,7 @@ def _run(args, stack):
         storage = "memory-mapped packed 2-bit" if mapped else "packed 2-bit"
     sec = time() - ts
     loaded = "Loaded Beagle file." if gl else "Loaded PLINK files."
-    functions.printTiming(loaded, sec, replace=True)
+    functions.printTiming(loaded, sec)
     print(f"Data size: {N} samples, {M} SNPs.")
     with open(log_tmp, "a") as log:
         _writeSection(
@@ -816,14 +830,6 @@ def _run(args, stack):
     else:
         boot_h, b_chr = utils.bootBlock(args.bfile, M, args.bootstrap_block)
 
-    run = {
-        "seed": args.seed,
-        "iter": args.iter,
-        "tole": args.tole,
-        "check": check,
-        "gpu": use_gpu,
-        "log": runtime.append,
-    }
     print("\nInitialization:")
     resumed = pops = y = None
     if args.resume is not None:
@@ -906,7 +912,7 @@ def _run(args, stack):
                 if args.K == 1
                 else "SVD/ALS initialization"
             )
-            print(f"{label}.", end="", flush=True)
+            print(f"{label}.", flush=True)
             ts = time()
             if args.random_init:
                 P, Q = utils.initializeRandom(G, args.K, rng)
@@ -919,7 +925,7 @@ def _run(args, stack):
             sec = time() - ts
             if "init" in run:
                 label = "SVD/ALS and subset refinement"
-            functions.printTiming(f"{label}.", sec, replace=True)
+            functions.printTiming(f"{label}.", sec)
             runtime.append(f"{label}: {sec:.1f} s")
         else:
             P, Q = resumed[:2]

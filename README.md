@@ -118,8 +118,12 @@ followed by safeguarded SQP/ZAL fitting. Small CPU/GPU differences can arise
 from floating-point arithmetic.
 
 Large inputs are processed in blocks, but total memory still grows with panel
-size and K. Temporary files use `TMPDIR`. For large panels, use disk-backed
-scratch with enough space.
+size and K. Scratch files are placed automatically, preferring `TMPDIR` or
+`SLURM_TMPDIR`, then the analysis directory and system temporary storage.
+Known bucket mounts and large or unbounded RAM-backed scratch are skipped on
+Linux. Available space is checked before known-size copies.
+Initialization reports each stage. Scratch locations and sizes are recorded
+only in the log.
 
 The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-10`.
 `--threads` also controls CPU work during GPU fits. On HPC, use the allocated
