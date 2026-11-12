@@ -743,28 +743,37 @@ class LikelihoodsTest(unittest.TestCase):
             ],
         )
 
-    def test_likelihood_resident_backend_compiles_exact_rescue_kernels(self):
-        _, G, P, Q = makeLikelihoodFixture(M=12, N=5)
-        cuda = SimpleNamespace(
-            Stream=lambda **_kwargs: MagicMock(),
-            Event=lambda **_kwargs: MagicMock(),
-            runtime=SimpleNamespace(deviceSynchronize=lambda: None),
-        )
-        cp = SimpleNamespace(asarray=np.asarray, empty=cudaEmpty, float64=np.float64, cuda=cuda)
-        compiled = {}
+    def test_likelihood_resident_backend_compiles_rescue_and_fold_kernels(self):
+        for masked in (False, True):
+            _, G, P, Q = makeLikelihoodFixture(M=12, N=5)
+            if masked:
+                G = kernels.foldView(G, 1, 3, 71)
+            cuda = SimpleNamespace(
+                Stream=lambda **_kwargs: MagicMock(),
+                Event=lambda **_kwargs: MagicMock(),
+                runtime=SimpleNamespace(deviceSynchronize=lambda: None),
+            )
+            cp = SimpleNamespace(asarray=np.asarray, empty=cudaEmpty, float64=np.float64, cuda=cuda)
+            compiled = {}
 
-        ### Record one requested likelihood-kernel set
-        def compileKernels(_cp, _K, _block, names, **_kwargs):
-            compiled.update({name: MagicMock() for name in names})
-            return compiled, 0.0
+            def compileKernels(_cp, _K, _block, names, **_kwargs):
+                compiled.update({name: MagicMock() for name in names})
+                return compiled, 0.0
 
-        with patch.object(gpu, "_compileKernels", side_effect=compileKernels):
-            D = gpu._likelihoodResidentBackend(cp, np, G, P, Q)
-        self.assertIs(D["p_map"], compiled["update_p_likelihood"])
-        self.assertIs(D["q_map"], compiled["update_q_likelihood"])
-        self.assertTrue(all(key not in D for key in ("p_map32", "q_map32", "batch_map")))
-        self.assertNotIn("update_p_likelihood_fp32", compiled)
-        self.assertNotIn("update_q_likelihood_fp32", compiled)
+            with (
+                self.subTest(masked=masked),
+                patch.object(gpu, "_compileKernels", side_effect=compileKernels),
+            ):
+                D = gpu._likelihoodResidentBackend(cp, np, G, P, Q)
+                self.assertIs(D["p_map"], compiled["update_p_likelihood"])
+                self.assertIs(D["q_map"], compiled["update_q_likelihood"])
+                self.assertTrue(all(key not in D for key in ("p_map32", "q_map32", "batch_map")))
+                self.assertNotIn("update_p_likelihood_fp32", compiled)
+                self.assertNotIn("update_q_likelihood_fp32", compiled)
+                if masked:
+                    self.assertIs(D["fold_mask"], compiled["mask_likelihood_fold"])
+                    self.assertIs(D["fold_deviance"], compiled["deviance_fold_likelihood"])
+                    self.assertEqual(D["fold_mask"].call_count, 1)
 
     def test_likelihood_projection_backend_compiles_only_q_kernels(self):
         _, G, P, Q = makeLikelihoodFixture(M=12, N=5)
@@ -788,28 +797,6 @@ class LikelihoodsTest(unittest.TestCase):
         self.assertTrue("map" not in D and "sqp" not in D)
         self.assertNotIn("batch_map", D)
         self.assertTrue("q_stream" not in D and "p_mem" not in D)
-
-    def test_likelihood_resident_backend_attaches_fold_mask(self):
-        _, G, P, Q = makeLikelihoodFixture(M=12, N=5)
-        G = kernels.foldView(G, 1, 3, 71)
-        cuda = SimpleNamespace(
-            Stream=lambda **_kwargs: MagicMock(),
-            Event=lambda **_kwargs: MagicMock(),
-            runtime=SimpleNamespace(deviceSynchronize=lambda: None),
-        )
-        cp = SimpleNamespace(asarray=np.asarray, empty=cudaEmpty, float64=np.float64, cuda=cuda)
-        compiled = {}
-
-        ### Record one requested likelihood-kernel set
-        def compileKernels(_cp, _K, _block, names, **_kwargs):
-            compiled.update({name: MagicMock() for name in names})
-            return compiled, 0.0
-
-        with patch.object(gpu, "_compileKernels", side_effect=compileKernels):
-            D = gpu._likelihoodResidentBackend(cp, np, G, P, Q)
-        self.assertIs(D["fold_mask"], compiled["mask_likelihood_fold"])
-        self.assertIs(D["fold_deviance"], compiled["deviance_fold_likelihood"])
-        self.assertEqual(D["fold_mask"].call_count, 1)
 
     def test_likelihood_cuda_fold_deviance_matches_cpu_when_available(self):
         cp = loadCupy()

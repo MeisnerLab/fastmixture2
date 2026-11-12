@@ -113,8 +113,8 @@ fastmixture2 --bfile cohort --K 5 --threads 8 --gpu --out cohort.gpu
 ```
 
 CPU and CUDA support `1 <= K <= 128` for both input formats in all modes.
-Default initialization uses SVD/ALS, with subset refinement for larger panels,
-followed by safeguarded SQP/ZAL fitting. Small CPU/GPU differences can arise
+SVD/ALS initialization includes subset likelihood refinement on larger panels.
+Fitting uses safeguarded SQP/ZAL updates. Small CPU/GPU differences can arise
 from floating-point arithmetic.
 
 Large inputs are processed in blocks, but total memory still grows with panel

@@ -104,6 +104,26 @@ class ScratchTest(unittest.TestCase):
             self.assertEqual(self.create.call_args.kwargs["dir"], self.dirs["analysis"])
         self.assertEqual(os.environ["TMPDIR"], self.dirs["configured"])
 
+    def test_cached_bucket_tempdir_still_allows_local_scratch(self):
+        os.environ["TMPDIR"] = self.dirs["configured"]
+        local = os.path.realpath("/tmp")
+        self.kind.side_effect = lambda p: "ext4" if p == local else "fuse.gcsfuse"
+
+        def openFile(*args, **kw):
+            self.assertEqual(kw["dir"], local)
+            return self.temporary(dir=self.dirs["system"])
+
+        self.create.side_effect = openFile
+        with (
+            patch.object(utils.tempfile, "gettempdir", return_value=self.dirs["configured"]),
+            utils._scratchFile(1 << 30, {"scratch": self.dirs["analysis"]}) as out,
+        ):
+            out.write(b"scratch")
+            out.seek(0)
+            self.assertEqual(out.read(), b"scratch")
+        self.create.assert_called_once()
+        self.assertTrue(out.closed)
+
     def test_split_panels_check_the_combined_capacity_before_copying(self):
         os.environ["TMPDIR"] = self.dirs["configured"]
         self.space.side_effect = lambda p: SimpleNamespace(

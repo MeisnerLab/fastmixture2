@@ -67,6 +67,7 @@ def _scratchFile(size=0, run=None, reserve=0, **kw):
         opt.get("scratch"),
         os.getcwd,
         tempfile.gettempdir,
+        "/tmp",
         "/var/tmp",
         partial(os.path.expanduser, "~"),
     )

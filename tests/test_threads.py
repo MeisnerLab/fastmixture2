@@ -19,8 +19,7 @@ class ThreadsTest(unittest.TestCase):
         env["OMP_MAX_ACTIVE_LEVELS"] = "4"
         env["OMP_DYNAMIC"] = "TRUE"
         env.pop("OMP_NESTED", None)
-        if limit is not None:
-            env["OMP_THREAD_LIMIT"] = str(limit)
+        env["OMP_THREAD_LIMIT"] = str(8 if limit is None else limit)
         if nested is not None:
             # Import-order checks initialize OpenMP after setThreads
             env.pop("LD_PRELOAD", None)
@@ -99,6 +98,34 @@ for n in (1, 2, 1):
     assert work.shape[0] <= n, work.shape
 """)
 
+    def test_limits_preserve_inherited_caps_after_first_import(self):
+        code = """
+import ctypes
+import os
+from fastmixture2.main import setThreads
+
+limit = int(os.environ['OMP_THREAD_LIMIT'])
+setThreads(1)
+assert int(os.environ['OMP_THREAD_LIMIT']) == limit
+from fastmixture2 import shared
+from threadpoolctl import threadpool_info
+
+for n in (1, 2, 1):
+    setThreads(n)
+    assert int(os.environ['OMP_THREAD_LIMIT']) == limit
+    libs = [p for p in threadpool_info() if p['user_api'] == 'openmp']
+    assert libs
+    for p in libs:
+        lib = ctypes.CDLL(p['filepath'])
+        assert lib.omp_get_max_threads() == n
+        assert lib.omp_get_thread_limit() == limit
+        assert lib.omp_get_dynamic() == 0
+        assert lib.omp_get_max_active_levels() == 1
+"""
+        for limit in (1, 2):
+            with self.subTest(limit=limit):
+                self.runCode(code, limit=limit)
+
     def test_limits_update_after_native_imports(self):
         self.runCode("""
 import sys
@@ -162,6 +189,8 @@ P = rng.uniform(0.1, 0.9, (259, K))
 Q = rng.dirichlet(np.ones(K), 269)
 V = functions.simplexBasis(K)
 L = np.empty((0, 0, 3), np.float32)
+setThreads(2)
+state = sqp.emWorkspace(K, len(P), len(Q))
 for n in (1, 2):
     setThreads(n)
     pool, work = sqp.blasWorkspace(K, 259, 269)
@@ -190,6 +219,18 @@ for n in (1, 2):
         assert apple is None or all(mode == 1 for _, mode, _ in seen), seen
         assert apple is None or apple.BLASGetThreading() == old
         assert np.isfinite(out).all()
+    if state is not None:
+        pool, work, sums, qc = state
+        seen.clear()
+        old = None if apple is None else apple.BLASGetThreading()
+        out, t = np.empty_like(P), np.zeros_like(Q)
+        with pool.limit(limits=1, user_api='blas'):
+            sqp.updateEm(G['data'], None, P, out, Q, t, work, sums, qc)
+        assert seen and all(1 <= size <= n for size, _, _ in seen), seen
+        assert max(size for size, _, _ in seen) == n, seen
+        assert apple is None or all(mode == 1 for _, mode, _ in seen), seen
+        assert apple is None or apple.BLASGetThreading() == old
+        assert np.isfinite(out).all() and np.isfinite(t).all()
 """)
 
 

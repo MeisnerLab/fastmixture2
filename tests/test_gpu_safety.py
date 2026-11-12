@@ -467,7 +467,19 @@ class GpuSafetyTest(unittest.TestCase):
             "dims": (*G.shape, G.shape[1]),
             "L": G.shape[1],
         }
+
+        def add(_grid, _block, args):
+            x, ng, nh, g, h, first = args
+            a, b = x[:ng].reshape(g.shape), x[ng : ng + nh].reshape(h.shape)
+            if first:
+                np.copyto(g, a)
+                np.copyto(h, b)
+            else:
+                g += a
+                h += b
+
         kern = {
+            "add_stats32": add,
             "packed_weights32": weights,
             "outer32": outer,
             "accumulate_q_packed": None,

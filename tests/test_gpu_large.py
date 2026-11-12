@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import numpy as np
-from helpers import assertValid, loadCupy, packGenotypes
+from helpers import assertValid, cudaMemory, loadCupy, packGenotypes
 
 from fastmixture2 import defaults, functions, gpu, kernels, plink
 
@@ -78,6 +78,7 @@ class LargePlanTest(unittest.TestCase):
             "tile_outer",
             "tile_outer32",
             "tile_cast_outer32",
+            "add_stats32",
             "tile_solve",
         )
         for K in (17, 32, 64, 96, 100, 128):
@@ -165,20 +166,7 @@ class LargePlanTest(unittest.TestCase):
                     work = gpu._optimizerBytes(M, N, K, fixed)
                     for space, r, qn in cases:
                         free = [work + supervision + reserve + space]
-
-                        def empty(shape, dtype):
-                            size = int(np.prod(shape)) * np.dtype(dtype).itemsize
-                            free[0] -= size
-                            return SimpleNamespace(shape=shape, nbytes=size)
-
-                        cp = SimpleNamespace(
-                            empty=empty,
-                            float64=np.float64,
-                            float32=np.float32,
-                            cuda=SimpleNamespace(
-                                runtime=SimpleNamespace(memGetInfo=lambda: (free[0], total))
-                            ),
-                        )
+                        cp = cudaMemory(free, total)
                         D = {
                             "cp": cp,
                             "M": M,

@@ -5,6 +5,7 @@ __author__ = "Jonas Meisner"
 import gzip
 import sys
 import unittest
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -21,6 +22,21 @@ class _CudaArray(np.ndarray):
 ### Allocate one planner test buffer
 def cudaEmpty(*args, **kwargs):
     return np.empty(*args, **kwargs).view(_CudaArray)
+
+
+### Track planner allocations without reserving device memory
+def cudaMemory(free, total):
+    def empty(shape, dtype):
+        size = int(np.prod(shape)) * np.dtype(dtype).itemsize
+        free[0] -= size
+        return SimpleNamespace(shape=shape, nbytes=size)
+
+    return SimpleNamespace(
+        empty=empty,
+        float32=np.float32,
+        float64=np.float64,
+        cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (free[0], total))),
+    )
 
 
 ### Apply production CPU statistics with explicit shard metadata

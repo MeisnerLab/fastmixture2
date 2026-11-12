@@ -751,6 +751,7 @@ class GlTiledPlanTest(unittest.TestCase):
         )
         names = (
             "likelihood_weights32",
+            "add_stats32",
             "outer32",
             "accumulate_q_sqp_likelihood",
             "solve_q_statistics",

@@ -25,6 +25,43 @@ def statistics(G, P, Q, q_side):
 
 
 class StatisticsCudaTest(unittest.TestCase):
+    def test_fused_statistics_preserve_fp64_casts_sums_and_buffer_edges(self):
+        cp = loadCupy()
+        kern, _ = gpu._compileKernels(cp, 5, 128, ("add_stats32",))
+        small = np.nextafter(np.float32(0), np.float32(1))
+        vals = np.array([-0.0, 0.0, small, -small, 1e-30, -1e-30, 1e20, -1e20], np.float32)
+        init = np.array([-0.0, 0.0, 1e-300, -1e-300, 1e200, -1e200, 1, -1])
+        for ng, nh in ((1, 1), (65, 513), (76, 260)):
+            x = cp.asarray(np.resize(vals, ng + nh + 9))
+            g = cp.asarray(np.resize(init, ng + 5))
+            h = cp.asarray(np.resize(init, nh + 7))
+            gr, hr = g.get(), h.get()
+
+            # Preserve the previous GPU cast, including its handling of FP32 subnormals
+            ref = cp.empty(x.shape, dtype=cp.float64)
+            cp.copyto(ref, x)
+            ref, host = ref.get(), x.get()
+            normal = (np.abs(host) >= np.finfo(np.float32).tiny) | (host == 0)
+            np.testing.assert_array_equal(
+                ref[normal].view(np.uint64), host.astype(float)[normal].view(np.uint64)
+            )
+            a, b = ref[3 : 3 + ng], ref[3 + ng : 3 + ng + nh]
+            for first in (False, True, False, False, True):
+                if first:
+                    gr[1 : 1 + ng], hr[2 : 2 + nh] = a, b
+                else:
+                    gr[1 : 1 + ng] += a
+                    hr[2 : 2 + nh] += b
+                kern["add_stats32"](
+                    ((ng + nh + 255) // 256 + 1,),
+                    (256,),
+                    (x[3:], np.int32(ng), np.int32(nh), g[1:], h[2:], np.int32(first)),
+                )
+                with self.subTest(gradient=ng, hessian=nh, first=first):
+                    np.testing.assert_array_equal(g.get().view(np.uint64), gr.view(np.uint64))
+                    np.testing.assert_array_equal(h.get().view(np.uint64), hr.view(np.uint64))
+        gpu._releaseCuda(cp)
+
     def test_cast_outer_preserves_rounding_products_offsets_and_tails(self):
         cp = loadCupy()
         small = float(np.nextafter(np.float32(0), np.float32(1)))
@@ -110,7 +147,10 @@ class StatisticsCudaTest(unittest.TestCase):
                 owners = (M + W["m"] - 1) // W["m"]
                 sources = (N + n - 1) // n
                 self.assertEqual(W["outer"].call_count, 1 if n == N else owners * sources)
-                self.assertEqual(used.count(W["t"].data.ptr), 2 * owners * sources)
+                self.assertEqual(used.count(W["t"].data.ptr), owners * sources)
+                self.assertEqual(len(used), 3 * owners * sources)
+                for i in range(0, len(used), 3):
+                    self.assertGreater(used[i + 2], used[i + 1])
                 assertValid(out.get(), Q)
         del D, W, out, q
         gpu._releaseCuda(cp)

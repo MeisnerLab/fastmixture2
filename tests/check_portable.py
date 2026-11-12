@@ -49,6 +49,7 @@ def main():
         "test_sample_subset.SampleStorageTest.test_likelihood_samples_match_reference_in_memory_and_mapped",
         "test_cpu_scaling.CpuScalingTest.test_full_likelihood_em_matches_extended_precision_posteriors",
         "test_cpu_em.CpuEmTest.test_blas_maps_match_extended_precision_posteriors",
+        "test_cpu_em.CpuEmTest.test_packed_bytes_and_shifted_sample_spans_match_posteriors",
         "test_cpu_em.CpuEmTest.test_partitioned_maps_reuse_scratch_with_both_tile_tails",
         "test_cpu_scaling.BlasTest.test_called_statistics_cover_packed_bytes_offsets_and_scored_tails",
         "test_cpu_scaling.BlasTest.test_wide_called_tiles_match_reference_with_two_threads",

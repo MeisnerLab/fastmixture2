@@ -1360,8 +1360,10 @@ cdef extern from *:
         int i = 0;
         for (; i + 4 <= n; i += 4) {
             const __m256d h = _mm256_loadu_pd(s + i);
-            const __m256d x = _mm256_div_pd(_mm256_loadu_pd(a + i), h);
-            const __m256d y = _mm256_div_pd(_mm256_loadu_pd(b + i), _mm256_loadu_pd(u + i));
+            const __m256d v = _mm256_loadu_pd(u + i);
+            const __m256d inv = _mm256_div_pd(_mm256_set1_pd(1.0), _mm256_mul_pd(h, v));
+            const __m256d x = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(a + i), v), inv);
+            const __m256d y = _mm256_mul_pd(_mm256_mul_pd(_mm256_loadu_pd(b + i), h), inv);
             _mm256_storeu_pd(a + i, x);
             _mm256_storeu_pd(b + i, y);
             _mm256_storeu_pd(s + i, _mm256_mul_pd(wt, _mm256_sub_pd(x, y)));
@@ -1604,7 +1606,7 @@ def updateEm(
         int M = P.shape[0] if markers is None else markers.shape[0]
         int N = Q.shape[0], K = Q.shape[1]
         int tj = 128, ti = 128, off = 3 * 128 * 128
-        int nt = work.shape[0]
+        int nt = min(work.shape[0], omp.omp_get_max_threads())
         int tid = 0, threads = 0, mode = 0, blk = 0, nb = 0, j0 = 0, i0 = 0
         int blocks = (M + tj - 1) // tj
         int team[1]

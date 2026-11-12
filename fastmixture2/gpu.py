@@ -1191,6 +1191,15 @@ extern "C" __global__ void deviance_fold_packed(
     }
 }
 
+// Accumulate FP32 gradient and packed curvature in one FP64 pass.
+extern "C" __global__ void add_stats32(
+        const float *x, int ng, int nh, double *g, double *h, int first) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ng + nh) return;
+    double *out = i < ng ? g + i : h + i - ng;
+    *out = first ? (double)x[i] : *out + (double)x[i];
+}
+
 """
 
 _TILED_CUDA_SOURCE = r"""
@@ -2470,7 +2479,7 @@ def _releaseMixed(D):
     freed = False
     W = D.get("blas")
     if W is not None and "p" in W:
-        for key in ("p", "q", "w", "z", "t", "weights", "outer", "solve_p"):
+        for key in ("p", "q", "w", "z", "t", "weights", "outer", "add", "solve_p"):
             W.pop(key, None)
         freed = True
     W = D.get("tiled")
@@ -2487,6 +2496,7 @@ def _releaseMixed(D):
                 "q32",
                 "weights32",
                 "outer32",
+                "add",
                 "cast_outer",
                 "prod",
             ):
@@ -3065,7 +3075,7 @@ def _tiledRows(M, N, K, fp32=True, limit=None, rows=1024):
         mn = min(r, M) * min(r, N)
         size = 8 * r * ((K + 2) ** 2 + K + 3 * kp) + 16 * mn
         if fp32:
-            size += 4 * r * (3 * K + 3 * kp) + 8 * mn
+            size += 4 * r * (4 * K + 3 * kp) + 8 * mn
         if size <= limit:
             break
         r //= 2
@@ -3104,13 +3114,19 @@ def _tiledWorkspace(D, kern, mixed=True, rows=None, fp64=True):
     for sfx, dtype in (("", cp.float64), ("32", cp.float32)):
         if (sfx and not mixed) or (not sfx and not fp64):
             continue
-        for key, shape in (("s", mn), ("w", mn), ("z", (r, kp)), ("t", r * kp)):
+        for key, shape in (
+            ("s", mn),
+            ("w", mn),
+            ("z", (r, kp)),
+            ("t", r * (K + kp if sfx else kp)),
+        ):
             W[key + sfx] = cp.empty(shape, dtype=dtype)
         W["weights" + sfx], W["outer" + sfx] = (
             kern["likelihood_weights32" if sfx and D.get("gl", False) else "tile_weights" + sfx],
             kern["tile_outer" + sfx],
         )
         if sfx:
+            W["add"] = kern["add_stats32"]
             for key, shape in (("p32", (r, K)), ("q32", (r, K))):
                 W[key] = cp.empty(shape, dtype=dtype)
             W["cast_outer"] = kern["tile_cast_outer32"]
@@ -3182,6 +3198,7 @@ def _tiledBackend(
     if mixed:
         names.extend(
             (
+                "add_stats32",
                 "likelihood_weights32" if gl else "tile_weights32",
                 "tile_outer32",
                 "tile_cast_outer32",
@@ -3304,15 +3321,24 @@ def _tiledStats(
         args += (u, wts, np.int32(q_side))
     W["weights" + sfx](((m * n + 255) // 256,), (256,), args)
     x = p if q_side else q
-    r = n if q_side else m
-    t = W["t" + sfx][: r * D["K"]].reshape(r, D["K"])
+    ng, nh = g.size, h.size
+    t = W["t" + sfx][:ng].reshape(g.shape)
     cp.matmul(s.T if q_side else s, x, out=t)
-    g += t
+    if not mixed:
+        g += t
     if outer and not fused:
         W["outer" + sfx]((x.shape[0],), (128,), (np.int32(x.shape[0]), x, z))
-    t = W["t" + sfx][: h.size].reshape(h.shape)
+    off = ng if mixed else 0
+    t = W["t" + sfx][off : off + nh].reshape(h.shape)
     cp.matmul(w.T if q_side else w, z, out=t)
-    h += t
+    if mixed:
+        W["add"](
+            ((ng + nh + 255) // 256,),
+            (256,),
+            (W["t32"], np.int32(ng), np.int32(nh), g, h, np.int32(0)),
+        )
+    else:
+        h += t
 
 
 ### Solve one tile using float64 active sets
@@ -3452,7 +3478,15 @@ def _residentBackend(cp, np, G, P, Q, mixed=False, fixed=False):
         if not fixed:
             names.append("update_p_packed_fp32")
     if blas:
-        names.extend(("packed_weights32", "outer32", "solve_q_statistics", "accumulate_q_packed"))
+        names.extend(
+            (
+                "add_stats32",
+                "packed_weights32",
+                "outer32",
+                "solve_q_statistics",
+                "accumulate_q_packed",
+            )
+        )
         if K >= 8:
             names.append("tile_solve")
         if not fixed:
@@ -3563,7 +3597,7 @@ def _blasWorkspace(D, kern):
     r = max(m, n)
 
     # Budget both statistics precisions, outer products and matmul temporaries
-    size = defaults.SQP_BLAS_WORKSPACE_BYTES - r * (4 * kp + 16 * (K + kp))
+    size = defaults.SQP_BLAS_WORKSPACE_BYTES - 20 * r * (K + kp)
     m = min(m, max(1, size // (8 * n)))
     m = m // 128 * 128 if m >= 128 else m
     r = max(m, n)
@@ -3575,11 +3609,12 @@ def _blasWorkspace(D, kern):
         "s": cp.empty(m * n, dtype=cp.float32),
         "w": cp.empty(m * n, dtype=cp.float32),
         "z": cp.empty((r, kp), dtype=cp.float32),
-        "t": cp.empty(r * kp, dtype=cp.float32),
+        "t": cp.empty(r * (K + kp), dtype=cp.float32),
         "g64": cp.empty((r, K), dtype=cp.float64),
         "h64": cp.empty((r, kp), dtype=cp.float64),
         "weights": kern["likelihood_weights32" if D.get("gl", False) else "packed_weights32"],
         "outer": kern["outer32"],
+        "add": kern["add_stats32"],
         "q_acc": kern[
             "accumulate_q_sqp_likelihood" if D.get("gl", False) else "accumulate_q_packed"
         ],
@@ -3615,8 +3650,9 @@ def _blasMap(D, p, q, out, q_side, copy_p=True):
         for b in range(0, owner, step):
             e = min(b + step, owner)
             g64, h64 = W["g64"][: e - b], W["h64"][: e - b]
-            g = W["t"][: g64.size].reshape(g64.shape)
-            h = W["t"][: h64.size].reshape(h64.shape)
+            ng, nh = g64.size, h64.size
+            g = W["t"][:ng].reshape(g64.shape)
+            h = W["t"][ng : ng + nh].reshape(h64.shape)
             for i in range(0, source, tile):
                 j = min(i + tile, source)
                 m0, n0 = (i, b) if q_side else (b, i)
@@ -3639,18 +3675,15 @@ def _blasMap(D, p, q, out, q_side, copy_p=True):
                 W["weights"](((pm * qn + 255) // 256,), (256,), args)
                 x = pt if q_side else qt
                 cp.matmul(s.T if q_side else s, x, out=g)
-                if i == 0:
-                    cp.copyto(g64, g)
-                else:
-                    g64 += g
                 z = W["z"][: x.shape[0]]
                 if not once:
                     W["outer"](((x.shape[0] + 127) // 128,), (128,), (np.int32(x.shape[0]), x, z))
                 cp.matmul(w.T if q_side else w, z, out=h)
-                if i == 0:
-                    cp.copyto(h64, h)
-                else:
-                    h64 += h
+                W["add"](
+                    ((ng + nh + 255) // 256,),
+                    (256,),
+                    (W["t"], np.int32(ng), np.int32(nh), g64, h64, np.int32(i == 0)),
+                )
             x = q[b:e] if q_side else p[b:e]
             if tab is not None and (e - b) * (D["K"] + 2) ** 2 <= tab.size:
                 fn(
@@ -3901,7 +3934,9 @@ def _streamedBackend(
         names.append("update_p_packed")
     blas = mixed and _useBlas(K)
     if blas:
-        names.extend(("tile_solve", "tile_weights32", "tile_outer32", "tile_cast_outer32"))
+        names.extend(
+            ("add_stats32", "tile_solve", "tile_weights32", "tile_outer32", "tile_cast_outer32")
+        )
     elif mixed:
         names.append("accumulate_q_packed_fp32")
         if not fixed:
@@ -4196,7 +4231,13 @@ def _likelihoodResidentBackend(cp, np, G, P, Q, fixed=False, mixed=False):
             names.append("sqp_p_likelihood_fp32")
     if blas:
         names.extend(
-            ("likelihood_weights32", "outer32", "solve_q_statistics", "accumulate_q_sqp_likelihood")
+            (
+                "add_stats32",
+                "likelihood_weights32",
+                "outer32",
+                "solve_q_statistics",
+                "accumulate_q_sqp_likelihood",
+            )
         )
         if not fixed:
             names.append("solve_p_statistics")
@@ -4322,7 +4363,15 @@ def _likelihoodStreamedBackend(
         names.extend(("update_p_likelihood", "sqp_p_likelihood"))
     blas = mixed and _useBlas(K)
     if blas:
-        names.extend(("tile_solve", "likelihood_weights32", "tile_outer32", "tile_cast_outer32"))
+        names.extend(
+            (
+                "add_stats32",
+                "tile_solve",
+                "likelihood_weights32",
+                "tile_outer32",
+                "tile_cast_outer32",
+            )
+        )
     elif mixed:
         names.append("accumulate_q_sqp_likelihood_fp32")
         if not fixed:

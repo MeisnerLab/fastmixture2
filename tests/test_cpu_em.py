@@ -134,6 +134,50 @@ if state is not None:
             np.testing.assert_array_equal(p, pp.astype(float))
             np.testing.assert_array_equal(q, qq.astype(float))
 
+    def test_packed_bytes_and_shifted_sample_spans_match_posteriors(self):
+        m, k = 257, 5
+        rng = np.random.default_rng(417)
+        for n in (9, 11, 13, 15, 257, 259, 261, 263):
+            nb = (n + 3) // 4
+            raw = np.empty(m * nb + 1, np.uint8)
+            b = raw[1:].reshape(m, nb)
+            b[:] = (np.arange(m)[:, None] + 17 * np.arange(nb)) % 256
+            b[-1] = 0x55
+            code = ((b[:, :, None] >> (2 * np.arange(4))) & 3).reshape(m, -1)[:, :n]
+            x = np.array([2, 9, 1, 0])[code]
+            p = rng.uniform(0.1, 0.9, (m, k))
+            p[0], p[1] = 1e-5, 1.0 - 1e-5
+            q = rng.multinomial(128, np.full(k, 1 / k), n).astype(float) / 128
+            pp, qq = p.astype(np.longdouble), q.astype(np.longdouble)
+            h = pp @ qq.T
+
+            # Keep constant rows exact when long double has float64 precision
+            h[:2] = pp[:2, :1]
+            a = np.where(x != 9, x / h, 0)
+            c = np.where(x != 9, (2 - x) / (1 - h), 0)
+            pa, pb = a @ qq, c @ qq
+            den = pp * pa + (1 - pp) * pb
+            rp = np.divide(pp * pa, den, out=pp.copy(), where=den > 0)
+            rp = np.clip(rp, 1e-5, 1.0 - 1e-5)
+            initial = rng.random(q.shape)
+            rt = initial + a.T @ pp + c.T @ (1 - pp)
+            b.flags.writeable = p.flags.writeable = q.flags.writeable = False
+            for fixed in (False, True):
+                state = sqp.emWorkspace(k, m, n, fixed)
+                if state is None:
+                    return
+                pool, work, sums, qc = state
+                for sample in (False, True):
+                    with self.subTest(N=n, fixed=fixed, sample=sample):
+                        out, t = p.copy(), initial.copy()
+                        bias = np.empty((1, n)) if sample else sums
+                        with pool.limit(limits=1, user_api="blas"):
+                            sqp.updateEm(b, None, p, None if fixed else out, q, t, work, bias, qc)
+                        np.testing.assert_allclose(out, pp if fixed else rp, atol=3e-12, rtol=3e-12)
+                        np.testing.assert_allclose(t, rt, atol=2e-9, rtol=3e-12)
+            np.testing.assert_array_equal(p, pp.astype(float))
+            np.testing.assert_array_equal(q, qq.astype(float))
+
     def test_partitioned_maps_reuse_scratch_with_both_tile_tails(self):
         G, p, q, rng = makeEmFixture("packed", 259, 263, 9)
         parts = plink.packedFiles((G["data"][:73], G["data"][73:128], G["data"][128:]))

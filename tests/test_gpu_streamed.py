@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-from helpers import _unpack, assertValid, loadCupy, makeEmFixture
+from helpers import _unpack, assertValid, cudaMemory, loadCupy, makeEmFixture
 
 from fastmixture2 import defaults, gpu, kernels, shared
 
@@ -33,20 +33,7 @@ class StreamedPlanTest(unittest.TestCase):
                         reserve = gpu._optimizerBytes(M, N, K, fixed) + supervision
                         reserve += max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
                         free = [reserve + scratch + room]
-
-                        def empty(shape, dtype):
-                            size = int(np.prod(shape)) * np.dtype(dtype).itemsize
-                            free[0] -= size
-                            return SimpleNamespace(shape=shape, nbytes=size)
-
-                        cp = SimpleNamespace(
-                            empty=empty,
-                            float32=np.float32,
-                            float64=np.float64,
-                            cuda=SimpleNamespace(
-                                runtime=SimpleNamespace(memGetInfo=lambda: (free[0], total))
-                            ),
-                        )
+                        cp = cudaMemory(free, total)
                         D = dict(
                             cp=cp,
                             M=M,
@@ -85,18 +72,7 @@ class StreamedPlanTest(unittest.TestCase):
             (1_000_000, 80 << 30, 64 << 30, False),
         ):
             free = [room + scratch]
-
-            def empty(shape, dtype):
-                size = int(np.prod(shape)) * np.dtype(dtype).itemsize
-                free[0] -= size
-                return SimpleNamespace(shape=shape, nbytes=size)
-
-            cp = SimpleNamespace(
-                empty=empty,
-                float32=np.float32,
-                float64=np.float64,
-                cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (free[0], total))),
-            )
+            cp = cudaMemory(free, total)
             D = dict(
                 cp=cp, M=M, N=N, K=K, fixed=False, mode="streamed", B=SimpleNamespace(nbytes=buf)
             )
@@ -134,6 +110,7 @@ class StreamedPlanTest(unittest.TestCase):
             "tile_outer",
             "tile_outer32",
             "tile_cast_outer32",
+            "add_stats32",
         )
         for mode in ("resident", "streamed"):
             for K in (5, 10, 32, 128):
@@ -188,6 +165,7 @@ class StreamedPlanTest(unittest.TestCase):
             "tile_outer",
             "tile_outer32",
             "tile_cast_outer32",
+            "add_stats32",
         )
         for gl in (False, True):
             for K in (5, 16, 32, 128):
@@ -227,6 +205,7 @@ class StreamedPlanTest(unittest.TestCase):
             "tile_outer",
             "tile_outer32",
             "tile_cast_outer32",
+            "add_stats32",
         )
         for K in (4, 5, 10, 16):
             g, h = np.empty((137, K)), np.empty((137, K * (K + 1) // 2))
@@ -283,6 +262,7 @@ class StreamedPlanTest(unittest.TestCase):
             "tile_outer",
             "tile_outer32",
             "tile_cast_outer32",
+            "add_stats32",
         )
         for K in (17, 24, 32, 56, 57, 64, 128):
             shapes = []

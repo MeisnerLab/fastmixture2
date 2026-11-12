@@ -8,9 +8,9 @@ import sys
 
 from fastmixture2 import __version__, defaults
 
+# Preserve inherited OpenMP thread limits
 THREAD_ENV = (
     "OMP_NUM_THREADS",
-    "OMP_THREAD_LIMIT",
     "MKL_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
     "BLIS_NUM_THREADS",

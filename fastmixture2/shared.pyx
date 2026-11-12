@@ -107,7 +107,7 @@ cdef extern from *:
         }
     }
 
-    // Sum 128 packed calls per vector block
+    // Sum packed calls with byte lookup tables
     #if FM_AVX2
     static FM_TARGET_AVX2 ptrdiff_t fm_freq_avx2(
             const uint8_t *row, uint32_t *missing, const uint8_t *miss,
@@ -152,11 +152,47 @@ cdef extern from *:
     }
     #endif
 
+    #if FM_NEON
+    static inline ptrdiff_t fm_freq_neon(
+            const uint8_t *row, uint32_t *missing, const uint8_t *miss,
+            ptrdiff_t n, uint64_t *count, uint64_t *alleles) {
+        const uint8x16_t mask = vdupq_n_u8(15);
+        const uint8x16_t st = {4, 2, 3, 2, 2, 0, 1, 0, 3, 1, 2, 1, 2, 0, 1, 0};
+        const uint8x16_t at = {4, 2, 4, 4, 2, 0, 2, 2, 4, 2, 4, 4, 4, 2, 4, 4};
+        uint64x2_t sum = vdupq_n_u64(0), obs = vdupq_n_u64(0);
+        ptrdiff_t b = 0;
+        for (; b + 16 <= n / 4; b += 16) {
+            const uint8x16_t x = vld1q_u8(row + b);
+            const uint8x16_t lo = vandq_u8(x, mask), hi = vshrq_n_u8(x, 4);
+            const uint8x16_t v = vaddq_u8(vqtbl1q_u8(st, lo), vqtbl1q_u8(st, hi));
+            const uint8x16_t w = vaddq_u8(vqtbl1q_u8(at, lo), vqtbl1q_u8(at, hi));
+            sum = vpadalq_u32(sum, vpaddlq_u16(vpaddlq_u8(v)));
+            obs = vpadalq_u32(obs, vpaddlq_u16(vpaddlq_u8(w)));
+            if (missing && vminvq_u8(w) != 8) {
+                for (ptrdiff_t j = b; j < b + 16; ++j) {
+                    const uint8_t bits = miss[row[j]];
+                    if (bits) {
+                        missing[4 * j] += bits & 1;
+                        missing[4 * j + 1] += (bits >> 1) & 1;
+                        missing[4 * j + 2] += (bits >> 2) & 1;
+                        missing[4 * j + 3] += (bits >> 3) & 1;
+                    }
+                }
+            }
+        }
+        *count = vaddvq_u64(sum);
+        *alleles = vaddvq_u64(obs);
+        return 4 * b;
+    }
+    #endif
+
     static inline ptrdiff_t fm_freq(
             const uint8_t *row, uint32_t *missing, const uint8_t *miss,
             ptrdiff_t n, uint64_t *count, uint64_t *alleles) {
         #if FM_AVX2
         if (fm_avx2 && n >= 128) return fm_freq_avx2(row, missing, miss, n, count, alleles);
+        #elif FM_NEON
+        if (n >= 64) return fm_freq_neon(row, missing, miss, n, count, alleles);
         #endif
         return 0;
     }

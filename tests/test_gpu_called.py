@@ -125,6 +125,7 @@ class GpuCalledTest(unittest.TestCase):
                 kern = {
                     name: None
                     for name in (
+                        "add_stats32",
                         "packed_weights32",
                         "outer32",
                         "solve_q_statistics",

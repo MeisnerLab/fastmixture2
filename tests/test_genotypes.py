@@ -27,7 +27,7 @@ class GenotypesTest(unittest.TestCase):
     def test_packed_frequency_tables_cover_all_bytes_and_tails(self):
         codes = np.array([2, 9, 1, 0], dtype=np.uint8)
         raw = np.arange(256, dtype=np.uint8)
-        for N in (*range(1, 9), 127, 128, 129, 255, 256, 257, 1025):
+        for N in (*range(1, 9), 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1025):
             B = np.tile(raw[:, None], (1, (N + 3) // 4))
             G = np.empty((256, N), np.uint8)
             for i in range(N):
@@ -64,12 +64,22 @@ class GenotypesTest(unittest.TestCase):
                 B[:, j] = (np.arange(257, dtype=np.uint16) * 173 + j * 31) % 256
             B.flags.writeable = False
             G = kernels.packedGenotypes(B, N)
-            obs = (_unpack(G) != 9).sum(axis=1, dtype=np.uint64)
+            x = _unpack(G)
+            keep = x != 9
+            obs = keep.sum(axis=1, dtype=np.uint64)
             u = np.arange(256, -1, -1, dtype=np.uint32)
             w = np.arange(257, dtype=np.uint32)
             w[::7] = 0
             w[1::17] = np.iinfo(np.uint32).max
             with self.subTest(samples=N):
+                counts = np.where(keep, x, 0).sum(axis=1)
+                ref = np.divide(counts, 2 * obs, out=np.full(257, -1.0), where=obs != 0)
+                f, q = np.empty(257, np.float32), np.empty(N)
+                shared.inspectPackedRows(B, f, q, N, -1.0)
+                np.testing.assert_array_equal(f, ref.astype(np.float32))
+                np.testing.assert_array_equal(q, 2 * keep.sum(axis=0))
+                shared.estimateFreqPacked(B, f, N, empty=-1.0)
+                np.testing.assert_array_equal(f, ref.astype(np.float32))
                 want = int(np.sum(obs[u] * w.astype(np.uint64)))
                 self.assertEqual(kernels.stoppingCountWeighted(G, u, w), want)
                 np.testing.assert_array_equal(raw[[0, -1]], 0x55)
