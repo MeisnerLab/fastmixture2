@@ -52,7 +52,7 @@ def _scratchKind(dr):
                 ):
                     mount = mount.replace(code, val)
                 if (dr == mount or dr.startswith(mount.rstrip("/") + "/")) and len(mount) > length:
-                    kind, length = fs.split()[0], len(mount)
+                    kind, length = " ".join(fs.split()[:2]).lower(), len(mount)
     except OSError:
         pass
     return kind
@@ -85,11 +85,23 @@ def _scratchFile(size=0, run=None, reserve=0, **kw):
             seen.add(dr)
             kind = _scratchKind(dr)
             if any(
-                x in kind for x in ("gcsfuse", "s3fs", "goofys", "rclone", "blobfuse", "geesefs")
+                x in kind
+                for x in (
+                    "gcsfuse",
+                    "s3fs",
+                    "goofys",
+                    "rclone",
+                    "blobfuse",
+                    "geesefs",
+                    "dxfuse",
+                    "mountpoint-s3",
+                    "mount-s3",
+                    "juicefs",
+                )
             ):
                 errors.append(f"{dr} (bucket mount)")
                 continue
-            if kind in ("tmpfs", "ramfs") and (size is None or size > 64 << 20):
+            if kind.split(" ", 1)[0] in ("tmpfs", "ramfs") and (size is None or size > 64 << 20):
                 errors.append(f"{dr} (RAM-backed storage)")
                 continue
             if shutil.disk_usage(dr).free < need:

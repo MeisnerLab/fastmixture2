@@ -1606,7 +1606,7 @@ def updateEm(
         int M = P.shape[0] if markers is None else markers.shape[0]
         int N = Q.shape[0], K = Q.shape[1]
         int tj = 128, ti = 128, off = 3 * 128 * 128
-        int nt = min(work.shape[0], omp.omp_get_max_threads())
+        int nt = min(work.shape[0], omp.omp_get_max_threads(), N)
         int tid = 0, threads = 0, mode = 0, blk = 0, nb = 0, j0 = 0, i0 = 0
         int blocks = (M + tj - 1) // tj
         int team[1]

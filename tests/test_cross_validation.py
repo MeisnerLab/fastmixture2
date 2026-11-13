@@ -279,6 +279,31 @@ class CrossValidationTest(unittest.TestCase):
         self.assertTrue(seen[1][0] is None and seen[1][1] is None)
         self.assertEqual(seen[1][2].shape, (20,))
 
+    def test_exact_cv_preserves_scratch_for_each_fold(self):
+        _, gl, _, _ = makeLikelihoodFixture(M=M, N=N, K=K)
+        for X in (packGenotypes(G), gl):
+            for cuda in (False, True):
+                with (
+                    self.subTest(gl=kernels.isLikelihood(X), cuda=cuda),
+                    tempfile.TemporaryDirectory() as dr,
+                    patch.object(
+                        utils, "initializeUnsupervised", return_value=(P.copy(), Q.copy())
+                    ) as init,
+                    patch.object(
+                        functions,
+                        "hybridRun",
+                        return_value=dict(
+                            conv=True, status="converged", iter=1, cv_dev=1.0, cv_count=1
+                        ),
+                    ),
+                    redirect_stdout(StringIO()),
+                ):
+                    run = dict(cv=2, gpu=cuda, scratch=dr)
+                    app.cvRun(X, None, None, np.full(N, 2.0 * M), K, np.random.default_rng(81), run)
+                    self.assertEqual(init.call_count, 2)
+                    for call in init.call_args_list:
+                        self.assertEqual(call.kwargs["run"]["scratch"], dr)
+
     def test_exact_cv_initialization_is_invariant_to_held_out_entries(self):
         fold, folds, seed = 1, 3, 918273
         geno = G.copy()

@@ -80,16 +80,25 @@ class ScratchTest(unittest.TestCase):
 
     def test_bucket_and_large_ram_backed_scratch_are_skipped(self):
         os.environ.update(TMPDIR=self.dirs["configured"], SLURM_TMPDIR=self.dirs["slurm"])
-        self.kind.side_effect = lambda p: {
-            self.dirs["configured"]: "fuse.gcsfuse",
-            self.dirs["slurm"]: "tmpfs",
-        }.get(p, "ext4")
-        for size, name in ((1 << 30, "analysis"), (None, "analysis"), (0, "slurm")):
-            with (
-                self.subTest(size=size),
-                utils._scratchFile(size, {"scratch": self.dirs["analysis"]}),
-            ):
-                self.assertEqual(self.create.call_args.kwargs["dir"], self.dirs[name])
+        for bucket in (
+            "fuse.gcsfuse bucket",
+            "fuse dxfuse",
+            "fuse mountpoint-s3",
+            "fuse mount-s3",
+            "fuse juicefs",
+            "fuse.juicefs volume",
+        ):
+            for ram in ("tmpfs tmpfs", "ramfs ramfs"):
+                self.kind.side_effect = lambda p: {
+                    self.dirs["configured"]: bucket,
+                    self.dirs["slurm"]: ram,
+                }.get(p, "ext4 disk")
+                for size, name in ((1 << 30, "analysis"), (None, "analysis"), (0, "slurm")):
+                    with (
+                        self.subTest(bucket=bucket, ram=ram, size=size),
+                        utils._scratchFile(size, {"scratch": self.dirs["analysis"]}),
+                    ):
+                        self.assertEqual(self.create.call_args.kwargs["dir"], self.dirs[name])
 
     def test_creation_failure_uses_the_next_directory(self):
         os.environ["TMPDIR"] = self.dirs["configured"]
@@ -297,11 +306,19 @@ class ScratchTest(unittest.TestCase):
             "1 0 0:1 / / rw - ext4 disk rw\n"
             "2 1 0:2 / /work\\040space rw - fuse.gcsfuse bucket rw\n"
             "3 2 0:3 / /work\\040space/local rw - xfs disk rw\n"
+            "4 1 0:4 / /ukb rw - fuse DXFuse rw\n"
+            "5 1 0:5 / /aws rw - fuse mountpoint-s3 rw\n"
+            "6 1 0:6 / /ram rw - tmpfs tmpfs rw\n"
+            "7 1 0:7 / /juice rw - fuse juicefs rw\n"
         )
         for path, kind in (
-            ("/work space/run", "fuse.gcsfuse"),
-            ("/work space/local/job", "xfs"),
-            ("/work spaces", "ext4"),
+            ("/work space/run", "fuse.gcsfuse bucket"),
+            ("/work space/local/job", "xfs disk"),
+            ("/work spaces", "ext4 disk"),
+            ("/ukb/run", "fuse dxfuse"),
+            ("/aws/run", "fuse mountpoint-s3"),
+            ("/ram/run", "tmpfs tmpfs"),
+            ("/juice/run", "fuse juicefs"),
         ):
             with self.subTest(path=path), patch("builtins.open", return_value=StringIO(text)):
                 self.assertEqual(self.mountKind(path), kind)

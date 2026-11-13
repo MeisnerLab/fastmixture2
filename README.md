@@ -119,7 +119,7 @@ from floating-point arithmetic.
 
 Large inputs are processed in blocks, but total memory still grows with panel
 size and K. Scratch files are placed automatically, preferring `TMPDIR` or
-`SLURM_TMPDIR`, then the analysis directory and system temporary storage.
+`SLURM_TMPDIR`, then the directory containing `--out` and system temporary storage.
 Known bucket mounts and large or unbounded RAM-backed scratch are skipped on
 Linux. Available space is checked before known-size copies.
 ALS iterations, subset refinement details and scratch paths are recorded only

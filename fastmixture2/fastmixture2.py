@@ -580,7 +580,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
                 def log(val):
                     functions.logInfo(run, f"CV fold {f + 1}: {val}")
 
-                opt = {"log": log}
+                opt = {"log": log, "scratch": run.get("scratch")}
                 P, Q = utils.initializeUnsupervised(X, K, rng, strict=False, run=opt)
         f_run = dict(run)
         f_run.pop("log", None)

@@ -17,6 +17,39 @@ from fastmixture2 import defaults, kernels, plink, sqp
 
 ### Preserve simultaneous maps, masks and bounded scratch
 class CpuEmTest(unittest.TestCase):
+    def test_reused_workspace_caps_workers_to_samples(self):
+        for kind in ("packed", "likelihood"):
+            G, p, q, _ = makeEmFixture(kind, 131, 1, 5)
+            state = sqp.emWorkspace(5, len(p), 2)
+            if state is None:
+                return
+            pool, work, _, qc = state
+            work = np.empty((2, work.shape[1]))
+            for fixed in (False, True):
+                with self.subTest(input=kind, fixed=fixed):
+                    rp, rt = p.copy(), np.zeros_like(q)
+                    if fixed:
+                        kernels.stepQ(G, p, q, rt)
+                    else:
+                        kernels.accelP(G, p, rp, q, rt)
+                    out, t = p.copy(), np.zeros_like(q)
+                    work.fill(np.nan)
+                    gl = kernels.isLikelihood(G)
+                    with pool.limit(limits=1, user_api="blas"):
+                        sqp.updateEm(
+                            None if gl else G["data"],
+                            G["data"] if gl else None,
+                            p,
+                            None if fixed else out,
+                            q,
+                            t,
+                            work,
+                            np.empty((1, 1)),
+                            qc,
+                        )
+                    np.testing.assert_allclose(out, rp, atol=3e-12, rtol=3e-12)
+                    np.testing.assert_allclose(t, rt, atol=2e-9, rtol=3e-12)
+
     def test_reduction_ignores_workers_removed_by_openmp_limits(self):
         code = """
 from fastmixture2.main import setThreads
