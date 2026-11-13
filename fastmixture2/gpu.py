@@ -2765,14 +2765,9 @@ def _randomSVD(cp, np, tiles, s, K, power, rng):
             for b, e, X in _svdRows(tiles, s):
                 B[b:e] = X
 
-    # Cache selected packed rows when their centered matrix does not fit
+    # Cache packed rows within the available device memory
     size = M * (tiles["L"] + 4)
-    if (
-        B is None
-        and not tiles["gl"]
-        and size + work <= defaults.GPU_SVD_WORKSPACE_BYTES
-        and size <= free - reserve
-    ):
+    if B is None and not tiles["gl"] and size <= free - reserve:
         try:
             B = (cp.empty((M, tiles["L"]), dtype=cp.uint8), cp.empty(M, dtype=cp.float32))
         except cp.cuda.memory.OutOfMemoryError:

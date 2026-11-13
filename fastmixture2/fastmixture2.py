@@ -788,7 +788,7 @@ def _run(args, stack):
     if gl:
         G, q_nrm, M, N, cached = utils.readBeagle(args.beagle, cache, v_meta, run=run)
     else:
-        G, q_nrm, M, N = utils.readPlink(args.bfile)
+        G, q_nrm, M, N = utils.readPlink(args.bfile, run=run)
         cached = False
     if not gl:
         v_src = {"bfile": args.bfile}

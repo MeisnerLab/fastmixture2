@@ -32,6 +32,18 @@ from fastmixture2.kernels import (
 
 _BASE_COMPLEMENT = {"A": "T", "T": "A", "C": "G", "G": "C"}
 _KERNEL_DIMENSION_LIMIT = np.iinfo(np.int32).max
+_BUCKET_FS = (
+    "gcsfuse",
+    "s3fs",
+    "goofys",
+    "rclone",
+    "blobfuse",
+    "geesefs",
+    "dxfuse",
+    "mountpoint-s3",
+    "mount-s3",
+    "juicefs",
+)
 
 
 ### Identify the filesystem containing one scratch candidate on Linux
@@ -56,6 +68,12 @@ def _scratchKind(dr):
     except OSError:
         pass
     return kind
+
+
+### Identify bucket-backed paths before mapping their contents
+def _bucketPath(pth):
+    kind = _scratchKind(os.path.realpath(pth))
+    return any(name in kind for name in _BUCKET_FS)
 
 
 ### Select scratch storage and check available space
@@ -84,21 +102,7 @@ def _scratchFile(size=0, run=None, reserve=0, **kw):
                 continue
             seen.add(dr)
             kind = _scratchKind(dr)
-            if any(
-                x in kind
-                for x in (
-                    "gcsfuse",
-                    "s3fs",
-                    "goofys",
-                    "rclone",
-                    "blobfuse",
-                    "geesefs",
-                    "dxfuse",
-                    "mountpoint-s3",
-                    "mount-s3",
-                    "juicefs",
-                )
-            ):
+            if any(x in kind for x in _BUCKET_FS):
                 errors.append(f"{dr} (bucket mount)")
                 continue
             if kind.split(" ", 1)[0] in ("tmpfs", "ramfs") and (size is None or size > 64 << 20):
@@ -189,15 +193,15 @@ def _sameSamples(a, b):
                 raise ValueError(f"PLINK sample IDs or order differ in {b} at row {i}")
 
 
-### Read ordered packed inputs without merging chromosome payloads
-def readPlink(bfile):
+### Read ordered packed inputs with automatic bucket staging
+def readPlink(bfile, run=None):
     pfx = plink.prefixes(bfile)
     fam = f"{pfx[0]}.fam"
     N = _plinkRowCount(fam, 6, "FAM")
     if N == 0:
         raise ValueError("PLINK .fam file contains no samples")
     L = (N + 3) // 4
-    parts, seen, M = [], set(), 0
+    sizes, seen, M = [], set(), 0
     for i, name in enumerate(pfx):
         if i:
             _sameSamples(fam, f"{name}.fam")
@@ -221,21 +225,65 @@ def readPlink(bfile):
             if key in seen:
                 raise ValueError("PLINK BED inputs must be distinct files")
             seen.add(key)
-        mapped = len(pfx) > 1 or size >= defaults.MEMMAP_THRESHOLD_BYTES
+        sizes.append(size)
+    mapped = len(pfx) > 1 or sizes[0] >= defaults.MEMMAP_THRESHOLD_BYTES
+    if mapped and any(_bucketPath(f"{p}.bed") for p in pfx):
+        return _localPlink(pfx, sizes, N, run)
+    parts = []
+    for name, size in zip(pfx, sizes, strict=True):
         if mapped:
-            B = np.memmap(bed, mode="r", dtype=np.uint8, offset=3, shape=(m, L), order="C")
+            B = np.memmap(f"{name}.bed", mode="r", dtype=np.uint8, offset=3, shape=(size // L, L))
         else:
-            with open(bed, "rb") as src:
+            with open(f"{name}.bed", "rb") as src:
                 src.seek(3)
-                B = np.fromfile(src, dtype=np.uint8).reshape(m, L)
+                B = np.fromfile(src, dtype=np.uint8).reshape(size // L, L)
         parts.append(B)
     B = parts[0] if len(parts) == 1 else plink.packedFiles(parts)
+    del parts
     G = packedGenotypes(B, N, mapped=mapped)
+    del B
     q_nrm = np.empty(N)
     f = np.empty(M, dtype=np.float32)
     shared.inspectPackedRows(nativeData(G), f, q_nrm, N, -1.0, rows=packedRows(G))
     G["freq"] = f
     return G, q_nrm, M, N
+
+
+### Stage bucket-backed packed rows once for every analysis mode
+def _localPlink(pfx, sizes, N, run):
+    L = (N + 3) // 4
+    size = sum(sizes)
+    M = size // L
+    m = defaults.initializationMarkerCount(M)
+    reserve = (m * L if m < M else 0) + min(size, 1 << 30)
+    with _scratchFile(
+        size, run, reserve=reserve, prefix=".fastmixture2-input-", buffering=0
+    ) as out:
+        r = min(M, max(1, defaults.INPUT_COPY_BYTES // L))
+        B = np.empty((r, L), np.uint8)
+        f, nrm, tmp = np.empty(M, np.float32), np.zeros(N), np.empty(N)
+        b = 0
+        for name, n in zip(pfx, sizes, strict=True):
+            with open(f"{name}.bed", "rb") as src:
+                if src.read(3) != b"\x6c\x1b\x01":
+                    raise ValueError("Invalid SNP-major PLINK .bed file")
+                for j in range(0, n // L, r):
+                    m = min(r, n // L - j)
+                    X = B[:m]
+                    if src.readinto(X) != X.nbytes or out.write(X) != X.nbytes:
+                        raise OSError(f"Incomplete local BED copy: {name}.bed")
+                    shared.inspectPackedRows(X, f[b : b + m], tmp, N, -1.0)
+                    nrm += tmp
+                    b += m
+                if src.read(1):
+                    raise OSError(f"PLINK BED size changed while copying: {name}.bed")
+        del B, X, tmp
+        B = np.memmap(out, mode="r", dtype=np.uint8, shape=(M, L))
+    G = packedGenotypes(B, N, mapped=True)
+    G["freq"] = f
+    if run is not None and (log := run.get("scratch_log", run.get("log"))) is not None:
+        log("Input cache: local packed BED rows")
+    return G, nrm, M, N
 
 
 ### Stream concatenated BIM metadata in the supplied file order

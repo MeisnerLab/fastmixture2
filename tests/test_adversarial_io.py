@@ -7,11 +7,12 @@ import json
 import os
 import tempfile
 import unittest
+import weakref
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from helpers import _unpack, packGenotypes, writePlink
@@ -206,18 +207,22 @@ class ScratchTest(unittest.TestCase):
         self.assertTrue(files[0].closed)
 
     def test_scratch_details_use_only_the_selected_log_callback(self):
+        src = self.root / "panel"
+        writePlink(src, np.ones((7, 13), np.uint8))
+        self.kind.side_effect = lambda p: "fuse dxfuse" if p.endswith(".bed") else "ext4 disk"
         for mode in ("main", "override", "disabled"):
             lines, other = [], []
             run = {"log": lines.append}
             if mode != "main":
                 run["scratch_log"] = other.append if mode == "override" else None
-            with self.subTest(mode=mode), utils._scratchFile(1024, run):
-                self.assertEqual(len(lines), int(mode == "main"))
-                self.assertEqual(len(other), int(mode == "override"))
-                if mode != "disabled":
-                    self.assertTrue(
-                        (lines + other)[0].startswith(f"Scratch: {self.dirs['cwd']} | ")
-                    )
+            with self.subTest(mode=mode), patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0):
+                G, _, _, _ = utils.readPlink(src, run=run)
+            self.assertEqual(len(lines), 2 * int(mode == "main"))
+            self.assertEqual(len(other), 2 * int(mode == "override"))
+            if mode != "disabled":
+                self.assertTrue((lines + other)[0].startswith(f"Scratch: {self.dirs['cwd']} | "))
+                self.assertEqual((lines + other)[-1], "Input cache: local packed BED rows")
+            del G
 
     def test_cli_keeps_scratch_and_initialization_summaries_in_log(self):
         src, out = self.root / "input", Path(self.dirs["analysis"]) / "fit"
@@ -322,6 +327,140 @@ class ScratchTest(unittest.TestCase):
         ):
             with self.subTest(path=path), patch("builtins.open", return_value=StringIO(text)):
                 self.assertEqual(self.mountKind(path), kind)
+
+    def test_bucket_bed_rows_are_cached_once_in_order_for_every_consumer(self):
+        src = self.root / "bucket"
+        src.mkdir()
+        g = np.random.default_rng(73).integers(0, 3, (139, 53), dtype=np.uint8)
+        g[::7, ::9] = 9
+        g[2], g[:, 3] = 9, 9
+        obs = g != 9
+        freq = np.full(len(g), -1.0, np.float32)
+        np.divide(
+            np.where(obs, g, 0).sum(axis=1),
+            2 * obs.sum(axis=1),
+            out=freq,
+            where=obs.sum(axis=1) > 0,
+        )
+        merged = src / "merged"
+        writePlink(merged, g)
+        paths = [src / "chr1", src / "chr2"]
+        for p, x in zip(paths, (g[:67], g[67:]), strict=True):
+            writePlink(p, x)
+        os.environ["TMPDIR"] = self.dirs["configured"]
+        original = {p: p.with_suffix(".bed").read_bytes() for p in (merged, *paths)}
+        memmap = np.memmap
+
+        def mapping(pth, *args, **kw):
+            if isinstance(pth, (str, os.PathLike)) and str(pth).startswith(str(src)):
+                raise AssertionError("Mapped bucket input")
+            return memmap(pth, *args, **kw)
+
+        for kind, limit in (("fuse.gcsfuse bucket", 64 << 20), ("fuse dxfuse", 21)):
+            self.kind.side_effect = lambda p: (
+                kind if p.startswith(str(src)) or p == self.dirs["configured"] else "ext4 disk"
+            )
+            for pfx in ((merged,), paths):
+                lines, console = [], StringIO()
+                with (
+                    self.subTest(kind=kind, parts=len(pfx)),
+                    patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0),
+                    patch.object(defaults, "INPUT_COPY_BYTES", limit),
+                    patch.object(np, "memmap", side_effect=mapping),
+                    patch.object(
+                        shared, "inspectPackedRows", wraps=shared.inspectPackedRows
+                    ) as count,
+                    redirect_stdout(console),
+                ):
+                    G, nrm, M, N = utils.readPlink(
+                        pfx, run={"log": lines.append, "scratch": self.dirs["analysis"]}
+                    )
+                self.assertEqual((M, N), g.shape)
+                self.assertGreaterEqual(count.call_count, len(pfx))
+                self.assertTrue(all(c.args[0].nbytes <= limit for c in count.call_args_list))
+                self.assertEqual(
+                    sum(c.args[0].nbytes for c in count.call_args_list),
+                    g.shape[0] * ((g.shape[1] + 3) // 4),
+                )
+                self.assertTrue(kernels.isMemoryMapped(G))
+                self.assertFalse(G["data"].flags.writeable)
+                self.assertIsNone(G["data"].base.filename)
+                self.assertEqual(self.create.call_args.kwargs["dir"], self.dirs["analysis"])
+                self.assertEqual(lines[-1], "Input cache: local packed BED rows")
+                self.assertEqual(console.getvalue(), "")
+                np.testing.assert_array_equal(_unpack(G), g)
+                np.testing.assert_array_equal(nrm, 2 * np.sum(g != 9, axis=0))
+                np.testing.assert_array_equal(G["freq"], freq)
+                before = G["data"].copy()
+                pfx[0].with_suffix(".bed").write_bytes(
+                    original[pfx[0]][:3] + b"\x55" * (len(original[pfx[0]]) - 3)
+                )
+                np.testing.assert_array_equal(G["data"], before)
+                pfx[0].with_suffix(".bed").write_bytes(original[pfx[0]])
+                ref = weakref.ref(G["data"])
+                view = kernels.foldView(G, 1, 3, 71)
+                del G
+                self.assertIsNotNone(ref())
+                del view
+                self.assertIsNone(ref())
+        self.assertTrue(all(not list(Path(p).iterdir()) for p in self.dirs.values()))
+
+    def test_bucket_cache_capacity_is_checked_before_payload_reads(self):
+        pfx = self.root / "panel"
+        writePlink(pfx, np.ones((7, 13), np.uint8))
+        self.kind.side_effect = lambda p: "fuse dxfuse" if p.endswith(".bed") else "ext4 disk"
+        self.space.return_value = SimpleNamespace(free=0)
+        with (
+            patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0),
+            patch.object(shared, "inspectPackedRows", side_effect=AssertionError("Scanned input")),
+            self.assertRaisesRegex(OSError, "No usable scratch storage.*insufficient space"),
+        ):
+            utils.readPlink(pfx, run={"scratch": self.dirs["analysis"]})
+        self.create.assert_not_called()
+        M, N = 1_000_000, 535_662
+        L = (N + 3) // 4
+        with patch.object(utils, "_scratchFile", side_effect=OSError("No local space")) as cache:
+            with self.assertRaisesRegex(OSError, "No local space"):
+                utils._localPlink((pfx,), (M * L,), N, None)
+        self.assertEqual(cache.call_args.args[0], M * L)
+        self.assertGreater(cache.call_args.args[0], 2**31)
+        self.assertGreaterEqual(cache.call_args.kwargs["reserve"], 50_000 * L + (1 << 30))
+
+    def test_incomplete_bucket_copies_are_closed_without_decoding(self):
+        pfx = self.root / "panel"
+        writePlink(pfx, np.ones((7, 13), np.uint8))
+        self.kind.side_effect = lambda p: "fuse gcsfuse" if p.endswith(".bed") else "ext4 disk"
+        files = []
+
+        def temporary(*args, **kw):
+            out = self.temporary(*args, **kw)
+            files.append(out)
+            proxy = MagicMock(wraps=out)
+            proxy.__enter__.return_value = proxy
+            proxy.__exit__.side_effect = out.__exit__
+
+            def write(x):
+                out.write(memoryview(x).cast("B")[:1])
+                if fail:
+                    raise OSError("Copy failed")
+                return 1
+
+            proxy.write.side_effect = write
+            return proxy
+
+        self.create.side_effect = temporary
+        for fail in (False, True):
+            with (
+                self.subTest(error=fail),
+                patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0),
+                patch.object(
+                    shared, "inspectPackedRows", side_effect=AssertionError("Decoded partial cache")
+                ),
+                self.assertRaisesRegex(OSError, "Copy failed|Incomplete local BED copy"),
+            ):
+                utils.readPlink(pfx, run={"scratch": self.dirs["analysis"]})
+            self.assertTrue(files[-1].closed)
+        self.assertTrue(all(not list(Path(p).iterdir()) for p in self.dirs.values()))
 
 
 ### Check adversarial io

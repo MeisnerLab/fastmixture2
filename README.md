@@ -122,6 +122,10 @@ size and K. Scratch files are placed automatically, preferring `TMPDIR` or
 `SLURM_TMPDIR`, then the directory containing `--out` and system temporary storage.
 Known bucket mounts and large or unbounded RAM-backed scratch are skipped on
 Linux. Available space is checked before known-size copies.
+CPU and GPU copy mapped BED inputs from known bucket mounts to local scratch once
+per run. Local VM files and inputs localized by dsub are used directly. Allow
+space for the packed cache and initialization when reading from a bucket mount.
+Temporary scratch files are removed automatically.
 ALS iterations, subset refinement details and scratch paths are recorded only
 in the log.
 

@@ -336,6 +336,9 @@ class PlinkFilesTest(unittest.TestCase):
     def test_initialization_cv_bootstrap_and_all_cpu_modes_match(self):
         A, an, M, N = utils.readPlink(self.merged)
         B, bn, _, _ = utils.readPlink(self.paths)
+        with patch.object(utils, "_bucketPath", return_value=True):
+            C, cn, _, _ = utils.readPlink(self.paths, run={"scratch": self.root})
+        data = ((A, an), (B, bn), (C, cn))
         with (
             patch.object(defaults, "INITIALIZATION_MARKERS", 50),
             patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
@@ -345,17 +348,18 @@ class PlinkFilesTest(unittest.TestCase):
                 utils.initializeUnsupervised(
                     x, 3, np.random.default_rng(2903), run={"iter": 2, "tole": 0}
                 )
-                for x in (A, B)
+                for x, _ in data
             ]
-        for x, y in zip(*out, strict=True):
-            np.testing.assert_allclose(x, y, atol=3e-6, rtol=0)
+        for cur in out[1:]:
+            for x, y in zip(out[0], cur, strict=True):
+                np.testing.assert_allclose(x, y, atol=3e-6, rtol=0)
         p, q = out[0]
         for mode in ("joint", "supervised", "projection"):
             y = np.zeros(N, np.uint8) if mode == "supervised" else None
             if y is not None:
                 y[:3] = [1, 2, 3]
             out = []
-            for x, nrm in ((A, an), (B, bn)):
+            for x, nrm in data:
                 pp, qq = p.copy(), q.copy()
                 if mode == "projection":
                     pp.flags.writeable = False
@@ -374,11 +378,12 @@ class PlinkFilesTest(unittest.TestCase):
                     np.testing.assert_array_equal(pp, p)
                 assertValid(pp, qq)
                 out.append((pp, qq))
-            for x, z in zip(*out, strict=True):
-                np.testing.assert_allclose(x, z, atol=2e-11, rtol=0)
+            for cur in out[1:]:
+                for x, z in zip(out[0], cur, strict=True):
+                    np.testing.assert_allclose(x, z, atol=2e-11, rtol=0)
         out = []
         chrom = utils.bootBlock(self.paths, M, 7)[1]
-        for x in (A, B):
+        for x, _ in data:
             out.append(
                 functions.bootRun(
                     x,
@@ -389,7 +394,8 @@ class PlinkFilesTest(unittest.TestCase):
                     {"boot": 3, "block": 7, "chrom": chrom, "boot_iter": 2},
                 )
             )
-        np.testing.assert_allclose(*out, atol=2e-11, rtol=0)
+        for cur in out[1:]:
+            np.testing.assert_allclose(out[0], cur, atol=2e-11, rtol=0)
 
     def test_cli_writes_global_metadata_and_binds_all_checkpoint_inputs(self):
         out = self.root / "fit"
@@ -433,6 +439,8 @@ class PlinkFilesTest(unittest.TestCase):
     def test_cv_matches_with_warm_and_independent_svd_starts(self):
         A, an, _, _ = utils.readPlink(self.merged)
         B, bn, _, _ = utils.readPlink(self.paths)
+        with patch.object(utils, "_bucketPath", return_value=True):
+            C, cn, _, _ = utils.readPlink(self.paths, run={"scratch": self.root})
         p, q = utils.initializeRandom(A, 3, np.random.default_rng(2907))
         with (
             patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
@@ -450,11 +458,12 @@ class PlinkFilesTest(unittest.TestCase):
                         np.random.default_rng(2908),
                         {"cv": 3, "iter": 2, "tole": 0, "check": 1, "quiet": True},
                     )
-                    for x, nrm in ((A, an), (B, bn))
+                    for x, nrm in ((A, an), (B, bn), (C, cn))
                 ]
-                for key in ("avg", "std"):
-                    np.testing.assert_allclose(out[0][key], out[1][key], atol=2e-12, rtol=0)
-                self.assertEqual(out[0]["folds"], out[1]["folds"])
+                for cur in out[1:]:
+                    for key in ("avg", "std"):
+                        np.testing.assert_allclose(out[0][key], cur[key], atol=2e-12, rtol=0)
+                    self.assertEqual(out[0]["folds"], cur["folds"])
 
     def test_tiled_em_covers_sample_shards_and_fixed_q_updates(self):
         merged, paths, _ = panel(self.root, M=13, N=4103)
@@ -564,6 +573,9 @@ class PlinkFilesCudaTest(unittest.TestCase):
                 merged, paths, _ = panel(Path(dr), N=269)
                 A, an, _, N = utils.readPlink(merged)
                 B, bn, _, _ = utils.readPlink(paths)
+                with patch.object(utils, "_bucketPath", return_value=True):
+                    C, cn, _, _ = utils.readPlink(paths, run={"scratch": dr})
+                data = ((A, an), (B, bn), (C, cn))
                 select = gpu._selectBackend
                 for k in (3, 5, 17):
                     p, q = utils.initializeRandom(A, k, np.random.default_rng(2905))
@@ -591,7 +603,7 @@ class PlinkFilesCudaTest(unittest.TestCase):
                             y = np.zeros(N, np.uint8) if mode == "supervised" else None
                             if y is not None:
                                 y[:k] = np.arange(1, k + 1)
-                            for x, nrm in ((A, an), (B, bn)):
+                            for x, nrm in data:
                                 pp, qq = p.copy(), q.copy()
                                 if mode == "projection":
                                     pp.flags.writeable = False
@@ -610,8 +622,9 @@ class PlinkFilesCudaTest(unittest.TestCase):
                                 if mode == "projection":
                                     np.testing.assert_array_equal(pp, p)
                                 out.append((pp, qq))
-                            for x, z in zip(*out, strict=True):
-                                np.testing.assert_allclose(x, z, atol=3e-10, rtol=0)
+                            for cur in out[1:]:
+                                for x, z in zip(out[0], cur, strict=True):
+                                    np.testing.assert_allclose(x, z, atol=3e-10, rtol=0)
                     for cap in ({}, {"boot_bytes": 17 * A["data"].shape[1]}):
                         out = [
                             functions.bootRun(
@@ -622,9 +635,10 @@ class PlinkFilesCudaTest(unittest.TestCase):
                                 np.random.default_rng(2906),
                                 {"gpu": True, "boot": 2, "block": 7, "boot_iter": 1, **cap},
                             )
-                            for x in (A, B)
+                            for x, _ in data
                         ]
-                        np.testing.assert_allclose(*out, atol=3e-10, rtol=0)
+                        for cur in out[1:]:
+                            np.testing.assert_allclose(out[0], cur, atol=3e-10, rtol=0)
         finally:
             gpu._releaseCuda(cp)
 
