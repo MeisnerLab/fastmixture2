@@ -1,7 +1,7 @@
 # fastmixture2
 
 <p align="center">
-  <img src="assets/fastmixture2-logo-small-wordmark.png" alt="fastmixture2 logo: a snake-shaped 2 intertwined with a colorful DNA helix" width="300">
+  <img src="assets/fastmixture2-logo-small-wordmark.png" alt="fastmixture2 logo" width="300">
 </p>
 
 <p align="center">
@@ -11,17 +11,28 @@
 </p>
 
 `fastmixture2` estimates ancestry proportions (`Q`) and ancestral allele
-frequencies (`P`) by maximum likelihood. It reads SNP-major PLINK genotypes
-or ANGSD Beagle genotype likelihoods. Unsupervised, supervised and projection
-modes run on CPU or, with `--gpu`, on NVIDIA CUDA.
+frequencies (`P`) by maximum likelihood from PLINK genotypes or ANGSD Beagle
+genotype likelihoods. It supports unsupervised, supervised and projection modes
+on CPU and NVIDIA CUDA.
 
 ## Installation
 
-Use Python 3.11 or newer. For best CPU performance, build from source.
-This uses `-march=native` to tune the code to the build machine and can be
-faster than portable wheels.
+Use Python 3.11 or newer. PyPI wheels support Linux (glibc) and macOS 15+ on
+x86-64 and ARM64, with AVX2 and NEON where available.
 
-Install the current GitHub version:
+```bash
+python -m pip install fastmixture2
+```
+
+CUDA 13 requires a compatible NVIDIA driver. Install the CUDA extra and add
+`--gpu` when fitting.
+
+```bash
+python -m pip install 'fastmixture2[gpu-cuda13]'
+```
+
+For native CPU tuning, build from source with a C compiler and OpenMP
+(`brew install libomp` on macOS).
 
 ```bash
 git clone https://github.com/MeisnerLab/fastmixture2.git
@@ -29,12 +40,8 @@ cd fastmixture2
 python -m pip install .
 ```
 
-Source builds need a C compiler with OpenMP. On macOS, install OpenMP with
-`brew install libomp`.
-
-With Conda, the [CPU](https://github.com/MeisnerLab/fastmixture2/blob/main/environment-cpu.yml)
-and [GPU](https://github.com/MeisnerLab/fastmixture2/blob/main/environment-gpu.yml)
-environments retain native CPU tuning. Run from the cloned repository:
+Use `python -m pip install '.[gpu-cuda13]'` for a CUDA source build. For Conda,
+create the environment from the cloned repository.
 
 ```bash
 conda env create --file environment-cpu.yml
@@ -42,124 +49,85 @@ conda activate fastmixture2-cpu
 ```
 
 For GPU use, select `environment-gpu.yml` and activate `fastmixture2-gpu`.
-
-PyPI wheels cover Linux (glibc) and macOS 15 or newer, on x86-64 and ARM64.
-They use AVX2 on supported x86-64 CPUs and NEON on ARM64, including Apple Silicon:
-
-```bash
-python -m pip install fastmixture2
-```
-
-To build from PyPI source with native CPU tuning:
-
-```bash
-python -m pip install --no-cache-dir --no-binary=fastmixture2 fastmixture2
-```
-
-With [uv](https://docs.astral.sh/uv/):
-
-```bash
-uv venv
-source .venv/bin/activate
-uv pip install fastmixture2
-```
-
-Use `uv pip install .` from the cloned repository for native CPU tuning.
-To build from source without tying the binaries to the build CPU:
-
-```bash
-FASTMIXTURE2_PORTABLE=1 python -m pip install .
-```
-
-For NVIDIA CUDA 13, install `"fastmixture2[gpu-cuda13]"` from PyPI or
-`'.[gpu-cuda13]'` from source with pip or uv. A compatible NVIDIA driver is
-required. Add `--gpu` when running an analysis.
+In a [uv](https://docs.astral.sh/uv/) environment, use `uv pip install` with
+the same package or source arguments.
 
 ## Quick start
 
-Run an unsupervised fit with five ancestry components:
+Run an unsupervised fit with five ancestry components.
 
 ```bash
 fastmixture2 --bfile cohort --K 5 --threads 8 --out cohort
 fastmixture2 --beagle cohort.beagle.gz --K 5 --threads 8 --out cohort.gl
 ```
 
-- `--bfile` takes one or more ordered prefixes of SNP-major PLINK `.bed`, `.bim`
-  and `.fam` files. Missing genotypes are supported.
-- `--beagle` takes a gzipped ANGSD Beagle file.
+`--bfile` takes SNP-major PLINK prefixes (`.bed`, `.bim`, `.fam`). `--beagle`
+takes gzipped ANGSD Beagle likelihoods.
 
-Per-chromosome inputs are memory-mapped and fitted jointly without a merged BED:
+To fit chromosomes jointly, pass their prefixes in order. The shell expands
+`chr{1..22}` to `chr1 chr2 … chr22`.
 
 ```bash
 fastmixture2 --bfile chr{1..22} --K 5 --threads 8 --out cohort
 ```
 
-The shell expands `chr{1..22}` in chromosome order. Explicit prefixes also work,
-such as `--bfile chr1 chr2 chr3`. All FAM files must have identical FID/IID pairs
-in the same order. Variants follow the supplied file order.
+FID/IID pairs and sample order must match across FAM files. Variant order
+follows the supplied prefixes.
 
-Perform sample and variant QC first. For each K, try several seeds and keep
-the converged fit with the highest log-likelihood. Component labels may change
-between runs, so align them before comparing Q or P.
+Apply sample and variant QC before fitting. Remove monomorphic markers and
+markers without informative observations before SVD/ALS initialization.
+Missing genotypes and exactly uniform Beagle likelihoods contribute no
+information to the fit.
 
-Add `--random-init` for random Q/P initialization in unsupervised mode.
-It uses `--seed` and also applies to `--exact-cv` folds. Resuming retains the
-saved estimates.
+For each K, try several `--seed` values and keep the converged fit with the
+highest log-likelihood. Align components before comparing Q or P across runs.
+Unsupervised fits use SVD/ALS initialization by default. Use `--random-init`
+for random Q and P in the main fit and any `--exact-cv` folds.
 
-Add `--gpu` to use CUDA with either input format:
+CPU and CUDA support `1 <= K <= 128` for both input formats. Large inputs are
+processed in blocks. Total memory depends on panel size and K.
 
-```bash
-fastmixture2 --bfile cohort --K 5 --threads 8 --gpu --out cohort.gpu
-```
+Defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-10`.
+Match `--threads` to your CPU allocation, including for CUDA fits. The iteration
+limit and tolerance (mean log-likelihood gain per informative entry) apply per
+refinement stage. See `fastmixture2 --help` for all options.
 
-CPU and CUDA support `1 <= K <= 128` for both input formats in all modes.
-SVD/ALS initialization includes subset likelihood refinement on larger panels.
-Fitting uses safeguarded SQP/ZAL updates. Small CPU/GPU differences can arise
-from floating-point arithmetic.
+### Scratch storage
 
-Large inputs are processed in blocks, but total memory still grows with panel
-size and K. Scratch files are placed automatically, preferring `TMPDIR` or
-`SLURM_TMPDIR`, then the directory containing `--out` and system temporary storage.
-Known bucket mounts and large or unbounded RAM-backed scratch are skipped on
-Linux. Available space is checked before known-size copies.
-CPU and GPU copy mapped BED inputs from known bucket mounts to local scratch once
-per run. Local VM files and inputs localized by dsub are used directly. Allow
-space for the packed cache and initialization when reading from a bucket mount.
-Temporary scratch files are removed automatically.
-ALS iterations, subset refinement details and scratch paths are recorded only
-in the log.
+`fastmixture2` stages mapped BED files and likelihood caches from recognized
+bucket mounts to local scratch once per run. If `--out` is on such a mount, it
+writes results locally and publishes them after the analysis completes. Local
+inputs are read directly, including files localized by dsub.
 
-The defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-10`.
-`--threads` also controls CPU work during GPU fits. On HPC, use the allocated
-CPU count. The tolerance is a mean likelihood gain per informative entry.
-`--iter` and `--tole` apply to each refinement stage. Run `fastmixture2 --help`
-for all options.
+Scratch placement is automatic. Set `TMPDIR` or `SLURM_TMPDIR` to prefer a
+local disk. The directory containing `--out` is also a candidate. On Linux,
+scratch selection skips recognized bucket mounts and avoids RAM-backed storage
+for large or unknown-size files. Allow space for staged inputs, initialization
+and results.
 
 ### Beagle cache
 
-A cache avoids decompressing the Beagle file again for each K or seed:
+Use `--gl-cache` to reuse parsed Beagle likelihoods across K values or seeds.
 
 ```bash
 fastmixture2 --beagle cohort.beagle.gz --K 5 --threads 8 \
   --gl-cache cohort.gl.npy --out cohort.gl
 ```
 
-The optional cache uses about `12 × variants × samples` bytes. Invalid or
-outdated caches are rebuilt.
+The cache uses about `12 × variants × samples` bytes. Invalid caches are rebuilt.
 
 ### Supervised estimation
 
-Use known reference assignments to fix their Q rows while estimating P and
-the Q rows of unassigned samples:
+Estimate P jointly with Q for unassigned samples, keeping reference Q rows fixed.
 
 ```bash
 fastmixture2 --bfile cohort --K 5 --threads 8 \
   --supervised populations.txt --out cohort.supervised
 ```
 
-Supply one label per sample in input order: `1` through `K` for reference
-populations, or `0` for an unassigned sample. At least one reference sample is
-required. Include IDs so the program can check sample order:
+Supply labels in sample order. Use `1` through `K` for reference populations
+and `0` for unassigned samples. Include at least one reference sample and use
+IDs to validate sample order.
 
 ```text
 FID IID POP
@@ -167,106 +135,96 @@ family1 sample1 1
 family2 sample2 0
 ```
 
-A one-column label file also works, but sample order cannot then be checked.
-For Beagle input, use each sample label as both FID and IID.
+Use each Beagle sample label as both FID and IID. A one-column label file
+assumes input sample order.
 
 ### Projection
 
-Given reference allele frequencies, estimate Q for new samples while keeping
-P fixed:
+Estimate Q for new samples with fixed reference P. Use `--write-info` when
+fitting the reference panel so projection can check marker IDs and alleles.
 
 ```bash
+fastmixture2 --bfile reference --K 5 --threads 8 --write-info --out reference
 fastmixture2 --bfile new_samples --K 5 --threads 8 \
-  --projection reference.P --out new_samples.projected
+  --projection reference.K5.s42.P --out new_samples.projected
 ```
 
-An annotated P matrix lets the program check marker order and alleles:
+An annotated P file has one column per component after `SNP`, `A1` and `A2`.
 
 ```text
 SNP A1 A2 POP1 POP2 POP3 POP4 POP5
 rs1 A G 0.02 0.08 0.15 0.04 0.10
 ```
 
-Marker IDs and order must match. Swapped and strand-complemented alleles are
-handled automatically. A/T and C/G variants are rejected by default. Use
-`--allow-ambiguous` only when both panels share a strand convention. Plain
-numeric P matrices also work, but their marker and allele alignment cannot be
-checked. Use `--write-info` when creating an annotated reference P matrix.
-
-Supervision and projection also accept `--beagle` and `--gpu`.
+Use the same markers in the same order in both panels. Projection handles
+allele swaps and strand complements for annotated P. Remove strand-ambiguous
+A/T and C/G variants or use `--allow-ambiguous` if both panels share a strand
+convention. Numeric P matrices assume matching markers, order and alleles.
 
 ### Cross-validation
 
-To compare K values, use the same seed and number of folds. Lower scores are
-better:
+Compare K values using the same seed and number of folds. Lower scores are better.
 
 ```bash
 fastmixture2 --bfile cohort --K 5 --threads 8 --seed 42 --cv 5 --out cohort.cv
 ```
 
-CV works with either input format in unsupervised mode. By default, each fold
-starts from the full-data fit, so held-out entries have influenced its starting
-point. Use `--exact-cv` to initialize each fold from its training entries.
+By default, unsupervised CV warm-starts each fold from the full-data fit,
+which has seen the held-out entries. Use `--exact-cv` to initialize each fold
+from its training entries on CPU, including for CUDA refits. Adjust the fold
+tolerance with `--cv-tole`. Use `--K 1` as a pooled-frequency baseline.
 
-Use `--K 1` as a pooled-frequency baseline for CV verification.
-
-PLINK CV reports one-half binomial deviance. Beagle CV withholds complete
-triplets and reports mean held-out negative log marginal likelihood over
-nonuniform triplets. Missing genotypes are excluded from PLINK CV. The log
-identifies folds that did not converge. Adjust fold tolerance with `--cv-tole`.
-With `--gpu`, refits run on CUDA. Exact CV initialization remains on CPU.
+PLINK scores use half the binomial deviance over held-out calls. Beagle scores
+use mean negative log marginal likelihood over held-out nonuniform triplets.
+Check fold convergence in the log before comparing scores.
 
 ### Bootstrap uncertainty
 
-Estimate Q standard errors by resampling blocks of neighboring SNPs:
+Estimate Q standard errors by resampling blocks of neighboring SNPs.
 
 ```bash
 fastmixture2 --bfile cohort --K 5 --threads 8 \
   --bootstrap 200 --bootstrap-block 1500 --out cohort
 ```
 
-`--bootstrap` defaults to 200 replicates with up to three refinement iterations
-each. Use `--bootstrap-iter` for longer refits and `--bootstrap-tole` for early
-stopping. Short refits give a local estimate of uncertainty.
+`--bootstrap` defaults to 200 replicates with up to three iterations each for
+local uncertainty estimates. Set the refit limit with `--bootstrap-iter` and
+early stopping with `--bootstrap-tole`.
 
-For PLINK input, blocks stay within chromosomes. Without `--bootstrap-block`,
-block lengths average 10 cM using BIM genetic-map spans. Set a block length in
-SNPs when map positions are absent or zero. Beagle input always requires
-`--bootstrap-block` and treats the marker stream as one segment.
+PLINK blocks stay within chromosomes and average 10 cM with a usable BIM map.
+Use `--bootstrap-block` to set the length in SNPs. This is required for PLINK
+without a usable map and for Beagle, which is treated as one segment.
 
-Add `--gpu` for CUDA refits. Projection errors are conditional on the supplied
-P matrix. Supervised reference samples have zero Q uncertainty. Bootstrap and
-CV must be run separately.
+Projection standard errors are conditional on P. Fixed reference Q rows have
+zero standard error. Run bootstrap and CV separately.
 
 ### Restarts
 
-Try additional unsupervised fits with `--restarts N` (default 0):
+Try additional unsupervised fits with `--restarts N` (default 0).
 
 ```bash
 fastmixture2 --bfile cohort --K 5 --threads 8 --restarts 6 --out cohort
 ```
 
-Each round perturbs the current estimates and refits, retaining the highest
-full-data likelihood. N rounds add up to 2N fits for K >= 3, or N fits for K = 2.
-Restarts have no effect at K = 1. They support both input formats on CPU and
-CUDA, use `--seed`, and keep the same `--iter` and `--tole` per stage.
+Each round adds up to two full-data refits from a Q permutation and, at K ≥ 3,
+a merge/split proposal. The run keeps the fit with the highest full-data
+log-likelihood. Restarts are skipped at K = 1.
 
 ### Checkpointing
 
-Save accepted estimates and resume an interrupted CPU or GPU fit:
+Save accepted estimates and resume an interrupted fit.
 
 ```bash
 fastmixture2 --bfile cohort --K 5 --threads 8 --checkpoint run.ckpt --out cohort
 fastmixture2 --bfile cohort --K 5 --threads 8 --resume run.ckpt --out cohort
 ```
 
-Keep the same input, supervision and projection files when resuming.
-With `--restarts`, checkpoints retain the best full-data fit. Resuming runs the
-requested number of additional restart rounds after the resumed fit.
+Resume with the same input files, mode, K and seed. Use `--restarts` to add
+rounds after the resumed fit.
 
 ## Output
 
-For `--out cohort --K 5 --seed 42`:
+The table shows the files for `--out cohort --K 5 --seed 42`.
 
 | File | Contents |
 | --- | --- |
@@ -276,8 +234,11 @@ For `--out cohort --K 5 --seed 42`:
 | `cohort.K5.s42.log` | Settings, likelihood, convergence and CV/bootstrap summaries |
 
 Rows follow input order and columns correspond to components. `--write-info`
-adds headers and IDs. `--no-freqs` omits P, which is also omitted in projection.
-P is the frequency of BIM A1 for PLINK and allele2 for Beagle.
+adds headers and IDs. P is the frequency of BIM A1 for PLINK and allele2 for
+Beagle. Projection and `--no-freqs` omit P.
+
+Use separate `--out` prefixes for concurrent runs with the same K and seed.
+The log records scratch locations and initialization details.
 
 ## Authors and license
 

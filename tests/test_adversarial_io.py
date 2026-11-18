@@ -5,6 +5,7 @@ __author__ = "Jonas Meisner"
 import gzip
 import json
 import os
+import shutil
 import tempfile
 import unittest
 import weakref
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from helpers import _unpack, packGenotypes, writePlink
+from helpers import _unpack, packGenotypes, writeBeagle, writePlink
 
 from fastmixture2 import defaults, em, functions, gpu, kernels, shared, utils
 from fastmixture2 import fastmixture2 as app
@@ -383,6 +384,7 @@ class ScratchTest(unittest.TestCase):
                     g.shape[0] * ((g.shape[1] + 3) // 4),
                 )
                 self.assertTrue(kernels.isMemoryMapped(G))
+                self.assertEqual(G["staged"], tuple(str(p.with_suffix(".bed")) for p in pfx))
                 self.assertFalse(G["data"].flags.writeable)
                 self.assertIsNone(G["data"].base.filename)
                 self.assertEqual(self.create.call_args.kwargs["dir"], self.dirs["analysis"])
@@ -408,6 +410,9 @@ class ScratchTest(unittest.TestCase):
     def test_bucket_cache_capacity_is_checked_before_payload_reads(self):
         pfx = self.root / "panel"
         writePlink(pfx, np.ones((7, 13), np.uint8))
+        src, cache = self.root / "panel.beagle.gz", self.root / "panel.gl.npy"
+        _writeBeagle(src)
+        utils.readBeagle(src, cache)
         self.kind.side_effect = lambda p: "fuse dxfuse" if p.endswith(".bed") else "ext4 disk"
         self.space.return_value = SimpleNamespace(free=0)
         with (
@@ -416,6 +421,13 @@ class ScratchTest(unittest.TestCase):
             self.assertRaisesRegex(OSError, "No usable scratch storage.*insufficient space"),
         ):
             utils.readPlink(pfx, run={"scratch": self.dirs["analysis"]})
+        self.create.assert_not_called()
+        with (
+            patch.object(utils, "_bucketPath", side_effect=lambda p: str(p) == str(cache)),
+            patch.object(utils, "_writeBeagleData", side_effect=AssertionError("Reparsed")),
+            self.assertRaisesRegex(OSError, "No usable scratch storage.*insufficient space"),
+        ):
+            utils.readBeagle(src, cache, run={"scratch": self.dirs["analysis"]})
         self.create.assert_not_called()
         M, N = 1_000_000, 535_662
         L = (N + 3) // 4
@@ -426,10 +438,74 @@ class ScratchTest(unittest.TestCase):
         self.assertGreater(cache.call_args.args[0], 2**31)
         self.assertGreaterEqual(cache.call_args.kwargs["reserve"], 50_000 * L + (1 << 30))
 
+    def test_bucket_likelihood_caches_preserve_headers_triplets_and_cleanup(self):
+        src, cache = self.root / "panel.beagle.gz", self.root / "panel.gl.npy"
+        L = np.tile(np.array([[[1, 0, 0], [1e-30, 0.25, 0.75], [0, 0, 1]]]), (4, 1, 1))
+        writeBeagle(src, L)
+        G, _, _, _, _ = utils.readBeagle(src, cache)
+        expected = G["data"].copy()
+        del G
+        memmap = np.memmap
+
+        class Mapped(memmap):
+            def __new__(cls, pth, *args, **kw):
+                if isinstance(pth, (str, os.PathLike)) and str(pth) == str(cache):
+                    raise AssertionError("Mapped bucket likelihood cache")
+                return super().__new__(cls, pth, *args, **kw)
+
+        with patch.object(utils, "_bucketPath", side_effect=lambda p: str(p) == str(cache)):
+            for version in (None, (1, 0), (2, 0), (3, 0)):
+                if version is None:
+                    cache.unlink()
+                    Path(f"{cache}.json").unlink()
+                else:
+                    with open(cache, "wb") as out:
+                        np.lib.format.write_array(
+                            out, expected, version=version, allow_pickle=False
+                        )
+                    utils._writeLikelihoodMeta(
+                        cache, {**utils._beagleKey(src), "markers": 4, "samples": 3}
+                    )
+                lines = []
+                with (
+                    self.subTest(version=version),
+                    patch.object(defaults, "INPUT_COPY_BYTES", 19),
+                    patch.object(np, "memmap", Mapped),
+                    patch.object(np, "empty", wraps=np.empty) as alloc,
+                    patch.object(utils, "_localLikelihoods", wraps=utils._localLikelihoods) as copy,
+                    patch.object(utils, "_writeBeagleData", wraps=utils._writeBeagleData) as parse,
+                    redirect_stdout(StringIO()) as console,
+                ):
+                    G, _, M, N, cached = utils.readBeagle(
+                        src, cache, run={"scratch": self.dirs["analysis"], "log": lines.append}
+                    )
+                self.assertEqual(cached, version is not None)
+                self.assertEqual(parse.call_count, int(version is None))
+                self.assertEqual((M, N), (4, 3))
+                copy.assert_called_once()
+                buffers = [c for c in alloc.call_args_list if c.args[1:] == (np.uint8,)]
+                self.assertTrue(buffers)
+                self.assertTrue(all(np.prod(c.args[0]) <= 19 for c in buffers))
+                self.assertEqual(console.getvalue(), "")
+                self.assertEqual(lines[-1], "Input cache: local float32 likelihoods")
+                self.assertEqual(G["staged"], (str(cache),))
+                self.assertIsNone(G["data"].base.filename)
+                self.assertFalse(G["data"].flags.writeable)
+                np.testing.assert_array_equal(G["data"], expected)
+                ref = weakref.ref(G["data"])
+                view = kernels.foldView(G, 1, 3, 71)
+                del G
+                self.assertIsNotNone(ref())
+                del view
+                self.assertIsNone(ref())
+        self.assertFalse(list(Path(self.dirs["analysis"]).iterdir()))
+
     def test_incomplete_bucket_copies_are_closed_without_decoding(self):
         pfx = self.root / "panel"
         writePlink(pfx, np.ones((7, 13), np.uint8))
-        self.kind.side_effect = lambda p: "fuse gcsfuse" if p.endswith(".bed") else "ext4 disk"
+        src, cache = self.root / "panel.beagle.gz", self.root / "panel.gl.npy"
+        _writeBeagle(src)
+        utils.readBeagle(src, cache)
         files = []
 
         def temporary(*args, **kw):
@@ -450,17 +526,274 @@ class ScratchTest(unittest.TestCase):
 
         self.create.side_effect = temporary
         for fail in (False, True):
-            with (
-                self.subTest(error=fail),
-                patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0),
-                patch.object(
-                    shared, "inspectPackedRows", side_effect=AssertionError("Decoded partial cache")
-                ),
-                self.assertRaisesRegex(OSError, "Copy failed|Incomplete local BED copy"),
-            ):
-                utils.readPlink(pfx, run={"scratch": self.dirs["analysis"]})
-            self.assertTrue(files[-1].closed)
+            for gl in (False, True):
+                with (
+                    self.subTest(error=fail, likelihoods=gl),
+                    patch.object(
+                        utils,
+                        "_bucketPath",
+                        side_effect=lambda p: str(p).endswith(".bed") or str(p) == str(cache),
+                    ),
+                    patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0),
+                    patch.object(
+                        shared,
+                        "inspectPackedRows",
+                        side_effect=AssertionError("Decoded partial cache"),
+                    ),
+                    patch.object(
+                        np.lib.format,
+                        "read_magic",
+                        side_effect=AssertionError("Parsed partial cache"),
+                    ),
+                    self.assertRaisesRegex(OSError, "Copy failed|Incomplete local .* copy"),
+                ):
+                    if gl:
+                        utils.readBeagle(src, cache, run={"scratch": self.dirs["analysis"]})
+                    else:
+                        utils.readPlink(pfx, run={"scratch": self.dirs["analysis"]})
+                self.assertTrue(files[-1].closed)
         self.assertTrue(all(not list(Path(p).iterdir()) for p in self.dirs.values()))
+
+
+### Check source identity and private snapshots without a cloud filesystem
+class InputIntegrityTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.src = self.root / "panel"
+        self.g = np.tile(np.array([0, 1, 2], np.uint8), (13, 3))
+        writePlink(self.src, self.g)
+        self.args = buildParser().parse_args(["--bfile", str(self.src), "--K", "1"])
+
+    def test_file_identity_checks_local_and_bucket_metadata_and_paths(self):
+        pth = self.src.with_suffix(".bed")
+        stat = os.stat
+        fields = {
+            "st_dev": "device",
+            "st_ino": "inode",
+            "st_ctime_ns": "ctime_ns",
+            "st_size": "size",
+            "st_mtime_ns": "mtime_ns",
+        }
+        for bucket in (False, True):
+            with patch.object(utils, "_bucketPath", return_value=bucket):
+                key = utils.fileKey(pth)
+                for field, name in fields.items():
+
+                    def changed(path, *args, **kw):
+                        st = stat(path, *args, **kw)
+                        if os.fspath(path) != str(pth):
+                            return st
+                        vals = {k: getattr(st, k) for k in fields}
+                        vals[field] += 1
+                        return SimpleNamespace(**vals)
+
+                    with (
+                        self.subTest(bucket=bucket, field=field),
+                        patch.object(utils.os, "stat", side_effect=changed),
+                    ):
+                        if bucket and name in ("device", "inode", "ctime_ns"):
+                            utils.checkFiles(((pth, key),), "Input changed")
+                        else:
+                            with self.assertRaisesRegex(ValueError, f"panel.bed.*{name}:.*->"):
+                                utils.checkFiles(((pth, key),), "Input changed")
+        key = utils.fileKey(pth)
+        with patch.object(utils, "_bucketPath", return_value=True):
+            with self.assertRaisesRegex(ValueError, "panel.bed.*device:"):
+                utils.checkFiles(((pth, key),), "Input changed")
+
+        link = self.root / "input.bed"
+        link.symlink_to(self.src.with_suffix(".bed"))
+        key = utils.fileKey(link)
+        other = self.root / "other.bed"
+        other.write_bytes(self.src.with_suffix(".bed").read_bytes())
+        link.unlink()
+        link.symlink_to(other)
+        with self.assertRaisesRegex(ValueError, "input.bed.*path:.*other.bed"):
+            utils.checkFiles(((link, key),), "Input changed")
+        link.unlink()
+        with self.assertRaisesRegex(ValueError, "input.bed.*unavailable"):
+            utils.checkFiles(((link, key),), "Input changed")
+
+    def test_local_source_keys_remain_compatible_and_bucket_checkpoints_ignore_old_fields(self):
+        key = json.loads(app.inputKey(self.args))
+        for cur, pth in zip(key, app._inputPaths(self.args), strict=True):
+            st = os.stat(pth)
+            self.assertEqual(
+                cur,
+                dict(
+                    path=os.path.realpath(pth),
+                    device=st.st_dev,
+                    inode=st.st_ino,
+                    size=st.st_size,
+                    mtime_ns=st.st_mtime_ns,
+                    ctime_ns=st.st_ctime_ns,
+                ),
+            )
+        with patch.object(utils, "_bucketPath", return_value=True):
+            current = app.inputKey(self.args)
+            old = json.loads(current)
+            for cur in old:
+                cur.update(device=1, inode=2, ctime_ns=3)
+            ckpt = self.root / "fit.ckpt"
+            P, Q = np.full((13, 1), 0.5), np.ones((9, 1))
+            app.saveCheckpoint(ckpt, P, Q, -1.0, 1, "unsupervised", 42, json.dumps(old))
+            app.loadCheckpoint(ckpt, 13, 9, 1, "unsupervised", 42, current)
+            st = self.src.with_suffix(".bed").stat()
+            os.utime(self.src.with_suffix(".bed"), ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+            with self.assertRaisesRegex(ValueError, "Checkpoint inputs.*panel.bed.*mtime_ns"):
+                app.loadCheckpoint(ckpt, 13, 9, 1, "unsupervised", 42, app.inputKey(self.args))
+
+    def test_snapshots_preserve_source_and_active_file_checks_across_backends(self):
+        cases = (
+            ("bed", True),
+            ("bed", False),
+            ("bim", True),
+            ("fam", True),
+            ("beagle", True),
+            ("cache", True),
+            ("info", True),
+            ("snapshot", True),
+            ("identifiers", True),
+        )
+        for kind, bucket in cases:
+            gl = kind in ("beagle", "cache", "info", "snapshot", "identifiers")
+            cached = kind in ("cache", "snapshot", "identifiers")
+            cloud = kind in ("snapshot", "identifiers")
+            runs = (
+                ((False, True), (True, True))
+                if gl
+                else ((False, False), (False, True), (True, False), (True, True))
+            )
+            for device, checkpoint in runs:
+                out = self.root / f"fit-{kind}-{bucket}-{device}-{checkpoint}"
+                src = self.root / "panel.beagle.gz" if gl else self.src
+                cache = Path(f"{out}.gl.npy")
+                if gl:
+                    _writeBeagle(src)
+                opt = ["--beagle" if gl else "--bfile", str(src)]
+                opt += ["--K", "1", "--iter", "1", "--out", str(out)]
+                args = buildParser().parse_args(
+                    opt
+                    + (["--checkpoint", str(out) + ".ckpt"] if checkpoint else [])
+                    + (["--gpu"] if device else [])
+                    + (["--gl-cache", str(cache)] if cached else [])
+                    + (["--write-info"] if kind in ("info", "identifiers") else [])
+                )
+                pth = cache if cached else src if gl else src.with_suffix("." + kind)
+                snapshot = bucket and kind in ("bed", "beagle", "snapshot", "identifiers")
+                data, st = (None, None) if gl else (pth.read_bytes(), pth.stat())
+
+                def fit(G, P, Q, _nrm, _y, run, fixed=False):
+                    if snapshot:
+                        pth.unlink()
+                        if not gl:
+                            np.testing.assert_array_equal(_unpack(G), self.g)
+                    else:
+                        cur = pth.stat()
+                        os.utime(pth, ns=(cur.st_atime_ns, cur.st_mtime_ns + 10**9))
+                    if checkpoint:
+                        run["save"](P, Q, -1.0, 1)
+                    return dict(like=-1.0, iter=1, conv=False, status="iteration limit")
+
+                try:
+                    with (
+                        self.subTest(kind=kind, bucket=bucket, gpu=device, checkpoint=checkpoint),
+                        patch.object(
+                            utils,
+                            "_bucketPath",
+                            side_effect=lambda p: (
+                                bucket
+                                and (
+                                    not gl or str(p) == str(src) or (cloud and str(p) == str(cache))
+                                )
+                            ),
+                        ),
+                        patch.object(
+                            defaults, "MEMMAP_THRESHOLD_BYTES", 0 if checkpoint else 10**9
+                        ),
+                        patch.object(functions, "hybridRun", side_effect=fit),
+                        patch.object(gpu, "_loadCupy"),
+                        patch.object(gpu, "_cudaScope"),
+                        patch.object(
+                            gpu, "initializeUnsupervised", side_effect=utils.initializeUnsupervised
+                        ),
+                        redirect_stdout(StringIO()),
+                    ):
+                        source = app.inputKey(args)
+                        if snapshot:
+                            app.main(args)
+                            self.assertTrue(Path(f"{out}.K1.s42.Q").exists())
+                            if checkpoint:
+                                with np.load(str(out) + ".ckpt") as saved:
+                                    self.assertEqual(str(saved["source"]), source)
+                        else:
+                            # Updating mtime can also change local ctime
+                            with self.assertRaisesRegex(
+                                ValueError, f"{pth.name}.*(?:ctime_ns|mtime_ns)"
+                            ):
+                                app.main(args)
+                            self.assertFalse(Path(f"{out}.K1.s42.Q").exists())
+                finally:
+                    if not gl:
+                        if not pth.exists():
+                            pth.write_bytes(data)
+                        os.utime(pth, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    def test_bed_changes_during_staging_are_rejected_before_initialization(self):
+        pth = self.src.with_suffix(".bed")
+        st = pth.stat()
+        inspect = shared.inspectPackedRows
+
+        def changed(*args, **kw):
+            out = inspect(*args, **kw)
+            os.utime(pth, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
+            return out
+
+        with (
+            patch.object(utils, "_bucketPath", return_value=True),
+            patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0),
+            patch.object(shared, "inspectPackedRows", side_effect=changed),
+            patch.object(
+                utils, "initializeUnsupervised", side_effect=AssertionError("Initialized")
+            ),
+            redirect_stdout(StringIO()),
+            self.assertRaisesRegex(ValueError, "while reading.*panel.bed.*mtime_ns"),
+        ):
+            self.args.out = str(self.root / "fit")
+            app.main(self.args)
+
+    def test_bucket_beagle_caches_survive_inode_and_ctime_changes(self):
+        src, cache = self.root / "panel.beagle.gz", self.root / "panel.gl.npy"
+        _writeBeagle(src)
+        stat = os.stat
+
+        def metadata(pth, *args, **kw):
+            st = stat(pth, *args, **kw)
+            if str(pth) not in (str(src), str(cache), str(cache) + ".freq.npy"):
+                return st
+            return SimpleNamespace(
+                st_size=st.st_size,
+                st_mtime_ns=st.st_mtime_ns,
+                st_dev=st.st_dev + 1,
+                st_ino=st.st_ino + 1,
+                st_ctime_ns=st.st_ctime_ns + 1,
+            )
+
+        with patch.object(utils, "_bucketPath", return_value=True):
+            G, _, _, _, _ = utils.readBeagle(src, cache)
+            f = np.empty(4, np.float32)
+            kernels.estimateFreq(G, f)
+            utils._saveFrequencyCache(G, f)
+            with (
+                patch.object(utils.os, "stat", side_effect=metadata),
+                patch.object(utils, "_writeBeagleData", side_effect=AssertionError("Reparsed")),
+            ):
+                other, _, _, _, reused = utils.readBeagle(src, cache)
+            self.assertTrue(reused)
+            np.testing.assert_array_equal(other["data"], G["data"])
+            np.testing.assert_array_equal(other["freq"], f)
 
 
 ### Check adversarial io
@@ -933,6 +1266,77 @@ class AdversarialIoTest(unittest.TestCase):
             ):
                 app.main(args)
             self.assertTrue(qth.read_text() == pth.read_text() == log.read_text() == "previous\n")
+
+    def test_bucket_outputs_stage_locally_until_publish(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr).resolve()
+            bucket, scratch = root / "bucket", root / "scratch"
+            bucket.mkdir()
+            scratch.mkdir()
+            pfx, out = root / "tiny", bucket / "fit"
+            writePlink(pfx, np.ones((3, 3), np.uint8))
+            args = buildParser().parse_args(
+                [
+                    "--bfile",
+                    str(pfx),
+                    "-k",
+                    "2",
+                    "--out",
+                    str(out),
+                    "--random-init",
+                    "--bootstrap",
+                    "2",
+                    "--bootstrap-block",
+                    "1",
+                ]
+            )
+            files = [Path(f"{out}.K2.s42.{ext}") for ext in ("Q", "Q_se", "P", "log")]
+            old = "previous\n"
+            for pth in files:
+                pth.write_text(old)
+
+            def mountKind(pth):
+                return "fuse.gcsfuse" if Path(pth).is_relative_to(bucket) else "ext4 disk"
+
+            def fit(*args, **kw):
+                self.assertCountEqual(bucket.iterdir(), files)
+                self.assertEqual(len(list(scratch.glob("*/fit.K2.s42.log"))), 1)
+                return {"like": -1.0, "iter": 0, "status": "converged"}
+
+            copy = shutil.copyfile
+            copies = {}
+
+            def transfer(src, dst):
+                src, dst = Path(src), Path(dst)
+                self.assertEqual(src.parent.parent, scratch)
+                self.assertEqual(dst.parent, bucket)
+                self.assertTrue(all(pth.read_text() == old for pth in files))
+                copies[src.name] = src.read_text()
+                if fail and src.suffix == ".P":
+                    dst.write_text("partial\n")
+                    raise OSError("upload failed")
+                copy(src, dst)
+
+            for fail in (True, False):
+                copies.clear()
+                with (
+                    self.subTest(fail=fail),
+                    patch.dict(os.environ, {"TMPDIR": str(bucket), "SLURM_TMPDIR": str(scratch)}),
+                    patch.object(utils, "_scratchKind", side_effect=mountKind),
+                    patch.object(functions, "hybridRun", side_effect=fit),
+                    patch.object(functions, "bootRun", return_value=np.zeros((3, 2))),
+                    patch.object(shutil, "copyfile", side_effect=transfer),
+                    redirect_stdout(StringIO()),
+                ):
+                    if fail:
+                        with self.assertRaisesRegex(OSError, "upload failed"):
+                            app.main(args)
+                        self.assertTrue(all(pth.read_text() == old for pth in files))
+                    else:
+                        app.main(args)
+                        self.assertEqual({pth.name: pth.read_text() for pth in files}, copies)
+                    self.assertCountEqual(bucket.iterdir(), files)
+                    self.assertEqual(list(scratch.iterdir()), [])
 
     def test_grouped_output_publish_rolls_back_partial_commit(self):
         with tempfile.TemporaryDirectory() as dr:

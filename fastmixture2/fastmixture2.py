@@ -21,26 +21,38 @@ CHECKPOINT_VERSION = 4
 OUTPUT_TRANSACTION_VERSION = 1
 
 
-### Bind checkpoints to the selected input and auxiliary files
-def inputKey(args):
+### Enumerate genotype inputs and optional analysis metadata
+def _inputPaths(args):
     paths = list(plink.files(args.bfile)) if args.bfile is not None else [args.beagle]
     paths += [pth for pth in (args.supervised, args.projection) if pth is not None]
-    key = []
+    return paths
 
-    # Bind input metadata without hashing the genotype payload
-    for pth in paths:
-        st = os.stat(pth)
-        key.append(
-            {
-                "path": os.path.realpath(pth),
-                "device": st.st_dev,
-                "inode": st.st_ino,
-                "size": st.st_size,
-                "mtime_ns": st.st_mtime_ns,
-                "ctime_ns": st.st_ctime_ns,
-            }
-        )
+
+### Bind checkpoints to the selected input and auxiliary files
+def inputKey(args):
+    from fastmixture2 import utils
+
+    key = [utils.fileKey(pth) for pth in _inputPaths(args)]
     return json.dumps(key, sort_keys=True, separators=(",", ":"))
+
+
+### Validate checkpoint provenance with the current filesystem policy
+def _checkSource(saved, source):
+    from fastmixture2 import utils
+
+    if saved == source:
+        return
+    message = "Checkpoint inputs do not match the analysis"
+    try:
+        old, new = json.loads(saved), json.loads(source)
+    except (TypeError, ValueError):
+        raise ValueError(message) from None
+    if not isinstance(old, list) or not isinstance(new, list) or len(old) != len(new):
+        raise ValueError(message)
+    for a, b in zip(old, new, strict=True):
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            raise ValueError(message)
+        utils.checkKey({k: a.get(k) for k in b}, b, message, b.get("path", "input"))
 
 
 ### Compare resolved paths and file identities
@@ -117,14 +129,28 @@ def _removeFile(pth):
         os.unlink(pth)
 
 
-### Reserve a staging path beside the output
-def _stagePath(stack, pth):
+### Reserve a staging path in scratch or beside the output
+def _stagePath(stack, pth, scratch=None):
     from fastmixture2.utils import _tempFile
 
+    if scratch is not None:
+        return os.path.join(scratch, os.path.basename(pth))
     fd, tmp = _tempFile(pth, ".stage")
     os.close(fd)
     stack.callback(_removeFile, tmp)
     return tmp
+
+
+### Transfer finished files before publishing any output names
+def _uploadOutputs(stack, pairs):
+    files = []
+    for src, pth in pairs:
+        tmp = None
+        if src is not None:
+            tmp = _stagePath(stack, pth)
+            shutil.copyfile(src, tmp)
+        files.append((tmp, pth))
+    return files
 
 
 ### Derive the transaction path from the Q output
@@ -457,8 +483,7 @@ def loadCheckpoint(pth, M, N, K, mode, seed, source=""):
                 raise ValueError("Checkpoint estimation mode does not match")
             if scalar["seed"] != seed:
                 raise ValueError("Checkpoint seed does not match --seed")
-            if scalar["source"] != source:
-                raise ValueError("Checkpoint inputs do not match the analysis")
+            _checkSource(scalar["source"], source)
             if mode != "projection" and "P" not in dat.files:
                 raise ValueError("Checkpoint is missing required arrays")
             P = np.ascontiguousarray(dat["P"], dtype=np.float64) if "P" in dat.files else None
@@ -709,6 +734,8 @@ def _run(args, stack):
         from fastmixture2 import gpu
 
         gpu._cudaScope(gpu._loadCupy(), stack, args.threads)
+    from fastmixture2 import utils
+
     src_key = inputKey(args)
     mode = (
         "supervised"
@@ -732,13 +759,14 @@ def _run(args, stack):
     # Recover outputs previously grouped with this Q
     _recoverOutputs(txn, (q_path, p_path, se_path, log_path))
     ts0 = time()
-    log_tmp = _stagePath(stack, log_path)
+    scratch = stack.enter_context(utils._scratchDir()) if utils._bucketPath(out_dir) else None
+    log_tmp = _stagePath(stack, log_path, scratch)
     print("------------------------------------------------------")
     print(f"fastmixture2 v{__version__}")
     print(f"{mode.capitalize()} mode")
     print(f"K={args.K}, seed={args.seed}, threads={args.threads}, device={dev}")
     print("------------------------------------------------------\n")
-    runtime = []
+    runtime = [] if scratch is None else [f"Output scratch: {os.path.dirname(scratch)}"]
 
     # Record user options and production settings
     with open(log_tmp, "w") as log:
@@ -759,7 +787,7 @@ def _run(args, stack):
         _writeSection(log, "Method", methodInfo(args, use_gpu, mode))
     import numpy as np
 
-    from fastmixture2 import functions, kernels, utils
+    from fastmixture2 import functions, kernels
 
     run = {
         "seed": args.seed,
@@ -790,6 +818,15 @@ def _run(args, stack):
     else:
         G, q_nrm, M, N = utils.readPlink(args.bfile, run=run)
         cached = False
+    files = list(zip(_inputPaths(args), json.loads(src_key), strict=True))
+    if "cache_key" in G:
+        files.append((cache, G.pop("cache_key")))
+    utils.checkFiles(files, "Analysis inputs changed while reading")
+    staged = G.pop("staged", ())
+    if gl and (args.write_info or args.supervised is not None or p_info):
+        # These modes still read metadata from the original Beagle file
+        staged = tuple(p for p in staged if p != os.path.realpath(args.beagle))
+    files = [(pth, key) for pth, key in files if key["path"] not in staged]
     if not gl:
         v_src = {"bfile": args.bfile}
     elif v_meta is not None and not cached:
@@ -931,8 +968,7 @@ def _run(args, stack):
         G.pop("freq", None)
 
     # Reject input changes during parsing or initialization
-    if inputKey(args) != src_key:
-        raise ValueError("Analysis inputs changed while reading")
+    utils.checkFiles(files, "Analysis inputs changed while reading")
 
     if resumed is not None:
         if not use_gpu:
@@ -951,8 +987,7 @@ def _run(args, stack):
     if ckpt is not None:
         ### Persist the latest accepted optimizer state
         def saveAccepted(P1, Q1, L, it):
-            if inputKey(args) != src_key:
-                raise ValueError("Analysis inputs changed during optimization")
+            utils.checkFiles(files, "Analysis inputs changed during optimization")
             saveCheckpoint(ckpt, P1, Q1, L, it, mode, args.seed, src_key)
 
         run["save"] = saveAccepted
@@ -993,19 +1028,19 @@ def _run(args, stack):
         Q_se = functions.bootRun(G, P, Q, y, boot_rng, boot_run)
 
     # Save estimates in physical input order
-    q_tmp = _stagePath(stack, q_path)
+    q_tmp = _stagePath(stack, q_path, scratch)
     q_rows = utils.sampleRows(bfile=args.bfile, beagle=args.beagle) if args.write_info else None
     utils.saveQ(q_tmp, Q, rows=q_rows, pops=pops)
     se_tmp = None
     if Q_se is not None:
-        se_tmp = _stagePath(stack, se_path)
+        se_tmp = _stagePath(stack, se_path, scratch)
         se_rows = (
             utils.sampleRows(bfile=args.bfile, beagle=args.beagle) if args.write_info else None
         )
         utils.saveQ(se_tmp, Q_se, rows=se_rows, pops=pops)
     p_tmp = None
     if save_p:
-        p_tmp = _stagePath(stack, p_path)
+        p_tmp = _stagePath(stack, p_path, scratch)
         p_rows = utils.variantRows(**v_src) if args.write_info else None
         utils.saveP(p_tmp, P, rows=p_rows)
 
@@ -1056,9 +1091,10 @@ def _run(args, stack):
         _writeSection(log, "Output", rows)
 
     # Reject changes to mapped input during fitting
-    if inputKey(args) != src_key:
-        raise ValueError("Analysis inputs changed during optimization")
+    utils.checkFiles(files, "Analysis inputs changed during optimization")
     pairs = [(q_tmp, q_path), (se_tmp, se_path), (p_tmp, p_path), (log_tmp, log_path)]
+    if scratch is not None:
+        pairs = _uploadOutputs(stack, pairs)
     _publishOutputs(pairs, (q_path, p_path, se_path, log_path))
     print(f"\nTotal elapsed time: {t_min}m{t_sec}s")
     print(f"Saved Q matrix as {q_path}")

@@ -76,8 +76,34 @@ def _bucketPath(pth):
     return any(name in kind for name in _BUCKET_FS)
 
 
+### Describe local files strictly and bucket objects by size and modification time
+def fileKey(pth):
+    st = os.stat(pth)
+    key = {"path": os.path.realpath(pth), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    if not _bucketPath(pth):
+        key.update(device=st.st_dev, inode=st.st_ino, ctime_ns=st.st_ctime_ns)
+    return key
+
+
+### Report the first changed field in a captured file identity
+def checkKey(old, new, message, pth):
+    for name, val in old.items():
+        if new.get(name) != val:
+            raise ValueError(f"{message}: {pth} ({name}: {val!r} -> {new.get(name)!r})")
+
+
+### Check files still used by the analysis without reading their contents
+def checkFiles(files, message):
+    for pth, key in files:
+        try:
+            cur = fileKey(pth)
+        except OSError as err:
+            raise ValueError(f"{message}: {pth} (unavailable: {err.strerror or err})") from err
+        checkKey(key, cur, message, pth)
+
+
 ### Select scratch storage and check available space
-def _scratchFile(size=0, run=None, reserve=0, **kw):
+def _scratch(create, size, run, reserve=0, **kw):
     opt = {} if run is None else run
     dirs = (
         os.environ.get("TMPDIR"),
@@ -111,7 +137,7 @@ def _scratchFile(size=0, run=None, reserve=0, **kw):
             if shutil.disk_usage(dr).free < need:
                 errors.append(f"{dr} (insufficient space)")
                 continue
-            out = tempfile.TemporaryFile(dir=dr, **kw)
+            out = create(dir=dr, **kw)
         except OSError as err:
             errors.append(f"{name} ({err.strerror or err})")
             continue
@@ -123,11 +149,19 @@ def _scratchFile(size=0, run=None, reserve=0, **kw):
             try:
                 log(msg)
             except BaseException:
-                out.close()
-                raise
+                with out:
+                    raise
         return out
     space = "" if size is None else f" for {need / (1 << 30):.2f} GiB"
     raise OSError(f"No usable scratch storage{space}. Tried: " + " | ".join(errors))
+
+
+def _scratchFile(size=0, run=None, reserve=0, **kw):
+    return _scratch(tempfile.TemporaryFile, size, run, reserve, **kw)
+
+
+def _scratchDir():
+    return _scratch(tempfile.TemporaryDirectory, None, None, prefix=".fastmixture2-output-")
 
 
 ### Reserve a temporary file with standard permissions beside its target
@@ -227,25 +261,32 @@ def readPlink(bfile, run=None):
             seen.add(key)
         sizes.append(size)
     mapped = len(pfx) > 1 or sizes[0] >= defaults.MEMMAP_THRESHOLD_BYTES
-    if mapped and any(_bucketPath(f"{p}.bed") for p in pfx):
-        return _localPlink(pfx, sizes, N, run)
-    parts = []
-    for name, size in zip(pfx, sizes, strict=True):
-        if mapped:
-            B = np.memmap(f"{name}.bed", mode="r", dtype=np.uint8, offset=3, shape=(size // L, L))
-        else:
-            with open(f"{name}.bed", "rb") as src:
-                src.seek(3)
-                B = np.fromfile(src, dtype=np.uint8).reshape(size // L, L)
-        parts.append(B)
-    B = parts[0] if len(parts) == 1 else plink.packedFiles(parts)
-    del parts
-    G = packedGenotypes(B, N, mapped=mapped)
-    del B
-    q_nrm = np.empty(N)
-    f = np.empty(M, dtype=np.float32)
-    shared.inspectPackedRows(nativeData(G), f, q_nrm, N, -1.0, rows=packedRows(G))
-    G["freq"] = f
+    bucket = tuple(os.path.realpath(f"{p}.bed") for p in pfx if _bucketPath(f"{p}.bed"))
+    keys = [(pth, fileKey(pth)) for pth in bucket]
+    if mapped and bucket:
+        G, q_nrm, M, N = _localPlink(pfx, sizes, N, run)
+    else:
+        parts = []
+        for name, size in zip(pfx, sizes, strict=True):
+            bed = f"{name}.bed"
+            if mapped:
+                B = np.memmap(bed, mode="r", dtype=np.uint8, offset=3, shape=(size // L, L))
+            else:
+                with open(bed, "rb") as src:
+                    src.seek(3)
+                    B = np.fromfile(src, dtype=np.uint8).reshape(size // L, L)
+            parts.append(B)
+        B = parts[0] if len(parts) == 1 else plink.packedFiles(parts)
+        del parts
+        G = packedGenotypes(B, N, mapped=mapped)
+        del B
+        q_nrm = np.empty(N)
+        f = np.empty(M, dtype=np.float32)
+        shared.inspectPackedRows(nativeData(G), f, q_nrm, N, -1.0, rows=packedRows(G))
+        G["freq"] = f
+    if bucket:
+        checkFiles(keys, "PLINK input changed while reading")
+        G["staged"] = bucket
     return G, q_nrm, M, N
 
 
@@ -423,32 +464,57 @@ def _beagleSamples(header, names=False):
 ### Describe the Beagle source used to validate a binary cache
 def _beagleKey(beagle):
     # Validate cache identity without rereading the compressed source
-    st = os.stat(beagle)
-    return {
-        "version": defaults.LIKELIHOOD_CACHE_VERSION,
-        "source": os.path.realpath(beagle),
-        "device": st.st_dev,
-        "inode": st.st_ino,
-        "size": st.st_size,
-        "mtime_ns": st.st_mtime_ns,
-        "ctime_ns": st.st_ctime_ns,
-    }
+    key = fileKey(beagle)
+    key["source"] = key.pop("path")
+    return {"version": defaults.LIKELIHOOD_CACHE_VERSION, **key}
 
 
 ### Record the cache file identity
 def _likelihoodCacheKey(cache):
-    st = os.stat(cache)
-    return {
-        "cache_device": st.st_dev,
-        "cache_inode": st.st_ino,
-        "cache_size": st.st_size,
-        "cache_mtime_ns": st.st_mtime_ns,
-        "cache_ctime_ns": st.st_ctime_ns,
-    }
+    return {f"cache_{k}": v for k, v in fileKey(cache).items() if k != "path"}
+
+
+### Stage a bucket likelihood cache without mapping the original file
+def _localLikelihoods(cache, shape, size, run):
+    M, N, _ = shape
+    m = defaults.initializationMarkerCount(M)
+    reserve = (12 * m * N if m < M else 0) + min(size, 1 << 30)
+    with _scratchFile(
+        size, run, reserve=reserve, prefix=".fastmixture2-input-", buffering=0
+    ) as out:
+        r = max(1, min(size, defaults.INPUT_COPY_BYTES))
+        B = X = np.empty(r, np.uint8)
+        with open(cache, "rb") as src:
+            for b in range(0, size, r):
+                X = B[: min(r, size - b)]
+                if src.readinto(X) != X.nbytes or out.write(X) != X.nbytes:
+                    raise OSError(f"Incomplete local likelihood copy: {cache}")
+            if src.read(1):
+                raise OSError(f"Likelihood cache size changed while copying: {cache}")
+        del B, X
+        out.seek(0)
+        try:
+            version = np.lib.format.read_magic(out)
+            if version == (1, 0):
+                read = np.lib.format.read_array_header_1_0
+            elif version in ((2, 0), (3, 0)):
+                # Float32 cache headers contain only ASCII fields
+                read = np.lib.format.read_array_header_2_0
+            else:
+                return None
+            dims, order, dt = read(out)
+            if dims != shape or order or dt != np.float32:
+                return None
+            L = np.memmap(out, mode="r", dtype=dt, offset=out.tell(), shape=shape)
+        except (EOFError, OverflowError, TypeError, ValueError):
+            return None
+    if run is not None and (log := run.get("scratch_log", run.get("log"))) is not None:
+        log("Input cache: local float32 likelihoods")
+    return L
 
 
 ### Open a valid three-likelihood cache when available
-def _openLikelihoodCache(cache, key):
+def _openLikelihoodCache(cache, key, run=None):
     if cache is None:
         return None
     meta = f"{cache}.json"
@@ -464,22 +530,32 @@ def _openLikelihoodCache(cache, key):
             return None
         M, N = int(saved["markers"]), int(saved["samples"])
         _validateDimensions(M, N)
-        L = np.load(cache, mmap_mode="r", allow_pickle=False)
+        if cache_key["cache_size"] < 12 * M * N:
+            return None
+    except (EOFError, KeyError, OSError, OverflowError, TypeError, ValueError):
+        return None
+    shape = (M, N, 3)
+    if _bucketPath(cache):
+        L = _localLikelihoods(cache, shape, cache_key["cache_size"], run)
+    else:
+        try:
+            L = np.load(cache, mmap_mode="r", allow_pickle=False)
+        except (EOFError, OSError, OverflowError, TypeError, ValueError):
+            return None
+    try:
         if _likelihoodCacheKey(cache) != cache_key:
             return None
-    except (EOFError, FileNotFoundError, KeyError, OSError, OverflowError, TypeError, ValueError):
+    except OSError:
         return None
     if not isinstance(L, np.ndarray):
         close = getattr(L, "close", None)
         if close is not None:
             close()
         return None
-    shape = (M, N, 3)
-
     # Matching metadata identifies the validated cache generation
     if L.dtype != np.float32 or L.shape != shape or not L.flags.c_contiguous:
         return None
-    return L
+    return L, cache_key
 
 
 ### Reuse pooled frequencies from the matching cache generation
@@ -641,7 +717,6 @@ def _writeBeagleData(beagle, out, meta=None):
 def _temporaryBeagle(beagle, meta=None, run=None):
     with _scratchFile(None, run, prefix=".fastmixture2-gl-", buffering=0) as out:
         M, N = _writeBeagleData(beagle, out, meta)
-        out.flush()
         L = np.memmap(
             out,
             mode="r",
@@ -655,12 +730,11 @@ def _temporaryBeagle(beagle, meta=None, run=None):
 
 
 ### Parse and atomically cache Beagle input in one pass
-def _cacheBeagle(beagle, cache, meta=None):
+def _cacheBeagle(beagle, cache, meta=None, run=None):
     fd, tmp = _tempFile(cache)
     try:
         with os.fdopen(fd, "w+b", buffering=0) as out:
             M, N = _writeBeagleData(beagle, out, meta)
-            out.flush()
             os.fsync(out.fileno())
 
         # Remove old metadata before replacing the cache
@@ -668,12 +742,20 @@ def _cacheBeagle(beagle, cache, meta=None):
             os.unlink(f"{cache}.json")
         os.replace(tmp, cache)
         tmp = None
-        return np.load(cache, mmap_mode="r", allow_pickle=False), M, N
-    except BaseException:
+        key = _likelihoodCacheKey(cache)
+        L = (
+            _localLikelihoods(cache, (M, N, 3), key["cache_size"], run)
+            if _bucketPath(cache)
+            else np.load(cache, mmap_mode="r", allow_pickle=False)
+        )
+        if L is None:
+            raise ValueError(f"Invalid likelihood cache: {cache}")
+        checkKey(key, _likelihoodCacheKey(cache), "Likelihood cache changed while reading", cache)
+        return L, M, N, key
+    finally:
         if tmp is not None:
             with suppress(FileNotFoundError):
                 os.unlink(tmp)
-        raise
 
 
 ### Read one gzipped ANGSD Beagle dataset with an optional cache
@@ -684,30 +766,39 @@ def readBeagle(beagle, cache=None, meta=None, run=None):
             meta.truncate()
 
         src_key = _beagleKey(beagle)
-        L = _openLikelihoodCache(cache, src_key)
-        cached = L is not None
-        if L is None:
-            if cache is None:
-                L, M, N = _temporaryBeagle(beagle, meta, run)
-            else:
-                L, M, N = _cacheBeagle(beagle, cache, meta)
-            if cache is not None:
-                _writeLikelihoodMeta(cache, {**src_key, "markers": M, "samples": N})
-        else:
+        loaded = _openLikelihoodCache(cache, src_key, run)
+        cached = loaded is not None
+        if cached:
+            L, key = loaded
             M, N = L.shape[:2]
-        freq, freq_key = None, None
+        elif cache is None:
+            L, M, N = _temporaryBeagle(beagle, meta, run)
+        else:
+            L, M, N, key = _cacheBeagle(beagle, cache, meta, run)
+            _writeLikelihoodMeta(cache, {**src_key, **key, "markers": M, "samples": N})
+        freq = None
         if cache is not None:
-            freq_key = _likelihoodCacheKey(cache)
-            freq = _readFrequencyCache(cache, M, freq_key)
+            freq = _readFrequencyCache(cache, M, key)
+            checkKey(
+                key, _likelihoodCacheKey(cache), "Likelihood cache changed while reading", cache
+            )
 
         # Detect replacement during cache validation or parsing
-        if _beagleKey(beagle) != src_key:
-            raise ValueError("Beagle input changed while reading")
+        checkKey(src_key, _beagleKey(beagle), "Beagle input changed while reading", beagle)
         if meta is not None:
             meta.seek(0)
         G = likelihoodData(L, mapped=isinstance(L, np.memmap), check=False)
         if cache is not None:
-            G["frequency_cache"] = (cache, freq_key)
+            G["frequency_cache"] = (cache, key)
+            G["cache_key"] = {
+                "path": os.path.realpath(cache),
+                **{k.removeprefix("cache_"): v for k, v in key.items()},
+            }
+        bucket = tuple(
+            os.path.realpath(p) for p in (beagle, cache) if p is not None and _bucketPath(p)
+        )
+        if bucket:
+            G["staged"] = bucket
         if freq is not None:
             G["freq"] = freq
         q_nrm = np.full(N, 2.0 * M)
