@@ -1,4 +1,4 @@
-# fastmixture2
+# fastmixture2 (v2.1.1)
 
 <p align="center">
   <img src="assets/fastmixture2-logo-small-wordmark.png" alt="fastmixture2 logo" width="300">
