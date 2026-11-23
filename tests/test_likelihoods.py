@@ -1508,9 +1508,15 @@ class LikelihoodsTest(unittest.TestCase):
                 L = np.array([[[0.2, 0.3, invalid]]], dtype=np.float32)
                 with self.assertRaises(ValueError):
                     kernels.likelihoodData(L)
-        L = np.array([[[0.6, 0.4, -0.0]]], dtype=np.float32)
-        G = kernels.likelihoodData(L)
-        self.assertFalse(np.signbit(G["data"][0, 0, 2]))
+        ref = np.array([[[0.0, 1e-30, 1.0], [0.5, 0.0, 0.5], [0.6, 0.4, 0.0]]], np.float32)
+        for writable in (False, True):
+            with self.subTest(writable=writable):
+                L = ref.copy()
+                L[ref == 0] = -0.0
+                L.flags.writeable = writable
+                G = kernels.likelihoodData(L)
+                np.testing.assert_array_equal(G["data"].view(np.uint32), ref.view(np.uint32))
+                self.assertEqual(np.shares_memory(G["data"], L), writable)
 
     def test_triplet_consumers_match_original_values_and_allele_flips(self):
         rng = np.random.default_rng(8401)

@@ -901,14 +901,13 @@ class AdversarialIoTest(unittest.TestCase):
         self.assertNotEqual(shared.parseLikelihoodLine(X, b"m A C 1e" + huge + b" 0 1\n"), 0)
         self.assertEqual(shared.parseLikelihoodLine(X, b"m A C 1e-" + huge + b" 0 1\n"), 0)
         np.testing.assert_array_equal(X, [[0.0, 0.0, 1.0]])
-        self.assertEqual(shared.parseLikelihoodLine(X, b"m A C -0 0.5 0.5\n"), 0)
-        self.assertFalse(np.any(np.signbit(X)))
+        self.assertEqual(shared.parseLikelihoodLine(X, b"m A C -1e-50 0.5 0.5\n"), 2)
+        X = np.empty((3, 3), dtype=np.float32)
+        line = b"m A C -0 0.5 0.5 0.5 -0.0e+2 0.5 0.5 0.5 -0e-10\n"
+        self.assertEqual(shared.parseLikelihoodLine(X, line), 0)
+        ref = 0.5 * (1 - np.eye(3, dtype=np.float32))
+        np.testing.assert_array_equal(X.view(np.uint32), ref.view(np.uint32))
         self.assertTrue(shared.validLikelihoods(X[None]))
-
-        # Direct likelihood wrappers canonicalize the same valid signed-zero payload
-        L = np.array([[[-0.0, 0.5, 0.5]]], dtype=np.float32)
-        G = kernels.likelihoodData(L)
-        self.assertFalse(np.any(np.signbit(G["data"])))
 
     def test_readonly_likelihood_validation_rejects_nonfinite_values(self):
         for bad in (np.nan, np.inf, -np.inf):

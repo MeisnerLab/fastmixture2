@@ -32,6 +32,7 @@ def main():
     if args.check_only:
         return
     names = (
+        "test_adversarial_io.AdversarialIoTest.test_adversarial_beagle_numbers_are_rejected",
         "test_bootstrap.BootstrapTest.test_weighted_bootstrap_map_matches_materialized_markers",
         "test_genotypes.GenotypesTest.test_specialized_and_generic_em_maps_match_reference",
         "test_genotypes.GenotypesTest.test_packed_frequency_tables_cover_all_bytes_and_tails",
@@ -39,6 +40,7 @@ def main():
         "test_genotypes.GenotypesTest.test_specialized_and_generic_likelihood_match_reference",
         "test_numerical_equivalence.CpuEquivalenceTest.test_grouped_called_scores_preserve_tiny_products",
         "test_numerical_equivalence.CpuEquivalenceTest.test_grouped_called_scores_cover_bytes_fold_masks_and_block_tails",
+        "test_likelihoods.LikelihoodsTest.test_third_likelihood_is_validated_and_signed_zero_is_canonical",
         "test_likelihoods.LikelihoodsTest.test_vector_scores_match_reference_at_sample_tails_and_bounds",
         "test_genotypes.GenotypesTest.test_packed_svd_decoder_covers_all_bytes_and_sample_tails",
         "test_genotypes.GenotypesTest.test_packed_svd_decoder_preserves_simd_tails_unaligned_rows_and_zero_signs",
