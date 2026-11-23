@@ -230,14 +230,10 @@ cdef extern from *:
         return total >= 0.999999 && total <= 1.000001;
     }
 
-    // Clear the sign payload only when a float is exactly zero.
-    static inline float fm_canonical_zero(float x) {
-        uint32_t bits = fm_float_bits(x);
-        if ((bits & 0x7fffffffU) == 0U) {
-            bits = 0U;
-            memcpy(&x, &bits, sizeof(bits));
-        }
-        return x;
+    // Store a validated likelihood with its sign bit clear for CUDA fold tags.
+    static inline void fm_store_likelihood(float *out, float x) {
+        const uint32_t bits = fm_float_bits(x) & 0x7fffffffU;
+        memcpy(out, &bits, sizeof(bits));
     }
 
     #define FM_H_DOT_2(p, q) ((p)[0] * (q)[0] + (p)[1] * (q)[1])
@@ -480,7 +476,7 @@ cdef extern from *:
 
     void fm_touch_packed(const u8*, Py_ssize_t, Py_ssize_t) noexcept nogil
     int fm_likelihood_triplet_valid(f32, f32, f32, int) noexcept nogil
-    f32 fm_canonical_zero(f32) noexcept nogil
+    void fm_store_likelihood(f32*, f32) noexcept nogil
     void fm_h_row_2(const f64*, const f64*, f64*, size_t) noexcept nogil
     void fm_h_row_3(const f64*, const f64*, f64*, size_t) noexcept nogil
     void fm_h_row_4(const f64*, const f64*, f64*, size_t) noexcept nogil
@@ -1830,9 +1826,10 @@ cpdef bint canonicalLikelihoods(f32[:, :, ::1] L) noexcept nogil:
         c = x[3 * i + 2]
         if not fm_likelihood_triplet_valid(a, b, c, True):
             bad += 1
-        x[3 * i] = fm_canonical_zero(a)
-        x[3 * i + 1] = fm_canonical_zero(b)
-        x[3 * i + 2] = fm_canonical_zero(c)
+        else:
+            fm_store_likelihood(&x[3 * i], a)
+            fm_store_likelihood(&x[3 * i + 1], b)
+            fm_store_likelihood(&x[3 * i + 2], c)
     return bad == 0
 
 
@@ -1879,10 +1876,9 @@ cpdef int parseLikelihoodLine(f32[:, ::1] out, bytes line, u8[::1] support=None)
         ):
             return 2
 
-        # Reserve zero sign bits for lossless CUDA fold tags
-        out[i, 0] = fm_canonical_zero(<f32>(l0 / total))
-        out[i, 1] = fm_canonical_zero(<f32>(l1 / total))
-        out[i, 2] = fm_canonical_zero(<f32>(l2 / total))
+        fm_store_likelihood(&out[i, 0], <f32>(l0 / total))
+        fm_store_likelihood(&out[i, 1], <f32>(l1 / total))
+        fm_store_likelihood(&out[i, 2], <f32>(l2 / total))
         if track and not flatLikelihood(out[i, 0], out[i, 1], out[i, 2]):
             support[i] = 1
     while pos[0] == 32 or pos[0] == 9 or pos[0] == 10 or pos[0] == 13:
