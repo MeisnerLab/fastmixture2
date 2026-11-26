@@ -14,12 +14,13 @@ from libc.stdlib cimport free, malloc
 from libc.string cimport memcpy
 
 from fastmixture2.math cimport (
-    fm_log_batch, fm_log_batch_add, fm_log_batch_flush, fm_log_batch_init,
-    fm_log_init, fm_packed_batch_push
+    fm_log_batch, fm_log_batch_add, fm_log_batch_finish, fm_log_batch_init,
+    fm_log_init, fm_packed_batch_push, fm_packed_term
 )
 from fastmixture2.packed cimport (
     BlasApi, bindBlas, blasGemm, clampP, decodePacked, flatLikelihood, fm_barrier,
-    fm_blas_restore, fm_blas_serial, fm_em_gl_ratio, fm_isfinite64, fm_simd_init, heldOut,
+    fm_blas_restore, fm_blas_serial, fm_em_gl_ratio, fm_fix_h_nonfinite,
+    fm_isfinite64, fm_nonfinite_tag, fm_nonfinite_value, fm_simd_init, heldOut,
     packedCount, packedRow, real
 )
 
@@ -210,8 +211,9 @@ cdef extern from *:
             const __m512d a = _mm512_permutexvar_pd(c, ta);
             __m512d h = _mm512_loadu_pd(t + i), u = _mm512_sub_pd(one, h);
             if (scored) {
-                bad_m |= _mm512_cmpge_epu64_mask(
-                    _mm512_sub_epi64(_mm512_castpd_si512(h), one_u), lim_u);
+                __m512i bits = _mm512_castpd_si512(h);
+                FM_BARRIER_512I(bits);
+                bad_m |= _mm512_cmpge_epu64_mask(_mm512_sub_epi64(bits, one_u), lim_u);
                 const __m512d x = _mm512_mask_mov_pd(u, _mm512_cmp_pd_mask(d, zero, _CMP_GT_OQ), h);
                 const __m512d y = _mm512_mask_mov_pd(u, _mm512_cmp_pd_mask(d, one, _CMP_GT_OQ), h);
                 const __mmask8 obs = _mm512_cmp_pd_mask(_mm512_add_pd(d, a), zero, _CMP_GT_OQ);
@@ -261,7 +263,9 @@ cdef extern from *:
         if (scored) {
             const uint64x2_t one64 = vdupq_n_u64(1);
             const uint64x2_t lim_u = vdupq_n_u64(UINT64_C(0x3fefffffffffffff));
-            *ok = vandq_u64(*ok, vcltq_u64(vsubq_u64(vreinterpretq_u64_f64(h), one64), lim_u));
+            uint64x2_t bits = vreinterpretq_u64_f64(h);
+            FM_BARRIER_NEON_U64(bits);
+            *ok = vandq_u64(*ok, vcltq_u64(vsubq_u64(bits, one64), lim_u));
             const float64x2_t x = vbslq_f64(vcgtq_f64(d, zero), h, u);
             const float64x2_t y = vbslq_f64(vcgtq_f64(d, one), h, u);
             const uint64x2_t obs = vcgtq_f64(vaddq_f64(d, a), zero);
@@ -301,7 +305,8 @@ cdef extern from *:
             const __m256d a = _mm256_cvtps_pd(_mm_permutevar_ps(ta, c));             \
             __m256d h = _mm256_loadu_pd(t + i), u = _mm256_sub_pd(one, h);           \
             if (scored) {                                                            \
-                const __m256i bits = _mm256_castpd_si256(h);                         \
+                __m256i bits = _mm256_castpd_si256(h);                               \
+                FM_BARRIER_256I(bits);                                               \
                 ok = _mm256_and_si256(ok, _mm256_and_si256(                          \
                     _mm256_cmpgt_epi64(bits, z64), _mm256_cmpgt_epi64(hi64, bits))); \
                 const __m256d x = _mm256_blendv_pd(                                  \
@@ -1681,20 +1686,21 @@ cdef inline f64 _packedLikelihoodRow(
     cdef:
         u8[4] recode = [2, 9, 1, 0]
         u8 byte, geno
-        int off = 0, k, step
+        int off = 0, k, step, n_nan = 0, n_ninf = 0, n_pinf = 0
         Py_ssize_t s = start
-        f64 res = 0.0, d
+        f64 res = 0.0
     while off < n:
         byte = row[s >> 2] >> ((s & 3) << 1)
         step = min(4 - <int>(s & 3), n - off)
         for k in range(step):
             geno = recode[byte & 3]
             if geno != 9 and (mask == NULL or mask[off + k] == 0):
-                d = <f64>geno
-                res += d * log(h[off + k]) + (2.0 - d) * log(1.0 - h[off + k])
+                res += fm_packed_term(h[off + k], geno, &n_nan, &n_ninf, &n_pinf)
             byte >>= 2
         off += step
         s += step
+    if n_nan or n_ninf or n_pinf:
+        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
     return res
 
 
@@ -1737,8 +1743,7 @@ cdef inline f64 _tileValuesScored(
             fm_packed_batch_push(
                 &batch, row, start, h_row, f_row, ni, mask if fold >= 0 else NULL, 1.0
             )
-    fm_log_batch_flush(&batch)
-    return batch.extra
+    return fm_log_batch_finish(&batch)
 
 
 ### Gather one bounded marker tile without reading zero-weight rows
@@ -1980,6 +1985,7 @@ cdef inline f64 _accumulateTile(
     if not mixed or score:
         blasGemm[f64](&_blas, b'N', b'T', jm, ni, K, p, K, q, K, 0.0, t, ni)
     if score:
+        fm_fix_h_nonfinite(p, q, t, jm, ni, K)
         ll = _tileValuesScored(
             G, t, w, v, logs, j0, i0, jm, ni, m0, n0, samples, fold, folds, seed, rows
         )
@@ -2069,6 +2075,7 @@ def updateBlas(
         Py_ssize_t pos
         bint ordered = True
         int blk, beg, end, j0, i0, jm, ni, idx, row, k, l, c, count, jb, ib
+        int tag, b_nan, b_ninf, b_pinf, n_nan = 0, n_ninf = 0, n_pinf = 0
     if score and (gl or not q_side or markers is not None or weights is not None):
         raise ValueError("Scored updates require unweighted genotype Q statistics")
     if mixed and (fold >= 0 or markers is not None or weights is not None):
@@ -2292,6 +2299,7 @@ def updateBlas(
                     tail = <f32*>w
             for blk in prange(tiles, schedule="dynamic", chunksize=1):
                 ll = 0.0
+                b_nan = b_ninf = b_pinf = 0
                 beg = (blk // ns) * owner
                 end = beg + min(owner, (N if q_side else M) - beg)
                 count = end - beg
@@ -2340,7 +2348,7 @@ def updateBlas(
                             nxt = j0 + window
                         jm = min(tj, jb - j0)
                         p = _gatherP(P, pb, ms, ws, j0, jm, K, m0)
-                        ll = ll + _accumulateTile(
+                        val = _accumulateTile(
                             G, L, rows, p, &Q[i0, 0],
                             p32_ptr + <Py_ssize_t>j0 * K if p32_ptr != NULL else NULL,
                             q32_ptr + <Py_ssize_t>i0 * K if q32_ptr != NULL else NULL,
@@ -2349,6 +2357,14 @@ def updateBlas(
                             gp, hp, t, w, z, v, logs, t32, w32, tail, gl, mixed, score, True,
                             j0, i0, jm, ni, K, kp, m0, n0, samples, fold, folds, seed, ms, ws
                         )
+                        if score:
+                            tag = fm_nonfinite_tag(val)
+                            if tag:
+                                b_nan = b_nan | ((tag >> 2) & 1)
+                                b_ninf = b_ninf | (tag & 1)
+                                b_pinf = b_pinf | ((tag >> 1) & 1)
+                            else:
+                                ll = ll + val
                 else:
                     j0 = beg
                     jm = count
@@ -2368,7 +2384,11 @@ def updateBlas(
                             j0, i0, jm, ni, K, kp, m0, n0, samples, fold, folds, seed, ms, ws
                         )
                 if score:
-                    parts[blk] = ll
+                    parts[blk] = (
+                        fm_nonfinite_value(b_nan, b_ninf, b_pinf)
+                        if (b_nan or b_ninf or b_pinf)
+                        else ll
+                    )
                 if wide:
                     continue
                 for idx in range(count):
@@ -2432,7 +2452,15 @@ def updateBlas(
             free(qp_all)
     if score:
         for blk in range(tiles):
-            total += parts[blk]
+            tag = fm_nonfinite_tag(parts[blk])
+            if tag:
+                n_nan |= (tag >> 2) & 1
+                n_ninf |= tag & 1
+                n_pinf |= (tag >> 1) & 1
+            else:
+                total += parts[blk]
+        if n_nan or n_ninf or n_pinf:
+            return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
         return total
 
 

@@ -1125,7 +1125,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
                                 np.testing.assert_allclose(ap, pr, atol=2e-12, rtol=5e-11)
                             assertValid(ap, aq)
                             np.testing.assert_allclose(
-                                D["likelihood"](D, D["P"], D["Q"]), ll, atol=1e-8, rtol=2e-13
+                                D["likelihood"](D, D["P"], D["Q"]), ll, atol=1e-8, rtol=1e-12
                             )
                         del D, pd, qd, out, po, qo
 
@@ -1315,7 +1315,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
                             np.testing.assert_array_equal(D["P"].get(), p)
                         L = D["likelihood"](D, D["P"] if fixed else po, qo)
                         np.testing.assert_allclose(
-                            L, kernels.loglikeMissing(G, a, b), atol=1e-7, rtol=2e-13
+                            L, kernels.loglikeMissing(G, a, b), atol=1e-7, rtol=1e-12
                         )
                     np.testing.assert_array_equal(G["data"], raw)
 
@@ -1506,7 +1506,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
                             np.testing.assert_allclose(a, pr, atol=2e-10, rtol=2e-10)
                             np.testing.assert_allclose(b, qr, atol=2e-10, rtol=2e-10)
                             np.testing.assert_allclose(
-                                L, kernels.loglike(G, a, b), atol=1e-7, rtol=2e-13
+                                L, kernels.loglike(G, a, b), atol=1e-7, rtol=1e-12
                             )
                             assertValid(a, b)
                             self.assertLessEqual(

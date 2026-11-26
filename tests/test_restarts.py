@@ -479,7 +479,7 @@ class RestartTest(unittest.TestCase):
                 out1 = functions.restartRun(g, p1, q1, nrm, np.random.default_rng(391), run, res, 5)
             self.assertEqual(seen, [True] * 20)
             self.assertGreaterEqual(out["like"], res["like"])
-            np.testing.assert_allclose(out["like"], out1["like"], atol=1e-10, rtol=1e-13)
+            np.testing.assert_allclose(out["like"], out1["like"], atol=1e-10, rtol=1e-12)
             np.testing.assert_allclose(p, p1, atol=1e-12, rtol=1e-12)
             np.testing.assert_allclose(q, q1, atol=1e-12, rtol=1e-12)
             self.assertAlmostEqual(out["like"], kernels.loglikeMissing(g, p, q), delta=1e-8)

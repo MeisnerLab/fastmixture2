@@ -15,13 +15,15 @@ from libc.stdlib cimport calloc, free, malloc
 from libc.string cimport memchr, memcpy
 
 from fastmixture2.math cimport (
-    fm_log_batch, fm_log_batch_add, fm_log_batch_flush, fm_log_batch_init,
-    fm_log_init, fm_log_products, fm_packed_batch_push, fm_packed_products
+    fm_log_batch, fm_log_batch_add, fm_log_batch_finish, fm_log_batch_init,
+    fm_log_init, fm_log_products, fm_packed_batch_push, fm_packed_products,
+    fm_packed_term
 )
 from fastmixture2.packed cimport (
     BlasApi, PRO_MAX, PRO_MIN, bindBlas, blasGemm, clampP, decodePacked, dotRow,
-    flatLikelihood, fm_blas_init, fm_blas_restore, fm_blas_serial, fm_isfinite64,
-    fm_qnan, fm_simd_init, heldOut, packedCount, packedRow
+    flatLikelihood, fm_blas_init, fm_blas_restore, fm_blas_serial, fm_fix_h_nonfinite,
+    fm_isfinite64, fm_nonfinite_tag, fm_nonfinite_value, fm_qnan, fm_simd_init,
+    heldOut, packedCount, packedRow
 )
 
 ctypedef uint8_t u8
@@ -521,8 +523,9 @@ cdef extern from *:
             const __m512d v = _mm512_mask_mov_pd(_mm512_mul_pd(x, y), m, one);
             _mm512_storeu_pd(out + i, v);
             miss |= m;
-            bad |= _mm512_cmpge_epu64_mask(
-                _mm512_sub_epi64(_mm512_castpd_si512(p), one_u), lim_u);
+            __m512i bits = _mm512_castpd_si512(p);
+            FM_BARRIER_512I(bits);
+            bad |= _mm512_cmpge_epu64_mask(_mm512_sub_epi64(bits, one_u), lim_u);
         }
         return (miss != 0) | ((bad != 0) << 1);
     }
@@ -554,7 +557,8 @@ cdef extern from *:
                 _mm256_castsi256_pd(_mm256_cvtepi32_epi64(m)));
             _mm256_storeu_pd(out + i, v);
             miss = _mm_or_si128(miss, m);
-            const __m256i bits = _mm256_castpd_si256(p);
+            __m256i bits = _mm256_castpd_si256(p);
+            FM_BARRIER_256I(bits);
             const __m256i good = _mm256_and_si256(
                 _mm256_cmpgt_epi64(bits, z64), _mm256_cmpgt_epi64(hi64, bits));
             ok = _mm256_and_si256(ok, good);
@@ -592,9 +596,13 @@ cdef extern from *:
                 vbslq_f64(ev0, p0, u0), vbslq_f64(hm0, p0, u0))));
             vst1q_f64(out + i + 2, vbslq_f64(ms1, one, vmulq_f64(
                 vbslq_f64(ev1, p1, u1), vbslq_f64(hm1, p1, u1))));
+            uint64x2_t b0 = vreinterpretq_u64_f64(p0);
+            uint64x2_t b1 = vreinterpretq_u64_f64(p1);
+            FM_BARRIER_NEON_U64(b0);
+            FM_BARRIER_NEON_U64(b1);
             ok = vandq_u64(ok, vandq_u64(
-                vcltq_u64(vsubq_u64(vreinterpretq_u64_f64(p0), one64), lim_u),
-                vcltq_u64(vsubq_u64(vreinterpretq_u64_f64(p1), one64), lim_u)));
+                vcltq_u64(vsubq_u64(b0, one64), lim_u),
+                vcltq_u64(vsubq_u64(b1, one64), lim_u)));
         }
         const int has_miss = (vgetq_lane_u64(miss, 0) | vgetq_lane_u64(miss, 1)) != 0;
         const int bad = (vgetq_lane_u64(ok, 0) & vgetq_lane_u64(ok, 1)) != ~UINT64_C(0);
@@ -670,9 +678,7 @@ cdef extern from *:
             const __m512d l1 = _mm512_cvtps_pd(f1);
             const __m512d l2 = _mm512_cvtps_pd(f2);
             __m512i bits = _mm512_castpd_si512(_mm512_loadu_pd(h + i));
-            #if defined(__GNUC__) || defined(__clang__)
-            __asm__("" : "+v"(bits));
-            #endif
+            FM_BARRIER_512I(bits);
             const __mmask8 bad = _mm512_cmpeq_epi64_mask(
                 _mm512_and_si512(bits, exp_mask), exp_mask);
             const __m512d raw_h = _mm512_castsi512_pd(bits);
@@ -693,11 +699,6 @@ cdef extern from *:
     #endif
 
     #if FM_AVX2
-    #if defined(__GNUC__) || defined(__clang__)
-    #define FM_BARRIER_256I(v) __asm__("" : "+x"(v))
-    #else
-    #define FM_BARRIER_256I(v) ((void)(v))
-    #endif
     #define FM_DEFINE_GL_FACTORS_AVX2(SFX, ATTR)                                     \
     static inline ATTR size_t fm_gl_factors##SFX(                                    \
             const float *gl, size_t n, double *h) {                                  \
@@ -738,7 +739,6 @@ cdef extern from *:
     }
     FM_DEFINE_AVX2_FMA(FM_DEFINE_GL_FACTORS_AVX2)
     #undef FM_DEFINE_GL_FACTORS_AVX2
-    #undef FM_BARRIER_256I
     #endif
 
     #if FM_NEON
@@ -760,9 +760,7 @@ cdef extern from *:
                     half ? vget_high_f32(g.val[2]) : vget_low_f32(g.val[2]));
                 const uint64x2_t flat = vandq_u64(vceqq_f64(l0, l1), vceqq_f64(l1, l2));
                 uint64x2_t bits = vreinterpretq_u64_f64(vld1q_f64(h + i + 2 * half));
-                #if defined(__GNUC__) || defined(__clang__)
-                __asm__("" : "+w"(bits));
-                #endif
+                FM_BARRIER_NEON_U64(bits);
                 const uint64x2_t bad = vceqq_u64(vandq_u64(bits, exp_mask), exp_mask);
                 const float64x2_t raw_h = vreinterpretq_f64_u64(bits);
                 const float64x2_t p = vminq_f64(vmaxq_f64(raw_h, lo), hi);
@@ -1301,35 +1299,32 @@ cdef inline f64 _packedLikelihood(
         Py_ssize_t i = 0
         Py_ssize_t b
         f64 L = 0.0
-        f64 d
+        int n_nan = 0, n_ninf = 0, n_pinf = 0
     for b in range(N >> 2):
         byte = row[b]
         geno = recode[byte & 3]
         if (not missing) or geno != 9:
-            d = <f64>geno
-            L += d * log(h[i]) + (2.0 - d) * log(1.0 - h[i])
+            L += fm_packed_term(h[i], geno, &n_nan, &n_ninf, &n_pinf)
         geno = recode[(byte >> 2) & 3]
         if (not missing) or geno != 9:
-            d = <f64>geno
-            L += d * log(h[i + 1]) + (2.0 - d) * log(1.0 - h[i + 1])
+            L += fm_packed_term(h[i + 1], geno, &n_nan, &n_ninf, &n_pinf)
         geno = recode[(byte >> 4) & 3]
         if (not missing) or geno != 9:
-            d = <f64>geno
-            L += d * log(h[i + 2]) + (2.0 - d) * log(1.0 - h[i + 2])
+            L += fm_packed_term(h[i + 2], geno, &n_nan, &n_ninf, &n_pinf)
         geno = recode[byte >> 6]
         if (not missing) or geno != 9:
-            d = <f64>geno
-            L += d * log(h[i + 3]) + (2.0 - d) * log(1.0 - h[i + 3])
+            L += fm_packed_term(h[i + 3], geno, &n_nan, &n_ninf, &n_pinf)
         i += 4
     if i < N:
         byte = row[N >> 2]
         while i < N:
             geno = recode[byte & 3]
             if (not missing) or geno != 9:
-                d = <f64>geno
-                L += d * log(h[i]) + (2.0 - d) * log(1.0 - h[i])
+                L += fm_packed_term(h[i], geno, &n_nan, &n_ninf, &n_pinf)
             i += 1
             byte >>= 2
+    if n_nan or n_ninf or n_pinf:
+        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
     return L
 
 
@@ -1404,18 +1399,20 @@ cdef inline f64 _packedLikelihoodFoldRange(
         u8[4] recode = [2, 9, 1, 0]
         u8 byte, geno
         Py_ssize_t off = 0, s = n0, k, step
-        f64 res = 0.0, d
+        f64 res = 0.0
+        int n_nan = 0, n_ninf = 0, n_pinf = 0
     while off < n:
         byte = row[s >> 2] >> ((s & 3) << 1)
         step = min(4 - (s & 3), n - off)
         for k in range(step):
             geno = recode[byte & 3]
             if geno != 9 and not heldOut(marker, s + k, N, fold, folds, seed):
-                d = <f64>geno
-                res += d * log(h[off + k]) + (2.0 - d) * log(1.0 - h[off + k])
+                res += fm_packed_term(h[off + k], geno, &n_nan, &n_ninf, &n_pinf)
             byte >>= 2
         off += step
         s += step
+    if n_nan or n_ninf or n_pinf:
+        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
     return res
 
 
@@ -1467,14 +1464,25 @@ cdef inline f64 _packedLoglikeBlocked(
     ) noexcept nogil:
     cdef:
         Py_ssize_t beg = 0, n
-        f64 res = 0.0
+        f64 res = 0.0, val
+        int tag, n_nan = 0, n_ninf = 0, n_pinf = 0
     while beg < N:
         n = min(blk, N - beg)
         fm_h_row(&Q[beg * K], p, h, n, K)
-        res += _scorePackedSpan(
+        fm_fix_h_nonfinite(p, &Q[beg * K], h, 1, <int>n, <int>K)
+        val = _scorePackedSpan(
             row, h, log_h, log_c, marker, beg, n, N, vec, missing, clamp, fold, folds, seed
         )
+        tag = fm_nonfinite_tag(val)
+        if tag:
+            n_nan += (tag >> 2) & 1
+            n_ninf += tag & 1
+            n_pinf += (tag >> 1) & 1
+        else:
+            res += val
         beg += blk
+    if n_nan or n_ninf or n_pinf:
+        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
     return res
 
 
@@ -2127,7 +2135,7 @@ cdef inline f64 _scorePackedTile(
     ) noexcept nogil:
     cdef:
         fm_log_batch batch
-        int j, i, bad
+        int j, i, bad, tag, n_nan = 0, n_ninf = 0, n_pinf = 0
         Py_ssize_t row_id, mark_id
         const u8* row
         f64* hj
@@ -2142,7 +2150,15 @@ cdef inline f64 _scorePackedTile(
                 packedRow(B, rows, row_id), hj, a, c, mark_id, i0, n, N,
                 False, missing, weighted, fold, folds, seed
             )
-            r += m_wt[j] * s if weighted else s
+            tag = fm_nonfinite_tag(s)
+            if tag:
+                n_nan += (tag >> 2) & 1
+                n_ninf += tag & 1
+                n_pinf += (tag >> 1) & 1
+            else:
+                r += m_wt[j] * s if weighted else s
+        if n_nan or n_ninf or n_pinf:
+            return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
         return r
     fm_log_batch_init(&batch)
     for j in range(cnt):
@@ -2161,7 +2177,7 @@ cdef inline f64 _scorePackedTile(
                 s = _packedLikelihoodFoldRange(row, hj, mark_id, i0, n, N, fold, folds, seed)
             else:
                 s = _packedLikelihood(&row[i0 >> 2], hj, n, missing)
-            fm_log_batch_add(&batch, wt * s)
+            fm_log_batch_add(&batch, s if fm_nonfinite_tag(s) else wt * s)
             continue
         if fold >= 0:
             for i in range(n):
@@ -2169,8 +2185,7 @@ cdef inline f64 _scorePackedTile(
                 if mask[i]:
                     c[i] = 1.0
         fm_packed_batch_push(&batch, row, i0, hj, c, n, mask if fold >= 0 else NULL, wt)
-    fm_log_batch_flush(&batch)
-    return batch.extra
+    return fm_log_batch_finish(&batch)
 
 
 ### Score one packed, likelihood, or weighted marker slab via blocked GEMM
@@ -2186,7 +2201,7 @@ cdef f64 _scoreGemmBlock(
     cdef:
         Py_ssize_t[64] m_idx
         f64[64] m_wt
-        int cnt = jm, j, n, i
+        int cnt = jm, j, n, i, tag, n_nan = 0, n_ninf = 0, n_pinf = 0
         Py_ssize_t i0 = 0, row_id, mark_id
         const f64* p_src
         f64* hj
@@ -2209,11 +2224,19 @@ cdef f64 _scoreGemmBlock(
     while i0 < N:
         n = <int>min(<Py_ssize_t>bn, N - i0)
         blasGemm[f64](&_blas, b'N', b'T', cnt, n, K, p_src, K, &Q[i0 * K], K, 0.0, h, n)
+        fm_fix_h_nonfinite(p_src, &Q[i0 * K], h, cnt, n, K)
         if L is None:
-            r += _scorePackedTile(
+            s = _scorePackedTile(
                 B, rows, h, a, c, m_idx, m_wt, b, cnt, i0, n, N,
                 vec, missing, markers is not None, fold, folds, seed, m0
             )
+            tag = fm_nonfinite_tag(s)
+            if tag:
+                n_nan += (tag >> 2) & 1
+                n_ninf += tag & 1
+                n_pinf += (tag >> 1) & 1
+            else:
+                r += s
             i0 += bn
             continue
         if markers is None:
@@ -2226,7 +2249,14 @@ cdef f64 _scoreGemmBlock(
                     for i in range(n):
                         if heldOut(mark_id, i0 + i, N, fold, folds, seed):
                             hj[i] = 1.0
-            r += fm_log_products(h, a, cnt, n, 8)
+            s = fm_log_products(h, a, cnt, n, 8)
+            tag = fm_nonfinite_tag(s)
+            if tag:
+                n_nan += (tag >> 2) & 1
+                n_ninf += tag & 1
+                n_pinf += (tag >> 1) & 1
+            else:
+                r += s
             i0 += bn
             continue
         for j in range(cnt):
@@ -2235,8 +2265,16 @@ cdef f64 _scoreGemmBlock(
             s = _scoreLikelihoodSpan(
                 &L[row_id, i0, 0], hj, a, row_id, i0, n, N, fold, folds, seed
             )
-            r += m_wt[j] * s
+            tag = fm_nonfinite_tag(s)
+            if tag:
+                n_nan += (tag >> 2) & 1
+                n_ninf += tag & 1
+                n_pinf += (tag >> 1) & 1
+            else:
+                r += m_wt[j] * s
         i0 += bn
+    if n_nan or n_ninf or n_pinf:
+        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
     return r
 
 
@@ -2251,16 +2289,26 @@ cdef inline f64 _scoreSampleSlab(
     ) noexcept nogil:
     cdef:
         Py_ssize_t b = b0
-        int jm
-        f64 r = 0.0
+        int jm, tag, n_nan = 0, n_ninf = 0, n_pinf = 0
+        f64 r = 0.0, s
     while b < b1:
         jm = <int>min(<Py_ssize_t>bm, b1 - b)
         blasGemm[f64](&_blas, b'N', b'T', jm, n, K, &P[b, 0], K, q_src, K, 0.0, h, n)
-        r += _scorePackedTile(
+        fm_fix_h_nonfinite(&P[b, 0], q_src, h, jm, n, K)
+        s = _scorePackedTile(
             B, rows, h, a, c, NULL, NULL, b, jm, i0, n, N,
             vec, missing, False, fold, folds, seed, m0
         )
+        tag = fm_nonfinite_tag(s)
+        if tag:
+            n_nan += (tag >> 2) & 1
+            n_ninf += tag & 1
+            n_pinf += (tag >> 1) & 1
+        else:
+            r += s
         b += bm
+    if n_nan or n_ninf or n_pinf:
+        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
     return r
 
 
@@ -2278,6 +2326,7 @@ cdef f64 _loglikeGemm(
         Py_ssize_t s_idx = 0, b0 = 0, b1 = 0, i0 = 0
         Py_ssize_t row_bytes, slab_m = M, slabs = 1, work_units
         int bm = 64, bn = <int>min(N, 256), mode = 0, n_thr, tid, n = 0
+        int tag = 0, n_nan = 0, n_ninf = 0, n_pinf = 0, s_nan = 0, s_ninf = 0, s_pinf = 0
         bint sample_tiled
         size_t mem = 0
         f64* buf = NULL
@@ -2286,7 +2335,7 @@ cdef f64 _loglikeGemm(
         f64* c = NULL
         f64* p_blk = NULL
         f64* acc = NULL
-        f64 r = 0.0
+        f64 r = 0.0, val = 0.0
         object pool = _bindBlas()
     if M <= 0 or N <= 0:
         return 0.0
@@ -2336,18 +2385,37 @@ cdef f64 _loglikeGemm(
                         for ti in prange(ni_tiles, schedule="static"):
                             i0 = ti * bn
                             n = <int>min(<Py_ssize_t>bn, N - i0)
-                            acc[0] += _scoreSampleSlab(
+                            val = _scoreSampleSlab(
                                 B, rows, P, &Q[i0, 0], h, a, c, b0, b1, bm, i0, n, N,
                                 <int>K, vec, missing, fold, folds, seed, m0
                             )
+                            tag = fm_nonfinite_tag(val)
+                            if tag:
+                                s_nan += (tag >> 2) & 1
+                                s_ninf += tag & 1
+                                s_pinf += (tag >> 1) & 1
+                            else:
+                                acc[0] += val
                 else:
                     for j in prange(nb, schedule="static"):
-                        r += _scoreGemmBlock(
+                        val = _scoreGemmBlock(
                             B, L, rows, P, &Q[0, 0], markers, weights, h, a, c, p_blk,
                             j * bm, <int>min(<Py_ssize_t>bm, M - j * bm), N,
                             <int>K, bn, vec, missing, fold, folds, seed, m0
                         )
+                        tag = fm_nonfinite_tag(val)
+                        if tag:
+                            n_nan += (tag >> 2) & 1
+                            n_ninf += tag & 1
+                            n_pinf += (tag >> 1) & 1
+                        else:
+                            r += val
                 fm_blas_restore(mode)
+        n_nan += s_nan
+        n_ninf += s_ninf
+        n_pinf += s_pinf
+        if n_nan or n_ninf or n_pinf:
+            return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
         if sample_tiled:
             for tid in range(n_thr):
                 r += buf[tid * stride + stride - 1]
@@ -2377,8 +2445,8 @@ cpdef f64 loglikePacked(
         Py_ssize_t stride = (blk + 15) & ~15
         Py_ssize_t j
         bint vec = fm_vector_log_available() != 0 and N >= 64
-        f64 r = 0.0
-        int n_thr
+        f64 r = 0.0, val = 0.0
+        int n_thr, tag = 0, n_nan = 0, n_ninf = 0, n_pinf = 0
         size_t mem = 0
     if M == 0 or N == 0:
         return 0.0
@@ -2402,13 +2470,22 @@ cpdef f64 loglikePacked(
             log_h = &log_h_all[omp.omp_get_thread_num() * stride]
             log_c = &log_c_all[omp.omp_get_thread_num() * stride]
         for j in prange(M, schedule="static"):
-            r += _packedLoglikeBlocked(
+            val = _packedLoglikeBlocked(
                 packedRow(B, rows, j), &Q[0, 0], &P[j, 0], h, log_h,
                 log_c, m0 + j, N, K, blk, vec, missing, False, fold, folds, seed
             )
+            tag = fm_nonfinite_tag(val)
+            if tag:
+                n_nan += (tag >> 2) & 1
+                n_ninf += tag & 1
+                n_pinf += (tag >> 1) & 1
+            else:
+                r += val
     free(h_all)
     free(log_h_all)
     free(log_c_all)
+    if n_nan or n_ninf or n_pinf:
+        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
     return r
 
 
@@ -2992,12 +3069,23 @@ cdef inline f64 _likelihoodLogRow(
     ) noexcept nogil:
     cdef:
         Py_ssize_t b = 0, n
-        f64 r = 0.0
+        f64 r = 0.0, val
+        int tag, n_nan = 0, n_ninf = 0, n_pinf = 0
     while b < N:
         n = min(blk, N - b)
         fm_h_row(&Q[b * K], p, h, n, K)
-        r = r + _scoreLikelihoodSpan(&gl[3 * b], h, v, j, b, n, N, fold, folds, seed)
+        fm_fix_h_nonfinite(p, &Q[b * K], h, 1, <int>n, <int>K)
+        val = _scoreLikelihoodSpan(&gl[3 * b], h, v, j, b, n, N, fold, folds, seed)
+        tag = fm_nonfinite_tag(val)
+        if tag:
+            n_nan += (tag >> 2) & 1
+            n_ninf += tag & 1
+            n_pinf += (tag >> 1) & 1
+        else:
+            r = r + val
         b += blk
+    if n_nan or n_ninf or n_pinf:
+        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
     return r
 
 
@@ -3014,13 +3102,13 @@ cpdef f64 loglikeLikelihood(
         Py_ssize_t blk = min(N, LIKELIHOOD_SAMPLE_BLOCK)
         Py_ssize_t stride = (blk + 15) & ~15
         Py_ssize_t j, b
-        int n_thr
+        int n_thr, tag = 0, n_nan = 0, n_ninf = 0, n_pinf = 0
         size_t mem = 0
         f64* h_all = NULL
         f64* v_all = NULL
         f64* h = NULL
         f64* v = NULL
-        f64 t
+        f64 t, val = 0.0
         f64 r = 0.0
     if M == 0 or N == 0:
         return 0.0
@@ -3044,12 +3132,21 @@ cpdef f64 loglikeLikelihood(
         for b in prange(0, M, 256, schedule="static"):
             t = 0.0
             for j in range(b, min(b + 256, M)):
-                t = t + _likelihoodLogRow(
+                val = _likelihoodLogRow(
                     &L[j, 0, 0], &P[j, 0], &Q[0, 0], h, v, N, K, blk, m0 + j, fold, folds, seed
                 )
+                tag = fm_nonfinite_tag(val)
+                if tag:
+                    n_nan += (tag >> 2) & 1
+                    n_ninf += tag & 1
+                    n_pinf += (tag >> 1) & 1
+                else:
+                    t = t + val
             r += t
     free(h_all)
     free(v_all)
+    if n_nan or n_ninf or n_pinf:
+        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
     return r
 
 
@@ -3168,7 +3265,8 @@ cpdef f64 loglikeWeighted(
         Py_ssize_t K = Q.shape[1]
         Py_ssize_t z, j
         bint vec = fm_vector_log_available() != 0 and N >= 64
-        f64 total = 0.0
+        int tag = 0, n_nan = 0, n_ninf = 0, n_pinf = 0
+        f64 total = 0.0, val = 0.0
     if U == 0 or N == 0:
         return 0.0
     if (K >= 4 or (K >= 2 and N >= 8192)) and U >= 16 and N >= 64:
@@ -3181,13 +3279,22 @@ cpdef f64 loglikeWeighted(
                 continue
             j = markers[z]
             if L is not None:
-                total += <f64>weights[z] * _weightedLikelihoodRow(
+                val = _weightedLikelihoodRow(
                     &L[j, 0, 0], &P[j, 0], &Q[0, 0], N, K, j, fold, folds, seed
                 )
-                continue
-            total += <f64>weights[z] * _weightedCallRow(
-                packedRow(B, rows, j), &P[j, 0], &Q[0, 0], N, K, j, fold, folds, seed
-            )
+            else:
+                val = _weightedCallRow(
+                    packedRow(B, rows, j), &P[j, 0], &Q[0, 0], N, K, j, fold, folds, seed
+                )
+            tag = fm_nonfinite_tag(val)
+            if tag:
+                n_nan += (tag >> 2) & 1
+                n_ninf += tag & 1
+                n_pinf += (tag >> 1) & 1
+            else:
+                total += <f64>weights[z] * val
+    if n_nan or n_ninf or n_pinf:
+        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
     return total
 
 

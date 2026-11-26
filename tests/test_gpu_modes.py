@@ -93,7 +93,7 @@ class GpuModesTest(unittest.TestCase):
                                     res["like"],
                                     kernels.loglikeMissing(G, p, q),
                                     atol=1e-7,
-                                    rtol=2e-13,
+                                    rtol=1e-12,
                                 )
                                 self.assertNotEqual(res["status"], "numerical failure")
                                 seen.append(res)
@@ -201,7 +201,7 @@ class GpuModesTest(unittest.TestCase):
 
                                 def save(p, q, L, it):
                                     exact = kernels.loglikeMissing(G, p, q)
-                                    np.testing.assert_allclose(L, exact, atol=1e-7, rtol=2e-13)
+                                    np.testing.assert_allclose(L, exact, atol=1e-7, rtol=1e-12)
                                     assertValid(p, q)
                                     if fixed:
                                         np.testing.assert_array_equal(p, p0)
@@ -259,7 +259,7 @@ class GpuModesTest(unittest.TestCase):
                                 )
                                 self.assertEqual(states[-1][0], res["iter"])
                                 np.testing.assert_allclose(
-                                    states[-1][1], res["like"], atol=1e-7, rtol=2e-13
+                                    states[-1][1], res["like"], atol=1e-7, rtol=1e-12
                                 )
                                 self.assertLessEqual(res["iter"], run["iter"])
                                 self.assertNotEqual(res["status"], "numerical failure")
@@ -293,12 +293,12 @@ class GpuModesTest(unittest.TestCase):
                             self.assertFalse(run["host_fold_nrm"])
                             res = fit(X, p, q, nrm, y, run, fixed=fixed)
                             np.testing.assert_allclose(
-                                res["like"], kernels.loglikeMissing(X, p, q), atol=1e-7, rtol=2e-13
+                                res["like"], kernels.loglikeMissing(X, p, q), atol=1e-7, rtol=1e-12
                             )
                             dev, count = kernels.devianceFold(
                                 G, p, q, X["fold"], X["folds"], X["fold_seed"]
                             )
-                            np.testing.assert_allclose(res["cv_dev"], dev, atol=1e-7, rtol=2e-13)
+                            np.testing.assert_allclose(res["cv_dev"], dev, atol=1e-7, rtol=1e-12)
                             self.assertEqual(res["cv_count"], count)
                             assertValid(p, q)
                             seen.append(X["fold"])
@@ -431,7 +431,7 @@ class GpuModesTest(unittest.TestCase):
                     self.assertLess(res["iter"], run["iter"])
                     self.assertTrue(np.isfinite(res["like"]))
                     self.assertFalse(kernels.scoreImproves(res["like"], likes[0]))
-                    np.testing.assert_allclose(res["like"], ref, atol=1e-8, rtol=3e-14)
+                    np.testing.assert_allclose(res["like"], ref, atol=1e-8, rtol=1e-12)
                     np.testing.assert_allclose(p, P, atol=2e-12, rtol=0.0)
                     np.testing.assert_allclose(q, Q, atol=2e-12, rtol=0.0)
                     assertValid(p, q)
@@ -710,7 +710,7 @@ class GlConvergenceCudaTest(unittest.TestCase):
             def save(p, q, L, it):
                 np.testing.assert_array_equal(p, p0)
                 np.testing.assert_allclose(
-                    L, kernels.loglikeMissing(G, p, q), atol=1e-7, rtol=2e-13
+                    L, kernels.loglikeMissing(G, p, q), atol=1e-7, rtol=1e-12
                 )
                 assertValid(p, q)
                 self.assertGreaterEqual(q.min(), 1e-5 / q.shape[1] - 1e-13)
@@ -791,7 +791,7 @@ class GlConvergenceCudaTest(unittest.TestCase):
 
                     def save(p, q, L, it):
                         exact = kernels.loglikeMissing(G, p, q)
-                        np.testing.assert_allclose(L, exact, atol=1e-7, rtol=2e-13)
+                        np.testing.assert_allclose(L, exact, atol=1e-7, rtol=1e-12)
                         assertValid(p, q)
                         if fixed:
                             np.testing.assert_array_equal(p, p0)

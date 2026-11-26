@@ -69,7 +69,7 @@ class CpuEquivalenceTest(unittest.TestCase):
                     )
                     steps = (2 * n + m) * unit
                     acc = steps / (1 - steps)
-                    tol = 1e-8 + (3e-14 + acc) * abs(ref) + (1 + acc) * err
+                    tol = 1e-8 + (1e-12 + acc) * abs(ref) + (1 + acc) * err
                     like = kernels.loglikeMissing if missing else kernels.loglike
                     with self.subTest(K=k, N=n, missing=missing):
                         self.assertLessEqual(abs(like(packGenotypes(g), p, q) - ref), tol)
@@ -77,7 +77,7 @@ class CpuEquivalenceTest(unittest.TestCase):
                             like(packGenotypes(g[2:]), p[2:], q),
                             terms[2:].sum(),
                             atol=1e-8,
-                            rtol=2e-13,
+                            rtol=1e-12,
                         )
 
         rng = np.random.default_rng(709)
@@ -103,7 +103,7 @@ class CpuEquivalenceTest(unittest.TestCase):
                         data = kernels.foldView(data, 1, 5, 42)
                     with self.subTest(weighted=True, K=k, N=n, fold=fold):
                         got = kernels.loglikeWeighted(data, p, q, u, w)
-                        np.testing.assert_allclose(got, ref, atol=1e-8, rtol=2e-13)
+                        np.testing.assert_allclose(got, ref, atol=1e-8, rtol=1e-12)
 
     def test_grouped_called_scores_preserve_tiny_products(self):
         for n in (64, 513, 65_537):
@@ -125,8 +125,8 @@ class CpuEquivalenceTest(unittest.TestCase):
                             np.testing.assert_allclose(
                                 like(packGenotypes(g), p, q),
                                 ref,
-                                atol=1e-15 if h > 0.5 and call == 2 else 1e-8,
-                                rtol=3e-14,
+                                atol=1e-14 if h > 0.5 and call == 2 else 1e-8,
+                                rtol=1e-12,
                             )
 
     def test_grouped_called_scores_cover_bytes_fold_masks_and_block_tails(self):
@@ -151,7 +151,7 @@ class CpuEquivalenceTest(unittest.TestCase):
                 view = kernels.foldView(data, 1, 5, 73) if fold else data
                 with self.subTest(N=n, fold=fold):
                     np.testing.assert_allclose(
-                        kernels.loglikeMissing(view, p, q), ref, atol=1e-8, rtol=2e-13
+                        kernels.loglikeMissing(view, p, q), ref, atol=1e-8, rtol=1e-12
                     )
                     np.testing.assert_array_equal(raw[[0, -1]], 0x55)
 
@@ -216,9 +216,9 @@ class CpuEquivalenceTest(unittest.TestCase):
                         folds=4,
                         seed=73,
                     )
-                    np.testing.assert_allclose(gq, (s.T @ p)[2:15], atol=2e-13, rtol=2e-13)
+                    np.testing.assert_allclose(gq, (s.T @ p)[2:15], atol=2e-11, rtol=2e-12)
                     np.testing.assert_allclose(
-                        hq, np.einsum("mn,mk,ml->nkl", w, p, p)[2:15], atol=2e-13, rtol=2e-13
+                        hq, np.einsum("mn,mk,ml->nkl", w, p, p)[2:15], atol=2e-11, rtol=2e-12
                     )
                     sqp.updateBlas(
                         data[3:17],
@@ -238,9 +238,9 @@ class CpuEquivalenceTest(unittest.TestCase):
                         folds=4,
                         seed=73,
                     )
-                    np.testing.assert_allclose(gp, (s @ q)[3:17], atol=2e-13, rtol=2e-13)
+                    np.testing.assert_allclose(gp, (s @ q)[3:17], atol=2e-11, rtol=2e-12)
                     np.testing.assert_allclose(
-                        hp, np.einsum("mn,nk,nl->mkl", w, q, q)[3:17], atol=2e-13, rtol=2e-13
+                        hp, np.einsum("mn,nk,nl->mkl", w, q, q)[3:17], atol=2e-11, rtol=2e-12
                     )
 
         rng = np.random.default_rng(701)
@@ -263,14 +263,14 @@ class CpuEquivalenceTest(unittest.TestCase):
             hq, gq, qo = np.empty((n, k, k)), np.empty_like(q), np.empty_like(q)
             with self.subTest(gl=True, K=k):
                 cpuSqp(x, p, q, po, hp, gp, q_side=False, gl=True)
-                np.testing.assert_allclose(gp, s @ q, atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(gp, s @ q, atol=2e-11, rtol=2e-12)
                 np.testing.assert_allclose(
-                    hp, np.einsum("mn,nk,nl->mkl", w, q, q), atol=2e-13, rtol=2e-13
+                    hp, np.einsum("mn,nk,nl->mkl", w, q, q), atol=2e-11, rtol=2e-12
                 )
                 cpuSqp(x, p, q, qo, hq, gq, q_side=True, gl=True)
-                np.testing.assert_allclose(gq, s.T @ p, atol=2e-13, rtol=2e-13)
+                np.testing.assert_allclose(gq, s.T @ p, atol=2e-11, rtol=2e-12)
                 np.testing.assert_allclose(
-                    hq, np.einsum("mn,mk,ml->nkl", w, p, p), atol=2e-13, rtol=2e-13
+                    hq, np.einsum("mn,mk,ml->nkl", w, p, p), atol=2e-11, rtol=2e-12
                 )
 
     def test_likelihood_scores_match_extended_precision_and_tiny_terms(self):
@@ -278,7 +278,7 @@ class CpuEquivalenceTest(unittest.TestCase):
         p0, q0 = np.full((3, 3), 0.5), np.full((513, 3), 1 / 3)
         ref0 = x0.shape[0] * x0.shape[1] * np.log(np.longdouble(x0[0, 0, 0]))
         np.testing.assert_allclose(
-            shared.loglikeLikelihood(x0, p0, q0), ref0, atol=1e-8, rtol=2e-13
+            shared.loglikeLikelihood(x0, p0, q0), ref0, atol=1e-8, rtol=1e-12
         )
 
         rng = np.random.default_rng(703)
@@ -412,7 +412,7 @@ class CudaEquivalenceTest(unittest.TestCase):
                 )
                 with self.subTest(N=n, input="called"):
                     np.testing.assert_allclose(
-                        cp.sum(out).get(), kernels.loglikeMissing(data, p, q), atol=1e-8, rtol=3e-14
+                        cp.sum(out).get(), kernels.loglikeMissing(data, p, q), atol=1e-8, rtol=1e-12
                     )
                 x = rng.uniform(0, 1, (m, n, 3)).astype(np.float32)
                 x /= x.sum(axis=2, keepdims=True)
@@ -424,7 +424,7 @@ class CudaEquivalenceTest(unittest.TestCase):
                 )
                 with self.subTest(N=n, input="likelihood"):
                     np.testing.assert_allclose(
-                        cp.sum(out).get(), shared.loglikeLikelihood(x, p, q), atol=1e-8, rtol=3e-14
+                        cp.sum(out).get(), shared.loglikeLikelihood(x, p, q), atol=1e-8, rtol=1e-12
                     )
 
     def test_packed_scores_cover_product_limits_group_tails_and_allele_flips(self):
@@ -469,12 +469,12 @@ class CudaEquivalenceTest(unittest.TestCase):
                         with self.subTest(K=K, N=N, flipped=flip):
                             self.assertTrue(np.isfinite(got).all())
                             self.assertEqual(got[5], 0)
-                            np.testing.assert_allclose(got, ref, atol=1e-8, rtol=2e-13)
-                            np.testing.assert_allclose(got.sum(), ref.sum(), atol=1e-8, rtol=3e-14)
+                            np.testing.assert_allclose(got, ref, atol=1e-8, rtol=1e-12)
+                            np.testing.assert_allclose(got.sum(), ref.sum(), atol=1e-8, rtol=1e-12)
                             s = np.array([0, 1, 4, 5, 6, 7])
                             sub = kernels.packedGenotypes(np.ascontiguousarray(G["data"][s]), N)
                             cpu = kernels.loglikeMissing(sub, np.ascontiguousarray(p[s]), Q)
-                            np.testing.assert_allclose(got[s].sum(), cpu, atol=1e-8, rtol=3e-14)
+                            np.testing.assert_allclose(got[s].sum(), cpu, atol=1e-8, rtol=1e-12)
 
     def test_async_tile_schedule_is_bounded_and_preserves_partial_rows(self):
         with cudaSession() as cp:

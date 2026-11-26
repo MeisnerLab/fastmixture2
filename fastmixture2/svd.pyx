@@ -309,6 +309,31 @@ cdef extern from *:
     }
     #endif
 
+    #if defined(__GNUC__) || defined(__clang__)
+    #define FM_SVD_NOINLINE __attribute__((noinline))
+    #elif defined(_MSC_VER)
+    #define FM_SVD_NOINLINE __declspec(noinline)
+    #else
+    #define FM_SVD_NOINLINE
+    #endif
+
+    // Keep scalar posterior-dosage rounding identical between FP32 and widened FP64 outputs
+    static FM_SVD_NOINLINE void fm_gl_center_scalar(
+            const float *gl, float *out, ptrdiff_t n, float p) {
+        const float u = 1.0f - p;
+        const float uu = u * u, pu2 = 2.0f * p * u, pp = p * p, two_p = 2.0f * p;
+        for (ptrdiff_t i = 0; i < n; ++i) {
+            const float l0 = gl[3 * i], l1 = gl[3 * i + 1], l2 = gl[3 * i + 2];
+            float val = 0.0f;
+            if (!(l0 == l1 && l1 == l2)) {
+                const float w0 = l0 * uu, w1 = l1 * pu2, w2 = l2 * pp;
+                const float den = fmaxf(w0 + w1 + w2, 1e-30f);
+                val = (w1 + 2.0f * w2) / den - two_p;
+            }
+            out[i] = val;
+        }
+    }
+
     static inline void fm_gl_center_impl(
             const float *gl, float *out32, double *out64, ptrdiff_t n, float p) {
         ptrdiff_t i = 0;
@@ -325,18 +350,15 @@ cdef extern from *:
         i = fm_gl_center_neon(gl, out32, out64, n, p);
         #endif
         if (i < n) {
-            const float u = 1.0f - p;
-            const float uu = u * u, pu2 = 2.0f * p * u, pp = p * p, two_p = 2.0f * p;
-            for (; i < n; ++i) {
-                const float l0 = gl[3 * i], l1 = gl[3 * i + 1], l2 = gl[3 * i + 2];
-                float val = 0.0f;
-                if (!(l0 == l1 && l1 == l2)) {
-                    const float w0 = l0 * uu, w1 = l1 * pu2, w2 = l2 * pp;
-                    const float den = fmaxf(w0 + w1 + w2, 1e-30f);
-                    val = (w1 + 2.0f * w2) / den - two_p;
+            if (out32 != NULL) {
+                fm_gl_center_scalar(gl + 3 * i, out32 + i, n - i, p);
+            } else {
+                float tmp[64];
+                for (; i < n; i += 64) {
+                    const ptrdiff_t m = n - i < 64 ? n - i : 64;
+                    fm_gl_center_scalar(gl + 3 * i, tmp, m, p);
+                    for (ptrdiff_t k = 0; k < m; ++k) out64[i + k] = (double)tmp[k];
                 }
-                if (out32 != NULL) out32[i] = val;
-                else out64[i] = (double)val;
             }
         }
     }

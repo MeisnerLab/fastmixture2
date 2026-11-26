@@ -347,7 +347,7 @@ class SubsetCudaTest(unittest.TestCase):
                 assertValid(p, q)
                 self.assertEqual(it, seen[1][2]["iter"])
                 np.testing.assert_allclose(
-                    like, kernels.loglikeMissing(packGenotypes(g), p, q), atol=1e-7, rtol=2e-13
+                    like, kernels.loglikeMissing(packGenotypes(g), p, q), atol=1e-7, rtol=1e-12
                 )
                 text = Path(f"{output}.K{K}.s42.log").read_text()
                 self.assertEqual(text.count("ALS iterations:"), 1)

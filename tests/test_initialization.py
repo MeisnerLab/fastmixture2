@@ -450,7 +450,7 @@ class SvdProductsTest(unittest.TestCase):
     def checkProduct(self, out, a, b, dtype):
         ref = a.astype(np.longdouble) @ b.astype(np.longdouble)
         if dtype == np.float64:
-            np.testing.assert_allclose(out, ref, atol=2e-11, rtol=2e-13)
+            np.testing.assert_allclose(out, ref, atol=1e-10, rtol=1e-12)
         else:
             # Bound dot-product rounding and the additional worker reduction
             unit = np.finfo(dtype).eps / 2

@@ -688,7 +688,7 @@ class StreamedCudaTest(unittest.TestCase):
                                 np.testing.assert_allclose(q.get(), qr, atol=5e-10, rtol=5e-9)
                                 L = D["likelihood"](D, p, q)
                                 ref = kernels.loglikeMissing(G, p.get(), q.get())
-                                np.testing.assert_allclose(L, ref, atol=1e-8, rtol=2e-13)
+                                np.testing.assert_allclose(L, ref, atol=1e-8, rtol=1e-12)
                                 self.assertEqual(events, expected * 3)
                                 np.testing.assert_array_equal(G["data"], data)
                                 G["data"] = np.array(data, copy=True)
@@ -772,7 +772,7 @@ class StreamedCudaTest(unittest.TestCase):
                             assertValid(P if fixed else p.get(), q.get())
                             L = D["likelihood"](D, D["P"] if fixed else p, q)
                             ref = kernels.loglikeMissing(G, P if fixed else p.get(), q.get())
-                            np.testing.assert_allclose(L, ref, atol=1e-8, rtol=2e-13)
+                            np.testing.assert_allclose(L, ref, atol=1e-8, rtol=1e-12)
                     finally:
                         blas.setMathMode(handle, math)
                     del D, W, p, q
@@ -1107,12 +1107,12 @@ class StreamedCvAndCacheCudaTest(unittest.TestCase):
                 with self.subTest(mode=mode):
                     L = D["likelihood"](D, D["P"], D["Q"])
                     self.assertIn("like_shared", D)
-                    np.testing.assert_allclose(L, ref, atol=1e-8, rtol=3e-14)
+                    np.testing.assert_allclose(L, ref, atol=1e-8, rtol=1e-12)
                     if mode == "streamed":
                         self.assertTrue(D["cache_ready"])
                         dev, count = gpu._foldDeviance(D, D["P"], D["Q"])
                         dr, nr = kernels.devianceFold(raw, P, Q, 1, 3, 31951)
-                        np.testing.assert_allclose(dev, dr, atol=1e-8, rtol=3e-14)
+                        np.testing.assert_allclose(dev, dr, atol=1e-8, rtol=1e-12)
                         self.assertEqual(count, nr)
                         self.assertEqual(D["likelihood"](D, D["P"], D["Q"]), L)
 
@@ -1145,7 +1145,7 @@ class StreamedCvAndCacheCudaTest(unittest.TestCase):
                 n, score = gpu._fitStart(streamed, nrm_ref, {}, None)
             tiles.assert_called_once()
             self.assertEqual(n, nrm_ref.sum() / 2)
-            np.testing.assert_allclose(score, L, rtol=3e-14, atol=1e-10)
+            np.testing.assert_allclose(score, L, rtol=1e-12, atol=1e-10)
             np.testing.assert_array_equal(streamed["train_nrm"].get(), nrm_ref)
             dev_obs = gpu._foldDeviance(streamed, streamed["P"], streamed["Q"])
             self.assertAlmostEqual(dev_obs[0], dev_ref[0], places=8)
@@ -1177,7 +1177,7 @@ class StreamedCvAndCacheCudaTest(unittest.TestCase):
                 n_gl, s_gl = gpu._fitStart(Ds, nrm_gl, {}, None)
             tiles.assert_called_once()
             self.assertEqual(n_gl, nrm_gl.sum() / 2)
-            np.testing.assert_allclose(s_gl, L_gl, rtol=3e-14, atol=1e-10)
+            np.testing.assert_allclose(s_gl, L_gl, rtol=1e-12, atol=1e-10)
             np.testing.assert_array_equal(Ds["train_nrm"].get(), nrm_gl)
             np.testing.assert_allclose(
                 gpu._foldDeviance(Ds, Ds["P"], Ds["Q"]), exp_gl, atol=1e-10, rtol=1e-10

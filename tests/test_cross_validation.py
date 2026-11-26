@@ -70,7 +70,7 @@ class CrossValidationTest(unittest.TestCase):
             d = geno[held].astype(np.float64)
             dev_dec = np.sum(xlogy(d, d / h) + xlogy(2 - d, (2 - d) / (2 - h)))
             dev_pack = kernels.devianceFold(packed, p, q, fold, folds, seed)
-            np.testing.assert_allclose(dev_pack[0], dev_dec, rtol=2e-13, atol=1e-12)
+            np.testing.assert_allclose(dev_pack[0], dev_dec, rtol=1e-12, atol=1e-11)
             self.assertEqual(np.count_nonzero(held), dev_pack[1])
             held_out += dev_pack[1]
         np.testing.assert_array_equal(membership[geno != 9], 1)

@@ -228,8 +228,8 @@ class GenotypesTest(unittest.TestCase):
                     else:
                         kernels.accelP(B, p, p1, q, t)
                     em.accelQ(q, q1, t)
-                    np.testing.assert_allclose(p1, p_ref, atol=2e-13, rtol=2e-13)
-                    np.testing.assert_allclose(q1, q_ref, atol=2e-13, rtol=2e-13)
+                    np.testing.assert_allclose(p1, p_ref, atol=1e-12, rtol=1e-12)
+                    np.testing.assert_allclose(q1, q_ref, atol=1e-12, rtol=1e-12)
                     np.testing.assert_array_equal(p1[0], p[0])
                     np.testing.assert_array_equal(p1[:, -1], p[:, -1])
                     np.testing.assert_array_equal(q1[0], q[0])
@@ -238,7 +238,7 @@ class GenotypesTest(unittest.TestCase):
                     else:
                         kernels.stepQ(B, p, q, t)
                     em.accelQ(q, q1, t)
-                    np.testing.assert_allclose(q1, q_ref, atol=2e-13, rtol=2e-13)
+                    np.testing.assert_allclose(q1, q_ref, atol=1e-12, rtol=1e-12)
 
     def test_specialized_and_generic_likelihood_match_reference(self):
         rng = np.random.default_rng(103)

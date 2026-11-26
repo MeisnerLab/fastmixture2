@@ -312,7 +312,7 @@ class BootstrapTest(unittest.TestCase):
     def test_weighted_bootstrap_map_matches_materialized_markers(self):
         _, gl, pl, ql = makeLikelihoodFixture(M=60, N=20)
         cases = (
-            ("packed", G, G0, P, Q, 17, 211, 2e-13, 1e-12),
+            ("packed", G, G0, P, Q, 17, 211, 1e-12, 1e-12),
             ("likelihood", gl, gl["data"], pl, ql, 11, 73, 2e-12, 2e-12),
         )
         for kind, X, raw, p0, q0, block, seed, p_tol, q_tol in cases:

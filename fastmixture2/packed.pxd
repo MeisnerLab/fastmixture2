@@ -244,8 +244,14 @@ cdef extern from *:
 
     #if defined(__GNUC__) || defined(__clang__)
     #define FM_UNUSED __attribute__((unused))
+    #define FM_BARRIER_512I(v) __asm__("" : "+v"(v))
+    #define FM_BARRIER_256I(v) __asm__("" : "+x"(v))
+    #define FM_BARRIER_NEON_U64(v) __asm__("" : "+w"(v))
     #else
     #define FM_UNUSED
+    #define FM_BARRIER_512I(v) ((void)(v))
+    #define FM_BARRIER_256I(v) ((void)(v))
+    #define FM_BARRIER_NEON_U64(v) ((void)(v))
     #endif
     #if defined(FASTMIXTURE2_DISPATCH) && \
             (defined(__x86_64__) || defined(__i386__)) && \
@@ -428,6 +434,76 @@ cdef extern from *:
         return x;
     }
 
+    // Classify non-finite IEEE-754 doubles across an optimizer barrier for -ffast-math
+    static inline FM_UNUSED int fm_nonfinite_tag(double x) {
+        const uint64_t bits = fm_double_bits(x);
+        if ((bits & UINT64_C(0x7ff0000000000000)) != UINT64_C(0x7ff0000000000000))
+            return 0;
+        if ((bits & UINT64_C(0x000fffffffffffff)) != 0) return 4;
+        return (bits >> 63) ? 1 : 2;
+    }
+
+    // Materialize a non-finite double without relying on -ffast-math FP arithmetic
+    static inline FM_UNUSED double fm_nonfinite_value(int n_nan, int n_ninf, int n_pinf) {
+        uint64_t bits = UINT64_C(0x7ff8000000000000);
+        if (!n_nan) {
+            if (n_ninf && !n_pinf) bits = UINT64_C(0xfff0000000000000);
+            else if (n_pinf && !n_ninf) bits = UINT64_C(0x7ff0000000000000);
+        }
+        #if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+r"(bits));
+        #else
+        const volatile uint64_t v = bits;
+        bits = v;
+        #endif
+        double x;
+        memcpy(&x, &bits, sizeof(x));
+        return x;
+    }
+
+    // Check a matrix slice for NaN or Inf via raw IEEE-754 bits
+    static inline FM_UNUSED int fm_any_nonfinite(const double *x, size_t n) {
+        #if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+r"(x));
+        #endif
+        uint64_t bad = 0;
+        const uint64_t exp_mask = UINT64_C(0x7ff0000000000000);
+        #if !defined(_MSC_VER)
+        _Pragma("omp simd reduction(|:bad)")
+        #endif
+        for (size_t i = 0; i < n; ++i) {
+            uint64_t bits;
+            memcpy(&bits, x + i, sizeof(bits));
+            bad |= ((bits & exp_mask) == exp_mask);
+        }
+        return bad != 0;
+    }
+
+    // Propagate non-finite P or Q inputs into GEMM outputs regardless of BLAS behavior
+    static inline FM_UNUSED void fm_fix_h_nonfinite(
+            const double *p, const double *q, double *h, int cnt, int n, int K) {
+        if (cnt <= 0 || n <= 0 || K <= 0) return;
+        const int p_bad = fm_any_nonfinite(p, (size_t)cnt * (size_t)K);
+        const int q_bad = fm_any_nonfinite(q, (size_t)n * (size_t)K);
+        if (!p_bad && !q_bad) return;
+        const double qnan = fm_qnan();
+        if (p_bad) {
+            for (int j = 0; j < cnt; ++j) {
+                if (fm_any_nonfinite(p + (ptrdiff_t)j * K, (size_t)K)) {
+                    double *hj = h + (ptrdiff_t)j * n;
+                    for (int i = 0; i < n; ++i) hj[i] = qnan;
+                }
+            }
+        }
+        if (q_bad) {
+            for (int i = 0; i < n; ++i) {
+                if (fm_any_nonfinite(q + (ptrdiff_t)i * K, (size_t)K)) {
+                    for (int j = 0; j < cnt; ++j) h[(ptrdiff_t)j * n + i] = qnan;
+                }
+            }
+        }
+    }
+
     // Return posterior float64 EM weights at one frequency and complement
     static inline FM_UNUSED void fm_em_gl_ratio(
             const float *gl, double h, double u, double *a, double *b) {
@@ -456,6 +532,9 @@ cdef extern from *:
     void fm_barrier() noexcept nogil
     int fm_isfinite64(double) noexcept nogil
     double fm_qnan() noexcept nogil
+    int fm_nonfinite_tag(double) noexcept nogil
+    double fm_nonfinite_value(int, int, int) noexcept nogil
+    void fm_fix_h_nonfinite(const double*, const double*, double*, int, int, int) noexcept nogil
     uint64_t fm_fold_reduce(uint64_t, uint64_t) noexcept nogil
     void fm_em_gl_ratio(const f32*, double, double, double*, double*) noexcept nogil
 

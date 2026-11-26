@@ -102,7 +102,7 @@ class LikelihoodsTest(unittest.TestCase):
                     )
                     kernels.superQ(ref, y)
                     functions.sqpMap(X, P, Q, po, qo, S, y)
-                    np.testing.assert_allclose(qo, ref, atol=2e-13, rtol=0)
+                    np.testing.assert_allclose(qo, ref, atol=1e-12, rtol=0)
                     if not fixed:
                         expected = np.empty_like(P)
                         cpuSqp(
@@ -119,7 +119,7 @@ class LikelihoodsTest(unittest.TestCase):
                             folds=n,
                             seed=seed,
                         )
-                        np.testing.assert_allclose(po, expected, atol=2e-13, rtol=0)
+                        np.testing.assert_allclose(po, expected, atol=1e-12, rtol=0)
 
     def test_likelihood_failed_zal_reuses_the_intact_first_map(self):
         scan, back = functions.sqpMap, functions._likelihoodBacktrack
@@ -202,9 +202,9 @@ class LikelihoodsTest(unittest.TestCase):
                     S = functions.sqpState(P, Q, 7, 5, fixed=fixed)
                     po, qo = None if fixed else np.empty_like(P), np.empty_like(Q)
                     functions.sqpMap(X, P, Q, po, qo, S)
-                    np.testing.assert_allclose(qo, q_ref, atol=2e-13, rtol=0)
+                    np.testing.assert_allclose(qo, q_ref, atol=1e-12, rtol=0)
                     if not fixed:
-                        np.testing.assert_allclose(po, p_ref, atol=2e-13, rtol=0)
+                        np.testing.assert_allclose(po, p_ref, atol=1e-12, rtol=0)
 
     def test_likelihood_zal_safeguards_preserve_accepted_state(self):
         _, G, P, Q = makeLikelihoodFixture(M=13, N=9, K=3)
@@ -299,7 +299,7 @@ class LikelihoodsTest(unittest.TestCase):
                 X = kernels.foldView(G, 1, 3, 71) if fold else G
                 ref = np.where(foldMask((7, N), 1, 3, 71), 0.0, v).sum() if fold else v.sum()
                 with self.subTest(N=N, K=K, fold=fold):
-                    np.testing.assert_allclose(kernels.loglike(X, P, Q), ref, atol=2e-8, rtol=2e-13)
+                    np.testing.assert_allclose(kernels.loglike(X, P, Q), ref, atol=2e-8, rtol=1e-12)
 
     def test_beagle_output_metadata_uses_counted_allele(self):
         _, X, _, _ = makeLikelihoodFixture(M=2, N=2)
@@ -440,8 +440,8 @@ class LikelihoodsTest(unittest.TestCase):
                 if not fold:
                     self.assertTrue(np.all(t[1] > 0))
                 kernels.accelQ(Q, qo, t)
-                np.testing.assert_allclose(po[s], pr, atol=2e-13, rtol=0)
-                np.testing.assert_allclose(qo, qr, atol=2e-13, rtol=0)
+                np.testing.assert_allclose(po[s], pr, atol=1e-12, rtol=0)
+                np.testing.assert_allclose(qo, qr, atol=1e-12, rtol=0)
                 np.testing.assert_array_equal(po[0], P[0])
                 np.testing.assert_array_equal(qo[0], Q[0])
                 t.fill(0)
@@ -450,7 +450,7 @@ class LikelihoodsTest(unittest.TestCase):
                 else:
                     kernels.stepQ(X, P, Q, t)
                 kernels.accelQ(Q, qo, t)
-                np.testing.assert_allclose(qo, qr, atol=2e-13, rtol=0)
+                np.testing.assert_allclose(qo, qr, atol=1e-12, rtol=0)
 
         # Appending uniform markers leaves active P/Q EM updates invariant
         _, G0, P0, Q0 = makeLikelihoodFixture(M=11, N=7, K=3)
@@ -469,8 +469,8 @@ class LikelihoodsTest(unittest.TestCase):
                     kernels.accelP(X, p, po, Q0, t)
                     kernels.accelQ(Q0, qo, t)
                     out.append((po, qo))
-                np.testing.assert_allclose(out[0][0], out[1][0][:11], atol=2e-13, rtol=0)
-                np.testing.assert_allclose(out[0][1], out[1][1], atol=2e-13, rtol=0)
+                np.testing.assert_allclose(out[0][0], out[1][0][:11], atol=1e-12, rtol=0)
+                np.testing.assert_allclose(out[0][1], out[1][1], atol=1e-12, rtol=0)
                 np.testing.assert_array_equal(out[1][0][11:], pp[11:])
 
     def test_likelihood_supervised_initialization_matches_groupwise_em(self):

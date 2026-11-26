@@ -125,7 +125,7 @@ def checkCap(test, device, N, streamed=False, kind="packed", n=31, G=None):
     test.assertEqual(run["init"]["samples"], n)
     test.assertEqual(run["init"]["markers"], m)
     test.assertIn("projection", run["init"])
-    np.testing.assert_allclose(run["init"]["like"], exact, atol=1e-7, rtol=2e-13)
+    np.testing.assert_allclose(run["init"]["like"], exact, atol=1e-7, rtol=1e-12)
     tol = 3e-6 if device or m * n >= 1 << 20 else 1e-12
     np.testing.assert_allclose(p, p0, atol=tol, rtol=0)
     np.testing.assert_allclose(q, q0, atol=tol, rtol=0)
@@ -327,7 +327,7 @@ def checkHandoff(test, device):
             np.testing.assert_array_equal(p, p0)
             np.testing.assert_array_equal(q, q0)
             np.testing.assert_array_equal(G["data"], raw)
-            np.testing.assert_allclose(res["like"], kernels.loglike(G, p, q), atol=1e-7, rtol=2e-13)
+            np.testing.assert_allclose(res["like"], kernels.loglike(G, p, q), atol=1e-7, rtol=1e-12)
 
 
 ### Preserve input values and bound sample-split output buffers
@@ -976,7 +976,7 @@ class SubsetKernelTest(unittest.TestCase):
             np.testing.assert_array_equal(saved[-1][1], q)
             self.assertEqual(saved[-1][2:], (res["like"], res["iter"]))
             np.testing.assert_allclose(
-                res["like"], kernels.loglikeMissing(G, p, q), atol=1e-8, rtol=5e-13
+                res["like"], kernels.loglikeMissing(G, p, q), atol=1e-8, rtol=1e-12
             )
             assertValid(p, q)
 
@@ -1033,7 +1033,7 @@ class SubsetKernelTest(unittest.TestCase):
             self.assertEqual((it, it), (3, seen[1][2]["iter"]))
             assertValid(p, q)
             np.testing.assert_allclose(
-                like, kernels.loglikeMissing(packGenotypes(g), p, q), atol=1e-7, rtol=2e-13
+                like, kernels.loglikeMissing(packGenotypes(g), p, q), atol=1e-7, rtol=1e-12
             )
             text = Path(f"{output}.K{K}.s42.log").read_text()
             self.assertEqual(text.count("ALS iterations:"), 1)

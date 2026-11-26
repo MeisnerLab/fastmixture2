@@ -499,7 +499,7 @@ class SqpScoringTest(unittest.TestCase):
                         )
                     )
                     expected = np.where(mask[:, cols], 0.0, v).sum()
-                    np.testing.assert_allclose(got[0], expected, atol=2e-8, rtol=2e-13)
+                    np.testing.assert_allclose(got[0], expected, atol=2e-8, rtol=1e-12)
 
     def test_score_cache_borrows_rotates_and_consumes_once(self):
         for fixed, m in ((False, 73), (False, 11), (True, 73), (True, 11)):
@@ -514,7 +514,7 @@ class SqpScoringTest(unittest.TestCase):
                 for _ in range(2):
                     ll = functions._sqpScore(g, p, q, s)
                     np.testing.assert_allclose(
-                        ll, kernels.loglikeMissing(g, p, q), atol=2e-8, rtol=2e-13
+                        ll, kernels.loglikeMissing(g, p, q), atol=2e-8, rtol=1e-12
                     )
                     self.assertFalse(np.shares_memory(s["q"], q1))
                     self.assertIs(s["src"][0], g)

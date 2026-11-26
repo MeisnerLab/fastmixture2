@@ -58,18 +58,47 @@ cdef extern from *:
         #endif
     }
 
-    // Read raw IEEE-754 bits so -ffast-math cannot drop NaN/Inf in grouped products
-    static inline FM_MATH_UNUSED uint64_t fm_math_bits(double x) {
-        #if defined(__GNUC__) || defined(__clang__)
-        uint64_t bits;
-        memcpy(&bits, &x, sizeof(bits));
-        __asm__("" : "+r"(bits));
-        return bits;
-        #else
-        union { double d; uint64_t u; } v;
-        v.d = x;
-        return *(const volatile uint64_t *)&v.u;
-        #endif
+    // Evaluate one positive likelihood logarithm without -ffast-math NaN folding
+    static inline FM_MATH_UNUSED double fm_log_safe(
+            double x, int *n_nan, int *n_ninf, int *n_pinf) {
+        const uint64_t bits = fm_double_bits(x);
+        if ((bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000)) {
+            if (bits == UINT64_C(0x7ff0000000000000)) *n_pinf = 1;
+            else *n_nan = 1;
+            return 0.0;
+        }
+        if ((bits & UINT64_C(0x7fffffffffffffff)) == 0) {
+            *n_ninf = 1;
+            return 0.0;
+        }
+        if (bits >> 63) {
+            *n_nan = 1;
+            return 0.0;
+        }
+        return log(x);
+    }
+
+    // Evaluate one called-genotype log-likelihood term without -ffast-math NaN folding
+    static inline FM_MATH_UNUSED double fm_packed_term(
+            double h, int geno, int *n_nan, int *n_ninf, int *n_pinf) {
+        const uint64_t bits = fm_double_bits(h);
+        if ((bits - UINT64_C(1)) < UINT64_C(0x3fefffffffffffff)) {
+            const double d = (double)geno;
+            return d * log(h) + (2.0 - d) * log(1.0 - h);
+        }
+        if ((bits & UINT64_C(0x7fffffffffffffff)) == 0) {
+            if (geno == 0) *n_nan = 1;
+            else *n_ninf = 1;
+            return 0.0;
+        }
+        if (bits == UINT64_C(0x3ff0000000000000)) {
+            if (geno == 2) *n_nan = 1;
+            else if (geno > 2) *n_pinf = 1;
+            else *n_ninf = 1;
+            return 0.0;
+        }
+        *n_nan = 1;
+        return 0.0;
     }
 
     #if !defined(__APPLE__)
@@ -121,18 +150,21 @@ cdef extern from *:
             double *x, double *out, size_t rows, size_t cols, size_t group) {
         size_t count = 0;
         double extra = 0.0;
+        int n_nan = 0, n_ninf = 0, n_pinf = 0;
         for (size_t row = 0; row < rows; ++row) {
             const size_t base = row * cols;
             size_t i = 0;
             for (; i + group <= cols; i += group) {
                 double prod = 1.0;
                 for (size_t j = 0; j < group; ++j) prod *= x[base + i + j];
-                const uint64_t bits = fm_math_bits(prod);
+                const uint64_t bits = fm_double_bits(prod);
                 if ((bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000)) {
-                    x[count++] = prod;
+                    if (bits == UINT64_C(0x7ff0000000000000)) n_pinf = 1;
+                    else n_nan = 1;
                 } else if (prod < 1e-280) {
                     // Preserve tiny terms when their product underflows
-                    for (size_t j = 0; j < group; ++j) extra += log(x[base + i + j]);
+                    for (size_t j = 0; j < group; ++j)
+                        extra += fm_log_safe(x[base + i + j], &n_nan, &n_ninf, &n_pinf);
                 } else if (bits != UINT64_C(0x3ff0000000000000)) {
                     x[count++] = prod;
                 }
@@ -140,16 +172,19 @@ cdef extern from *:
             if (i < cols) {
                 double prod = 1.0;
                 for (size_t j = i; j < cols; ++j) prod *= x[base + j];
-                const uint64_t bits = fm_math_bits(prod);
+                const uint64_t bits = fm_double_bits(prod);
                 if ((bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000)) {
-                    x[count++] = prod;
+                    if (bits == UINT64_C(0x7ff0000000000000)) n_pinf = 1;
+                    else n_nan = 1;
                 } else if (prod < 1e-280) {
-                    for (size_t j = i; j < cols; ++j) extra += log(x[base + j]);
+                    for (size_t j = i; j < cols; ++j)
+                        extra += fm_log_safe(x[base + j], &n_nan, &n_ninf, &n_pinf);
                 } else if (bits != UINT64_C(0x3ff0000000000000)) {
                     x[count++] = prod;
                 }
             }
         }
+        if (n_nan || n_ninf || n_pinf) return fm_nonfinite_value(n_nan, n_ninf, n_pinf);
         if (count) fm_log_values(x, out, count);
         for (size_t i = 0; i < count; ++i) extra += out[i];
         return extra;
@@ -157,16 +192,17 @@ cdef extern from *:
 
     // Check finite probabilities strictly inside (0, 1) via IEEE-754 bits
     static inline FM_MATH_UNUSED int fm_unit_bad(double x) {
-        return (fm_math_bits(x) - UINT64_C(1)) >= UINT64_C(0x3fefffffffffffff);
+        return (fm_double_bits(x) - UINT64_C(1)) >= UINT64_C(0x3fefffffffffffff);
     }
 
     // Keep original log arguments for near-one or tiny called-genotype products
     static inline FM_MATH_UNUSED double fm_packed_products(
             const uint8_t *row, size_t start, double *h, double *v,
             double *out, size_t n, const uint8_t *mask) {
-        static const double dosage[4] = {2.0, 9.0, 1.0, 0.0};
+        static const int dosage[4] = {2, 9, 1, 0};
         size_t count = 0;
         double extra = 0.0, err = 0.0;
+        int n_nan = 0, n_ninf = 0, n_pinf = 0;
 
         // Preserve compensated sums under fast-math
         volatile double y, t, z;
@@ -174,21 +210,25 @@ cdef extern from *:
             const size_t end = i + 16 < n ? i + 16 : n;
             double prod = 1.0;
             for (size_t j = i; j < end; ++j) prod *= v[j];
-            if (prod < 1e-280) {
+            const uint64_t bits = fm_double_bits(prod);
+            if ((bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000)) {
+                if (bits == UINT64_C(0x7ff0000000000000)) n_pinf = 1;
+                else n_nan = 1;
+            } else if (prod < 1e-280) {
                 double sum = 0.0;
                 for (size_t j = i; j < end; ++j) {
                     const int c = (row[(start + j) >> 2] >> (((start + j) & 3) * 2)) & 3;
                     if (c == 1 || (mask && mask[j])) continue;
-                    const double d = dosage[c];
-                    sum += d * log(h[j]) + (2.0 - d) * log(1.0 - h[j]);
+                    sum += fm_packed_term(h[j], dosage[c], &n_nan, &n_ninf, &n_pinf);
                 }
                 y = sum - err;
                 t = extra + y;
                 z = t - extra;
                 err = z - y;
                 extra = t;
+            } else if (bits == UINT64_C(0x3ff0000000000000)) {
+                continue;
             } else if (prod > 0.5) {
-                if (prod == 1.0) continue;
                 for (size_t j = i; j < end; ++j) {
                     const int c = (row[(start + j) >> 2] >> (((start + j) & 3) * 2)) & 3;
                     if (c == 1 || (mask && mask[j])) continue;
@@ -202,6 +242,7 @@ cdef extern from *:
         }
 
         // Compact arguments and weights share the consumed input buffers
+        if (n_nan || n_ninf || n_pinf) return fm_nonfinite_value(n_nan, n_ninf, n_pinf);
         if (count) fm_log_values(v, out, count);
         for (size_t i = 0; i < count; i += 64) {
             const size_t end = i + 64 < count ? i + 64 : count;
@@ -224,15 +265,28 @@ cdef extern from *:
         size_t count;
         double extra;
         double err;
+        int n_nan;
+        int n_ninf;
+        int n_pinf;
     } fm_log_batch;
 
     static inline FM_MATH_UNUSED void fm_log_batch_init(fm_log_batch *b) {
         b->count = 0;
         b->extra = 0.0;
         b->err = 0.0;
+        b->n_nan = 0;
+        b->n_ninf = 0;
+        b->n_pinf = 0;
     }
 
     static inline FM_MATH_UNUSED void fm_log_batch_add(fm_log_batch *b, double sum) {
+        const int tag = fm_nonfinite_tag(sum);
+        if (tag) {
+            if (tag & 4) b->n_nan = 1;
+            else if (tag & 1) b->n_ninf = 1;
+            else b->n_pinf = 1;
+            return;
+        }
         // Preserve compensated sums under fast-math
         volatile double y = sum - b->err;
         volatile double t = b->extra + y;
@@ -254,27 +308,40 @@ cdef extern from *:
         b->count = 0;
     }
 
+    static inline FM_MATH_UNUSED double fm_log_batch_finish(fm_log_batch *b) {
+        if (b->n_nan || b->n_ninf || b->n_pinf) {
+            b->count = 0;
+            return fm_nonfinite_value(b->n_nan, b->n_ninf, b->n_pinf);
+        }
+        fm_log_batch_flush(b);
+        return b->extra;
+    }
+
     // Batch compacted packed-genotype log terms across a multi-row tile
     static inline FM_MATH_UNUSED void fm_packed_batch_push(
             fm_log_batch *b, const uint8_t *row, size_t start,
             const double *h, const double *v, size_t n,
             const uint8_t *mask, double scale) {
-        static const double dosage[4] = {2.0, 9.0, 1.0, 0.0};
+        static const int dosage[4] = {2, 9, 1, 0};
         for (size_t i = 0; i < n; i += 16) {
             const size_t end = i + 16 < n ? i + 16 : n;
             double prod = 1.0;
             for (size_t j = i; j < end; ++j) prod *= v[j];
-            if (prod < 1e-280) {
+            const uint64_t bits = fm_double_bits(prod);
+            if ((bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000)) {
+                if (bits == UINT64_C(0x7ff0000000000000)) b->n_pinf = 1;
+                else b->n_nan = 1;
+            } else if (prod < 1e-280) {
                 double sum = 0.0;
                 for (size_t j = i; j < end; ++j) {
                     const int c = (row[(start + j) >> 2] >> (((start + j) & 3) * 2)) & 3;
                     if (c == 1 || (mask && mask[j])) continue;
-                    const double d = dosage[c];
-                    sum += d * log(h[j]) + (2.0 - d) * log(1.0 - h[j]);
+                    sum += fm_packed_term(h[j], dosage[c], &b->n_nan, &b->n_ninf, &b->n_pinf);
                 }
                 fm_log_batch_add(b, scale * sum);
+            } else if (bits == UINT64_C(0x3ff0000000000000)) {
+                continue;
             } else if (prod > 0.5) {
-                if (prod == 1.0) continue;
                 if (b->count + (end - i) > 512) fm_log_batch_flush(b);
                 for (size_t j = i; j < end; ++j) {
                     const int c = (row[(start + j) >> 2] >> (((start + j) & 3) * 2)) & 3;
@@ -293,6 +360,7 @@ cdef extern from *:
     ctypedef struct fm_log_batch:
         double extra
     void fm_log_init() noexcept nogil
+    double fm_packed_term(double, int, int*, int*, int*) noexcept nogil
     double fm_log_products(double*, double*, size_t, size_t, size_t) noexcept nogil
     int fm_unit_bad(double) noexcept nogil
     double fm_packed_products(
@@ -301,6 +369,7 @@ cdef extern from *:
     void fm_log_batch_init(fm_log_batch*) noexcept nogil
     void fm_log_batch_add(fm_log_batch*, double) noexcept nogil
     void fm_log_batch_flush(fm_log_batch*) noexcept nogil
+    double fm_log_batch_finish(fm_log_batch*) noexcept nogil
     void fm_packed_batch_push(
         fm_log_batch*, const uint8_t*, size_t, const double*, const double*,
         size_t, const uint8_t*, double
