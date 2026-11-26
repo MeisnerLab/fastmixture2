@@ -1281,7 +1281,8 @@ class SampleSubsetTest(unittest.TestCase):
 class SampleSubsetCudaTest(unittest.TestCase):
     def test_likelihood_default_cap_preserves_a_small_projection_tail(self):
         with cudaSession():
-            checkCap(self, True, 50_003, kind="likelihood", n=50_000)
+            G = makeLikelihoodFixture(139, 50_003, 5)[1]
+            checkCap(self, True, 50_003, kind="likelihood", n=50_000, G=G)
 
     def test_sample_cap_pipeline_covers_both_svd_backends_and_streaming(self):
         with cudaSession():

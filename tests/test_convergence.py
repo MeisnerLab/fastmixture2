@@ -37,7 +37,7 @@ def weak(x, out, end):
 
 
 ### Keep QN deliberately weaker than its real second EM map
-def weakQn(_cp, q, _q1, q2, qo, p=None, _p1=None, p2=None, po=None):
+def weakQn(_cp, q, _q1, q2, qo, p=None, _p1=None, p2=None, po=None, w=None, red=None):
     if p is not None:
         weak(p, po, p2)
     weak(q, qo, q2)

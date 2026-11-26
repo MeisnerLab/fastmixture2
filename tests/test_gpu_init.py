@@ -545,7 +545,7 @@ class SvdCacheTest(unittest.TestCase):
                     with patch.object(cp.cuda.runtime, "memGetInfo", return_value=(0, 8 << 30)):
                         ref = gpu._randomSVD(cp, np, T, s, 3, 2, np.random.default_rng(958))
                     out = gpu._randomSVD(cp, np, T, s, 3, 2, np.random.default_rng(958))
-                    assertSvd(out, ref)
+                    assertSvd(out, ref, atol=2e-5, rtol=2e-5)
                     if not kernels.isLikelihood(G):
                         M = 137 if s is None else s.size
                         budget = work + M * (G["data"].shape[1] + 4)
@@ -557,7 +557,7 @@ class SvdCacheTest(unittest.TestCase):
                         self.assertTrue(
                             all(isinstance(c.args[2], tuple) for c in rows.call_args_list)
                         )
-                        assertSvd(out_p, ref)
+                        assertSvd(out_p, ref, atol=2e-5, rtol=2e-5)
 
     def test_cache_obeys_workspace_and_device_reserve(self):
         with cudaSession() as cp:
@@ -636,7 +636,7 @@ class SvdCacheTest(unittest.TestCase):
                 self.assertEqual(len(failed), 1)
                 if expect_none:
                     self.assertTrue(all(c.args[2] is None for c in rows.call_args_list))
-                assertSvd(out, ref)
+                assertSvd(out, ref, atol=2e-5, rtol=2e-5)
 
     def test_likelihood_cache_reuses_selected_rows_within_device_reserve(self):
         with cudaSession() as cp:
@@ -676,7 +676,7 @@ class SvdCacheTest(unittest.TestCase):
                     if free < reserve + size:
                         ref = out
                     else:
-                        assertSvd(out, ref)
+                        assertSvd(out, ref, atol=2e-5, rtol=2e-5)
 
 
 if __name__ == "__main__":

@@ -522,7 +522,9 @@ class GpuModesTest(unittest.TestCase):
                 x, g_gl, p0, q0 = _fixture(128, M=151, N=157, seed=72)
                 G = g_gl if gl else packGenotypes(x)
                 with self.subTest(init_gl=gl), patch.object(defaults, "ALS_MAX_ITERATIONS", 2):
-                    pi, qi = gpu.initializeUnsupervised(G, 128, np.random.default_rng(39))
+                    pi, qi = gpu.initializeUnsupervised(
+                        G, 128, np.random.default_rng(39), strict=False
+                    )
                     self.assertEqual((pi.shape, qi.shape), ((151, 128), (157, 128)))
                     assertValid(pi, qi)
                 for fixed in (False, True):

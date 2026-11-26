@@ -3225,6 +3225,71 @@ class InitPlanTest(unittest.TestCase):
         self.assertIn("out[2LL * m]", gpu._CUDA_SOURCE)
         self.assertIn("out[2LL * m]", gpu._LIKELIHOOD_CUDA_SOURCE)
 
+        # _tiledSolve caps threads by max_threads_per_block and _reuseScoreQ matches slice views
+        solve_cap = MagicMock()
+        solve_cap.max_threads_per_block = 384
+        D_cap = {"np": np, "K": 96, "V": np.uint64(0), "tiled": {"solve": solve_cap, "tab": 0}}
+        gpu._tiledSolve(D_cap, np.empty((2, 96)), np.empty((2, 96)), True, None, None)
+        self.assertEqual(solve_cap.call_args.args[1], (256,))
+        D_cap["score_q"] = p[:4], q[:4], True
+        self.assertTrue(gpu._reuseScoreQ(D_cap, p[:4], q[:4], True))
+
+        # _tiledStats FP64 first=True overwrites NaN accumulators cleanly
+        g_nan = np.full((2, 2), np.nan)
+        h_nan = np.full((2, 3), np.nan)
+        cp_mm, _, _ = fakeCupy(matmul=np.matmul)
+        W_mm = {
+            "s": np.zeros(4),
+            "w": np.zeros(4),
+            "z": np.ones((2, 3)),
+            "t": np.empty(6),
+            "weights": lambda _g, _b, args: (args[6].fill(1.0), args[7].fill(2.0)),
+            "outer": lambda _g, _b, args: None,
+        }
+        D_mm = {"cp": cp_mm, "np": np, "L": 1, "tiled": W_mm}
+        gpu._tiledStats(
+            D_mm,
+            None,
+            np.ones((2, 2)),
+            np.ones((2, 2)),
+            0,
+            0,
+            g_nan,
+            h_nan,
+            True,
+            False,
+            first=True,
+        )
+        np.testing.assert_array_equal(g_nan, np.full((2, 2), 2.0))
+        np.testing.assert_array_equal(h_nan, np.full((2, 3), 4.0))
+
+        # _zalExtrapolate converts float64 coefficients before strict float32 .set()
+        seen_a = []
+
+        class StrictBuf:
+            size = 3
+
+            def __getitem__(self, _s):
+                return self
+
+            def set(self, arr):
+                if arr.dtype != np.float32:
+                    raise TypeError("float64 array cannot be set to float32 array")
+                seen_a.append(arr.copy())
+
+        cp_z, _, _ = fakeCupy(empty=lambda *_a, **_kw: StrictBuf())
+        Z_s = functions.zalState(p[:2], q[:2], lib=np)
+        with (
+            patch.object(gpu, "_zalProducts", return_value=(np.eye(1), np.zeros(1))),
+            patch.object(gpu, "_zalSolve", return_value=np.zeros(1, dtype=np.float64)),
+            patch.object(gpu, "_zalCorrect"),
+        ):
+            self.assertTrue(
+                gpu._zalExtrapolate(cp_z, p[:2], q[:2], p[:2], p[:2], q[:2], q[:2], Z_s)
+            )
+        self.assertEqual(len(seen_a), 1)
+        self.assertEqual(seen_a[0].dtype, np.float32)
+
 
 if __name__ == "__main__":
     unittest.main()

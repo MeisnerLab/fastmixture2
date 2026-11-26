@@ -660,6 +660,9 @@ class CudaEquivalenceTest(unittest.TestCase):
                         j, n = h["i"], min(h["n"] + 1, depth)
                         for key, v in zip(keys, (a - p, b - a, x - q, y - x), strict=True):
                             h[key][j] = v.astype(np.float32)
+                        if weighted and not fixed:
+                            h["up"][j][w == 0] = 0.0
+                            h["vp"][j][w == 0] = 0.0
                         h["i"], h["n"] = (j + 1) % depth, n
                         u = [h[key][:n].reshape(n, -1) for key in keys]
                         ud = [cp.asarray(v) for v in u]
@@ -739,7 +742,8 @@ class CudaEquivalenceTest(unittest.TestCase):
             S = np.array([1.0, 2.0, 3.0], dtype=np.float32)
             V = np.random.default_rng(754).standard_normal((53, 3), dtype=np.float32)
             A = cp.asarray(np.ascontiguousarray(V * (1.0 / S)))
-            ref = np.concatenate([cp.matmul(X, A).get() for _, _, X in gpu._svdRows(tiles_sm)])
+            with gpu._cublasDefault(cp):
+                ref = np.concatenate([cp.matmul(X, A).get() for _, _, X in gpu._svdRows(tiles_sm)])
             empty = cp.empty
 
             def bounded(shape, *args, **kwargs):

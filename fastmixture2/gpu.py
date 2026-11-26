@@ -669,12 +669,11 @@ __device__ __forceinline__ void project_q(double *x) {
 }
 
 #else
-__device__ __forceinline__ void project_q(double *x) {
+__device__ __forceinline__ void project_q_buf(double *x, int *idx) {
     const double floor = 1e-5;
     const double target = 1.0 - FM_K * floor;
     double total = 0.0;
     double tau = 0.0;
-    int idx[FM_K];
     for (int i = 0; i < FM_K; ++i) {
         x[i] -= floor;
         idx[i] = i;
@@ -704,6 +703,11 @@ __device__ __forceinline__ void project_q(double *x) {
     for (int i = 0; i < FM_K; ++i) {
         x[i] = fmax(x[i] - tau, 0.0) + floor;
     }
+}
+
+__device__ __forceinline__ void project_q(double *x) {
+    int idx[FM_K];
+    project_q_buf(x, idx);
 }
 
 #endif
@@ -1478,7 +1482,12 @@ extern "C" __global__ void tile_solve(
     double *tab = tables + (long long)row * FM_Q_SIZE * FM_Q_SIZE;
 #endif
     double *o = out + (long long)row * FM_K;
-    __shared__ double diag[FM_Q_SIZE], tmp[FM_Q_SIZE], dlt[FM_K], a[FM_Q_SIZE];
+    __shared__ double diag[FM_Q_SIZE], tmp[FM_Q_SIZE], dlt[FM_K];
+    __shared__ union {
+        double a[FM_Q_SIZE];
+        int idx[FM_K];
+    } scratch;
+    double *a = scratch.a;
     __shared__ unsigned char swept[FM_K];
     __shared__ double reg, rhs_eq, step;
     __shared__ int piv, undo, good;
@@ -1490,7 +1499,7 @@ extern "C" __global__ void tile_solve(
             for (int j = 0; j < FM_K; ++j) {
                 rs += h[hess_idx(min(k, j), max(k, j))];
             }
-            a[k] = -rs / sqrt((double)FM_K);
+            a[k] = (-1.0 / sqrt((double)FM_K)) * rs;
         }
     }
     __syncthreads();
@@ -1575,12 +1584,14 @@ extern "C" __global__ void tile_solve(
     if (k == 0) {
         for (int i = 0; i < FM_K; ++i) tmp[i] = q_side ? x[i] + dlt[i]
             : fmin(fmax(x[i] + dlt[i], 1e-5), 1.0 - 1e-5);
-        if (q_side) project_q(tmp);
 #if %(likelihood)d
+        if (q_side) project_q_buf(tmp, scratch.idx);
         if (trust_proposal(x, tmp)) {
-            if (q_side) project_q(tmp);
+            if (q_side) project_q_buf(tmp, scratch.idx);
             else for (int i = 0; i < FM_K; ++i) tmp[i] = fmin(fmax(tmp[i], 1e-5), 1.0 - 1e-5);
         }
+#else
+        if (q_side) project_q(tmp);
 #endif
     }
     __syncthreads();
@@ -2433,11 +2444,11 @@ def _zalExtrapolate(cp, p, q, p1, p2, q1, q2, S, w=None, base=None, mixed=False)
             S["a"] = cp.empty(S["d"], dtype=cp.float32)
         if hasattr(S["a"], "set"):
             a_dev = S["a"][:n]
-            a_dev.set(a)
+            a_dev.set(a.astype(cp.float32, copy=False))
         else:
-            a_dev = cp.asarray(a)
+            a_dev = cp.asarray(a, dtype=cp.float32)
     else:
-        a_dev = cp.asarray(a)
+        a_dev = cp.asarray(a, dtype=cp.float32)
     if base is not None:
         # Retain the first map only when extrapolation will overwrite it
         p0, q0 = base
@@ -4047,29 +4058,38 @@ def _tiledStats(
         cp.matmul(w.T if q_side else w, z, out=h)
         return
     ng, nh = g.size, h.size
-    t = W["t" + sfx][:ng].reshape(g.shape)
-    cp.matmul(s.T if q_side else s, x, out=t)
-    if not mixed:
-        g += t
+    if not mixed and first:
+        cp.matmul(s.T if q_side else s, x, out=g)
+    else:
+        t = W["t" + sfx][:ng].reshape(g.shape)
+        cp.matmul(s.T if q_side else s, x, out=t)
+        if not mixed:
+            g += t
     if outer and not cast:
         W["outer" + sfx]((x.shape[0],), (128,), (np.int32(x.shape[0]), x, z))
-    off = ng if mixed else 0
-    t = W["t" + sfx][off : off + nh].reshape(h.shape)
-    cp.matmul(w.T if q_side else w, z, out=t)
-    if mixed:
-        W["add"](
-            ((ng + nh + 255) // 256,),
-            (256,),
-            (W["t32"], np.int32(ng), np.int32(nh), g, h, np.int32(first)),
-        )
+    if not mixed and first:
+        cp.matmul(w.T if q_side else w, z, out=h)
     else:
-        h += t
+        off = ng if mixed else 0
+        t = W["t" + sfx][off : off + nh].reshape(h.shape)
+        cp.matmul(w.T if q_side else w, z, out=t)
+        if mixed:
+            W["add"](
+                ((ng + nh + 255) // 256,),
+                (256,),
+                (W["t32"], np.int32(ng), np.int32(nh), g, h, np.int32(first)),
+            )
+        else:
+            h += t
 
 
 ### Solve one tile using float64 active sets
 def _tiledSolve(D, x, out, q_side, g, h):
     W, np, K = D["tiled"], D["np"], D["K"]
     nt = 512 if K >= 64 else (256 if K >= 32 else 128)
+    cap = getattr(W["solve"], "max_threads_per_block", 0)
+    if isinstance(cap, int) and 128 <= cap < nt:
+        nt = 1 << (cap.bit_length() - 1)
     W["solve"](
         (x.shape[0],),
         (nt,),
@@ -4102,7 +4122,7 @@ def _tiledQMap(D, p, q, out, mixed=False, boot=False):
                 d = min(c + n, e - b)
                 parts.append((b + c, qt[c:d], g[c:d], h[c:d]))
             if not reuse:
-                if not mixed and p.shape[0] == 0:
+                if p.shape[0] == 0:
                     g.fill(0)
                     h.fill(0)
                 split = mixed and e - b > n
@@ -5034,10 +5054,25 @@ def _backendTiles(D, raw=False):
         plink.mappedAdvice(D.get("G_host"), D.get("np"), "MADV_NORMAL")
 
 
+### Check whether two host or device views alias the same storage slice
+def _sameBuffer(a, b):
+    if a is b:
+        return True
+    if getattr(a, "shape", None) != getattr(b, "shape", None):
+        return False
+    ap = getattr(getattr(a, "data", None), "ptr", None)
+    bp = getattr(getattr(b, "data", None), "ptr", None)
+    if ap is not None and bp is not None:
+        return ap == bp
+    if hasattr(a, "__array_interface__") and hasattr(b, "__array_interface__"):
+        return a.__array_interface__["data"][0] == b.__array_interface__["data"][0]
+    return False
+
+
 ### Consume statistics only for the scored P/Q buffers
 def _reuseScoreQ(D, p, q, mixed):
     src = D.pop("score_q", None)
-    return src is not None and src[0] is p and src[1] is q and src[2] == mixed
+    return src is not None and src[2] == mixed and _sameBuffer(src[0], p) and _sameBuffer(src[1], q)
 
 
 ### Score a streamed proposal and retain its next Q statistics

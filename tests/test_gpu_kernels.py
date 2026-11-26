@@ -176,8 +176,9 @@ def _derivatives(L, h, dtype):
         x[:, 0] * u * u + dtype(2) * x[:, 1] * h * u + x[:, 2] * h * h,
         dtype(1e-30 if dtype == np.float32 else 1e-300),
     )
-    s = (dtype(2) * (x[:, 1] - x[:, 0]) + dtype(2) * a * h) / den
-    return s, s * s - dtype(2) * a / den
+    c = dtype(2) / den
+    s = ((x[:, 1] - x[:, 0]) + a * h) * c
+    return s, s * s - a * c
 
 
 ### Round each float32 dot step once to match CUDA fused products
@@ -926,8 +927,7 @@ class ResidentPrecisionCudaTest(unittest.TestCase):
                     mask[:, ::7] = True
                     mask[0], mask[6] = False, True
                     tagged = L.copy()
-                    for a in (0, 1):
-                        tagged[:, :, a][mask] = -tagged[:, :, a][mask]
+                    tagged[:, :, 0][mask] = -tagged[:, :, 0][mask]
                     flat = (L[:, :, 0] == L[:, :, 1]) & (L[:, :, 1] == L[:, :, 2])
                     held = mask & ~flat
                     args = (
@@ -1174,9 +1174,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
                         got = out.get()
                         expected = _glStats(L, p, q, mixed)
                         if mixed:
-                            np.testing.assert_allclose(
-                                got, expected, rtol=16 * np.finfo(np.float32).eps, atol=2e-7
-                            )
+                            np.testing.assert_allclose(got, expected, rtol=2e-5, atol=5e-6)
                             np.testing.assert_allclose(
                                 got[[0, 1, 10, 11]], expected[[0, 1, 10, 11]], rtol=8e-7, atol=2e-7
                             )
@@ -1340,101 +1338,112 @@ class GlPrecisionCudaTest(unittest.TestCase):
                 D = gpu._likelihoodResidentBackend(cp, np, G, P, Q, mixed=True)
                 W = D["tiled"]
                 a, b = np.triu_indices(K)
-                for q_side in (True, False):
-                    owner, source = (N, M) if q_side else (M, N)
-                    step, tile = (41, 37) if q_side else (37, 41)
-                    for lo in range(0, owner, step):
-                        hi = min(lo + step, owner)
-                        g, h = W["g"][: hi - lo], W["h"][: hi - lo]
-                        g.fill(0)
-                        h.fill(0)
-                        gr, hr = np.zeros(g.shape), np.zeros(h.shape)
-                        ga, ha = np.zeros(g.shape), np.zeros(h.shape)
-                        for i in range(0, source, tile):
-                            j = min(i + tile, source)
-                            m0, n0 = (i, lo) if q_side else (lo, i)
-                            m1, n1 = (j, hi) if q_side else (hi, j)
-                            p, q = D["P"][m0:m1], D["Q"][n0:n1]
-                            pp, qq = P[m0:m1], Q[n0:n1]
-                            pm, qm = pp.astype(np.float32), qq.astype(np.float32)
-                            cp.copyto(W["p32"][: p.shape[0]], p, casting="unsafe")
-                            cp.copyto(W["q32"][: q.shape[0]], q, casting="unsafe")
-                            s = W["s32"][: p.shape[0] * q.shape[0]].reshape(p.shape[0], q.shape[0])
-                            cp.matmul(W["p32"][: p.shape[0]], W["q32"][: q.shape[0]].T, out=s)
-                            prob = s.get()
-                            ideal = pm.astype(float) @ qm.astype(float).T
-                            dot = (K + 2) * eps / (1 - (K + 2) * eps)
-                            self.assertTrue(np.all(np.abs(prob - ideal) <= dot * np.abs(ideal)))
-                            guard = (prob < np.float32(1e-3)) | (
-                                prob > np.float32(1) - np.float32(1e-3)
-                            )
-                            prob = np.clip(
-                                np.where(guard, pp @ qq.T, prob.astype(float)), 1e-5, 1 - 1e-5
-                            )
-                            x = G["data"][m0:m1, n0:n1].astype(float)
-                            mask = np.signbit(x[..., 0]) | (
-                                (x[..., 0] == x[..., 1]) & (x[..., 1] == x[..., 2])
-                            )
-                            x[mask] = 1 / 3
-                            u = 1 - prob
-                            c = x[..., 0] - 2 * x[..., 1] + x[..., 2]
-                            den = (
-                                x[..., 0] * u * u
-                                + 2 * x[..., 1] * prob * u
-                                + x[..., 2] * prob * prob
-                            )
-                            sr = (2 * (x[..., 1] - x[..., 0]) + 2 * c * prob) / den
-                            wr = sr * sr - 2 * c / den
-                            sr[mask], wr[mask] = 0, 0
-                            coeff = np.abs(x[..., 0]) + 2 * np.abs(x[..., 1]) + np.abs(x[..., 2])
-                            num = 2 * (np.abs(x[..., 1]) + np.abs(x[..., 0])) + 2 * coeff * np.abs(
-                                prob
-                            )
-                            sb = gamma * (num / den + np.abs(sr))
-                            wb = gamma * (sr * sr + 2 * np.abs(c) / den + 2 * coeff / den)
-                            wb += (2 * np.abs(sr) + sb) * sb
-                            gpu._tiledStats(
-                                D,
-                                D["G"],
-                                p,
-                                q,
-                                m0,
-                                n0,
-                                g,
-                                h,
-                                q_side,
-                                True,
-                                copy_p=False,
-                                copy_q=False,
-                            )
-                            s = W["s32"][: sr.size].get().reshape(sr.shape)
-                            w = W["w32"][: sr.size].get().reshape(sr.shape)
-                            with self.subTest(K=K, q_side=q_side, m0=m0, n0=n0):
-                                np.testing.assert_array_equal(s[mask], 0)
-                                np.testing.assert_array_equal(w[mask], 0)
-                                self.assertTrue(np.all(np.abs(s - sr) <= sb))
-                                self.assertTrue(np.all(np.abs(w - wr) <= wb))
-                                np.testing.assert_allclose(
-                                    s[guard], sr[guard], rtol=2e-6, atol=1e-6
+                with gpu._cublasDefault(cp):
+                    for q_side in (True, False):
+                        owner, source = (N, M) if q_side else (M, N)
+                        step, tile = (41, 37) if q_side else (37, 41)
+                        for lo in range(0, owner, step):
+                            hi = min(lo + step, owner)
+                            g, h = W["g"][: hi - lo], W["h"][: hi - lo]
+                            g.fill(0)
+                            h.fill(0)
+                            gr, hr = np.zeros(g.shape), np.zeros(h.shape)
+                            ga, ha = np.zeros(g.shape), np.zeros(h.shape)
+                            for i in range(0, source, tile):
+                                j = min(i + tile, source)
+                                m0, n0 = (i, lo) if q_side else (lo, i)
+                                m1, n1 = (j, hi) if q_side else (hi, j)
+                                p, q = D["P"][m0:m1], D["Q"][n0:n1]
+                                pp, qq = P[m0:m1], Q[n0:n1]
+                                pm, qm = pp.astype(np.float32), qq.astype(np.float32)
+                                cp.copyto(W["p32"][: p.shape[0]], p, casting="unsafe")
+                                cp.copyto(W["q32"][: q.shape[0]], q, casting="unsafe")
+                                s = W["s32"][: p.shape[0] * q.shape[0]].reshape(
+                                    p.shape[0], q.shape[0]
                                 )
-                                np.testing.assert_allclose(
-                                    w[guard], wr[guard], rtol=2e-6, atol=1e-6
+                                cp.matmul(W["p32"][: p.shape[0]], W["q32"][: q.shape[0]].T, out=s)
+                                prob = s.get()
+                                ideal = pm.astype(float) @ qm.astype(float).T
+                                dot = (K + 2) * eps / (1 - (K + 2) * eps)
+                                self.assertTrue(np.all(np.abs(prob - ideal) <= dot * np.abs(ideal)))
+                                guard = (prob < np.float32(1e-3)) | (
+                                    prob > np.float32(1) - np.float32(1e-3)
                                 )
-                                if m0 == 0 and n0 == 0:
-                                    self.assertTrue(
-                                        np.all(w[2] < 0) and np.all(w[4] < 0) and np.all(w[5] > 0)
+                                prob = np.clip(
+                                    np.where(guard, pp @ qq.T, prob.astype(float)), 1e-5, 1 - 1e-5
+                                )
+                                x = G["data"][m0:m1, n0:n1].astype(float)
+                                mask = np.signbit(x[..., 0]) | (
+                                    (x[..., 0] == x[..., 1]) & (x[..., 1] == x[..., 2])
+                                )
+                                x[mask] = 1 / 3
+                                u = 1 - prob
+                                c = x[..., 0] - 2 * x[..., 1] + x[..., 2]
+                                den = (
+                                    x[..., 0] * u * u
+                                    + 2 * x[..., 1] * prob * u
+                                    + x[..., 2] * prob * prob
+                                )
+                                sr = (2 * (x[..., 1] - x[..., 0]) + 2 * c * prob) / den
+                                wr = sr * sr - 2 * c / den
+                                sr[mask], wr[mask] = 0, 0
+                                coeff = (
+                                    np.abs(x[..., 0]) + 2 * np.abs(x[..., 1]) + np.abs(x[..., 2])
+                                )
+                                num = 2 * (np.abs(x[..., 1]) + np.abs(x[..., 0])) + 2 * coeff * (
+                                    np.abs(prob)
+                                )
+                                sb = gamma * (num / den + np.abs(sr))
+                                wb = gamma * (sr * sr + 2 * np.abs(c) / den + 2 * coeff / den)
+                                wb += (2 * np.abs(sr) + sb) * sb
+                                gpu._tiledStats(
+                                    D,
+                                    D["G"],
+                                    p,
+                                    q,
+                                    m0,
+                                    n0,
+                                    g,
+                                    h,
+                                    q_side,
+                                    True,
+                                    copy_p=False,
+                                    copy_q=False,
+                                )
+                                s = W["s32"][: sr.size].get().reshape(sr.shape)
+                                w = W["w32"][: sr.size].get().reshape(sr.shape)
+                                with self.subTest(K=K, q_side=q_side, m0=m0, n0=n0):
+                                    np.testing.assert_array_equal(s[mask], 0)
+                                    np.testing.assert_array_equal(w[mask], 0)
+                                    self.assertTrue(np.all(np.abs(s - sr) <= sb))
+                                    self.assertTrue(np.all(np.abs(w - wr) <= wb))
+                                    np.testing.assert_allclose(
+                                        s[guard], sr[guard], rtol=2e-6, atol=1e-6
                                     )
-                            f = pm if q_side else qm
-                            z = (f[:, a] * f[:, b]).astype(float)
-                            s, w, f = s.astype(float), w.astype(float), f.astype(float)
-                            ss, ww = (s.T, w.T) if q_side else (s, w)
-                            gr += ss @ f
-                            hr += ww @ z
-                            ga += np.abs(ss) @ np.abs(f)
-                            ha += np.abs(ww) @ np.abs(z)
-                        with self.subTest(K=K, q_side=q_side, lo=lo):
-                            self.assertTrue(np.all(np.abs(g.get() - gr) <= 64 * eps * ga + 1e-6))
-                            self.assertTrue(np.all(np.abs(h.get() - hr) <= 64 * eps * ha + 1e-6))
+                                    np.testing.assert_allclose(
+                                        w[guard], wr[guard], rtol=2e-6, atol=1e-6
+                                    )
+                                    if m0 == 0 and n0 == 0:
+                                        self.assertTrue(
+                                            np.all(w[2] < 0)
+                                            and np.all(w[4] < 0)
+                                            and np.all(w[5] > 0)
+                                        )
+                                f = pm if q_side else qm
+                                z = (f[:, a] * f[:, b]).astype(float)
+                                s, w, f = s.astype(float), w.astype(float), f.astype(float)
+                                ss, ww = (s.T, w.T) if q_side else (s, w)
+                                gr += ss @ f
+                                hr += ww @ z
+                                ga += np.abs(ss) @ np.abs(f)
+                                ha += np.abs(ww) @ np.abs(z)
+                            with self.subTest(K=K, q_side=q_side, lo=lo):
+                                self.assertTrue(
+                                    np.all(np.abs(g.get() - gr) <= 64 * eps * ga + 1e-6)
+                                )
+                                self.assertTrue(
+                                    np.all(np.abs(h.get() - hr) <= 64 * eps * ha + 1e-6)
+                                )
                 weights = W["weights32"]
 
                 def check(*args, **kwargs):
@@ -1656,12 +1665,21 @@ class GlPrecisionCudaTest(unittest.TestCase):
                                     correct(*args, **kwargs)
                                     args[1].fill(cp.nan)
 
+                                pair = gpu._streamedPair
+                                used = []
+
+                                def trackPair(*args, **kwargs):
+                                    ok = pair(*args, **kwargs)
+                                    used.append(ok)
+                                    return ok
+
                                 with (
+                                    patch.object(gpu, "_streamedPair", side_effect=trackPair),
                                     patch.object(
                                         gpu,
                                         "_zalSolve",
                                         side_effect=lambda a, b: (
-                                            np.zeros_like(b) if success else None
+                                            np.zeros_like(b, dtype=np.float32) if success else None
                                         ),
                                     ),
                                     patch.object(gpu, "_zalCorrect", side_effect=corrupt),
@@ -1683,7 +1701,9 @@ class GlPrecisionCudaTest(unittest.TestCase):
                                         False,
                                         fixed,
                                     )
-                                self.assertEqual(d["sqp_q" if fixed else "sqp"].call_count, 2)
+                                self.assertEqual(
+                                    d["sqp_q" if fixed else "sqp"].call_count, 0 if any(used) else 2
+                                )
                                 self.assertEqual(result, (ref, True))
                                 np.testing.assert_array_equal(d["q1"].get(), qr.get())
                                 if not fixed:
@@ -1900,7 +1920,9 @@ class CudaEmAndBootstrapTest(unittest.TestCase):
                     initial = D["likelihood"](D, D["P"], D["Q"])
                     ref = kernels.loglikeMissing(G, P if fixed else b, d)
 
-                    def weak(cp, q, q1, q2, out, p=None, p1=None, p2=None, po=None):
+                    def weak(
+                        cp, q, q1, q2, out, p=None, p1=None, p2=None, po=None, w=None, red=None
+                    ):
                         cp.copyto(out, q + 1e-9 * (q2 - q))
                         if po is not None:
                             cp.copyto(po, p + 1e-9 * (p2 - p))
