@@ -12,19 +12,13 @@ from setuptools import Extension, setup
 from setuptools.command.build_ext import build_ext
 
 
-### Probe whether the active C compiler accepts a compile/link flag combination
-def _compilerSupports(
-    compiler, compile_flags, link_flags=(), code="int main(void) { return 0; }\n"
-):
+### Probe whether the active C compiler accepts a compile flag combination
+def _compilerSupports(compiler, compile_flags, code="int main(void) { return 0; }\n"):
     with tempfile.TemporaryDirectory(prefix="fm_probe_") as tmp:
         src = Path(tmp) / "probe.c"
         src.write_text(code, encoding="utf-8")
         try:
-            objs = compiler.compile([str(src)], output_dir=tmp, extra_postargs=list(compile_flags))
-            if link_flags:
-                compiler.link_executable(
-                    objs, str(Path(tmp) / "probe"), extra_postargs=list(link_flags)
-                )
+            compiler.compile([str(src)], output_dir=tmp, extra_postargs=list(compile_flags))
         except Exception:
             return False
     return True
@@ -49,22 +43,9 @@ def _hasArchFlag():
 class BuildExt(build_ext):
     def build_extensions(self):
         portable = os.environ.get("FASTMIXTURE2_PORTABLE") == "1"
-        if self.compiler.compiler_type == "msvc":
-            cargs = ["/O2", "/fp:fast"]
-            if _compilerSupports(self.compiler, ["/std:c11"]):
-                cargs.append("/std:c11")
-            cargs.append(
-                "/openmp:llvm" if _compilerSupports(self.compiler, ["/openmp:llvm"]) else "/openmp"
-            )
-            for ext in self.extensions:
-                ext.extra_compile_args = list(cargs)
-                ext.extra_link_args = []
-                if portable:
-                    ext.define_macros = list(ext.define_macros) + [("FASTMIXTURE2_DISPATCH", "1")]
-            super().build_extensions()
-            return
-
         cargs = ["-O3", "-ffast-math"]
+        if _compilerSupports(self.compiler, ["-O3", "-ffast-math", "-fno-finite-math-only"]):
+            cargs.append("-fno-finite-math-only")
         largs = ["-lm"]
         macros = []
         if portable:
@@ -89,12 +70,13 @@ class BuildExt(build_ext):
                 os.environ.get("CONDA_PREFIX"),
                 "/opt/homebrew/opt/libomp",
                 "/usr/local/opt/libomp",
-                "/opt/local/lib/libomp",
             ]
-            for prefix in prefixes:
-                if prefix and (Path(prefix) / "include" / "omp.h").is_file():
-                    cargs.append(f"-I{prefix}/include")
-                    largs += [f"-L{prefix}/lib", f"-Wl,-rpath,{prefix}/lib"]
+            dirs = [(Path(p) / "include", Path(p) / "lib") for p in prefixes if p]
+            dirs.append((Path("/opt/local/include/libomp"), Path("/opt/local/lib/libomp")))
+            for inc, lib in dirs:
+                if (inc / "omp.h").is_file():
+                    cargs.append(f"-I{inc}")
+                    largs += [f"-L{lib}", f"-Wl,-rpath,{lib}"]
                     break
         else:
             cargs.append("-fopenmp")
@@ -106,7 +88,7 @@ class BuildExt(build_ext):
                 if sys.platform == "darwin":
                     link += ["-framework", "Accelerate"]
                 elif sys.platform.startswith("linux"):
-                    link.append("-ldl")
+                    link += ["-ldl", "-pthread"]
             ext.define_macros = list(ext.define_macros) + macros
             ext.extra_compile_args = list(cargs)
             ext.extra_link_args = link

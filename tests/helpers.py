@@ -4,7 +4,6 @@ __author__ = "Jonas Meisner"
 
 import gzip
 import os
-import sys
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -35,13 +34,8 @@ def cudaEmpty(*args, **kwargs):
     return np.empty(*args, **kwargs).view(_CudaArray)
 
 
-### Allocate one zero-filled planner test buffer
-def cudaZeros(*args, **kwargs):
-    return np.zeros(*args, **kwargs).view(_CudaArray)
-
-
 ### Record host-side CUDA event synchronization in planner tests
-class FakeEvent:
+class _FakeEvent:
     def __init__(self, disable_timing=True):
         self.recorded = 0
         self.synced = 0
@@ -73,7 +67,7 @@ class FakeStream:
 
 
 ### Track planner allocations without reserving device memory
-def cudaMemory(free, total, *, device_attrs=None):
+def cudaMemory(free, total):
     def empty(shape, dtype=np.float64):
         dims = (int(shape),) if isinstance(shape, (int, np.integer)) else tuple(shape)
         dt = np.dtype(dtype)
@@ -86,7 +80,7 @@ def cudaMemory(free, total, *, device_attrs=None):
 
     pool = SimpleNamespace(free_all_blocks=MagicMock())
     pinned = SimpleNamespace(free_all_blocks=MagicMock())
-    attrs = {} if device_attrs is None else dict(device_attrs)
+    attrs = {}
     runtime = SimpleNamespace(
         memGetInfo=lambda: (free[0], total),
         deviceSynchronize=lambda: None,
@@ -117,10 +111,10 @@ def cudaMemory(free, total, *, device_attrs=None):
 
 
 ### Build a mock CuPy namespace with memory pools and runtime stubs
-def fakeCupy(free=16 << 30, total=16 << 30, *, array_empty=False, device_attrs=None, **overrides):
+def fakeCupy(free=16 << 30, total=16 << 30, *, array_empty=False, **overrides):
     pool = MagicMock()
     pinned = MagicMock()
-    attrs = {} if device_attrs is None else dict(device_attrs)
+    attrs = {}
     runtime = SimpleNamespace(
         memGetInfo=lambda: (free, total),
         deviceSynchronize=lambda: None,
@@ -131,7 +125,7 @@ def fakeCupy(free=16 << 30, total=16 << 30, *, array_empty=False, device_attrs=N
         memory=SimpleNamespace(OutOfMemoryError=MemoryError),
         Device=lambda _i=0: SimpleNamespace(id=0, attributes=attrs),
         Stream=FakeStream,
-        Event=FakeEvent,
+        Event=_FakeEvent,
         alloc_pinned_memory=lambda n: bytearray(n),
     )
     ns = SimpleNamespace(
@@ -140,7 +134,7 @@ def fakeCupy(free=16 << 30, total=16 << 30, *, array_empty=False, device_attrs=N
         empty_like=(lambda x, dtype=None: cudaEmpty(x.shape, x.dtype if dtype is None else dtype))
         if array_empty
         else np.empty_like,
-        zeros=cudaZeros if array_empty else np.zeros,
+        zeros=(lambda *a, **kw: np.zeros(*a, **kw).view(_CudaArray)) if array_empty else np.zeros,
         zeros_like=np.zeros_like,
         asarray=(lambda x, dtype=None: np.asarray(x, dtype=dtype).view(_CudaArray))
         if array_empty
@@ -168,7 +162,7 @@ def fakeCupy(free=16 << 30, total=16 << 30, *, array_empty=False, device_attrs=N
 ### Load CuPy for a CUDA test and always release device pools on exit
 @contextmanager
 def cudaSession():
-    cp = loadCupy()
+    cp = _loadCupy()
     try:
         yield cp
     finally:
@@ -219,7 +213,7 @@ def supervisedQ(cp, Q, y):
 
 
 ### Compute dense float64 SQP score, curvature, gradient, and packed Hessian
-def referenceSqpStats(X, P, Q, q_side, gl=False, fold=None, clip=None):
+def referenceSqpStats(X, P, Q, q_side, gl=False, clip=None):
     P64 = np.asarray(P, dtype=np.float64)
     Q64 = np.asarray(Q, dtype=np.float64)
     h = P64 @ Q64.T
@@ -244,10 +238,6 @@ def referenceSqpStats(X, P, Q, q_side, gl=False, fold=None, clip=None):
         miss = X == 9
         s = np.where(miss, 0.0, s)
         w = np.where(miss, 0.0, w)
-    if fold is not None:
-        m = foldMask(h.shape, *fold)
-        s = np.where(m, 0.0, s)
-        w = np.where(m, 0.0, w)
     x = P64 if q_side else Q64
     i, j = np.triu_indices(x.shape[1])
     grad = (s.T if q_side else s) @ x
@@ -289,8 +279,7 @@ def makeFixture():
     G = rng.binomial(2, p_true @ q_true.T).astype(np.uint8)
     P = rng.uniform(0.2, 0.8, (M, K))
     Q = rng.dirichlet(np.ones(K), N)
-    block = np.arange(0, M, 2, dtype=np.uint32)
-    return M, N, K, G, P, Q, block
+    return M, N, K, G, P, Q
 
 
 ### Encode one decoded test matrix with PLINK BED codes
@@ -305,10 +294,9 @@ def packGenotypes(G):
 
 
 ### Write one packed test matrix as a PLINK trio
-def writePlink(pfx, G, fam=None, bim=None):
+def writePlink(pfx, G, bim=None):
     M, N = G.shape
-    if fam is None:
-        fam = "".join(f"F{i} I{i} 0 0 0 -9\n" for i in range(N))
+    fam = "".join(f"F{i} I{i} 0 0 0 -9\n" for i in range(N))
     if bim is None:
         bim = "".join(f"1 rs{i} 0 {i + 1} A C\n" for i in range(M))
     pfx.with_suffix(".fam").write_text(fam)
@@ -324,9 +312,7 @@ def foldMask(shape, fold, folds, seed):
         x = (x ^ (x >> 30)) * np.uint64(0xBF58476D1CE4E5B9)
         x = (x ^ (x >> 27)) * np.uint64(0x94D049BB133111EB)
     x ^= x >> 31
-    if sys.platform == "win32":
-        group = x % np.uint64(folds)
-    elif folds <= 1 << 32:
+    if folds <= 1 << 32:
         low = (x & np.uint64(0xFFFFFFFF)) * np.uint64(folds)
         group = ((x >> 32) * np.uint64(folds) + (low >> 32)) >> 32
     else:
@@ -451,7 +437,7 @@ def bootstrapStep(G, P, Q, u, w, fixed=False, y=None):
 
 
 ### Load CUDA for device tests or report a missing device
-def loadCupy():
+def _loadCupy():
     try:
         return gpu._loadCupy()
     except ValueError as err:

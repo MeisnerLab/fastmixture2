@@ -328,7 +328,6 @@ class SubsetCudaTest(unittest.TestCase):
                     patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
                     patch.object(gpu, "sqpRun", side_effect=fit),
                     patch.object(app, "saveCheckpoint", wraps=app.saveCheckpoint) as save,
-                    patch.object(shared, "countPackedRows", wraps=shared.countPackedRows),
                     redirect_stdout(console),
                 ):
                     app.main(args)

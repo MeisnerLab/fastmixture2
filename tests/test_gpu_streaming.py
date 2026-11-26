@@ -1118,7 +1118,7 @@ class StreamedCvAndCacheCudaTest(unittest.TestCase):
 
     def test_cuda_cv_kernels_match_cpu_for_both_inputs(self):
         with cudaSession() as cp:
-            _, _, _, G_base, P_base, Q_base, _ = makeFixture()
+            _, _, _, G_base, P_base, Q_base = makeFixture()
             geno = G_base[:37, :19].copy()
             geno[::7, ::5] = 9
             packed = packGenotypes(geno)

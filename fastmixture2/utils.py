@@ -323,7 +323,7 @@ def _tempFile(pth, suffix=".tmp"):
     pth = os.path.abspath(pth)
     dr = os.path.dirname(pth)
     os.makedirs(dr, exist_ok=True)
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
     while True:
         tmp = os.path.join(dr, f".{os.path.basename(pth)}.{uuid.uuid4().hex}{suffix}")
         try:
@@ -360,7 +360,9 @@ def _plinkRowCount(pth, fields, name, ref=None):
     last = "\n"
     try:
         with (
-            open(pth, "r", buffering=1024 * 1024) if ref is None else TextIOWrapper(BytesIO(ref))
+            open(pth, "r", buffering=1024 * 1024, encoding="utf-8")
+            if ref is None
+            else TextIOWrapper(BytesIO(ref), encoding="utf-8")
         ) as src:
             while block := src.read(1 << 20):
                 bad = shared.textRows(block, state, fields)
@@ -386,7 +388,12 @@ def _sameSamples(a, b, raw=None):
         else:
             if not src.read(1):
                 return
-    with open(a) if raw is None else TextIOWrapper(BytesIO(raw)) as ref, open(b) as src:
+    with (
+        open(a, encoding="utf-8")
+        if raw is None
+        else TextIOWrapper(BytesIO(raw), encoding="utf-8") as ref,
+        open(b, encoding="utf-8") as src,
+    ):
         for i, (x, y) in enumerate(zip_longest(ref, src), start=1):
             if x is None or y is None:
                 raise ValueError(f"PLINK sample counts differ in {b}")
@@ -569,7 +576,7 @@ def _localPlink(pfx, sizes, N, run):
 ### Stream concatenated BIM metadata in the supplied file order
 def _bimLines(bfile):
     for pfx in plink.prefixes(bfile):
-        with open(f"{pfx}.bim", buffering=1024 * 1024) as src:
+        with open(f"{pfx}.bim", buffering=1024 * 1024, encoding="utf-8") as src:
             yield from src
 
 
@@ -636,10 +643,10 @@ def bootBlock(bfile, M, block=None):
     if count != M:
         raise ValueError("PLINK .bim marker count does not match the genotype matrix")
     if block is None:
-        if span <= 0.0 or n_int == 0:
+        if not np.isfinite(span) or span <= 0.0 or n_int == 0:
             raise ValueError("PLINK .bim lacks a genetic map. Use --bootstrap-block in SNPs")
-        block = round(1.0 + defaults.BOOT_BLOCK_CM * n_int / span)
-        block = min(M, max(1, block))
+        val = 1.0 + defaults.BOOT_BLOCK_CM * n_int / span
+        block = M if not np.isfinite(val) or val >= M else max(1, round(val))
     return block, tuple(chrom)
 
 
@@ -781,24 +788,15 @@ def _openLikelihoodCache(cache, key, run=None, mounts=None):
         except (EOFError, OSError, OverflowError, TypeError, ValueError):
             return None
     try:
-        if _likelihoodCacheKey(cache, mounts) != cache_key:
-            mm = getattr(L, "_mmap", None)
-            if mm is not None:
-                with suppress(OSError):
-                    mm.close()
-            return None
+        valid = _likelihoodCacheKey(cache, mounts) == cache_key
     except OSError:
-        mm = getattr(L, "_mmap", None)
-        if mm is not None:
-            with suppress(OSError):
-                mm.close()
-        return None
+        valid = False
     if not isinstance(L, np.ndarray):
         close = getattr(L, "close", None)
         if close is not None:
             close()
         return None
-    if L.dtype != np.float32 or L.shape != shape or not L.flags.c_contiguous:
+    if not valid or L.dtype != np.float32 or L.shape != shape or not L.flags.c_contiguous:
         mm = getattr(L, "_mmap", None)
         if mm is not None:
             with suppress(OSError):
@@ -1276,7 +1274,7 @@ def sampleRows(bfile=None, beagle=None):
         raise ValueError("Sample metadata require exactly one genotype source")
     if bfile is not None:
         pth = f"{plink.prefixes(bfile)[0]}.fam"
-        with open(pth, "r", buffering=1024 * 1024) as src:
+        with open(pth, "r", buffering=1024 * 1024, encoding="utf-8") as src:
             for i, line in enumerate(src, start=1):
                 fields = line.split(None, 2)
                 if len(fields) < 2:
@@ -1338,7 +1336,7 @@ def _isProjectionHeader(header):
 
 ### Read plain or FID/IID-annotated supervision labels
 def readSupervision(pth, N, rows=None):
-    with open(pth, "r", buffering=1024 * 1024) as src:
+    with open(pth, "r", buffering=1024 * 1024, encoding="utf-8") as src:
         header, skip, _ = _readTextHeader(src)
         info = len(header) >= 2 and tuple(x.upper() for x in header[:2]) == ("FID", "IID")
         if info:
@@ -1412,7 +1410,7 @@ def _alignProjection(text, P, ref, skip, allow_ambiguous, fast):
 
 ### Read plain or SNP/A1/A2-annotated ancestral frequencies
 def readProjection(pth, M, K, rows=None, allow_ambiguous=False):
-    with open(pth, "r", buffering=1024 * 1024) as src:
+    with open(pth, "r", buffering=1024 * 1024, encoding="utf-8") as src:
         return _readProjection(src, _readTextHeader(src), M, K, rows, allow_ambiguous)
 
 
@@ -1898,7 +1896,7 @@ def _projectP(G, f, Q):
                 e = min(b + step, M)
                 p = P[b:e]
                 svd.packedProducts(
-                    None if B is None else (B if rows is not None else B[b:e]),
+                    None if B is None else B[b:e],
                     f[b:e],
                     p,
                     A,
@@ -1987,7 +1985,7 @@ def _atomicText(pth, write, *args, **kwargs):
     pth = os.path.abspath(pth)
     fd, tmp = _tempFile(pth)
     try:
-        with os.fdopen(fd, "w", buffering=8 * 1024 * 1024) as out:
+        with os.fdopen(fd, "w", buffering=8 * 1024 * 1024, encoding="utf-8") as out:
             write(out, *args, **kwargs)
             out.flush()
             _fsyncFd(out.fileno())
@@ -2147,7 +2145,7 @@ def _svdSketch(G, f, M, N, L, chunk, power, rng, s):
                     if mode < 2:
                         tmp.fill(0.0)
                     svd.packedProducts(
-                        None if B is None else (B if rows is not None else B[b:e]),
+                        None if B is None else B[b:e],
                         f[b:e],
                         A[b:e],
                         rhs,

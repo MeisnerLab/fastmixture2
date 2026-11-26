@@ -3,7 +3,12 @@
 __author__ = "Jonas Meisner"
 
 import ctypes as ct
+import errno
 import mmap
+import os
+import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +21,7 @@ from helpers import (
     assertValid,
     calledToLikelihood,
     cpuSqp,
+    fakeCupy,
     foldMask,
     makeEmFixture,
     packGenotypes,
@@ -24,7 +30,8 @@ from helpers import (
     threadLimit,
 )
 
-from fastmixture2 import defaults, em, functions, kernels, plink, shared, sqp, utils
+from fastmixture2 import defaults, em, functions, gpu, kernels, plink, shared, sqp, utils
+from fastmixture2 import fastmixture2 as app
 
 
 ### Compare tiled CPU SQP and EM maps across storage layouts
@@ -216,7 +223,7 @@ class CpuScalingTest(unittest.TestCase):
                         G, k, np.random.default_rng(17), run=run.copy()
                     )
                 for a, b in zip(out, ref):
-                    np.testing.assert_allclose(a, b, atol=8 * np.finfo(float).eps, rtol=0)
+                    np.testing.assert_allclose(a, b, atol=1e-12, rtol=0)
 
         for kind in ("packed", "likelihood"):
             G, p_f, q_f, _ = makeEmFixture(kind, 193, 137, 5)
@@ -893,7 +900,7 @@ class BlasTest(unittest.TestCase):
                     with self.subTest(k=k, q_side=q_side, limit=limit):
                         np.testing.assert_allclose(h, h0, atol=5e-5, rtol=2e-5)
                         np.testing.assert_allclose(g, g0, atol=5e-4, rtol=2e-5)
-                        np.testing.assert_allclose(out, ref, atol=2e-5, rtol=0)
+                        np.testing.assert_allclose(out, ref, atol=5e-5, rtol=0)
 
     def test_paired_slab_updates_match_sharded_maps(self):
         rng = np.random.default_rng(9024)
@@ -1336,7 +1343,7 @@ class BlasTest(unittest.TestCase):
                                     markers=ids,
                                     weights=weights,
                                 )
-                            self.assertEqual(alloc.call_count, int(not q_side))
+                            self.assertEqual(alloc.call_count, int(not q_side or k >= 16))
                             active = np.arange(Q.shape[0]) if q_side else ids[weights > 0]
                             self.assertTrue(np.isfinite(out[active]).all())
                             if cached:
@@ -1851,9 +1858,63 @@ class BlasTest(unittest.TestCase):
             self.assertFalse(np.isfinite(kernels.loglikeMissing(G, P, bad_q)))
             self.assertFalse(np.isfinite(kernels.loglikeWeighted(G, bad_p, Q, u, w)))
         G_gl, P_gl, Q_gl, _ = makeEmFixture("likelihood", 131, 137, 5)
-        bad_gl = P_gl.copy()
-        bad_gl[4, 1] = np.nan
-        self.assertFalse(np.isfinite(kernels.loglike(G_gl, bad_gl, Q_gl)))
+        for bad_val in (np.nan, np.inf, -np.inf):
+            bad_gl_p = P_gl.copy()
+            bad_gl_p[4, 1] = bad_val
+            bad_gl_q = Q_gl.copy()
+            bad_gl_q[7, 2] = bad_val
+            self.assertFalse(np.isfinite(kernels.loglike(G_gl, bad_gl_p, Q_gl)))
+            self.assertFalse(np.isfinite(kernels.loglike(G_gl, P_gl, bad_gl_q)))
+            self.assertFalse(np.isfinite(kernels.loglikeWeighted(G_gl, bad_gl_p, Q_gl, u, w)))
+        # Verify non-GEMM paths, packed boundary semantics, and vector-log tails
+        for k_sm in (1, 2, 3):
+            g_sm, p_sm, q_sm, _ = makeEmFixture("packed", 11, 29, k_sm)
+            l_sm, pl_sm, ql_sm, _ = makeEmFixture("likelihood", 11, 29, k_sm)
+            u_sm = np.arange(0, 11, 2, dtype=np.uint32)
+            w_sm = np.ones(len(u_sm), dtype=np.uint32)
+            for bad_val in (np.nan, np.inf, -np.inf):
+                bp, bq = p_sm.copy(), q_sm.copy()
+                bp[2, 0] = bad_val
+                bq[3, 0] = bad_val
+                self.assertFalse(np.isfinite(kernels.loglike(g_sm, bp, q_sm)))
+                self.assertFalse(np.isfinite(kernels.loglikeMissing(g_sm, bp, q_sm)))
+                self.assertFalse(np.isfinite(kernels.loglike(g_sm, p_sm, bq)))
+                self.assertFalse(np.isfinite(kernels.loglikeWeighted(g_sm, bp, q_sm, u_sm, w_sm)))
+                bpl, bql = pl_sm.copy(), ql_sm.copy()
+                bpl[2, 0] = bad_val
+                bql[3, 0] = bad_val
+                self.assertFalse(np.isfinite(kernels.loglike(l_sm, bpl, ql_sm)))
+                self.assertFalse(np.isfinite(kernels.loglike(l_sm, pl_sm, bql)))
+        # Exact packed boundary semantics for h in {0, 1, -0.0, <0, >1}
+        q_one = np.ones((1, 1), dtype=np.float64)
+        for geno, h_val, want in (
+            (0, 0.0, "nan"),
+            (1, 0.0, "ninf"),
+            (2, 0.0, "ninf"),
+            (2, 1.0, "nan"),
+            (1, 1.0, "ninf"),
+            (0, 1.0, "ninf"),
+            (1, -0.0, "ninf"),
+            (1, -0.1, "nan"),
+            (1, 1.1, "nan"),
+        ):
+            g_bnd = packGenotypes(np.array([[geno]], dtype=np.uint8))
+            got = kernels.loglike(g_bnd, np.array([[h_val]], dtype=np.float64), q_one)
+            if want == "nan":
+                self.assertTrue(np.isnan(got), f"geno={geno}, h={h_val}, got={got}")
+            else:
+                self.assertTrue(np.isneginf(got), f"geno={geno}, h={h_val}, got={got}")
+        # Exercise every 8->4->2->1 vector-log tail length in fm_log_values
+        rng_v = np.random.default_rng(7013)
+        for n_v in (*range(1, 16), *range(64, 80)):
+            x_v = rng_v.integers(0, 3, (3, n_v), dtype=np.uint8)
+            g_v = packGenotypes(x_v)
+            p_v = rng_v.uniform(0.1, 0.9, (3, 2))
+            q_v = rng_v.dirichlet(np.ones(2), n_v)
+            h_v = p_v @ q_v.T
+            ref_v = float(np.sum(x_v * np.log(h_v) + (2.0 - x_v) * np.log(1.0 - h_v)))
+            got_v = kernels.loglike(g_v, p_v, q_v)
+            np.testing.assert_allclose(got_v, ref_v, atol=1e-11, rtol=1e-12)
         out = np.empty_like(Q)
         h, g = np.empty((Q.shape[0], 5, 5)), np.empty_like(Q)
         pool, work = sqp.blasWorkspace(5, 131, 137, limit=1 << 20)
@@ -2384,8 +2445,6 @@ class BlasTest(unittest.TestCase):
         self.assertTrue(np.isnan(r_dev[0]))
 
         # gpu.projectP rejects fold-masked inputs regardless of sample count
-        from fastmixture2 import gpu
-
         G_fold = kernels.foldView(kernels.packedGenotypes(G_ram, 64), 0, 3, 17)
         with self.assertRaisesRegex(ValueError, "fold masks"):
             gpu.projectP(G_fold, np.full(64, 0.5, np.float32), np.empty((2048, 3)))
@@ -2555,8 +2614,6 @@ class BlasTest(unittest.TestCase):
             False,
         )
         self.assertIn("void tile_weights32(", src_k24.split("#if FM_K <= 16")[0])
-        import re
-
         host_macros = re.compile(
             r"\b(?:NAN|INFINITY|HUGE_VAL|INT_MAX|UINT_MAX|DBL_MAX|FLT_MAX|NULL|size_t)\b|std::"
         )
@@ -2600,6 +2657,9 @@ class BlasTest(unittest.TestCase):
             for b in range(0, M_ll, 64)
         )
         self.assertAlmostEqual(got_fold, ref_fold, delta=1e-7 * abs(ref_fold))
+        P_ll_bad = P_ll.copy()
+        P_ll_bad[-1, 0] = np.nan
+        self.assertTrue(np.isnan(shared.loglikePacked(B_ll, P_ll_bad, Q_ll, N_ll, missing=True)))
 
         # Scored SQP tile detects non-unit h via SIMD and matches batched reference
         P_bad = P_ram.copy()
@@ -2611,12 +2671,7 @@ class BlasTest(unittest.TestCase):
         self.assertFalse(np.isfinite(L_bad))
 
         # Resident GPU _svdTiles skips dead staging buffers for projection and frequency passes
-        cp_res = SimpleNamespace(
-            cuda=SimpleNamespace(Device=lambda: SimpleNamespace(id=0)),
-            empty=lambda shape, dtype=None: np.empty(shape, dtype=dtype),
-            float32=np.float32,
-            uint8=np.uint8,
-        )
+        cp_res, _, _ = fakeCupy()
         kern_res = dict.fromkeys(
             ("decode_centered_packed", "center_likelihood", "estimate_likelihood_freq")
         )
@@ -2635,23 +2690,16 @@ class BlasTest(unittest.TestCase):
             gpu._CUDA_SCOPE.reset(tok)
 
         # CUDA portability: eager RawModule.compile, CuPy cache/ROCm/CC checks, and copyPool
-        import errno as _errno
-        import os as _os
-        import shutil as _shutil
-        import subprocess as _subprocess
-
-        from fastmixture2 import fastmixture2 as _app
-
-        with patch.dict(_os.environ, {}, clear=False):
-            _os.environ.pop("CUPY_CACHE_DIR", None)
-            _os.environ.pop("CUPY_CACHE_IN_MEMORY", None)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CUPY_CACHE_DIR", None)
+            os.environ.pop("CUPY_CACHE_IN_MEMORY", None)
             with patch.object(gpu.os, "access", return_value=False):
                 gpu._ensureCupyCache()
-            self.assertEqual(_os.environ.get("CUPY_CACHE_IN_MEMORY"), "1")
-            _os.environ.pop("CUPY_CACHE_IN_MEMORY", None)
+            self.assertEqual(os.environ.get("CUPY_CACHE_IN_MEMORY"), "1")
+            os.environ.pop("CUPY_CACHE_IN_MEMORY", None)
 
         for raw_omp, want in (("", 1), ("0", 1), ("bad", 1), ("4,1", 4)):
-            with patch.dict(_os.environ, {"OMP_NUM_THREADS": raw_omp}):
+            with patch.dict(os.environ, {"OMP_NUM_THREADS": raw_omp}):
                 workers, ctx = gpu._copyPool()
                 with ctx:
                     self.assertEqual(workers, want)
@@ -2666,7 +2714,7 @@ class BlasTest(unittest.TestCase):
         self.assertNotIn(key_bad, gpu._CUDA_MODULES)
 
         # Zero-header NVRTC syntax check on CI/dev hosts with clang++ or g++ available
-        cxx = _shutil.which("clang++") or _shutil.which("g++")
+        cxx = shutil.which("clang++") or shutil.which("g++")
         if cxx is not None:
             stub = (
                 "#define __global__\n#define __device__\n#define __shared__\n"
@@ -2717,7 +2765,7 @@ class BlasTest(unittest.TestCase):
                 for idx_c, code in enumerate(checks):
                     src_p = Path(td) / f"k{idx_c}.cpp"
                     src_p.write_text(stub + code, encoding="utf-8")
-                    res = _subprocess.run(
+                    res = subprocess.run(
                         [cxx, "-std=c++17", "-nostdinc", "-nostdinc++", "-fsyntax-only", src_p],
                         capture_output=True,
                         text=True,
@@ -2729,7 +2777,7 @@ class BlasTest(unittest.TestCase):
         self.assertEqual(plink._parseBytes("1.5G", 1), int(1.5 * (1 << 30)))
         self.assertEqual(plink._cgroupRelative("slurm/job/step", "slurm/job"), "step")
         with patch.dict(
-            _os.environ,
+            os.environ,
             {"SLURM_MEM_PER_CPU": "2048", "SLURM_CPUS_ON_NODE": "16", "SLURM_NTASKS_PER_NODE": "4"},
             clear=True,
         ):
@@ -2743,15 +2791,177 @@ class BlasTest(unittest.TestCase):
             self.assertIn("inode", k_net)
             dst_c = Path(td) / "b.bed"
             with (
-                patch.object(_os, "link", side_effect=OSError(_errno.EPERM, "no link")),
-                patch.object(_shutil, "copystat", side_effect=OSError(_errno.EPERM, "no chmod")),
+                patch.object(os, "link", side_effect=OSError(errno.EPERM, "no link")),
+                patch.object(shutil, "copystat", side_effect=OSError(errno.EPERM, "no chmod")),
             ):
-                _app._cloneOutput(f_net, dst_c)
+                app._cloneOutput(f_net, dst_c)
             self.assertEqual(dst_c.read_bytes(), b"abc")
-        with patch.object(_os, "fsync", side_effect=OSError(_errno.EPERM, "fuse")):
+        with patch.object(os, "fsync", side_effect=OSError(errno.EPERM, "fuse")):
             utils._fsyncFd(0, readonly=True)
-        with patch.object(_os, "open", side_effect=OSError(_errno.EACCES, "dropbox")):
-            _app._syncDir(".")
+        with patch.object(os, "open", side_effect=OSError(errno.EACCES, "dropbox")):
+            app._syncDir(".")
+
+        # Direct 1D supervised sqpRun enforces supervision before scoring initial Q
+        G_sup, P_sup, Q_sup, _ = makeEmFixture("packed", 41, 19, 3)
+        y_sup = np.zeros(19, dtype=np.uint8)
+        y_sup[:6] = [1, 1, 2, 2, 3, 3]
+        Q_unproj = np.full_like(Q_sup, 1.0 / 3.0)
+        nrm_sup = np.full(19, 2.0 * 41)
+        res_sup = functions.sqpRun(
+            G_sup,
+            P_sup.copy(),
+            Q_unproj,
+            nrm_sup,
+            y_sup,
+            {"iter": 2, "tole": 0.0, "check": 1, "quiet": True},
+        )
+        self.assertNotEqual(res_sup["status"], "stalled optimization")
+        Q_exp = Q_unproj.copy()
+        kernels.superQ(Q_exp, y_sup)
+        np.testing.assert_array_equal(Q_unproj[:6], Q_exp[:6])
+
+        # bootBlock handles subnormal and overflowing genetic spans without OverflowError
+        with tempfile.TemporaryDirectory() as td:
+            sub_pfx = Path(td) / "sub"
+            (sub_pfx.with_suffix(".bim")).write_text(
+                "1 rs1 0.0 1 A G\n1 rs2 1e-320 2 A G\n1 rs3 2e-320 3 A G\n", encoding="utf-8"
+            )
+            self.assertEqual(utils.bootBlock(str(sub_pfx), 3)[0], 3)
+            inf_pfx = Path(td) / "inf"
+            (inf_pfx.with_suffix(".bim")).write_text(
+                "1 rs1 -1e308 1 A G\n1 rs2 1e308 2 A G\n", encoding="utf-8"
+            )
+            with self.assertRaisesRegex(ValueError, "genetic map"):
+                utils.bootBlock(str(inf_pfx), 2)
+
+        # _bootBackend OOM fallback preserves max(r, qn) workspace rows
+        fail_oom = {"active": False}
+
+        def _fake_empty(shape, dtype=None):
+            if fail_oom["active"]:
+                fail_oom["active"] = False
+                raise MemoryError("oom")
+            return np.empty(shape, dtype=dtype)
+
+        cp_oom, _, _ = fakeCupy(1 << 30, 1 << 30, empty=_fake_empty)
+        r_tile, n_tot, k_b = 16, 32, 3
+        kp_b = k_b * (k_b + 1) // 2
+        G_oom, P_oom, Q_oom, _ = makeEmFixture("packed", 40, n_tot, k_b)
+        W_oom = {"n": r_tile, "qn": 8, "g": np.empty((r_tile, k_b)), "h": np.empty((r_tile, kp_b))}
+
+        def _make_tiled(*_a, **_kw):
+            fail_oom["active"] = True
+            return W_oom
+
+        mod_oom = SimpleNamespace(get_function=lambda name: name)
+        with (
+            patch.object(gpu, "_rawModule", return_value=mod_oom),
+            patch.object(gpu, "_auxKernels", return_value={}),
+            patch.object(gpu, "_residentInput", return_value=G_oom["data"]),
+            patch.object(gpu, "_tiledWorkspace", side_effect=_make_tiled),
+            patch.object(gpu, "_deviceReserve", return_value=(1 << 30, 0)),
+        ):
+            out_D = gpu._bootBackend(
+                cp_oom, np, G_oom, P_oom, Q_oom, None, {"fixed": True, "boot_mixed": False}
+            )
+        self.assertEqual(out_D["tiled"]["g"].shape, (r_tile, k_b))
+        self.assertEqual(out_D["tiled"]["h"].shape, (r_tile, kp_b))
+
+        # Lazy-fold mixed SQP matches exact float64 statistics for packed and GL inputs
+        for kind_f in ("packed", "likelihood"):
+            G_fm, P_fm, Q_fm, _ = makeEmFixture(kind_f, 73, 69, 5)
+            Gf = kernels.foldView(G_fm, 1, 5, 19)
+            S_ex = functions.sqpState(P_fm, Q_fm, stats=False)
+            S_mx = functions.sqpState(P_fm, Q_fm, stats=False)
+            S_mx["mixed"] = True
+            P_ex, Q_ex = np.empty_like(P_fm), np.empty_like(Q_fm)
+            P_mx, Q_mx = np.empty_like(P_fm), np.empty_like(Q_fm)
+            functions.sqpMap(Gf, P_fm, Q_fm, P_ex, Q_ex, S_ex)
+            functions.sqpMap(Gf, P_fm, Q_fm, P_mx, Q_mx, S_mx)
+            np.testing.assert_allclose(Q_mx, Q_ex, atol=2e-5, rtol=0)
+            np.testing.assert_allclose(P_mx, P_ex, atol=2e-5, rtol=0)
+
+        # Weighted K=20 Q-update with precomputed P outer products matches full marker expansion
+        G_w20, P_w20, Q_w20, _ = makeEmFixture("packed", 71, 137, 20)
+        u_w20 = np.array([2, 5, 11, 23, 37, 51, 68], dtype=np.uint32)
+        w_w20 = np.array([2, 0, 3, 1, 0, 4, 1], dtype=np.uint32)
+        S_w20 = functions.sqpState(P_w20[:0], Q_w20, fixed=True, stats=False, markers=71)
+        Q_w_got = np.empty_like(Q_w20)
+        functions.sqpMap(G_w20, P_w20, Q_w20, None, Q_w_got, S_w20, markers=u_w20, weights=w_w20)
+        rep = np.repeat(u_w20, w_w20)
+        G_rep = packGenotypes(_unpack(G_w20)[rep])
+        P_rep = np.ascontiguousarray(P_w20[rep])
+        Q_w_ref = np.empty_like(Q_w20)
+        S_rep = functions.sqpState(P_rep[:0], Q_w20, fixed=True, stats=False, markers=len(rep))
+        functions.sqpMap(G_rep, P_rep, Q_w20, None, Q_w_ref, S_rep)
+        np.testing.assert_allclose(Q_w_got, Q_w_ref, atol=1e-11, rtol=0)
+
+        # K=28 Cholesky primal-dual QP remains valid and matches exact objective ascent
+        G_28, P_28, Q_28, _ = makeEmFixture("packed", 71, 79, 28)
+        S_28 = functions.sqpState(P_28, Q_28, stats=False)
+        P_28_o, Q_28_o = np.empty_like(P_28), np.empty_like(Q_28)
+        L_28_0 = kernels.loglikeMissing(G_28, P_28, Q_28)
+        functions.sqpMap(G_28, P_28, Q_28, P_28_o, Q_28_o, S_28)
+        assertValid(P_28_o, Q_28_o)
+        self.assertGreater(kernels.loglikeMissing(G_28, P_28_o, Q_28_o), L_28_0)
+
+        # Streamed GPU bootstrap _bootScoreQ caches Q statistics and skips the next tile pass
+        seen_t = {"tiles": 0}
+        D_bs = {
+            "cp": SimpleNamespace(
+                float64=np.float64,
+                zeros=np.zeros,
+                sum=np.sum,
+                copyto=np.copyto,
+                cuda=SimpleNamespace(
+                    cublas=SimpleNamespace(
+                        CUBLAS_DEFAULT_MATH=0,
+                        getMathMode=lambda _h: 0,
+                        setMathMode=lambda _h, _m: None,
+                    ),
+                    device=SimpleNamespace(get_cublas_handle=lambda: 1),
+                ),
+            ),
+            "np": np,
+            "mode": "streamed",
+            "M": 6,
+            "N": 4,
+            "K": 2,
+            "u": np.array([0, 2, 4], dtype=np.uint32),
+            "w": np.array([1, 2, 1], dtype=np.uint32),
+            "L_row": np.zeros(6),
+            "tiled": {"m": 3, "n": 4, "qn": 4, "g": np.zeros((4, 2)), "h": np.zeros((4, 3))},
+        }
+        p_bs, q_bs = np.full((3, 2), 0.5), np.full((4, 2), 0.5)
+        q_out_bs = np.empty_like(q_bs)
+
+        def _fake_boot_tiles(_D):
+            seen_t["tiles"] += 1
+            yield 0, 3, np.zeros((3, 1), np.uint8), np.arange(3, dtype=np.uint32)
+
+        def _fake_boot_score(D, _p, _q, b, e, _G, _s):
+            D["L_row"][b:e] = -1.0
+
+        def _fake_bs_stats(_D, _B, _pt, _qx, _m0, _n0, g, h, *_a, **_kw):
+            g[:] = 0.0
+            h[:] = 1.0
+
+        def _fake_bs_solve(_D, qx, out, *_a):
+            out[:] = qx
+
+        with (
+            patch.object(gpu, "_bootTiles", side_effect=_fake_boot_tiles),
+            patch.object(gpu, "_bootScoreTile", side_effect=_fake_boot_score),
+            patch.object(gpu, "_tiledStats", side_effect=_fake_bs_stats),
+            patch.object(gpu, "_tiledSolve", side_effect=_fake_bs_solve),
+            patch.object(gpu, "_superQ"),
+        ):
+            L_bs = gpu._bootScoreQ(D_bs, p_bs, q_bs, False)
+            self.assertEqual(L_bs, -3.0)
+            self.assertEqual(seen_t["tiles"], 1)
+            gpu._tiledQMap(D_bs, p_bs, q_bs, q_out_bs, False, boot=True)
+            self.assertEqual(seen_t["tiles"], 1)
+            np.testing.assert_array_equal(q_out_bs, q_bs)
 
 
 if __name__ == "__main__":

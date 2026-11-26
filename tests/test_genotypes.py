@@ -15,7 +15,7 @@ from helpers import _unpack, makeFixture, packGenotypes, referenceEmMap, writePl
 from fastmixture2 import defaults, em, kernels, shared, sqp, svd, utils
 from fastmixture2.kernels import isMemoryMapped
 
-M, N, K, G, P, Q, BLOCK = makeFixture()
+M, N, K, G, P, Q = makeFixture()
 
 
 ### Check genotypes, packed kernels, PLINK I/O, and annotated writers
@@ -413,7 +413,7 @@ class GenotypesTest(unittest.TestCase):
                 ref = "\t".join((*head, "POP1", "POP2", "POP3")) + "\n"
                 ref += "".join("\t".join(row) + "\t" + fmt % tuple(a) for row, a in zip(rows, x))
                 expected = Path(dr) / "reference.txt"
-                expected.write_text(ref)
+                expected.write_text(ref, encoding="utf-8")
                 for chunk in (7, 65_536):
                     with self.subTest(writer=save.__name__, chunk=chunk):
                         path = Path(dr) / "matrix.txt"

@@ -20,7 +20,6 @@ from fastmixture2.functions import (
     finishRun,
     logInfo,
     printProgress,
-    simplexBasis,
     startRun,
     zalRestart,
     zalState,
@@ -208,15 +207,26 @@ __device__ __forceinline__ void loglike_impl(
 
 #if FM_K >= 16
 // Share Q slabs across four independent marker reductions
-template <bool likelihood>
+template <bool likelihood, bool weighted = false>
 __device__ __forceinline__ void loglike_shared_impl(
         const void *data, int M, int N, int L,
-        const double *P, const double *Q, double *out) {
+        const double *P, const double *Q, double *out,
+        const unsigned int *s = nullptr, const unsigned int *w = nullptr) {
     const long long first = (long long)blockIdx.x * 4;
     if (first >= M) return;
     const int tid = threadIdx.x %% FM_BLOCK;
     const int group = threadIdx.x / FM_BLOCK;
     const long long m = first + group;
+    unsigned int wm = 1U;
+    if constexpr (weighted) {
+        wm = m < M ? w[m] : 0U;
+    }
+    const bool active = m < M && (!weighted || wm != 0U);
+    long long row = 0;
+    if (active) {
+        if constexpr (weighted) row = (long long)s[m];
+        else row = m;
+    }
     __shared__ double ps[4 * FM_K];
     __shared__ double qs[FM_Q_TILE * (FM_BLOCK + 1)];
     for (int i = threadIdx.x; i < 4 * FM_K; i += 4 * FM_BLOCK) {
@@ -232,8 +242,8 @@ __device__ __forceinline__ void loglike_shared_impl(
         float l0f = 0.0f, l1f = 0.0f, l2f = 0.0f;
         bool obs = false, flat = false;
         if constexpr (likelihood) {
-            if (m < M && n < N) {
-                const float *x = (const float *)data + ((long long)m * N + n) * 3;
+            if (active && n < N) {
+                const float *x = (const float *)data + (row * N + n) * 3;
                 l0f = x[0];
                 if (!signbit(l0f)) {
                     l1f = x[1];
@@ -243,8 +253,8 @@ __device__ __forceinline__ void loglike_shared_impl(
                 }
             }
         } else {
-            geno = (m < M && n < N)
-                ? decode_geno((const unsigned char *)data + (long long)m * L, n) : 9;
+            geno = (active && n < N)
+                ? decode_geno((const unsigned char *)data + row * L, n) : 9;
             obs = geno != 9;
         }
         double h = 0.0;
@@ -266,6 +276,9 @@ __device__ __forceinline__ void loglike_shared_impl(
                     flat ? fmax((double)l0f, 1e-300) : gl_value_prob(l0f, l1f, l2f, h),
                     val, prod, count
                 );
+            } else if constexpr (weighted) {
+                if (!isfinite(h)) val = fm_qnan();
+                else packed_score_group(geno, gl_clamp(h), val, prod, count);
             } else {
                 packed_score_prob(geno, N, h, val, prod, count);
             }
@@ -274,9 +287,42 @@ __device__ __forceinline__ void loglike_shared_impl(
     if (count) val += log(prod);
     extern __shared__ double sh_ll[];
     val = block_sum(val, sh_ll + group * (FM_BLOCK / 32), tid, FM_BLOCK);
-    if (tid == 0 && m < M) out[m] = val;
+    if (tid == 0 && m < M) {
+        if constexpr (weighted) out[m] = active ? (double)wm * val : 0.0;
+        else out[m] = val;
+    }
 }
 #endif
+
+// Count observed alleles or informative likelihood triplets per sample
+template <bool likelihood>
+__device__ __forceinline__ void count_samples_impl(
+        const void *data, int M, int N, int L, double *out) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    const int n = blockIdx.x * 32 + lane;
+    unsigned int count = 0;
+    if (n < N) {
+        for (int m = warp; m < M; m += warps) {
+            if constexpr (likelihood) {
+                const float *x = (const float *)data + ((long long)m * N + n) * 3;
+                if (!signbit(x[0]) && !gl_flat(x)) ++count;
+            } else {
+                const unsigned char *row = (const unsigned char *)data + (long long)m * L;
+                count += (unsigned int)(decode_geno(row, n) != 9);
+            }
+        }
+    }
+    extern __shared__ unsigned int sh_cnt[];
+    sh_cnt[threadIdx.x] = count;
+    __syncthreads();
+    if (warp == 0 && n < N) {
+        unsigned int total = 0;
+        for (int w = 0; w < warps; ++w) total += sh_cnt[w * 32 + lane];
+        out[n] += 2.0 * (double)total;
+    }
+}
 #endif
 """
 
@@ -403,7 +449,7 @@ __device__ void tile_weights_impl(
         }
     }
     const unsigned int row = selected ? rows[m] : m;
-#if %(clip_q)d
+#if !%(likelihood)d
     const int g = decode_geno((const unsigned char *)data + (long long)row * L, n);
     if (g == 9) {
         score[z] = weight[z] = T(0);
@@ -478,15 +524,7 @@ extern "C" __global__ void mask_packed_fold(
 // Count observed alleles in one resident or streamed packed tile
 extern "C" __global__ void count_packed_samples(
         const unsigned char *B, int M, int N, int L, double *out) {
-    const int n = blockIdx.x;
-    if (n >= N) return;
-    double val = 0.0;
-    for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
-        val += decode_geno(B + (long long)m * L, n) == 9 ? 0.0 : 2.0;
-    }
-    extern __shared__ double shared[];
-    val = block_sum(val, shared);
-    if (threadIdx.x == 0) out[n] += val;
+    count_samples_impl<false>(B, M, N, L, out);
 }
 #else
 // Mark held-out likelihood triplets in private device storage
@@ -616,7 +654,7 @@ __device__ __forceinline__ int solve_qp(
 #endif
 
 // Constrain one ancestry row for the selected input model
-#if %(clip_q)d
+#if !%(likelihood)d
 __device__ __forceinline__ void project_q(double *x) {
     double total = 0.0;
     for (int i = 0; i < FM_K; ++i) {
@@ -710,9 +748,7 @@ __device__ __noinline__ void solve_p(
 
 // Keep Q solves separate to preserve native reduced statistics
 __device__ __noinline__ void solve_q(
-        const double *hess, const double *grad,
-        const double *x, const double *basis, double *out) {
-    (void)basis;
+        const double *hess, const double *grad, const double *x, double *out) {
     double tab[FM_Q_SIZE * FM_Q_SIZE];
     double diag[FM_Q_SIZE];
     double tmp[FM_Q_SIZE];
@@ -867,9 +903,8 @@ __device__ __forceinline__ void reduce_stats(
 // Solve one constrained QP and optionally apply the GL trust-region clip
 template <bool q_side, bool trust>
 __device__ __forceinline__ void solve_and_trust(
-        double *H, const double *g, const double *x,
-        const double *basis, double *out) {
-    if constexpr (q_side) solve_q(H, g, x, basis, out);
+        double *H, const double *g, const double *x, double *out) {
+    if constexpr (q_side) solve_q(H, g, x, out);
     else solve_p(H, g, x, out);
     if constexpr (trust) {
         if (trust_proposal(x, out)) {
@@ -884,8 +919,7 @@ template <typename T, bool likelihood, bool q_side, bool accumulate>
 __device__ __forceinline__ void sqp_native(
         const void *__restrict__ data, int M, int N, int L,
         const double *__restrict__ P, const double *__restrict__ Q,
-        const double *__restrict__ basis, double *__restrict__ out,
-        double *__restrict__ hess_out = nullptr) {
+        double *__restrict__ out, double *__restrict__ hess_out = nullptr) {
     const int i = blockIdx.x;
     if (i >= (q_side ? N : M)) return;
     T grad[FM_K] = {0};
@@ -928,7 +962,7 @@ __device__ __forceinline__ void sqp_native(
                     H[k * FM_K + l] = H[l * FM_K + k] = v;
                 }
             }
-            solve_and_trust<q_side, likelihood>(H, g, x, basis, out + (long long)i * FM_K);
+            solve_and_trust<q_side, likelihood>(H, g, x, out + (long long)i * FM_K);
         }
     }
 }
@@ -936,8 +970,7 @@ __device__ __forceinline__ void sqp_native(
 // Solve accumulated P or Q statistics in float64
 template <bool q_side>
 __device__ __forceinline__ void solve_statistics_impl(
-        int count, const double *X, const double *basis,
-        const double *grad, const double *hess, double *out) {
+        int count, const double *X, const double *grad, const double *hess, double *out) {
     const long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= count) return;
     const double *H0 = hess + i * FM_HESSIAN;
@@ -948,22 +981,22 @@ __device__ __forceinline__ void solve_statistics_impl(
             H[k * FM_K + l] = H[l * FM_K + k] = v;
         }
     }
-    solve_and_trust<q_side, !%(clip_q)d>(
-        H, grad + i * FM_K, X + i * FM_K,
-        basis, out + i * FM_K
+    solve_and_trust<q_side, %(likelihood)d != 0>(
+        H, grad + i * FM_K, X + i * FM_K, out + i * FM_K
     );
 }
 
 extern "C" __global__ void solve_q_statistics(
         int N, const double *Q, const double *basis,
         const double *grad, const double *hess, double *Q_out) {
-    solve_statistics_impl<true>(N, Q, basis, grad, hess, Q_out);
+    (void)basis;
+    solve_statistics_impl<true>(N, Q, grad, hess, Q_out);
 }
 
 extern "C" __global__ void solve_p_statistics(
         int M, const double *P, const double *grad, const double *hess,
         double *out) {
-    solve_statistics_impl<false>(M, P, nullptr, grad, hess, out);
+    solve_statistics_impl<false>(M, P, grad, hess, out);
 }
 
 // Pack one float32 feature tile's upper outer products
@@ -988,38 +1021,40 @@ extern "C" __global__ void outer32(int N, const float *X, float *out) {
 extern "C" __global__ void update_q_packed(
         const unsigned char *B, int M, int N, int L,
         const double *P, const double *Q, const double *basis, double *Q_out) {
-    sqp_native<double, false, true, false>(B, M, N, L, P, Q, basis, Q_out);
+    (void)basis;
+    sqp_native<double, false, true, false>(B, M, N, L, P, Q, Q_out);
 }
 
 extern "C" __global__ void accumulate_q_packed(
         const unsigned char *B, int M, int N, int L,
         const double *P, const double *Q, double *grad, double *hess) {
-    sqp_native<double, false, true, true>(B, M, N, L, P, Q, nullptr, grad, hess);
+    sqp_native<double, false, true, true>(B, M, N, L, P, Q, grad, hess);
 }
 
 extern "C" __global__ void update_p_packed(
         const unsigned char *B, int M, int N, int L,
         const double *P, const double *Q, double *P_out) {
-    sqp_native<double, false, false, false>(B, M, N, L, P, Q, nullptr, P_out);
+    sqp_native<double, false, false, false>(B, M, N, L, P, Q, P_out);
 }
 
 #if FM_K <= 3
 extern "C" __global__ __launch_bounds__(FM_BLOCK) void update_q_packed_fp32(
         const unsigned char *B, int M, int N, int L,
         const double *P, const double *Q, const double *basis, double *Q_out) {
-    sqp_native<float, false, true, false>(B, M, N, L, P, Q, basis, Q_out);
+    (void)basis;
+    sqp_native<float, false, true, false>(B, M, N, L, P, Q, Q_out);
 }
 
 extern "C" __global__ void accumulate_q_packed_fp32(
         const unsigned char *B, int M, int N, int L,
         const double *P, const double *Q, double *grad, double *hess) {
-    sqp_native<float, false, true, true>(B, M, N, L, P, Q, nullptr, grad, hess);
+    sqp_native<float, false, true, true>(B, M, N, L, P, Q, grad, hess);
 }
 
 extern "C" __global__ __launch_bounds__(FM_BLOCK) void update_p_packed_fp32(
         const unsigned char *B, int M, int N, int L,
         const double *P, const double *Q, double *P_out) {
-    sqp_native<float, false, false, false>(B, M, N, L, P, Q, nullptr, P_out);
+    sqp_native<float, false, false, false>(B, M, N, L, P, Q, P_out);
 }
 #endif
 
@@ -1130,40 +1165,42 @@ extern "C" __global__ void fused_reduce32(
 extern "C" __global__ void sqp_p_likelihood(
         const float *__restrict__ gl, int M, int N, const double *__restrict__ P,
         const double *__restrict__ Q, double *__restrict__ out) {
-    sqp_native<double, true, false, false>(gl, M, N, N, P, Q, nullptr, out);
+    sqp_native<double, true, false, false>(gl, M, N, N, P, Q, out);
 }
 
 extern "C" __global__ void sqp_q_likelihood(
         const float *__restrict__ gl, int M, int N, const double *__restrict__ P,
         const double *__restrict__ Q,
         const double *__restrict__ basis, double *__restrict__ out) {
-    sqp_native<double, true, true, false>(gl, M, N, N, P, Q, basis, out);
+    (void)basis;
+    sqp_native<double, true, true, false>(gl, M, N, N, P, Q, out);
 }
 
 extern "C" __global__ void accumulate_q_sqp_likelihood(
         const float *gl, int M, int N, const double *P,
         const double *Q, double *grad, double *hess) {
-    sqp_native<double, true, true, true>(gl, M, N, N, P, Q, nullptr, grad, hess);
+    sqp_native<double, true, true, true>(gl, M, N, N, P, Q, grad, hess);
 }
 
 #if FM_K <= 3
 extern "C" __global__ __launch_bounds__(FM_BLOCK) void sqp_p_likelihood_fp32(
         const float *__restrict__ gl, int M, int N, const double *__restrict__ P,
         const double *__restrict__ Q, double *__restrict__ out) {
-    sqp_native<float, true, false, false>(gl, M, N, N, P, Q, nullptr, out);
+    sqp_native<float, true, false, false>(gl, M, N, N, P, Q, out);
 }
 
 extern "C" __global__ __launch_bounds__(FM_BLOCK) void sqp_q_likelihood_fp32(
         const float *__restrict__ gl, int M, int N, const double *__restrict__ P,
         const double *__restrict__ Q,
         const double *__restrict__ basis, double *__restrict__ out) {
-    sqp_native<float, true, true, false>(gl, M, N, N, P, Q, basis, out);
+    (void)basis;
+    sqp_native<float, true, true, false>(gl, M, N, N, P, Q, out);
 }
 
 extern "C" __global__ void accumulate_q_sqp_likelihood_fp32(
         const float *gl, int M, int N, const double *P,
         const double *Q, double *grad, double *hess) {
-    sqp_native<float, true, true, true>(gl, M, N, N, P, Q, nullptr, grad, hess);
+    sqp_native<float, true, true, true>(gl, M, N, N, P, Q, grad, hess);
 }
 #endif
 #endif
@@ -1539,7 +1576,7 @@ extern "C" __global__ void tile_solve(
         for (int i = 0; i < FM_K; ++i) tmp[i] = q_side ? x[i] + dlt[i]
             : fmin(fmax(x[i] + dlt[i], 1e-5), 1.0 - 1e-5);
         if (q_side) project_q(tmp);
-#if !%(clip_q)d
+#if %(likelihood)d
         if (trust_proposal(x, tmp)) {
             if (q_side) project_q(tmp);
             else for (int i = 0; i < FM_K; ++i) tmp[i] = fmin(fmax(tmp[i], 1e-5), 1.0 - 1e-5);
@@ -2275,16 +2312,7 @@ extern "C" __global__ void likelihood_loglike_shared(
 // Count informative training entries
 extern "C" __global__ void count_likelihood_samples(
         const float *gl, int M, int N, double *out) {
-    const int n = blockIdx.x;
-    if (n >= N) return;
-    double count = 0.0;
-    for (int m = threadIdx.x; m < M; m += FM_BLOCK) {
-        const float *x = gl + ((long long)m * N + n) * 3;
-        if (!signbit(x[0]) && !gl_flat(x)) count += 2.0;
-    }
-    extern __shared__ double sh_info[];
-    count = block_sum(count, sh_info);
-    if (threadIdx.x == 0) out[n] += count;
+    count_samples_impl<true>(gl, M, N, N, out);
 }
 
 // Score held-out likelihood triplets
@@ -2762,7 +2790,6 @@ def _kernelSource(src, K, block, gl):
     return src % {
         "components": K,
         "likelihood": int(gl),
-        "clip_q": int(not gl),
         "block_size": block,
         "likelihood_trust_radius": defaults.LIKELIHOOD_TRUST_RADIUS,
     }
@@ -2971,31 +2998,38 @@ def _svdFrequencies(T):
     return f
 
 
-### Run one frequency estimation pass and release its tiles before unwinding
-def _runSvdFreq(cp, np, G, limit):
-    T = _svdTiles(cp, np, G, None, 1, limit, center=False)
+### Retry a CUDA pass once after evicting cached resident input on OOM
+def _runWithInputRetry(fn, rng=None):
+    cp = _loadCupy()
     try:
-        return _svdFrequencies(T)
+        if _inputBytes(_CUDA_SCOPE.get(), cp):
+            state = None if rng is None else rng.bit_generator.state
+            try:
+                return fn(cp)
+            except cp.cuda.memory.OutOfMemoryError:
+                if not _dropInput(cp):
+                    raise
+            _releaseCuda(cp, sync=False)
+            if state is not None:
+                rng.bit_generator.state = state
+        return fn(cp)
     finally:
-        del T
+        _releaseCuda(cp)
 
 
 ### Estimate pooled likelihood frequencies without allocating centering storage
 def _estimateFrequencies(G, limit):
     import numpy as np
 
-    cp = _loadCupy()
-    try:
-        if _inputBytes(_CUDA_SCOPE.get(), cp):
-            try:
-                return _runSvdFreq(cp, np, G, limit)
-            except cp.cuda.memory.OutOfMemoryError:
-                if not _dropInput(cp):
-                    raise
-            _releaseCuda(cp, sync=False)
-        return _runSvdFreq(cp, np, G, limit)
-    finally:
-        _releaseCuda(cp)
+    ### Run one frequency estimation pass and release its tiles before unwinding
+    def run(cp):
+        T = _svdTiles(cp, np, G, None, 1, limit, center=False)
+        try:
+            return _svdFrequencies(T)
+        finally:
+            del T
+
+    return _runWithInputRetry(run)
 
 
 ### Upload one sequential or selected SVD tile
@@ -3482,15 +3516,6 @@ def _projectBuffered(cp, np, T, K, product):
     return P
 
 
-### Run one full-marker projection pass and release its tiles before unwinding
-def _runProjectP(cp, np, utils, G, f, Q):
-    T = _svdTiles(cp, np, G, f, Q.shape[1], defaults.GPU_SVD_WORKSPACE_BYTES, project=True)
-    try:
-        return _projectP(cp, np, utils, T, Q)
-    finally:
-        del T
-
-
 ### Project full-marker P with shared initialization tiles
 def projectP(G, f, Q):
     import numpy as np
@@ -3501,18 +3526,16 @@ def projectP(G, f, Q):
         raise ValueError("Full-marker frequency projection does not support fold masks")
     if Q.shape[0] < defaults.GPU_SVD_MIN_SAMPLES:
         return utils._projectP(G, f, Q)
-    cp = _loadCupy()
-    try:
-        if _inputBytes(_CUDA_SCOPE.get(), cp):
-            try:
-                return _runProjectP(cp, np, utils, G, f, Q)
-            except cp.cuda.memory.OutOfMemoryError:
-                if not _dropInput(cp):
-                    raise
-            _releaseCuda(cp, sync=False)
-        return _runProjectP(cp, np, utils, G, f, Q)
-    finally:
-        _releaseCuda(cp)
+
+    ### Run one full-marker projection pass and release its tiles before unwinding
+    def run(cp):
+        T = _svdTiles(cp, np, G, f, Q.shape[1], defaults.GPU_SVD_WORKSPACE_BYTES, project=True)
+        try:
+            return _projectP(cp, np, utils, T, Q)
+        finally:
+            del T
+
+    return _runWithInputRetry(run)
 
 
 ### Initialize P/Q with CPU/CUDA SVD and ALS paths
@@ -3536,20 +3559,9 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None):
         f = np.array(f, dtype=np.float32, order="C", copy=True)
         if f.shape != (M,):
             raise ValueError("Initialization frequencies do not match the markers")
-    cp = _loadCupy()
-    try:
-        if _inputBytes(_CUDA_SCOPE.get(), cp):
-            state = rng.bit_generator.state
-            try:
-                return _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run)
-            except cp.cuda.memory.OutOfMemoryError:
-                if not _dropInput(cp):
-                    raise
-            _releaseCuda(cp, sync=False)
-            rng.bit_generator.state = state
-        return _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run)
-    finally:
-        _releaseCuda(cp)
+    return _runWithInputRetry(
+        lambda cp: _initializeUnsupervised(cp, np, utils, G, K, rng, strict, f, run), rng
+    )
 
 
 ### Initialize from pooled frequencies or SVD/ALS after validation
@@ -3855,7 +3867,7 @@ def _backendBase(cp, np, M, N, K, L, gl, fixed, mixed, block, like_mem, kern, P,
         "like_mem": like_mem,
         "P": cp.asarray(P),
         "Q": cp.asarray(Q),
-        "V": cp.asarray(simplexBasis(K)),
+        "V": np.uint64(0),
         "like": kern["likelihood_loglike" if gl else "packed_loglike"],
         "t_compile": t_comp,
     }
@@ -3923,11 +3935,13 @@ def _tiledBackend(
         "likelihood_loglike" if gl else "packed_loglike",
     ]
     if gl:
-        names.extend(("update_q_likelihood", "count_likelihood_samples"))
-        if not fixed:
-            names.append("update_p_likelihood")
-        if not resident:
-            names.extend(("accumulate_q_likelihood", "solve_q_em"))
+        names.append("count_likelihood_samples")
+        if not (K > 16 and M * N >= 1 << 20):
+            names.append("update_q_likelihood" if resident else "accumulate_q_likelihood")
+            if not resident:
+                names.append("solve_q_em")
+            if not fixed:
+                names.append("update_p_likelihood")
     if mixed:
         names.extend(
             (
@@ -4069,8 +4083,8 @@ def _tiledQMap(D, p, q, out, mixed=False, boot=False):
     cp, W = D["cp"], D["tiled"]
     n = W.get("n32", W["n"]) if mixed else W["n"]
     score = out is None
-    L = cp.zeros((), dtype=cp.float64) if score else None
-    reuse = not score and not boot and _reuseScoreQ(D, p, q, mixed)
+    L = cp.zeros((), dtype=cp.float64) if score and not boot else None
+    reuse = not score and _reuseScoreQ(D, p, q, mixed)
     prod = None
     if not reuse and mixed and "prod" in W:
         # Reuse the P-pass buffer for this fixed Q
@@ -4088,7 +4102,7 @@ def _tiledQMap(D, p, q, out, mixed=False, boot=False):
                 d = min(c + n, e - b)
                 parts.append((b + c, qt[c:d], g[c:d], h[c:d]))
             if not reuse:
-                if not mixed:
+                if not mixed and p.shape[0] == 0:
                     g.fill(0)
                     h.fill(0)
                 split = mixed and e - b > n
@@ -4103,7 +4117,10 @@ def _tiledQMap(D, p, q, out, mixed=False, boot=False):
                             m0, m1, _, B = item
                             u = w = None
                         if score and b == 0:
-                            L += _scoreRows(D, B, p[m0:m1], q)
+                            if boot:
+                                _bootScoreTile(D, p, q, m0, m1, B, u)
+                            else:
+                                L += _scoreRows(D, B, p[m0:m1], q)
                         for i in range(m0, m1, W["m"]):
                             j = min(i + W["m"], m1)
                             pt = p[i:j]
@@ -4133,7 +4150,7 @@ def _tiledQMap(D, p, q, out, mixed=False, boot=False):
                 n1 = n0 + qx.shape[0]
                 _tiledSolve(D, qx, out[n0:n1], True, gx, hx)
     if score:
-        return float(L.get())
+        return cp.sum(D["L_row"][: len(D["u"])]).item() if boot else float(L.get())
     _superQ(D, out)
 
 
@@ -4179,9 +4196,6 @@ def _tiledPBlock(
     pt = p[b:e]
     if mixed:
         cp.copyto(W["p32"][: e - b], pt, casting="unsafe")
-    else:
-        g.fill(0)
-        h.fill(0)
     for i in range(0, D["N"], n):
         j = min(i + n, D["N"])
         _tiledStats(
@@ -4304,7 +4318,7 @@ def _makeResidentBackend(cp, np, G, P, Q, gl=False, mixed=False, fixed=False):
         if not fixed:
             names.append(p_name + "_fp32")
     if blas:
-        names.extend(("solve_q_statistics", acc_name))
+        names.append("solve_q_statistics")
         if fused:
             names.extend(_FUSED_STATS)
         else:
@@ -4317,6 +4331,8 @@ def _makeResidentBackend(cp, np, G, P, Q, gl=False, mixed=False, fixed=False):
         names.extend(("tile_weights", "tile_outer"))
     if tile or (blas and K >= 8):
         names.append("tile_solve")
+        if blas:
+            names.append(acc_name)
     names.extend(_foldNames(G, gl))
     kern, t_comp = _compileKernels(cp, K, block, names, gl=gl, opt=gl, aux=True)
     ts = perf_counter()
@@ -4439,9 +4455,9 @@ def _blasWorkspace(D, kern):
         "q": cp.empty_like(D["Q"], dtype=cp.float32),
         "g64": cp.empty((r, K), dtype=cp.float64),
         "h64": cp.empty((r, kp), dtype=cp.float64),
-        "q_acc": kern[
+        "q_acc": kern.get(
             "accumulate_q_sqp_likelihood" if D.get("gl", False) else "accumulate_q_packed"
-        ],
+        ),
         "solve_q": kern["solve_q_statistics"],
         "solve_p": kern.get("solve_p_statistics"),
         "solve": kern.get("tile_solve"),
@@ -4923,7 +4939,7 @@ def _foldCounts(D, L=None):
                 if gl
                 else (B, np.int32(m), np.int32(D["N"]), np.int32(D["L"]), out)
             )
-            count((D["N"],), (D["block"],), args, shared_mem=D["like_mem"])
+            count(((D["N"] + 31) // 32,), (D["block"],), args, shared_mem=D["like_mem"])
             if L is not None:
                 L += _scoreRows(D, B, D["P"][b:e], D["Q"])
     return out
@@ -5428,9 +5444,6 @@ def _streamedPair(D, p, q, p1, p2, q1, q2, mixed=True):
     g2, h2 = W["g"], W["h"]
     _tiledQMap(D, p, q, q1, mixed)
     prod = _pProducts(D, q1) if mixed else None
-    if not mixed:
-        g2.fill(0)
-        h2.fill(0)
     parts = []
     for i in range(0, stop, n):
         j = min(i + n, stop)
@@ -5563,8 +5576,6 @@ def _blasEmMap(D, p, q, p_out, q_out):
                 pt = p[i:j]
                 if p_out is not None:
                     pa, pb = W["pa"][: j - i], W["pb"][: j - i]
-                    pa.fill(0.0)
-                    pb.fill(0.0)
                 for n0 in range(0, span, W["n"]):
                     n1 = min(span, n0 + W["n"])
                     qt = q[n0:n1]
@@ -5587,11 +5598,15 @@ def _blasEmMap(D, p, q, p_out, q_out):
                         ),
                     )
                     if p_out is not None:
-                        ta, tb = W["ta"][: j - i], W["tb"][: j - i]
-                        cp.matmul(a, qt, out=ta)
-                        cp.matmul(c, qt, out=tb)
-                        pa += ta
-                        pb += tb
+                        if n0 == 0:
+                            cp.matmul(a, qt, out=pa)
+                            cp.matmul(c, qt, out=pb)
+                        else:
+                            ta, tb = W["ta"][: j - i], W["tb"][: j - i]
+                            cp.matmul(a, qt, out=ta)
+                            cp.matmul(c, qt, out=tb)
+                            pa += ta
+                            pb += tb
                     if n0 < stop:
                         q_end = min(n1, stop)
                         q_len = q_end - n0
@@ -6100,9 +6115,11 @@ __device__ void boot_p_impl(const DATA *G, const unsigned int *s,
         const unsigned int *w, const double *p, const double *q, double *out,
         int M, int N, int stride) {
     const int t = threadIdx.x;
+    __shared__ double ps[FM_K];
     for (long long j = blockIdx.x; j < M; j += gridDim.x) {
         const double *pj = p + j * FM_K;
-        if (w[j] == 0) {
+        const unsigned int wj = w[j];
+        if (wj == 0) {
             if constexpr (score) {
                 if (t == 0) out[j] = 0.0;
             } else {
@@ -6111,22 +6128,23 @@ __device__ void boot_p_impl(const DATA *G, const unsigned int *s,
             }
             continue;
         }
+        for (int k = t; k < FM_K; k += 128) ps[k] = pj[k];
+        __syncthreads();
+        const long long row = s[j];
         if constexpr (score) {
             double L = 0.0, prod = 1.0;
             int count = 0;
             for (int i = t; i < N; i += 128) {
 #if GL
-                const float *g = G + ((long long)s[j] * N + i) * 3;
+                const float *g = G + (row * N + i) * 3;
                 if (signbit(g[0])) continue;
                 gl_score_group(
-                    gl_value(g[0], g[1], g[2], pj, q + (long long)i * FM_K), L, prod, count
+                    gl_value(g[0], g[1], g[2], ps, q + (long long)i * FM_K), L, prod, count
                 );
 #else
-                const int g = decode_geno(G + (long long)s[j] * stride, i);
+                const int g = decode_geno(G + row * stride, i);
                 if (g == 9) continue;
-                const double *qi = q + (long long)i * FM_K;
-                double h = 0.0;
-                for (int k = 0; k < FM_K; ++k) h += pj[k] * qi[k];
+                const double h = dot4<1>(ps, q + (long long)i * FM_K);
                 if (!isfinite(h)) L = fm_qnan();
                 else packed_score_group(g, gl_clamp(h), L, prod, count);
 #endif
@@ -6134,7 +6152,7 @@ __device__ void boot_p_impl(const DATA *G, const unsigned int *s,
             if (count) L += log(prod);
             __shared__ double sh[4];
             L = block_sum(L, sh);
-            if (t == 0) out[j] = w[j] * L;
+            if (t == 0) out[j] = (double)wj * L;
             __syncthreads();
         } else {
             __shared__ double sh[4][2 * FM_K];
@@ -6143,7 +6161,7 @@ __device__ void boot_p_impl(const DATA *G, const unsigned int *s,
             for (int i = t; i < N; i += 128) {
                 const double *qi = q + (long long)i * FM_K;
                 double x, y;
-                if (!boot_em_weights(G, s[j], i, N, stride, pj, qi, x, y)) continue;
+                if (!boot_em_weights(G, row, i, N, stride, ps, qi, x, y)) continue;
                 for (int k = 0; k < FM_K; ++k) {
                     a[k] += qi[k] * x;
                     b[k] += qi[k] * y;
@@ -6165,8 +6183,8 @@ __device__ void boot_p_impl(const DATA *G, const unsigned int *s,
                 const double x = sh[0][t] + sh[1][t] + sh[2][t] + sh[3][t];
                 const double y = sh[0][FM_K + t] + sh[1][FM_K + t]
                     + sh[2][FM_K + t] + sh[3][FM_K + t];
-                const double den = pj[t] * (x - y) + y;
-                out[(long long)j * FM_K + t] = den > 0.0 ? gl_clamp(pj[t] * x / den) : pj[t];
+                const double den = ps[t] * (x - y) + y;
+                out[(long long)j * FM_K + t] = den > 0.0 ? gl_clamp(ps[t] * x / den) : ps[t];
             }
             __syncthreads();
         }
@@ -6184,6 +6202,15 @@ extern "C" __global__ void boot_score(const DATA *G, const unsigned int *s,
         int M, int N, int stride) {
     boot_p_impl<true>(G, s, w, p, q, out, M, N, stride);
 }
+
+#if FM_K >= 16
+// Share Q slabs across four weighted bootstrap row reductions
+extern "C" __global__ void boot_score_shared(const DATA *G, const unsigned int *s,
+        const unsigned int *w, const double *p, const double *q, double *out,
+        int M, int N, int stride) {
+    loglike_shared_impl<GL != 0, true>(G, M, N, stride, p, q, out, s, w);
+}
+#endif
 
 // Accumulate weighted Q statistics across streamed marker tiles
 extern "C" __global__ void boot_q(const DATA *G, const unsigned int *s,
@@ -6253,6 +6280,8 @@ def _bootBackend(cp, np, G, P, Q, y, run):
         D["kern"] = {
             n: mod.get_function(n) for n in ("boot_p", "boot_score", "boot_q", "boot_solve")
         }
+        if K >= 16:
+            D["kern"]["boot_score_shared"] = mod.get_function("boot_score_shared")
         kern = {n: mod.get_function(n) for n in ("tile_outer", "tile_solve")}
         kern["tile_weights"] = mod.get_function("boot_weights")
         if mixed:
@@ -6277,7 +6306,7 @@ def _bootBackend(cp, np, G, P, Q, y, run):
     D["L"] = shape[1]
     D["red"] = cp.empty((513, 2), cp.float64)
     D["stride"] = np.int32(0 if gl else D["L"])
-    D["V"] = cp.asarray(simplexBasis(K))
+    D["V"] = np.uint64(0)
     D["Z0"] = zalState(P[:0] if fixed else P, Q, lib=cp)
     D["Z"] = D["Z0"].copy()
     _prepareSupervision(D, y)
@@ -6351,14 +6380,16 @@ def _bootBackend(cp, np, G, P, Q, y, run):
     n = min(N, cap // (8 * (K + kp)))
     if n < N:
         n = max(r, n // r * r)
-    if n > W["qn"]:
+    if W["qn"] < N and n > W["qn"]:
         del W["g"], W["h"]
         cp.get_default_memory_pool().free_all_blocks()
         try:
-            W.update(qn=n, g=cp.empty((n, K), cp.float64), h=cp.empty((n, kp), cp.float64))
+            rows = max(r, n)
+            W.update(qn=n, g=cp.empty((rows, K), cp.float64), h=cp.empty((rows, kp), cp.float64))
         except cp.cuda.memory.OutOfMemoryError:
             cp.get_default_memory_pool().free_all_blocks()
-            W.update(g=cp.empty((W["qn"], K), cp.float64), h=cp.empty((W["qn"], kp), cp.float64))
+            rows = max(r, W["qn"])
+            W.update(g=cp.empty((rows, K), cp.float64), h=cp.empty((rows, kp), cp.float64))
     free, reserve = _deviceReserve(cp)
     need_s = 0 if "s" in D else 4 * M
     if P.nbytes + need_s + reserve <= free:
@@ -6448,21 +6479,22 @@ def _bootTiles(D):
 ### Score sampled rows while their data is resident
 def _bootScoreTile(D, p, q, b, e, G, s):
     np = D["np"]
-    D["kern"]["boot_score"](
-        (min(65535, e - b),),
-        (128,),
-        (
-            G,
-            s,
-            D["w"][b:e],
-            p[b:e],
-            q,
-            D["L_row"][b:e],
-            np.int32(e - b),
-            np.int32(D["N"]),
-            D["stride"],
-        ),
+    m = e - b
+    args = (
+        G,
+        s,
+        D["w"][b:e],
+        p[b:e],
+        q,
+        D["L_row"][b:e],
+        np.int32(m),
+        np.int32(D["N"]),
+        D["stride"],
     )
+    if D["K"] >= 16 and D["N"] >= 1024 and "boot_score_shared" in D["kern"]:
+        D["kern"]["boot_score_shared"](((m + 3) // 4,), (512,), args, shared_mem=128 * 8)
+        return
+    D["kern"]["boot_score"]((min(65535, m),), (128,), args)
 
 
 ### Score or map one weighted bootstrap state
@@ -6488,11 +6520,25 @@ def _bootScan(D, p, q, p1=None, q1=None):
     _superQ(D, q1)
 
 
+### Score a streamed bootstrap state while accumulating its next Q statistics
+def _bootScoreQ(D, p, q, mixed):
+    if (
+        D.get("mode") != "streamed"
+        or "tiled" not in D
+        or not 0 < D.get("q_stop", D["N"]) <= D["tiled"]["qn"]
+    ):
+        return _bootScan(D, p, q)
+    L = _tiledQMap(D, p, q, None, mixed, boot=True)
+    D["score_q"] = p, q, mixed
+    return L
+
+
 ### Apply and score one weighted SQP map
 def _bootSqpMap(D, p, q, p1, q1, mixed=False):
+    score_next = D.pop("boot_map1", False)
     _tiledQMap(D, p, q, q1, mixed, boot=True)
     if p1 is None:
-        return _bootScan(D, p, q1)
+        return _bootScoreQ(D, p, q1, mixed) if score_next else _bootScan(D, p, q1)
     _tiledPMap(D, p, q1, p1, mixed, boot=True)
     return D["cp"].sum(D["L_row"][: len(D["u"])]).item()
 
@@ -6520,6 +6566,7 @@ def _bootQN(D, p, p1, p2, q, q1, q2):
 
 ### Safeguard weighted EM/QN escape maps
 def _bootEmStep(D, L):
+    D.pop("score_q", None)
     cp, U = D["cp"], len(D["u"])
     p, q, q1, q2 = D["P"][:U], D["Q"], D["Q1"], D["Q2"]
     fixed = D["fixed"]
@@ -6559,8 +6606,11 @@ def _bootStep(D, L):
     mixed = bool(D.get("mixed", False))
     for exact in (False, True) if mixed else (True,):
         use = not exact
+        D["boot_map1"] = fixed
         L1 = _bootSqpMap(D, p, q, p1, q1, True) if use else _bootSqpMap(D, p, q, p1, q1)
+        D.pop("boot_map1", None)
         if not isfinite(L1) or L1 < L:
+            D.pop("score_q", None)
             zalRestart(Z)
             if use:
                 D["mixed"] = False
@@ -6579,19 +6629,33 @@ def _bootStep(D, L):
                 cp, E, q, E if fixed else p1, E if fixed else p2, q1, q2, Z, D["w"][:U], **opt
             )
             _superQ(D, q1)
-            L3 = _bootScan(D, p if fixed else p1, q1) if ok else float("-inf")
+            if ok:
+                L3 = (
+                    _bootScoreQ(D, p if fixed else p1, q1, use)
+                    if D.get("score_next", False)
+                    else _bootScan(D, p if fixed else p1, q1)
+                )
+            else:
+                L3 = float("-inf")
             first = kernels.scoreImproves(L3, max(L, L2))
             L1 = L3 if first else L2
             if not first:
+                D.pop("score_q", None)
                 zalRestart(Z)
         else:
+            D.pop("score_q", None)
             zalRestart(Z)
         if kernels.scoreImproves(L1, L):
             if not fixed:
                 cp.copyto(p, p1 if first else p2)
             cp.copyto(q, q1 if first else q2)
+            if first and "score_q" in D:
+                D["score_q"] = p, q, use
+            else:
+                D.pop("score_q", None)
             D["status"] = "accepted"
             return L1
+        D.pop("score_q", None)
         zalRestart(Z)
         if use:
             D["mixed"] = False
@@ -6615,7 +6679,7 @@ def bootRun(G, P, Q, y, rng, run):
 
 ### Accumulate Q uncertainty online without copying replicates to the host
 def _bootRun(cp, np, G, P, Q, y, rng, run):
-    from fastmixture2.functions import _bootCounter, bootLoop
+    from fastmixture2.functions import _bootCounter, _bootSettings, bootLoop
 
     try:
         D = _bootBackend(cp, np, G, P, Q, y, run)
@@ -6644,9 +6708,14 @@ def _bootRun(cp, np, G, P, Q, y, rng, run):
             use_p0 = False
     rows = min(P.shape[0], max(1, (64 << 20) // max(1, 8 * P.shape[1])))
     p_buf = None if use_p0 else np.empty((rows, P.shape[1]), dtype=P.dtype)
+    n_it, _ = _bootSettings(run)
+    step_i = 0
 
     ### Upload compact sampled rows and restore the accepted Q
     def reset(u, w):
+        nonlocal step_i
+        step_i = 0
+        D.pop("score_q", None)
         D["u"] = u
         D["mixed"] = mixed0
         if "s" in D:
@@ -6664,10 +6733,13 @@ def _bootRun(cp, np, G, P, Q, y, rng, run):
         cp.copyto(D["Q"], D["Q0"])
         _bootHistory(D)
         D["status"] = "accepted"
-        return _bootScan(D, p, D["Q"])
+        return _bootScoreQ(D, p, D["Q"], mixed0)
 
     ### Apply one safeguarded device refit
     def step(L, _u, _w):
+        nonlocal step_i
+        step_i += 1
+        D["score_next"] = step_i < n_it
         return _bootStep(D, L)
 
     return bootLoop(D["M"], S, rng, run, reset, step, cp, f"CUDA ({mode})")

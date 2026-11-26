@@ -7,7 +7,7 @@ __author__ = "Jonas Meisner"
 
 cimport openmp as omp
 from cython.parallel import parallel, prange
-from libc.math cimport fabs, fmax, fmin, log, sqrt
+from libc.math cimport fabs, fmax, fmin, sqrt
 from libc.stddef cimport size_t
 from libc.stdint cimport uint8_t, uint32_t, uint64_t, uintptr_t
 from libc.stdlib cimport free, malloc
@@ -20,8 +20,8 @@ from fastmixture2.math cimport (
 from fastmixture2.packed cimport (
     BlasApi, bindBlas, blasGemm, clampP, decodePacked, flatLikelihood, fm_barrier,
     fm_blas_restore, fm_blas_serial, fm_em_gl_ratio, fm_fix_h_nonfinite,
-    fm_isfinite64, fm_nonfinite_tag, fm_nonfinite_value, fm_simd_init, heldOut,
-    packedCount, packedRow, real
+    fm_fold_mask_pair_f32, fm_fold_mask_pair_f64, fm_isfinite64, fm_nonfinite_tag,
+    fm_nonfinite_value, fm_simd_init, heldOut, packedCount, packedRow, real
 )
 
 ctypedef uint8_t u8
@@ -245,7 +245,6 @@ cdef extern from *:
     #endif
     #endif
 
-    #if FM_AVX2 || FM_NEON
     #if FM_NEON
     static const double fm_neon_tab[16][4] = {
         {2, 2, 0, 0}, {0, 2, 0, 0}, {1, 2, 1, 0}, {0, 2, 2, 0},
@@ -362,7 +361,6 @@ cdef extern from *:
         return i;
     }
     #endif
-    #endif
 
     #if !FM_AVX2_NATIVE && !FM_NEON
     // Bound scalar scratch even when Q tiles span more than 128 samples
@@ -377,7 +375,7 @@ cdef extern from *:
                 for (int i = 0; i < size; ++i) row_bad |= fm_unit_bad(t[b + i]);
             }
             FM_SQP_DECODE(double, row, start + b, size, d, a);
-            #pragma omp simd
+            FM_OMP_SIMD(omp simd)
             for (int i = 0; i < size; ++i) {
                 const int j = b + i;
                 double h = t[j], u = 1.0 - h;
@@ -572,7 +570,7 @@ cdef extern from *:
         for (int b = 0; b < n; b += 128) {
             const int size = n - b < 128 ? n - b : 128;
             FM_SQP_DECODE(float, row, start + b, size, d, a);
-            #pragma omp simd
+            FM_OMP_SIMD(omp simd)
             for (int i = 0; i < size; ++i) {
                 const float h = fminf(fmaxf(t[b + i], 1e-7f), 1.0f - 1e-7f);
                 const float u = 1.0f - h, inv = 1.0f / (h * u);
@@ -977,16 +975,14 @@ cdef enum:
     QP_MAX = K_MAX + 2
     QP_STACK_K = 24
     QP_STACK_DIM = QP_STACK_K + 2
-    K_CHOLESKY = 64
+    K_CHOLESKY = 25
 
 # Expose the stack limit for Python validation
 COMPILED_MAX_COMPONENTS = K_MAX
-CHOLESKY_MIN_COMPONENTS = K_CHOLESKY
 
 
 cdef extern from *:
     """
-    #include <math.h>
     #include <float.h>
 
     // Dispatch quadratic-program inner sweeps and Cholesky solves across x86 SIMD tiers
@@ -1013,7 +1009,7 @@ cdef extern from *:
         for (int i = 0; i < n; ++i) {                                               \
             double *__restrict row = tab + i * n;                                   \
             const double a = tmp[i];                                                \
-            _Pragma("omp simd")                                                     \
+            FM_OMP_SIMD(omp simd)                                                   \
             for (int j = i; j < n; ++j) row[j] -= a * v[j];                         \
         }                                                                           \
     }                                                                               \
@@ -1025,12 +1021,12 @@ cdef extern from *:
             if (!fm_isfinite64(u[j]) || !(u[j] > dg[fr[j]] * 1e-12)) return 0;      \
             const double z = sqrt(u[j]), iz = 1.0 / z;                              \
             u[j] = iz;                                                              \
-            _Pragma("omp simd")                                                     \
+            FM_OMP_SIMD(omp simd)                                                   \
             for (int k = j + 1; k < n; ++k) u[k] *= iz;                             \
             for (int i = j + 1; i < n; ++i) {                                       \
                 double *__restrict v = A + i * n;                                   \
                 const double a = u[i];                                              \
-                _Pragma("omp simd")                                                 \
+                FM_OMP_SIMD(omp simd)                                               \
                 for (int k = i; k < n; ++k) v[k] -= a * u[k];                       \
             }                                                                       \
         }                                                                           \
@@ -1041,13 +1037,13 @@ cdef extern from *:
         for (int i = 0; i < n; ++i) {                                               \
             const double *__restrict u = A + i * n;                                 \
             const double z = b[i] *= u[i];                                          \
-            _Pragma("omp simd")                                                     \
+            FM_OMP_SIMD(omp simd)                                                   \
             for (int k = i + 1; k < n; ++k) b[k] -= u[k] * z;                       \
         }                                                                           \
         for (int i = n - 1; i >= 0; --i) {                                          \
             const double *__restrict u = A + i * n;                                 \
             double z = b[i];                                                        \
-            _Pragma("omp simd reduction(+:z)")                                      \
+            FM_OMP_SIMD(omp simd reduction(+:z))                                    \
             for (int k = i + 1; k < n; ++k) z -= u[k] * b[k];                       \
             b[i] = z * u[i];                                                        \
         }                                                                           \
@@ -1106,7 +1102,7 @@ cdef extern from *:
             int c = 0;                                                              \
             for (int k = 0; k < K; ++k) {                                           \
                 const TYPE xk = xi[k];                                              \
-                _Pragma("omp simd")                                                 \
+                FM_OMP_SIMD(omp simd)                                               \
                 for (int l = k; l < K; ++l) zi[c + l - k] = xk * xi[l];             \
                 c += K - k;                                                         \
             }                                                                       \
@@ -1117,12 +1113,12 @@ cdef extern from *:
     #define FM_DEFINE_MIX_OPS(SFX, ATTR)                                            \
     static inline ATTR void fm_cast_f64_f32##SFX(                                   \
             const double *__restrict src, float *__restrict dst, int n) {           \
-        _Pragma("omp simd")                                                         \
+        FM_OMP_SIMD(omp simd)                                                       \
         for (int i = 0; i < n; ++i) dst[i] = (float)src[i];                         \
     }                                                                               \
     static inline ATTR void fm_add_f32_f64##SFX(                                    \
             double *__restrict dst, const float *__restrict src, int n) {           \
-        _Pragma("omp simd")                                                         \
+        FM_OMP_SIMD(omp simd)                                                       \
         for (int i = 0; i < n; ++i) dst[i] += (double)src[i];                       \
     }                                                                               \
     FM_DEFINE_OUTER(fm_outer32, float, SFX, ATTR)                                   \
@@ -1633,7 +1629,7 @@ cdef inline void _tileValues(
         Py_ssize_t samples, Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
         const uintptr_t[::1] rows=None
     ) noexcept nogil:
-    cdef int j, i, idx
+    cdef int j
     if gl:
         for j in range(jm):
             fm_sqp_gl_values(&L[j0 + j, n0 + i0, 0], ni, t + j * ni, w + j * ni)
@@ -1644,10 +1640,10 @@ cdef inline void _tileValues(
             )
     if fold >= 0:
         for j in range(jm):
-            for i in range(ni):
-                if heldOut(m0 + j0 + j, n0 + i0 + i, samples, fold, folds, seed):
-                    idx = j * ni + i
-                    t[idx] = w[idx] = 0.0
+            fm_fold_mask_pair_f64(
+                t + j * ni, w + j * ni, ni, <uint64_t>(m0 + j0 + j), <uint64_t>(n0 + i0),
+                <uint64_t>samples, <uint64_t>fold, <uint64_t>folds, seed
+            )
 
 
 ### Reuse the score kernel on selected rows and weight Q statistics
@@ -1921,7 +1917,9 @@ cdef inline void _mixedTile(
         const f64* p, const f64* q, const f32* p_in, const f32* q_in,
         const f32* z_in, f64* gp, f64* hp, f32* t, f32* w, f32* tail,
         const f64* t64, const f64* w64, bint gl, bint score, bint q_side,
-        Py_ssize_t start, int j0, int jm, int ni, int K, int kp
+        Py_ssize_t m0, Py_ssize_t start, Py_ssize_t samples,
+        Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
+        int j0, int jm, int ni, int K, int kp
     ) noexcept nogil:
     cdef:
         int i, m = ni if q_side else jm, n = jm if q_side else ni
@@ -1957,6 +1955,12 @@ cdef inline void _mixedTile(
         else:
             for i in range(jm):
                 fm_sqp_values32(packedRow(G, rows, j0 + i), start, ni, t + i * ni, w + i * ni)
+        if fold >= 0:
+            for i in range(jm):
+                fm_fold_mask_pair_f32(
+                    t + i * ni, w + i * ni, ni, <uint64_t>(m0 + j0 + i), <uint64_t>start,
+                    <uint64_t>samples, <uint64_t>fold, <uint64_t>folds, seed
+                )
     x = p32 if q_side else q32
     if z == NULL:
         tmp = cur
@@ -1992,7 +1996,7 @@ cdef inline f64 _accumulateTile(
     if mixed:
         _mixedTile(
             G, L, rows, p, q, p32, q32, z32, gp, hp, t32, w32, tail, t, w,
-            gl, score, q_side, n0 + i0, j0, jm, ni, K, kp
+            gl, score, q_side, m0, n0 + i0, samples, fold, folds, seed, j0, jm, ni, K, kp
         )
         return ll
     if not score:
@@ -2078,8 +2082,8 @@ def updateBlas(
         int tag, b_nan, b_ninf, b_pinf, n_nan = 0, n_ninf = 0, n_pinf = 0
     if score and (gl or not q_side or markers is not None or weights is not None):
         raise ValueError("Scored updates require unweighted genotype Q statistics")
-    if mixed and (fold >= 0 or markers is not None or weights is not None):
-        raise ValueError("Mixed statistics require unweighted inputs without a fold mask")
+    if mixed and (markers is not None or weights is not None):
+        raise ValueError("Mixed statistics require unweighted inputs")
     if _blas.d32 == NULL and _blas.d64 == NULL:
         raise RuntimeError("Create the BLAS workspace before updating statistics")
     if not 1 <= K <= K_MAX or nt < 1:
@@ -2211,7 +2215,7 @@ def updateBlas(
             z32_ptr = &prod32[0, 0]
 
     # Cache reused products within the worker memory budget
-    nr = P.shape[0] if q_side else N
+    nr = M if q_side else N
     if not mixed and tiles > 1:
         if (q_side and ms == NULL and pprod64 is not None
                 and pprod64.shape[0] == nr and pprod64.shape[1] == kp):
@@ -2219,7 +2223,7 @@ def updateBlas(
         elif (not q_side and qprod64 is not None
                 and qprod64.shape[0] == nr and qprod64.shape[1] == kp):
             z64_ptr = &qprod64[0, 0]
-        elif not q_side or (K >= 16 and ms == NULL):
+        elif not q_side or K >= 16:
             prod, used = _allocProd64(nr, kp, used, limit, cache, "up64" if q_side else "uq64")
             if prod is not None:
                 z64_ptr = &prod[0, 0]
@@ -2253,9 +2257,17 @@ def updateBlas(
                 for pre in prange((<Py_ssize_t>nr + 63) // 64, schedule="static"):
                     j0 = pre * 64
                     jm = min(64, nr - j0)
-                    _fillCache(
-                        &P[j0, 0] if q_side else &Q[j0, 0], NULL, NULL, &prod[j0, 0], jm, K
-                    )
+                    if q_side and ms != NULL:
+                        for idx in range(jm):
+                            if ws[j0 + idx] == 0:
+                                for c in range(kp):
+                                    prod[j0 + idx, c] = 0.0
+                            else:
+                                _outer(&P[ms[j0 + idx] - m0, 0], &prod[j0 + idx, 0], 1, K)
+                    else:
+                        _fillCache(
+                            &P[j0, 0] if q_side else &Q[j0, 0], NULL, NULL, &prod[j0, 0], jm, K
+                        )
             if q32_arr is not None:
                 for pre_q in prange((<Py_ssize_t>N + 63) // 64, schedule="static"):
                     i0 = pre_q * 64
@@ -2514,8 +2526,6 @@ cdef void _updateSlabBlas(
         f64* qp_all = NULL
         f64* qp_thr = NULL
         const f64* p_src = NULL
-    if mixed and fold >= 0:
-        raise ValueError("Mixed statistics require unweighted inputs without a fold mask")
     if _blas.d32 == NULL and _blas.d64 == NULL:
         raise RuntimeError("Create the BLAS workspace before updating statistics")
     if (not 1 <= K <= K_MAX or nt < 1
@@ -2802,14 +2812,14 @@ cdef extern from *:
             const double *__restrict p, const double *__restrict q,                  \
             const double *__restrict qc, int k, int n,                               \
             const double *__restrict h, double *__restrict u) {                      \
-        double mn = 1.0;                                                             \
-        _Pragma("omp simd reduction(min:mn)")                                        \
+        int near = 0;                                                                \
+        FM_OMP_SIMD(omp simd reduction(|:near))                                      \
         for (int i = 0; i < n; ++i) {                                                \
             const double v = 1.0 - h[i];                                             \
             u[i] = v;                                                                \
-            if (v < mn) mn = v;                                                      \
+            near |= (v < 1e-3);                                                      \
         }                                                                            \
-        if (mn < 1e-3) {                                                             \
+        if (near) {                                                                  \
             for (int i = 0; i < n; ++i) {                                            \
                 if (u[i] < 1e-3) {                                                   \
                     double v = qc[i];                                                \
@@ -2979,6 +2989,19 @@ cdef extern from *:
                        s + i, a ? a + i : NULL, b ? b + i : NULL, bias + i, w, u[i]);
     }
 
+    static inline void fm_em_gl_fallback(
+            const float *x, double h, double v, double *s,
+            double *a, double *b, double *bias, double w) {
+        double av, bv;
+        fm_em_gl_ratio(x, h, v, &av, &bv);
+        if (a != NULL) {
+            *a = av;
+            *b = bv;
+        }
+        *s = w * (av - bv);
+        *bias += w * bv;
+    }
+
     #if FM_AVX512
     static inline FM_TARGET_AVX512 int fm_em_gl_values_avx512(
             const float *gl, int n, double *s, double *a,
@@ -3028,14 +3051,10 @@ cdef extern from *:
                 _mm512_storeu_pd(vv, v);
                 for (unsigned m = bad, lane = 0; m; ++lane, m >>= 1) {
                     if (m & 1u) {
-                        double av, bv;
-                        fm_em_gl_ratio(g + 3 * lane, hv[lane], vv[lane], &av, &bv);
-                        if (a != NULL) {
-                            a[i + lane] = av;
-                            b[i + lane] = bv;
-                        }
-                        s[i + lane] = w * (av - bv);
-                        bias[i + lane] += w * bv;
+                        fm_em_gl_fallback(
+                            g + 3 * lane, hv[lane], vv[lane], s + i + lane,
+                            a ? a + i + lane : NULL, b ? b + i + lane : NULL,
+                            bias + i + lane, w);
                     }
                 }
             }
@@ -3096,14 +3115,10 @@ cdef extern from *:
                 _mm256_storeu_pd(vv, v);                                            \
                 for (unsigned m = bad, lane = 0; m; ++lane, m >>= 1) {              \
                     if (m & 1u) {                                                   \
-                        double av, bv;                                              \
-                        fm_em_gl_ratio(g + 3 * lane, hv[lane], vv[lane], &av, &bv); \
-                        if (a != NULL) {                                            \
-                            a[i + lane] = av;                                       \
-                            b[i + lane] = bv;                                       \
-                        }                                                           \
-                        s[i + lane] = w * (av - bv);                                \
-                        bias[i + lane] += w * bv;                                   \
+                        fm_em_gl_fallback(                                          \
+                            g + 3 * lane, hv[lane], vv[lane], s + i + lane,         \
+                            a ? a + i + lane : NULL, b ? b + i + lane : NULL,       \
+                            bias + i + lane, w);                                    \
                     }                                                               \
                 }                                                                   \
             }                                                                       \
@@ -3145,27 +3160,15 @@ cdef extern from *:
         vst1q_f64(s, vmulq_f64(wt, vsubq_f64(x, y)));
         vst1q_f64(bias, vaddq_f64(vld1q_f64(bias), vmulq_f64(wt, y)));
         if (vgetq_lane_u64(bad, 0) | vgetq_lane_u64(bad, 1)) {
-            double hv[2], vv[2], av, bv;
+            double hv[2], vv[2];
             vst1q_f64(hv, h);
             vst1q_f64(vv, v);
-            if (vgetq_lane_u64(bad, 0)) {
-                fm_em_gl_ratio(g, hv[0], vv[0], &av, &bv);
-                if (a != NULL) {
-                    a[0] = av;
-                    b[0] = bv;
-                }
-                s[0] = w * (av - bv);
-                bias[0] += w * bv;
-            }
-            if (vgetq_lane_u64(bad, 1)) {
-                fm_em_gl_ratio(g + 3, hv[1], vv[1], &av, &bv);
-                if (a != NULL) {
-                    a[1] = av;
-                    b[1] = bv;
-                }
-                s[1] = w * (av - bv);
-                bias[1] += w * bv;
-            }
+            if (vgetq_lane_u64(bad, 0))
+                fm_em_gl_fallback(g, hv[0], vv[0], s, a, b, bias, w);
+            if (vgetq_lane_u64(bad, 1))
+                fm_em_gl_fallback(
+                    g + 3, hv[1], vv[1], s + 1, a ? a + 1 : NULL,
+                    b ? b + 1 : NULL, bias + 1, w);
         }
     }
 
@@ -3213,15 +3216,10 @@ cdef extern from *:
                 if (a != NULL) a[i] = b[i] = 0.0;
                 s[i] = 0.0;
             } else {
-                double av, bv;
                 const double h = fmin(fmax(s[i], 1e-5), 1.0 - 1e-5);
-                fm_em_gl_ratio(x, h, h == s[i] ? u[i] : 1.0 - h, &av, &bv);
-                if (a != NULL) {
-                    a[i] = av;
-                    b[i] = bv;
-                }
-                s[i] = w * (av - bv);
-                bias[i] += w * bv;
+                fm_em_gl_fallback(
+                    x, h, h == s[i] ? u[i] : 1.0 - h, s + i,
+                    a ? a + i : NULL, b ? b + i : NULL, bias + i, w);
             }
         }
     }

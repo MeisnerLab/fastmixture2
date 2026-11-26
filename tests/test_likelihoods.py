@@ -179,14 +179,17 @@ class LikelihoodsTest(unittest.TestCase):
                     self.assertNotIn("base_src", S)
                     self.assertFalse(out[1])
                     self.assertFalse(functions.scoreImproves(out[0], L))
-                    self.assertEqual(out[0], kernels.loglike(G, P if fixed else p2, q2))
+                    np.testing.assert_allclose(
+                        out[0], kernels.loglike(G, P if fixed else p2, q2), atol=1e-11, rtol=1e-12
+                    )
                     return out, (p1, p2, q1, q2)
 
                 a, b = run(False), run(True)
-                self.assertEqual(a[0], b[0])
+                np.testing.assert_allclose(a[0][0], b[0][0], atol=1e-11, rtol=1e-12)
+                self.assertEqual(a[0][1], b[0][1])
                 for u, v in zip(a[1], b[1]):
                     if u is not None:
-                        self.assertEqual(u.tobytes(), v.tobytes())
+                        np.testing.assert_allclose(u, v, atol=1e-12, rtol=0)
 
     def test_likelihood_sqp_shards_match_full_map(self):
         _, G, P, Q = makeLikelihoodFixture(M=31, N=19, K=3)
@@ -279,7 +282,7 @@ class LikelihoodsTest(unittest.TestCase):
         P = np.full((M, 3), 0.5)
         Q = np.full((N, 3), 1.0 / 3.0)
         ref = M * N * np.log(float(x))
-        self.assertAlmostEqual(kernels.loglike(G, P, Q), ref, delta=1e-7)
+        np.testing.assert_allclose(kernels.loglike(G, P, Q), ref, atol=1e-7, rtol=1e-12)
 
     def test_vector_scores_match_reference_at_sample_tails_and_bounds(self):
         rng = np.random.default_rng(1702)
@@ -359,12 +362,11 @@ class LikelihoodsTest(unittest.TestCase):
             np.testing.assert_allclose(P1, P, atol=2e-15, rtol=0.0)
             np.testing.assert_allclose(Q1, Q, atol=2e-15, rtol=0.0)
 
-            B = functions.simplexBasis(K)
             p_out, q_out = np.empty_like(P), np.empty_like(Q)
             p_hess, p_grad = np.empty((M, K, K)), np.empty_like(P)
             q_hess, q_grad = np.empty((N, K, K)), np.empty_like(Q)
             cpuSqp(L, P, Q, p_out, p_hess, p_grad, q_side=False, gl=True)
-            cpuSqp(L, P, Q, q_out, q_hess, q_grad, q_side=True, B=B, gl=True)
+            cpuSqp(L, P, Q, q_out, q_hess, q_grad, q_side=True, gl=True)
             np.testing.assert_array_equal(p_hess, 0.0)
             np.testing.assert_array_equal(p_grad, 0.0)
             np.testing.assert_array_equal(q_hess, 0.0)

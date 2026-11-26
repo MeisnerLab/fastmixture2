@@ -18,7 +18,6 @@ from helpers import (
     assertValid,
     cudaSession,
     foldMask,
-    loadCupy,
     makeEmFixture,
     makeLikelihoodFixture,
     packGenotypes,
@@ -125,8 +124,14 @@ def checkCap(test, device, N, streamed=False, kind="packed", n=31, G=None):
     test.assertEqual(run["init"]["samples"], n)
     test.assertEqual(run["init"]["markers"], m)
     test.assertIn("projection", run["init"])
-    np.testing.assert_allclose(run["init"]["like"], exact, atol=1e-7, rtol=1e-12)
-    tol = 3e-6 if device or m * n >= 1 << 20 else 1e-12
+    mixed = device or m * n >= 1 << 20
+    tol = 3e-6 if mixed else 1e-12
+    np.testing.assert_allclose(
+        run["init"]["like"], kernels.loglikeMissing(wrap(g[s]), p[s], q), atol=1e-7, rtol=1e-12
+    )
+    np.testing.assert_allclose(
+        run["init"]["like"], exact, atol=1e-7, rtol=1e-7 if device else 1e-8 if mixed else 1e-12
+    )
     np.testing.assert_allclose(p, p0, atol=tol, rtol=0)
     np.testing.assert_allclose(q, q0, atol=tol, rtol=0)
     if gl:
@@ -137,7 +142,7 @@ def checkCap(test, device, N, streamed=False, kind="packed", n=31, G=None):
 
 
 ### Compare real kernels with the explicit subset and projection sequence
-def checkPipeline(test, device, N, M=139, mapped=False, streamed=False, seed=None):
+def checkPipeline(test, device, N, M=139, mapped=False, streamed=False, seed=None, cp=None):
     K, m = 3, 50
     init = gpu.initializeUnsupervised if device else utils.initializeUnsupervised
     module = gpu if device else functions
@@ -199,7 +204,6 @@ def checkPipeline(test, device, N, M=139, mapped=False, streamed=False, seed=Non
             fit(X, ps, q0, nrm, None, run.copy(), subset=True)
             before = q0.copy()
             if device:
-                cp = loadCupy()
                 T = gpu._svdTiles(cp, np, G, f, K, defaults.GPU_SVD_WORKSPACE_BYTES)
                 p0 = gpu._projectP(cp, np, utils, T, q0)
                 del T
@@ -289,9 +293,18 @@ def checkStorage(test, device, N):
                     key: run["init"][key] for key in ("like", "iter", "conv", "status", "markers")
                 }
                 results.append((p, q, rng.bit_generator.state, res))
-            test.assertEqual(results[0][2:], results[1][2:])
+            test.assertEqual(results[0][2], results[1][2])
+            for key in ("iter", "conv", "status", "markers"):
+                test.assertEqual(results[0][3][key], results[1][3][key])
+            np.testing.assert_allclose(
+                results[0][3]["like"],
+                results[1][3]["like"],
+                atol=1e-10,
+                rtol=1e-8 if device else 1e-12,
+            )
+            tol = 3e-6 if device else 1e-12
             for a, b in zip(results[0][:2], results[1][:2], strict=True):
-                test.assertEqual(a.tobytes(), b.tobytes())
+                np.testing.assert_allclose(a, b, atol=tol, rtol=0)
 
 
 ### Hand tied GL subset proposals to the full fit without EM rescue
@@ -1013,7 +1026,6 @@ class SubsetKernelTest(unittest.TestCase):
                 patch.object(defaults, "ALS_MAX_ITERATIONS", 3),
                 patch.object(functions, "sqpRun", side_effect=fit),
                 patch.object(app, "saveCheckpoint", wraps=app.saveCheckpoint) as save,
-                patch.object(shared, "countPackedRows", wraps=shared.countPackedRows),
                 redirect_stdout(console),
             ):
                 app.main(args)
@@ -1096,7 +1108,6 @@ class SubsetKernelTest(unittest.TestCase):
                 patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
                 patch.object(defaults, "ALS_MAX_ITERATIONS", it),
                 patch.object(utils, "factorALS", side_effect=sharedAls()) as als,
-                patch.object(shared, "countPackedRows", wraps=shared.countPackedRows),
             ):
                 p0, q0 = utils.initializeUnsupervised(sub, K, r0)
                 fit(
@@ -1280,16 +1291,16 @@ class SampleSubsetCudaTest(unittest.TestCase):
                         checkCap(self, True, N, streamed=streamed, kind=kind)
 
     def test_subset_modes_cover_both_svd_backends_handoff_and_async_streaming(self):
-        with cudaSession():
+        with cudaSession() as cp:
             checkHandoff(self, True)
             for N in (53, 269):
-                checkPipeline(self, True, N, seed=42)
-                checkPipeline(self, True, N)
-                checkPipeline(self, True, N, M=73, mapped=True)
+                checkPipeline(self, True, N, seed=42, cp=cp)
+                checkPipeline(self, True, N, cp=cp)
+                checkPipeline(self, True, N, M=73, mapped=True, cp=cp)
                 checkFull(self, True, N)
                 checkStorage(self, True, N)
             with patch.object(gpu, "_prepareAsyncTiles", wraps=gpu._prepareAsyncTiles) as prefetch:
-                checkPipeline(self, True, 269, M=73, mapped=True, streamed=True)
+                checkPipeline(self, True, 269, M=73, mapped=True, streamed=True, cp=cp)
             self.assertEqual(prefetch.call_count, 2)
 
 

@@ -304,7 +304,11 @@ class PlinkFilesTest(unittest.TestCase):
                     out.append((pp, qq, ll))
                 for x, y in zip(out[0][:2], out[1][:2], strict=True):
                     np.testing.assert_allclose(x, y, atol=2e-12, rtol=2e-12)
-                self.assertEqual(out[0][2], out[1][2])
+                if score:
+                    np.testing.assert_allclose(out[0][2], out[1][2], atol=2e-12, rtol=2e-12)
+                else:
+                    self.assertIsNone(out[0][2])
+                    self.assertIsNone(out[1][2])
             for s in (None, u):
                 size = M if s is None else len(s)
                 out = []

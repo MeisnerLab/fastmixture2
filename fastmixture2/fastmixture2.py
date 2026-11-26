@@ -67,8 +67,10 @@ def _checkSource(saved, source):
 ### Cache filesystem device/inode identities for non-bucket paths
 def _pathIdentity(pth, mounts, cache):
     if pth not in cache:
+        from fastmixture2.utils import _isBucketKind, _scratchKind
+
         key = None
-        if not mounts or not _isBucketResolved(pth, mounts):
+        if not mounts or not _isBucketKind(_scratchKind(pth, mounts)):
             try:
                 st = os.stat(pth)
                 if st.st_ino != 0:
@@ -77,13 +79,6 @@ def _pathIdentity(pth, mounts, cache):
                 pass
         cache[pth] = key
     return cache[pth]
-
-
-### Check whether a resolved path resides on a bucket FUSE mount
-def _isBucketResolved(pth, mounts):
-    from fastmixture2.utils import _isBucketKind, _scratchKind
-
-    return _isBucketKind(_scratchKind(pth, mounts))
 
 
 ### Check input and output paths for aliases
@@ -205,8 +200,6 @@ def _transactionPath(q_path):
 def _syncDir(dr):
     from fastmixture2.utils import _fsyncFd
 
-    if os.name == "nt":
-        return
     try:
         fd = os.open(dr, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except OSError as err:
@@ -931,7 +924,7 @@ def _run(args, stack, batch=None):
     runtime = [] if scratch is None else [f"Output scratch: {os.path.dirname(scratch)}"]
 
     # Record user options and production settings
-    with open(log_tmp, "w") as log:
+    with open(log_tmp, "w", encoding="utf-8") as log:
         log.write(f"fastmixture2 v{__version__}\n")
         log.write(f"Time: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}\n")
         log.write(f"Directory: {os.getcwd()}\n")
@@ -973,7 +966,9 @@ def _run(args, stack, batch=None):
     p_info = False
     projection = None if batch is None else batch.get("projection")
     if args.projection is not None and projection is None:
-        p_src = stack.enter_context(open(args.projection, "r", buffering=1024 * 1024))
+        p_src = stack.enter_context(
+            open(args.projection, "r", buffering=1024 * 1024, encoding="utf-8")
+        )
         p_head = utils._readTextHeader(p_src)
         p_info = utils._isProjectionHeader(p_head[0])
         if args.allow_ambiguous and not p_info:
@@ -1024,7 +1019,7 @@ def _run(args, stack, batch=None):
     )
     functions.printTiming(loaded, sec, replace=True)
     print(f"Data size: {N} samples, {M} SNPs.")
-    with open(log_tmp, "a") as log:
+    with open(log_tmp, "a", encoding="utf-8") as log:
         _writeSection(
             log,
             "Data",
@@ -1143,7 +1138,7 @@ def _run(args, stack, batch=None):
             ts = time()
             if batch is not None and "init_cache" in batch:
                 run["init_cache"] = batch["init_cache"]
-            if batch is not None and gl and (not args.random_init or n_rs) and "freq" not in G:
+            if batch is not None and gl and not args.random_init and "freq" not in G:
                 if "freq" in batch:
                     G["freq"] = batch["freq"]
             if args.random_init:
@@ -1263,7 +1258,7 @@ def _run(args, stack, batch=None):
     t_sec = int(t_tot - t_min * 60)
 
     # Append final convergence and output details
-    with open(log_tmp, "a") as log:
+    with open(log_tmp, "a", encoding="utf-8") as log:
         _writeSection(log, "Runtime", runtime)
         if rs_log:
             _writeSection(log, "Restart results", rs_log)

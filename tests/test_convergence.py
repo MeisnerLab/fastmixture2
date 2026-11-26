@@ -52,7 +52,7 @@ def weakZal(p, q, p1, p2, q1, q2, *_args):
 
 ### Ensure a tiny acceleration gain cannot stop a productive SQP iteration
 def checkZalConvergence(test, cuda=False):
-    m, n, _, g, p0, q0, _ = makeFixture()
+    m, n, _, g, p0, q0 = makeFixture()
     g = packGenotypes(g)
     module = gpu if cuda else functions
     proposal = (lambda _cp, *args, **_kwargs: weakZal(*args)) if cuda else weakZal
@@ -83,7 +83,7 @@ def checkZalConvergence(test, cuda=False):
 
 ### Ensure a small mixed gain triggers exact polish and continues productive steps
 def checkMixedPolish(test):
-    m, n, _, g, p0, q0, _ = makeFixture()
+    m, n, _, g, p0, q0 = makeFixture()
     g = packGenotypes(g)
     for fixed in (False, True):
         for gains in ((0.25, 0.25, 0.25), (0.25, 0.25, 2.0, 0.25)):
@@ -124,7 +124,7 @@ def checkMixedPolish(test):
 
 ### Ensure a conservative SQP step checks an independent EM map
 def checkFinalRescue(test, cuda=False):
-    m, n, _, g, p0, q0, _ = makeFixture()
+    m, n, _, g, p0, q0 = makeFixture()
     g0, g = g, packGenotypes(g)
     module = gpu if cuda else functions
     tol = 1e-6
@@ -549,7 +549,7 @@ class ConvergenceTest(unittest.TestCase):
                     )
                 )
                 self.assertFalse(functions._cpuMixed(large, p_lg, q_lg, 10, 1, False))
-                self.assertFalse(
+                self.assertTrue(
                     functions._cpuMixed(kernels.foldView(large, 0, 2, 1), p_lg, q_lg, 10, 0, False)
                 )
         self.assertFalse(

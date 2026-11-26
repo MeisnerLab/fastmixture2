@@ -24,8 +24,8 @@ from fastmixture2.main import buildParser
 
 
 ### Write one valid small Beagle source
-def _writeBeagle(pth, M=4, N=3):
-    writeBeagle(pth, np.tile([0.8, 0.1, 0.1], (M, N, 1)))
+def _writeBeagle(pth, M=4):
+    writeBeagle(pth, np.tile([0.8, 0.1, 0.1], (M, 3, 1)))
 
 
 ### Simulate a locked rollback file during output-transaction cleanup

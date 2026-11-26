@@ -13,9 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 from helpers import (
-    FakeEvent,
     FakeStream,
-    _CudaArray,
     bootstrapStep,
     calledToLikelihood,
     cudaEmpty,
@@ -32,7 +30,7 @@ from fastmixture2 import defaults, functions, gpu, kernels, sqp, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import buildParser
 
-M, N, K, G0, P, Q, BLOCK = makeFixture()
+M, N, K, G0, P, Q = makeFixture()
 G = packGenotypes(G0)
 
 
@@ -801,6 +799,9 @@ class CudaBootstrapTest(unittest.TestCase):
                         p1, q1 = None if fixed else np.empty_like(P0), np.full_like(Q0, np.nan)
 
                         def stats(D, G, p, q, m0, n0, g, h, side, mixed, rows, counts, **_kw):
+                            if _kw.get("first"):
+                                g.fill(0)
+                                h.fill(0)
                             ids = G[rows[m0 : m0 + p.shape[0]], 0].astype(float)
                             if side:
                                 z = np.dot(ids, counts[m0 : m0 + p.shape[0]])
@@ -997,14 +998,8 @@ class CudaBootstrapTest(unittest.TestCase):
         X = np.arange(10, dtype=np.uint8)[:, None]
         u = np.array([0, 2, 3, 5, 7, 8, 9], np.uint32)
         cur = FakeStream()
-        cuda = SimpleNamespace(
-            Stream=FakeStream,
-            Event=FakeEvent,
-            alloc_pinned_memory=lambda n: bytearray(n),
-            runtime=SimpleNamespace(memGetInfo=lambda: (4 << 30, 8 << 30)),
-            get_current_stream=lambda: cur,
-        )
-        cp = SimpleNamespace(cuda=cuda, empty_like=lambda x: np.empty_like(x).view(_CudaArray))
+        cp, _, _ = fakeCupy(4 << 30, 8 << 30, array_empty=True)
+        cp.cuda.get_current_stream = lambda: cur
         D = {
             "cp": cp,
             "np": np,

@@ -24,6 +24,7 @@ from helpers import (
     makeFixture,
     makeLikelihoodFixture,
     packGenotypes,
+    threadLimit,
     writeBeagle,
     writePlink,
 )
@@ -33,7 +34,7 @@ from fastmixture2 import __version__, defaults, functions, gpu, kernels, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import THREAD_ENV, buildParser
 
-M, N, K, G, P, Q, BLOCK = makeFixture()
+M, N, K, G, P, Q = makeFixture()
 
 
 ### Check command-line settings, workflows, and outputs
@@ -50,8 +51,6 @@ class CliTest(unittest.TestCase):
         self.assertEqual(res.stderr, "")
 
     def test_published_files_follow_umask_on_creation_and_replacement(self):
-        if os.name != "posix":
-            self.skipTest("POSIX permissions required")
         code = """
 import json
 import os
@@ -786,7 +785,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                 def fit(name, flags):
                     args = parser.parse_args(opts + flags.split() + ["--out", str(root / name)])
                     console = StringIO()
-                    with redirect_stdout(console):
+                    with threadLimit(1), redirect_stdout(console):
                         app.main(args)
                     return console.getvalue()
 
@@ -919,7 +918,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
 
                 def fit(name, *seeds):
                     args = opts + [f"--{mode}", str(path), "--seed", *seeds]
-                    with redirect_stdout(StringIO()):
+                    with threadLimit(1), redirect_stdout(StringIO()):
                         app.main(parser.parse_args(args + ["--out", str(root / name)]))
 
                 with (

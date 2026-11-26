@@ -511,7 +511,7 @@ class CudaEquivalenceTest(unittest.TestCase):
 
     def test_em_rescue_matches_native_maps_and_transfers_only_needed_proposals(self):
         with cudaSession() as cp:
-            _, n, k, g, p, q, _ = makeFixture()
+            _, n, k, g, p, q = makeFixture()
             g[::13, ::7] = 9
             g = packGenotypes(g)
             for fixed in (False, True):

@@ -29,7 +29,7 @@ _PKG_FILES = {
     "fastmixture2/utils.py",
 }
 _EXTENSIONS = {"em", "shared", "sqp", "svd"}
-_EXT_RE = re.compile(r"fastmixture2/(em|shared|sqp|svd)(?:\.[A-Za-z0-9_-]+)*\.(?:pyd|so)")
+_EXT_RE = re.compile(r"fastmixture2/(em|shared|sqp|svd)(?:\.[A-Za-z0-9_-]+)*\.so")
 _LIB_RE = re.compile(
     r"(?:fastmixture2\.libs/lib[^/]+\.so(?:\.\d+)*|fastmixture2/\.dylibs/lib[^/]+\.dylib)"
 )

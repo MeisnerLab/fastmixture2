@@ -454,7 +454,7 @@ def _mappedSlabs(G, M):
         yield (
             b,
             e,
-            None if B is None else (B if rows is not None else B[b:e]),
+            None if B is None else B[b:e],
             None if L is None else L[b:e],
             None if rows is None else rows[b:e],
         )
@@ -529,6 +529,9 @@ def _blasEM(G, P, P1, Q, T, s=None, w=None, em=None):
 
 ### Dispatch one EM map across BLAS, tiled, and marker-owned kernels
 def _dispatchEM(G, P, P1, Q, T, s=None, w=None, em=None):
+    gl = isLikelihood(G)
+    tiled = G["samples"] >= defaults.EM_TILED_MIN_SAMPLES
+    mask = _mask(G)
     mapped_over = isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
     masked = isFoldMasked(G)
     release = mapped_over and not masked and s is None
@@ -542,10 +545,17 @@ def _dispatchEM(G, P, P1, Q, T, s=None, w=None, em=None):
             and int(s[-1]) < P.shape[0]
         )
     )
+
+    ### Run the native EM fallback on one panel or slab
+    def fallback(B, L, p, p1, u, wt, fold_mask, rows):
+        if gl:
+            fn = _em.tiledLikelihood if tiled else _em.accelLikelihood
+            return fn(L, p, p1, Q, T, u, wt, *fold_mask)
+        fn = _em.tiledPacked if tiled else _em.accelPacked
+        return fn(B, p, p1, Q, T, G["samples"], u, wt, *fold_mask, rows=rows)
+
     with _stream(G):
         if release:
-            gl = isLikelihood(G)
-            tiled = G["samples"] >= defaults.EM_TILED_MIN_SAMPLES
             if em is None:
                 em = {}
             T.fill(0.0)
@@ -561,16 +571,9 @@ def _dispatchEM(G, P, P1, Q, T, s=None, w=None, em=None):
                 )
                 p1 = None if P1 is None else P1[b:e]
                 if not _blasEM(slab_g, P[b:e], p1, Q, T, em=em):
-                    if gl:
-                        fn = _em.tiledLikelihood if tiled else _em.accelLikelihood
-                        fn(L, P[b:e], p1, Q, T, None, None, -1, 1, 0)
-                    else:
-                        fn = _em.tiledPacked if tiled else _em.accelPacked
-                        fn(B, P[b:e], p1, Q, T, G["samples"], None, None, -1, 1, 0, rows=rows)
+                    fallback(B, L, P[b:e], p1, None, None, (-1, 1, 0), rows)
             return
         if release_w:
-            gl = isLikelihood(G)
-            tiled = G["samples"] >= defaults.EM_TILED_MIN_SAMPLES
             if em is None:
                 em = {}
             T.fill(0.0)
@@ -578,7 +581,6 @@ def _dispatchEM(G, P, P1, Q, T, s=None, w=None, em=None):
             step = plink.mappedSlabRows(G["data"], max_rows=max(defaults.SQP_MARKER_CHUNK, 65_536))
             raw = None if gl else nativeData(G)
             rows = None if gl else packedRows(G)
-            mask = _mask(G)
             for b in range(0, M, step):
                 e = min(b + step, M)
                 if s is None:
@@ -592,22 +594,21 @@ def _dispatchEM(G, P, P1, Q, T, s=None, w=None, em=None):
                     u = s[lo:hi]
                     wt = None if w is None else w[lo:hi]
                 if not _blasEM(G, P, P1, Q, T, u, wt, em=em):
-                    if gl:
-                        fn = _em.tiledLikelihood if tiled else _em.accelLikelihood
-                        fn(G["data"], P, P1, Q, T, u, wt, *mask)
-                    else:
-                        fn = _em.tiledPacked if tiled else _em.accelPacked
-                        fn(raw, P, P1, Q, T, G["samples"], u, wt, *mask, rows=rows)
+                    fallback(raw, G["data"], P, P1, u, wt, mask, rows)
                 plink.mappedRelease(G["data"], b, e, np, checked=True)
             return
         if _blasEM(G, P, P1, Q, T, s, w, em=em):
             return
-        tiled = G["samples"] >= defaults.EM_TILED_MIN_SAMPLES
-        if isLikelihood(G):
-            fn = _em.tiledLikelihood if tiled else _em.accelLikelihood
-            return fn(G["data"], P, P1, Q, T, s, w, *_mask(G))
-        fn = _em.tiledPacked if tiled else _em.accelPacked
-        return fn(nativeData(G), P, P1, Q, T, G["samples"], s, w, *_mask(G), rows=packedRows(G))
+        return fallback(
+            None if gl else nativeData(G),
+            G["data"] if gl else None,
+            P,
+            P1,
+            s,
+            w,
+            mask,
+            None if gl else packedRows(G),
+        )
 
 
 ### Dispatch one full-data EM P update

@@ -20,7 +20,7 @@ from helpers import (
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp, svd, utils
 
-M, N, K, D, P, Q, _ = makeFixture()
+M, N, K, D, P, Q = makeFixture()
 G = packGenotypes(D)
 
 
@@ -51,27 +51,21 @@ def scoredUpdate(g, p, q, score, cols, fold=(-1, 1, 0)):
     out = np.empty_like(b)
     h = np.full((out.shape[0], q.shape[1], q.shape[1]), np.nan)
     grad = np.full_like(out, np.nan)
-    pool, work = sqp.blasWorkspace(q.shape[1], p.shape[0], b.shape[0], score=score)
-    with pool.limit(limits=1, user_api="blas"):
-        ll = sqp.updateBlas(
-            g["data"],
-            None,
-            p,
-            b,
-            out,
-            h,
-            grad,
-            functions.simplexBasis(q.shape[1]),
-            work,
-            True,
-            False,
-            q.shape[0],
-            n0=cols.start,
-            fold=fold[0],
-            folds=fold[1],
-            seed=fold[2],
-            score=score,
-        )
+    ll = cpuSqp(
+        g["data"],
+        p,
+        b,
+        out,
+        h,
+        grad,
+        True,
+        samples=q.shape[0],
+        n0=cols.start,
+        fold=fold[0],
+        folds=fold[1],
+        seed=fold[2],
+        score=score,
+    )
     return ll, out, h, grad
 
 

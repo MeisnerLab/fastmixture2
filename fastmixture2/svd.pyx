@@ -12,7 +12,8 @@ from libc.stdint cimport uint8_t, uint32_t, uint64_t, uintptr_t
 
 from fastmixture2.packed cimport (
     BlasApi, bindBlas, blasGemm, clampP32, fm_barrier, fm_blas_restore,
-    fm_blas_serial, fm_simd_init, heldOut, packedRow, real
+    fm_blas_serial, fm_fold_zero_f32, fm_fold_zero_f64, fm_simd_init,
+    packedRow, real
 )
 
 ctypedef uint8_t u8
@@ -311,8 +312,6 @@ cdef extern from *:
 
     #if defined(__GNUC__) || defined(__clang__)
     #define FM_SVD_NOINLINE __attribute__((noinline))
-    #elif defined(_MSC_VER)
-    #define FM_SVD_NOINLINE __declspec(noinline)
     #else
     #define FM_SVD_NOINLINE
     #endif
@@ -403,19 +402,25 @@ cdef inline void _plinkChunkPacked(
     ) noexcept nogil:
     cdef:
         Py_ssize_t M = X.shape[0]
-        Py_ssize_t i, j, marker
+        Py_ssize_t j, marker
         f32 center
     for j in prange(M, schedule="static"):
         marker = m + j if markers is None else markers[m + j]
         center = 2.0 * f[marker]
         if real is f32:
             fm_packed_center(packedRow(B, rows, marker), &X[j, 0], N, center)
+            if fold >= 0:
+                fm_fold_zero_f32(
+                    &X[j, 0], N, <uint64_t>marker, <uint64_t>N,
+                    <uint64_t>fold, <uint64_t>folds, seed
+                )
         else:
             fm_packed_center64(packedRow(B, rows, marker), &X[j, 0], N, center)
-        if fold >= 0:
-            for i in range(N):
-                if heldOut(marker, i, N, fold, folds, seed):
-                    X[j, i] = 0.0
+            if fold >= 0:
+                fm_fold_zero_f64(
+                    &X[j, 0], N, <uint64_t>marker, <uint64_t>N,
+                    <uint64_t>fold, <uint64_t>folds, seed
+                )
 
 
 ### Load one centered packed genotype tile
@@ -458,19 +463,25 @@ cdef inline void _likelihoodChunk(
     cdef:
         Py_ssize_t M = X.shape[0]
         Py_ssize_t N = X.shape[1]
-        Py_ssize_t i, j, marker
+        Py_ssize_t j, marker
         f32 p
     for j in prange(M, schedule="static"):
         marker = m + j if markers is None else markers[m + j]
         p = f[marker]
         if real is f32:
             fm_gl_center(&L[marker, 0, 0], &X[j, 0], N, p)
+            if fold >= 0:
+                fm_fold_zero_f32(
+                    &X[j, 0], N, <uint64_t>marker, <uint64_t>N,
+                    <uint64_t>fold, <uint64_t>folds, seed
+                )
         else:
             fm_gl_center64(&L[marker, 0, 0], &X[j, 0], N, p)
-        if fold >= 0:
-            for i in range(N):
-                if heldOut(marker, i, N, fold, folds, seed):
-                    X[j, i] = 0.0
+            if fold >= 0:
+                fm_fold_zero_f64(
+                    &X[j, 0], N, <uint64_t>marker, <uint64_t>N,
+                    <uint64_t>fold, <uint64_t>folds, seed
+                )
 
 
 ### Center posterior dosages for one SVD tile
@@ -697,6 +708,7 @@ cdef void _packedProducts(
     if stage < 2:
         if H is None or H.shape[0] != N or H.shape[1] != K:
             raise ValueError("Invalid packed product output")
+    from fastmixture2.kernels import serialBlas
     if direct:
         ns = 1 + (N - 1) // ti
         if stage == 0:
@@ -708,7 +720,6 @@ cdef void _packedProducts(
             slab = max(min(nt * tj, cap_slab), <int>(((32 << 20) // max(1, row_bytes) // tj) * tj))
             slab = max(tj, min(M, slab))
         slabs = 1 + (M - 1) // slab
-        from fastmixture2.kernels import serialBlas
         with serialBlas(_pool):
             with nogil, parallel(num_threads=nt):
                 mode = fm_blas_serial()
@@ -733,7 +744,6 @@ cdef void _packedProducts(
                 fm_blas_restore(mode)
         return
     dst = &H[0, 0] if stage < 2 else NULL
-    from fastmixture2.kernels import serialBlas
     with serialBlas(_pool):
         with nogil, parallel(num_threads=nt):
             mode = fm_blas_serial()

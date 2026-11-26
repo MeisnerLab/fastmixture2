@@ -485,7 +485,7 @@ class GpuModesTest(unittest.TestCase):
 
     def test_cuda_bootstrap_handoff_when_available(self):
         with cudaSession():
-            _, _, _, G, _, Q, _ = makeFixture()
+            _, _, _, G, _, Q = makeFixture()
             geno = G[:80, :40]
             with tempfile.TemporaryDirectory() as dr:
                 root = Path(dr)

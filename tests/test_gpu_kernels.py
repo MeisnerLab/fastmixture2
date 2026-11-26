@@ -1799,7 +1799,7 @@ class CudaEmAndBootstrapTest(unittest.TestCase):
                         size = sum(
                             v.nbytes for v in E["em_blas"].values() if isinstance(v, cp.ndarray)
                         )
-                        self.assertLessEqual(size, gpu.defaults.SQP_BLAS_WORKSPACE_BYTES)
+                        self.assertLessEqual(size, defaults.SQP_BLAS_WORKSPACE_BYTES)
 
     def test_maps_preserve_precision_modes_masks_and_missing_rows(self):
         with cudaSession() as cp:

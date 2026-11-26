@@ -597,7 +597,7 @@ def _updateSlabQ(g, L, P, Q, Q_out, pair, S, gl, N, rows, kw, release=False, n0=
         n0=n0,
         owner=owner,
         cache=S.get("cache"),
-        **kw,
+        **{**kw, "limit": defaults.SQP_MARKER_WORKSPACE_BYTES},
     )
 
 
@@ -671,11 +671,10 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
                         n0=b,
                         owner=G["data"],
                     )
-        else:
-            hint = not reuse and stop > c
+        elif not reuse:
+            hint = stop > c
             mapped = (
-                not reuse
-                and G.get("mapped", False)
+                G.get("mapped", False)
                 and markers is None
                 and weights is None
                 and (
@@ -690,10 +689,8 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
                 else 0
             )
             touch = hint and not gl and mapped and not ahead
-            cache_p = (
-                not reuse
-                and markers is None
-                and (stop > c or (stop > 64 and (S.get("fixed_p") or P.shape[0] > 64)))
+            cache_p = markers is None and (
+                stop > c or (stop > 64 and (S.get("fixed_p") or P.shape[0] > 64))
             )
             if kw["mixed"] and cache_p:
                 if S.get("fixed_p") and S.get("p32_src") is P:
@@ -722,7 +719,7 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
             if hint:
                 plink.mappedAdvice(G["data"], np, "MADV_RANDOM")
             try:
-                for b in range(0, 0 if reuse else stop, c):
+                for b in range(0, stop, c):
                     e = min(b + c, stop)
                     if y is not None and y.ndim == 1:
                         # Trim fixed rows at shard boundaries
@@ -843,7 +840,7 @@ def _sqpPMarkers(G, P, Q, P_out, S, markers=None, weights=None, stream=True):
                     continue
                 u, w = markers[a:z], weights[a:z]
             sqp.updateBlas(
-                g if gl or markers is not None or rows is not None else g[b:e],
+                g if g is None or markers is not None else g[b:e],
                 L[b:e] if gl and markers is None else L,
                 P[b:e],
                 Q,
@@ -925,7 +922,7 @@ def _sqpPair(G, P, Q, P1, P2, Q1, Q2, S, y=None):
             release=release,
             owner=G["data"],
             cache=S.get("cache"),
-            **kw,
+            **{**kw, "limit": defaults.SQP_MARKER_WORKSPACE_BYTES},
         )
         if y is not None:
             kernels.superQ(Q2, y)
@@ -989,7 +986,7 @@ def _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, y=None, tol=0.0):
 ### Select adaptive float32 CPU SQP statistics when supported
 def _cpuMixed(G, P, Q, n_it, off, subset):
     return (
-        not (off or kernels.isFoldMasked(G))
+        not off
         and Q.shape[1] >= 2
         and P.shape[0] * Q.shape[0] >= 1 << 20
         and (subset or n_it > defaults.GPU_SQP_EXACT_POLISH_ITERATIONS)
@@ -1104,9 +1101,17 @@ def _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fixed=F
 ### Run safeguarded joint or fixed-P SQP/ZAL optimization
 def _optimizeRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False, gl=False):
     kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed, likelihood=gl)
-    if y is not None and y.ndim == 2:
-        kernels.superQ(Q, y)
-        L0 = None
+    if y is not None:
+        if y.ndim == 2:
+            kernels.superQ(Q, y)
+            L0 = None
+        else:
+            mask = y > 0
+            if np.any(mask):
+                before = Q[mask].copy()
+                kernels.superQ(Q, y)
+                if not np.array_equal(Q[mask], before):
+                    L0 = None
     n_it, tole, check = run["iter"], run["tole"], run["check"]
     off = run.get("off", 0)
     nrm = kernels.stoppingCount(G, q_nrm, run.get("host_fold_nrm", False))
@@ -1133,7 +1138,7 @@ def _optimizeRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False, gl=
             not gl
             and y is None
             and not prefer_slab
-            and K < sqp.CHOLESKY_MIN_COMPONENTS
+            and K < 64
             and Q.nbytes <= defaults.SQP_MARKER_WORKSPACE_BYTES
         ),
         stats=False,

@@ -21,9 +21,9 @@ from fastmixture2.math cimport (
 )
 from fastmixture2.packed cimport (
     BlasApi, PRO_MAX, PRO_MIN, bindBlas, blasGemm, clampP, decodePacked, dotRow,
-    flatLikelihood, fm_blas_init, fm_blas_restore, fm_blas_serial, fm_fix_h_nonfinite,
-    fm_isfinite64, fm_nonfinite_tag, fm_nonfinite_value, fm_qnan, fm_simd_init,
-    heldOut, packedCount, packedRow
+    flatLikelihood, fm_barrier, fm_blas_restore, fm_blas_serial, fm_fix_h_nonfinite,
+    fm_fold_mask_one_f64, fm_isfinite64, fm_nonfinite_tag, fm_nonfinite_value,
+    fm_qnan, fm_simd_init, heldOut, packedCount, packedRow
 )
 
 ctypedef uint8_t u8
@@ -59,8 +59,8 @@ def setThreads(int n):
     omp.omp_set_max_active_levels(1)
 
     # Accelerate has no runtime API for an arbitrary thread cap
-    if n == 1 and fm_blas_init():
-        fm_blas_serial()
+    if n == 1:
+        fm_blas_serial_apple()
 
 
 ### Return the active OpenMP thread count
@@ -71,12 +71,15 @@ def getThreads():
 cdef extern from *:
     """
     #include <math.h>
-    #ifdef _OPENMP
-    #include <omp.h>
-    #endif
     #include <stddef.h>
     #include <stdint.h>
     #include <string.h>
+
+    static inline void fm_blas_serial_apple(void) {
+        #ifdef __APPLE__
+        if (fm_blas_init()) fm_blas_serial();
+        #endif
+    }
 
     static inline int fm_fixed_supported(void) {
         #ifdef __SIZEOF_INT128__
@@ -88,7 +91,7 @@ cdef extern from *:
 
     static inline int fm_fixed_valid(const double *x, size_t n) {
         uint64_t bad = 0;
-        #pragma omp simd reduction(|:bad)
+        FM_OMP_SIMD(omp simd reduction(|:bad))
         for (size_t i = 0; i < n; ++i) {
             uint64_t bits;
             memcpy(&bits, x + i, sizeof(bits));
@@ -144,9 +147,6 @@ cdef extern from *:
     }
 
     // Read fixed-text frequencies with a single rounded division
-    #ifdef _MSC_VER
-    #pragma float_control(precise, on, push)
-    #endif
     #if defined(__GNUC__) && !defined(__clang__) && \
             !defined(__INTEL_COMPILER) && !defined(__NVCOMPILER)
     __attribute__((optimize("no-fast-math", "no-reciprocal-math")))
@@ -187,9 +187,6 @@ cdef extern from *:
         while (p < e && fm_projection_space(*p)) ++p;
         return p != e && (info || *p != '#');
     }
-    #ifdef _MSC_VER
-    #pragma float_control(pop)
-    #endif
 
     // Sum packed calls with byte lookup tables
     #if FM_AVX512 || FM_AVX2 || FM_NEON
@@ -469,7 +466,7 @@ cdef extern from *:
         for (size_t i = 0; i < N; ++i) {                                           \
             const double *q = Q + i * K;                                           \
             double z = 0.0;                                                        \
-            _Pragma("omp simd reduction(+:z)")                                     \
+            FM_OMP_SIMD(omp simd reduction(+:z))                                   \
             for (size_t k = 0; k < K; ++k) z += p[k] * q[k];                       \
             h[i] = z;                                                              \
         }                                                                          \
@@ -482,14 +479,6 @@ cdef extern from *:
             const double *__restrict Q, const double *__restrict p,
             double *__restrict h, size_t N, size_t K) {
         FM_DISPATCH_X86_FMA_VOID(fm_h_row, Q, p, h, N, K);
-    }
-
-    static inline int fm_vector_log_available(void) {
-        #if defined(__APPLE__) || defined(__linux__)
-        return 1;
-        #else
-        return 0;
-        #endif
     }
 
     // Form one binomial probability without a missing-call branch
@@ -1133,8 +1122,8 @@ cdef extern from *:
     void fm_touch_packed(const u8*, Py_ssize_t, Py_ssize_t) noexcept nogil
     int fm_likelihood_triplet_valid(f32, f32, f32, int) noexcept nogil
     void fm_store_likelihood(f32*, f32) noexcept nogil
+    void fm_blas_serial_apple() noexcept nogil
     void fm_h_row(const f64*, const f64*, f64*, size_t, size_t) noexcept nogil
-    int fm_vector_log_available() noexcept nogil
     int fm_call_factors(const u8*, size_t, size_t, const f64*, f64*) noexcept nogil
     void fm_gl_factors(const f32*, size_t, f64*) noexcept nogil
     f64 fm_gl_freq_row(const f32*, Py_ssize_t, f32, uint64_t*) noexcept nogil
@@ -1363,7 +1352,7 @@ cdef inline f64 _packedVector(
     cdef int bad = fm_call_factors(row, 0, n, h, v)
     if (bad & 2) or (not missing and (bad & 1)):
         return _packedLikelihood(row, h, n, missing)
-    return fm_packed_products(row, 0, h, v, a, n, NULL)
+    return fm_packed_products(row, 0, h, v, n, NULL)
 
 
 ### Score grouped probabilities outside the held-out fold
@@ -1380,12 +1369,11 @@ cdef inline f64 _packedVectorFoldRange(
     if fm_call_factors(row, n0, n, h, v) & 2:
         return _packedLikelihoodFoldRange(row, h, marker, n0, n, N, fold, folds, seed)
 
-    # Reuse the log buffer until all fold masks have been consumed
     for i in range(n):
         mask[i] = heldOut(marker, n0 + i, N, fold, folds, seed)
         if mask[i]:
             v[i] = 1.0
-    return fm_packed_products(row, n0, h, v, a, n, mask)
+    return fm_packed_products(row, n0, h, v, n, mask)
 
 
 ### Evaluate one scalar fold-masked sample range
@@ -1444,12 +1432,12 @@ cdef inline f64 _scoreLikelihoodSpan(
         const Py_ssize_t N, const Py_ssize_t fold,
         const Py_ssize_t folds, const uint64_t seed
     ) noexcept nogil:
-    cdef Py_ssize_t i
     fm_gl_factors(gl, n, h)
     if fold >= 0:
-        for i in range(n):
-            if heldOut(marker, i0 + i, N, fold, folds, seed):
-                h[i] = 1.0
+        fm_fold_mask_one_f64(
+            h, n, <uint64_t>marker, <uint64_t>i0, <uint64_t>N,
+            <uint64_t>fold, <uint64_t>folds, seed
+        )
     return fm_log_products(h, v, 1, n, 8)
 
 
@@ -2201,7 +2189,7 @@ cdef f64 _scoreGemmBlock(
     cdef:
         Py_ssize_t[64] m_idx
         f64[64] m_wt
-        int cnt = jm, j, n, i, tag, n_nan = 0, n_ninf = 0, n_pinf = 0
+        int cnt = jm, j, n, tag, n_nan = 0, n_ninf = 0, n_pinf = 0
         Py_ssize_t i0 = 0, row_id, mark_id
         const f64* p_src
         f64* hj
@@ -2246,9 +2234,10 @@ cdef f64 _scoreGemmBlock(
                 hj = h + j * n
                 fm_gl_factors(&L[row_id, i0, 0], n, hj)
                 if fold >= 0:
-                    for i in range(n):
-                        if heldOut(mark_id, i0 + i, N, fold, folds, seed):
-                            hj[i] = 1.0
+                    fm_fold_mask_one_f64(
+                        hj, n, <uint64_t>mark_id, <uint64_t>i0, <uint64_t>N,
+                        <uint64_t>fold, <uint64_t>folds, seed
+                    )
             s = fm_log_products(h, a, cnt, n, 8)
             tag = fm_nonfinite_tag(s)
             if tag:
@@ -2396,6 +2385,8 @@ cdef f64 _loglikeGemm(
                                 s_pinf += (tag >> 1) & 1
                             else:
                                 acc[0] += val
+                        if s_idx + 1 < slabs:
+                            fm_barrier()
                 else:
                     for j in prange(nb, schedule="static"):
                         val = _scoreGemmBlock(
@@ -2444,7 +2435,7 @@ cpdef f64 loglikePacked(
         Py_ssize_t blk = min(N, LIKELIHOOD_SAMPLE_BLOCK)
         Py_ssize_t stride = (blk + 15) & ~15
         Py_ssize_t j
-        bint vec = fm_vector_log_available() != 0 and N >= 64
+        bint vec = N >= 64
         f64 r = 0.0, val = 0.0
         int n_thr, tag = 0, n_nan = 0, n_ninf = 0, n_pinf = 0
         size_t mem = 0
@@ -3244,7 +3235,7 @@ cdef inline f64 _weightedCallRow(
         f64[512] h
         f64[512] a
         f64[512] c
-        bint vec = fm_vector_log_available() != 0 and N >= 64
+        bint vec = N >= 64
     return _packedLoglikeBlocked(
         row, Q, p, h, a, c, j, N, K, 512, vec, True, True, fold, folds, seed
     )
@@ -3264,7 +3255,7 @@ cpdef f64 loglikeWeighted(
         Py_ssize_t N = Q.shape[0]
         Py_ssize_t K = Q.shape[1]
         Py_ssize_t z, j
-        bint vec = fm_vector_log_available() != 0 and N >= 64
+        bint vec = N >= 64
         int tag = 0, n_nan = 0, n_ninf = 0, n_pinf = 0
         f64 total = 0.0, val = 0.0
     if U == 0 or N == 0:

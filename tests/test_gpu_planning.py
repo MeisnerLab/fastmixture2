@@ -36,7 +36,7 @@ from fastmixture2 import fastmixture2 as app
 from fastmixture2.gpu import _likelihoodBacktrackProposal
 from fastmixture2.kernels import isFoldMasked, packedGenotypes
 
-M, N, K, G, P, Q, BLOCK = makeFixture()
+M, N, K, G, P, Q = makeFixture()
 
 _TILED_NAMES = (
     "tile_solve",
@@ -1597,7 +1597,7 @@ class GpuPlanningTest(unittest.TestCase):
                     p1, p2 = (None, None) if fixed else (np.empty_like(p), np.empty_like(p))
                     q1, q2 = np.empty_like(q), np.empty_like(q)
                     size = q.nbytes + (0 if fixed else p.nbytes)
-                    reserve = gpu.defaults.GPU_MEMORY_RESERVE_BYTES
+                    reserve = defaults.GPU_MEMORY_RESERVE_BYTES
                     free = reserve + size - 1 if which == "reserve" else reserve + size
                     cp, _, _ = fakeCupy(free=free, total=0)
                     cp.empty_like = MagicMock(
@@ -1614,7 +1614,7 @@ class GpuPlanningTest(unittest.TestCase):
                     z = {"up": [p[:0]]}
                     limit = size - 1 if which == "cap" else size
                     with (
-                        patch.object(gpu.defaults, "SQP_BLAS_WORKSPACE_BYTES", limit),
+                        patch.object(defaults, "SQP_BLAS_WORKSPACE_BYTES", limit),
                         patch.object(gpu, "_zalExtrapolate", return_value=False),
                         patch.object(gpu, "_zalScore", return_value=(11.0, True)),
                     ):
@@ -2429,7 +2429,7 @@ class EmPlanTest(unittest.TestCase):
                     }
                     W = gpu._emWorkspace(D)
                 size = sum(x.nbytes for x in W.values() if hasattr(x, "nbytes"))
-                self.assertLessEqual(size, gpu.defaults.SQP_BLAS_WORKSPACE_BYTES)
+                self.assertLessEqual(size, defaults.SQP_BLAS_WORKSPACE_BYTES)
                 self.assertLessEqual(W["n"], min(n, 4096))
                 self.assertLessEqual(W["m"], min(m, 2048))
                 keys = {"pa", "pb", "ta", "tb"}
@@ -2858,7 +2858,6 @@ class InitPlanTest(unittest.TestCase):
             patch.object(gpu, "_projectSVD", side_effect=AssertionError("full SVD projection")),
             patch.object(gpu, "_projectP", return_value=full) as project,
             patch.object(gpu, "sqpRun", new=fit),
-            patch.object(shared, "countPackedRows", wraps=shared.countPackedRows),
         ):
             P_out, Q_out = gpu._initializeUnsupervised(
                 np, np, utils, X, k, np.random.default_rng(1), True, f, run
@@ -2959,7 +2958,6 @@ class InitPlanTest(unittest.TestCase):
             patch.object(gpu, "sqpRun", return_value={"iter": 1}) as fit,
             patch.object(gpu, "likelihoodRun", return_value={"iter": 1}) as gl_fit,
             patch.object(functions, "likelihoodRun", return_value={"iter": 1}) as cpu_gl_fit,
-            patch.object(shared, "countPackedRows", wraps=shared.countPackedRows),
         ):
             for mode, X in (("CUDA called", called), ("CUDA missing", missing), ("CUDA GL", gl)):
                 assertValid(
@@ -3137,14 +3135,7 @@ class InitPlanTest(unittest.TestCase):
         D_score["likelihood"].assert_called_once_with(D_score, p, q)
 
         # _releaseMixed releases aliased tab before reallocation and survives OOM
-        class FakeOom(RuntimeError):
-            pass
-
-        cp_oom = SimpleNamespace(
-            float64=np.float64,
-            cuda=SimpleNamespace(memory=SimpleNamespace(OutOfMemoryError=FakeOom)),
-            empty=MagicMock(side_effect=FakeOom("oom")),
-        )
+        cp_oom, _, _ = fakeCupy(empty=MagicMock(side_effect=MemoryError("oom")))
         s_buf = np.zeros(16, dtype=np.float32)
         D_rel = {
             "cp": cp_oom,

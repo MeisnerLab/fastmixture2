@@ -2,6 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
+import os
 import unittest
 import weakref
 from contextlib import redirect_stdout
@@ -14,7 +15,7 @@ from helpers import assertSvd, assertValid, makeEmFixture, makeFixture, packGeno
 
 from fastmixture2 import defaults, gpu, kernels, plink, shared, svd, utils
 
-M, N, K, G, P, Q, BLOCK = makeFixture()
+M, N, K, G, P, Q = makeFixture()
 
 
 ### Check unsupervised, supervised, and random initialization
@@ -358,7 +359,7 @@ class InitializationTest(unittest.TestCase):
             packed, U, S, V, f, s, 31, 5, 1e-5, np.random.default_rng(41)
         )
         # Tiled float32 BLAS products can round differently
-        np.testing.assert_allclose(p1, p0, atol=2 * np.finfo(np.float32).eps, rtol=0.0)
+        np.testing.assert_allclose(p1, p0, atol=1e-6, rtol=0.0)
         np.testing.assert_allclose(q1, q0, atol=3e-6, rtol=0.0)
 
     def test_supervised_initialization_accepts_read_only_genotypes(self):
@@ -557,7 +558,9 @@ class SvdProductsTest(unittest.TestCase):
                 svd.packedWorkspace(50_000, 504_000, 20, False, limit, limit, True)
             empty.assert_called_once()
             workers, width = empty.call_args.args[0]
-            self.assertEqual((workers, width), (32, 64 * 1024))
+            raw_lim = os.environ.get("OMP_THREAD_LIMIT")
+            want = min(32, max(1, int(raw_lim))) if raw_lim and raw_lim.isdigit() else 32
+            self.assertEqual((workers, width), (want, 64 * 1024))
             self.assertLess(4 * width * workers, limit)
         finally:
             shared.setThreads(old)

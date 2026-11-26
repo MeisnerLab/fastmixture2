@@ -30,7 +30,7 @@ from fastmixture2 import fastmixture2 as app
 from fastmixture2.kernels import isFoldMasked, isMemoryMapped, maskFold, packedGenotypes
 from fastmixture2.main import buildParser
 
-M, N, K, G, P, Q, BLOCK = makeFixture()
+M, N, K, G, P, Q = makeFixture()
 
 
 ### Build one population with called and one-hot likelihood observations
