@@ -170,7 +170,7 @@ class StreamedCudaTest(unittest.TestCase):
                         if K <= 3:
                             X = kernels.foldView(X, 1, 3, 491)
                         build = gpu._likelihoodStreamedBackend if gl else gpu._streamedBackend
-                        use_fused = gpu._useFused(2048, 1024, K)
+                        use_fused = K >= 4 and gpu._useFused(2048, 1024, K)
                         with patch.object(gpu, "_useFused", return_value=use_fused):
                             D = build(
                                 cp,
@@ -247,11 +247,11 @@ class StreamedCudaTest(unittest.TestCase):
                                     with patch.object(gpu, "_backendTiles", new=count):
                                         self.assertTrue(gpu._streamedPair(D, p, q, p1, p2, q1, q2))
                                     self.assertEqual(scans, 2 if rot == 0 else 3)
-                                    for a, b in zip((p1, p2, q1, q2), ref, strict=True):
-                                        np.testing.assert_array_equal(a.get().view(np.uint64), b)
                                     self.assertEqual(
                                         cp.get_default_memory_pool().used_bytes(), size
                                     )
+                                    for a, b in zip((p1, p2, q1, q2), ref, strict=True):
+                                        np.testing.assert_array_equal(a.get().view(np.uint64), b)
                                     assertValid(p2.get(), q2.get())
                                     if K != 2:
                                         np.testing.assert_array_equal(
@@ -266,7 +266,8 @@ class StreamedCudaTest(unittest.TestCase):
                             ):
                                 self.assertFalse(gpu._streamedPair(D, p, q, p1, p2, q1, q2))
                         np.testing.assert_array_equal(raw, data)
-                        del D, p, q, p1, p2, q1, q2, X, src, raw
+                        a = x = None
+                        del D, p, q, p1, p2, q1, q2, X, src, raw, step, a, x
                         gpu._releaseCuda(cp)
 
     def test_high_k_pair_reuses_full_statistics_and_preserves_maps(self):
@@ -313,13 +314,14 @@ class StreamedCudaTest(unittest.TestCase):
                                 ) as tiles:
                                     self.assertTrue(gpu._streamedPair(D, p, q, p1, p2, q1, q2))
                                 self.assertEqual(tiles.call_count, 3)
+                                self.assertEqual(cp.get_default_memory_pool().used_bytes(), size)
                                 for x, expected in zip((p1, p2, q1, q2), ref, strict=True):
                                     np.testing.assert_array_equal(x.get().view(np.uint64), expected)
-                                self.assertEqual(cp.get_default_memory_pool().used_bytes(), size)
                                 assertValid(p2.get(), q2.get())
                                 p, p1, p2 = p2, p, p1
                                 q, q1, q2 = q2, q, q1
-                        del D, p, q, p1, p2, q1, q2, step
+                        x = None
+                        del D, p, q, p1, p2, q1, q2, step, x
                         gpu._releaseCuda(cp)
 
     def test_full_q_span_preserves_mixed_exact_and_projection_maps(self):

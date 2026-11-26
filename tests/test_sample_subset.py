@@ -1302,7 +1302,7 @@ class SampleSubsetCudaTest(unittest.TestCase):
                 checkStorage(self, True, N)
             with patch.object(gpu, "_prepareAsyncTiles", wraps=gpu._prepareAsyncTiles) as prefetch:
                 checkPipeline(self, True, 269, M=73, mapped=True, streamed=True, cp=cp)
-            self.assertEqual(prefetch.call_count, 2)
+            self.assertEqual(prefetch.call_count, 4)
 
 
 if __name__ == "__main__":

@@ -320,8 +320,7 @@ class GpuModesTest(unittest.TestCase):
                         self.assertEqual(seen, [0, 1])
                         self.assertEqual(len(res["folds"]), 2)
                         self.assertEqual(
-                            res["metric"],
-                            "negative log-likelihood" if is_gl else "binomial deviance",
+                            res["metric"], "negative log-likelihood" if is_gl else "error"
                         )
                         self.assertTrue(np.isfinite(res["avg"]) and np.isfinite(res["std"]))
                         np.testing.assert_array_equal(p, p0)

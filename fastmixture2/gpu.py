@@ -67,8 +67,8 @@ __device__ __forceinline__ int decode_geno(const unsigned char *row, int i) {
 
 // Accumulate a 4-way unrolled dot product with fixed Q stride
 template <int stride = 1>
-__device__ __forceinline__ double dot4(const double *p, const double *q, int width = FM_K) {
-    double h = 0.0;
+__device__ __forceinline__ double dot4(
+        const double *p, const double *q, int width = FM_K, double h = 0.0) {
     int k = 0;
     #pragma unroll
     for (; k + 4 <= width; k += 4) {
@@ -267,7 +267,7 @@ __device__ __forceinline__ void loglike_shared_impl(
                     qn < N ? Q[(long long)qn * FM_K + k0 + dk] : 0.0;
             }
             __syncthreads();
-            if (obs && !flat) h += dot4<FM_BLOCK + 1>(p + k0, qs + tid, kw);
+            if (obs && !flat) h = dot4<FM_BLOCK + 1>(p + k0, qs + tid, kw, h);
             __syncthreads();
         }
         if (obs) {
