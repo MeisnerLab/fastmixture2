@@ -433,11 +433,7 @@ cdef extern from *:
         return s >= 0.999999 && s <= 1.000001;
     }
 
-<<<<<<< HEAD
-    // Store a validated likelihood with its sign bit clear for CUDA fold tags.
-=======
     // Store a validated likelihood with its sign bit clear for CUDA fold tags
->>>>>>> 1c38f91 (fastest, best, strongest)
     static inline void fm_store_likelihood(float *out, float x) {
         const uint32_t bits = fm_float_bits(x) & 0x7fffffffU;
         memcpy(out, &bits, sizeof(bits));
@@ -1139,25 +1135,7 @@ cdef extern from *:
     void fm_touch_packed(const u8*, Py_ssize_t, Py_ssize_t) noexcept nogil
     int fm_likelihood_triplet_valid(f32, f32, f32, int) noexcept nogil
     void fm_store_likelihood(f32*, f32) noexcept nogil
-<<<<<<< HEAD
-    void fm_h_row_2(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_3(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_4(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_5(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_6(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_7(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_8(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_9(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_10(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_11(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_12(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_13(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_14(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_15(const f64*, const f64*, f64*, size_t) noexcept nogil
-    void fm_h_row_16(const f64*, const f64*, f64*, size_t) noexcept nogil
-=======
     void fm_h_row(const f64*, const f64*, f64*, size_t, size_t) noexcept nogil
->>>>>>> 1c38f91 (fastest, best, strongest)
     int fm_vector_log_available() noexcept nogil
     int fm_call_factors(const u8*, size_t, size_t, const f64*, f64*) noexcept nogil
     void fm_gl_factors(const f32*, size_t, f64*) noexcept nogil
@@ -2785,22 +2763,7 @@ cpdef bint canonicalLikelihoods(f32[:, :, ::1] L) noexcept nogil:
     cdef Py_ssize_t n = L.shape[0] * L.shape[1]
     if n == 0 or L.shape[2] != 3:
         return False
-<<<<<<< HEAD
-    x = &L[0, 0, 0]
-    for i in prange(n, schedule="static"):
-        a = x[3 * i]
-        b = x[3 * i + 1]
-        c = x[3 * i + 2]
-        if not fm_likelihood_triplet_valid(a, b, c, True):
-            bad += 1
-        else:
-            fm_store_likelihood(&x[3 * i], a)
-            fm_store_likelihood(&x[3 * i + 1], b)
-            fm_store_likelihood(&x[3 * i + 2], c)
-    return bad == 0
-=======
     return _checkLikelihoods(&L[0, 0, 0], n, True)
->>>>>>> 1c38f91 (fastest, best, strongest)
 
 
 ### Parse a Beagle marker into normalized triplets
@@ -2841,13 +2804,6 @@ cdef int _parseLikelihoodRow(
         ):
             return 2
 
-<<<<<<< HEAD
-        fm_store_likelihood(&out[i, 0], <f32>(l0 / total))
-        fm_store_likelihood(&out[i, 1], <f32>(l1 / total))
-        fm_store_likelihood(&out[i, 2], <f32>(l2 / total))
-        if track and not flatLikelihood(out[i, 0], out[i, 1], out[i, 2]):
-            support[i] = 1
-=======
         if total < 1e-300:
             l0 *= 1e300
             l1 *= 1e300
@@ -2863,7 +2819,6 @@ cdef int _parseLikelihoodRow(
                 support[i] = 1
             if info_out != NULL:
                 obs += 1
->>>>>>> 1c38f91 (fastest, best, strongest)
     while pos[0] == 32 or pos[0] == 9 or pos[0] == 10 or pos[0] == 13:
         pos += 1
     if pos[0] != 0:

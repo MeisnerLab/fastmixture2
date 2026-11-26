@@ -51,7 +51,7 @@ def setThreads(n):
 
         threadpool_limits(limits=n)
         shared.setThreads(n)
-        
+
         # Apply non-dynamic single-level limits to every distinct OpenMP runtime
         for lib in ThreadpoolController().lib_controllers:
             if lib.user_api == "openmp":

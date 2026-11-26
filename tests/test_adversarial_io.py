@@ -1030,8 +1030,6 @@ class AdversarialIoTest(unittest.TestCase):
         np.testing.assert_array_equal(X.view(np.uint32), ref.view(np.uint32))
         self.assertTrue(shared.validLikelihoods(X[None]))
 
-<<<<<<< HEAD
-=======
         # Subnormal positive triplets normalize cleanly without fast-math reciprocal overflow
         sub = np.empty((3, 3), dtype=np.float32)
         sub_line = (
@@ -1070,7 +1068,6 @@ class AdversarialIoTest(unittest.TestCase):
         bad[-1] = b"m A C 0 0 0"
         self.assertEqual(shared.parseLikelihoodBatch(X, tuple(bad)), 104)
 
->>>>>>> 1c38f91 (fastest, best, strongest)
     def test_readonly_likelihood_validation_rejects_nonfinite_values(self):
         for bad in (np.nan, np.inf, -np.inf):
             L = np.array([[[0.5, 0.25, 0.25]]], dtype=np.float32)
