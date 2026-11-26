@@ -689,9 +689,9 @@ class StreamedCudaTest(unittest.TestCase):
                                 np.testing.assert_allclose(p.get(), pr, atol=5e-10, rtol=5e-9)
                                 np.testing.assert_allclose(q.get(), qr, atol=5e-10, rtol=5e-9)
                                 L = D["likelihood"](D, p, q)
+                                self.assertEqual(events, expected * 3)
                                 ref = kernels.loglikeMissing(G, p.get(), q.get())
                                 np.testing.assert_allclose(L, ref, atol=1e-8, rtol=1e-12)
-                                self.assertEqual(events, expected * 3)
                                 np.testing.assert_array_equal(G["data"], data)
                                 G["data"] = np.array(data, copy=True)
                                 G["data"].flags.writeable = False
