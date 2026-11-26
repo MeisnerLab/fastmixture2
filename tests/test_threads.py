@@ -233,6 +233,34 @@ for n in (1, 2):
         assert np.isfinite(out).all() and np.isfinite(t).all()
 """)
 
+    def test_em_reduction_ignores_workers_removed_by_openmp_limits(self):
+        self.runCode(
+            """
+from fastmixture2.main import setThreads
+setThreads(4)
+import numpy as np
+from fastmixture2 import kernels, sqp
+
+rng = np.random.default_rng(71)
+G = kernels.packedGenotypes(np.zeros((8192, 17), np.uint8), 67)
+p = rng.uniform(0.1, 0.9, (8192, 5))
+q = rng.dirichlet(np.ones(5), 67)
+rp, rt = p.copy(), np.zeros_like(q)
+kernels.accelP(G, p, rp, q, rt)
+state = sqp.emWorkspace(5, len(p), len(q))
+if state is not None:
+    pool, work, sums, qc = state
+    assert len(work) > 1 and sums.shape[1] > len(q)
+    sums.fill(np.nan)
+    out, t = p.copy(), np.zeros_like(q)
+    with pool.limit(limits=1, user_api="blas"):
+        sqp.updateEm(G["data"], None, p, out, q, t, work, sums, qc)
+    np.testing.assert_allclose(out, rp, atol=3e-12, rtol=3e-12)
+    np.testing.assert_allclose(t, rt, atol=2e-9, rtol=3e-12)
+""",
+            limit=1,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

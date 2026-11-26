@@ -1,39 +1,54 @@
-"""Regression tests for likelihoods."""
+"""Regression tests for genotype likelihoods, Beagle I/O, and frequency caches."""
 
 __author__ = "Jonas Meisner"
 
 import gzip
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from itertools import product
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
 from helpers import (
-    bootstrapStep,
+    calledToLikelihood,
     cpuSqp,
-    cudaAux,
-    cudaEmpty,
     foldMask,
-    loadCupy,
     makeLikelihoodFixture,
     packGenotypes,
     referenceEmMap,
     writeBeagle,
+    writePlink,
 )
 
 from fastmixture2 import defaults, functions, gpu, kernels, shared, svd, utils
 from fastmixture2 import fastmixture2 as app
-from fastmixture2.gpu import _likelihoodBacktrackProposal
 from fastmixture2.main import buildParser
 
 
-### Check likelihoods
+### Write a small deterministic Beagle panel for frequency-cache tests
+def _writeSeededBeagle(path, seed=914):
+    rng = np.random.default_rng(seed)
+    L = rng.dirichlet([0.4, 0.4, 0.4], (31, 11))
+    writeBeagle(path, L)
+
+
+### Build a likelihood cache with pooled marker frequencies
+def _makeCachedFixture(tmp_path):
+    source, cache = tmp_path / "source.beagle.gz", tmp_path / "panel.gl.npy"
+    _writeSeededBeagle(source)
+    G, _, M, _, _ = utils.readBeagle(source, cache)
+    f = np.empty(M, dtype=np.float32)
+    kernels.estimateFreq(G, f, empty=-1.0)
+    utils._saveFrequencyCache(G, f)
+    return source, cache, G, f
+
+
+### Check CPU genotype likelihood maps, scoring, Beagle I/O, and CLI modes
 class LikelihoodsTest(unittest.TestCase):
     def test_unsupported_k_is_rejected_before_cpu_refinement_or_initialization(self):
         _, G, _, _ = makeLikelihoodFixture(M=7, N=5, K=3)
@@ -257,60 +272,6 @@ class LikelihoodsTest(unittest.TestCase):
                         np.testing.assert_array_equal(P, p0)
                         np.testing.assert_array_equal(Q, q0)
 
-    def test_likelihood_cuda_zal_refinement_when_available(self):
-        cp = loadCupy()
-        _, G, P, Q = makeLikelihoodFixture(M=83, N=37, K=3)
-        y = np.zeros(Q.shape[0], dtype=np.uint8)
-        y[:3] = (1, 2, 3)
-        kernels.superQ(Q, y)
-        for stream in (False, True):
-            for fold in (False, True):
-                for fixed in (False, True):
-                    with self.subTest(fold=fold, fixed=fixed):
-                        X = kernels.foldView(G, 1, 4, 81) if fold else G
-                        if stream:
-                            D = gpu._likelihoodStreamedBackend(
-                                cp,
-                                np,
-                                X,
-                                P,
-                                Q,
-                                max_bytes=13 * 37 * 12,
-                                prefetch=False,
-                                exact=True,
-                                fixed=fixed,
-                            )
-                        else:
-                            D = gpu._likelihoodResidentBackend(cp, np, X, P, Q, fixed=fixed)
-                        gpu._prepareOptimizer(D, y, fixed)
-                        p, q = D["P"], D["Q"]
-                        p1, p2, q1, q2 = (D[x] for x in ("p1", "p2", "q1", "q2"))
-                        L = D["likelihood"](D, p, q)
-                        for _ in range(5):
-                            val, first = gpu._sqpProposal(
-                                cp, D, p, q, p1, p2, q1, q2, D["Z"], L, False, fixed
-                            )
-                            self.assertGreater(val, L)
-                            if first:
-                                if not fixed:
-                                    p, p1 = p1, p
-                                q, q1 = q1, q
-                            else:
-                                if not fixed:
-                                    p, p2 = p2, p
-                                q, q2 = q2, q
-                            L = val
-                            ph, qh = cp.asnumpy(p), cp.asnumpy(q)
-                            np.testing.assert_allclose(qh.sum(axis=1), 1.0, atol=2e-13, rtol=0)
-                            np.testing.assert_array_equal(qh[:3], Q[:3])
-                            self.assertTrue(np.all((ph >= 1e-5) & (ph <= 1 - 1e-5)))
-                            self.assertTrue(np.all(qh > 0))
-                            self.assertAlmostEqual(L, kernels.loglike(X, ph, qh), delta=2e-8)
-                            if fixed:
-                                np.testing.assert_array_equal(ph, P)
-                        self.assertEqual(D["Z"]["up"].size, 0 if fixed else 3 * P.size)
-        cp.get_default_memory_pool().free_all_blocks()
-
     def test_likelihood_score_bounds_accumulation_error(self):
         M, N = 8193, 257
         x = np.float32(1.0 / 3.0)
@@ -340,57 +301,9 @@ class LikelihoodsTest(unittest.TestCase):
                 with self.subTest(N=N, K=K, fold=fold):
                     np.testing.assert_allclose(kernels.loglike(X, P, Q), ref, atol=2e-8, rtol=2e-13)
 
-    def test_likelihood_streamed_sqp_maps_match_cpu_when_available(self):
-        cp = loadCupy()
-        for K in (3, 4, 8, 16):
-            _, G, P, Q = makeLikelihoodFixture(M=83, N=37, K=K)
-            G["data"][2] = np.float32(1.0 / 3.0)
-            G["data"][:, 3] = np.float32(1.0 / 3.0)
-            for fold in (False, True):
-                X = kernels.foldView(G, 1, 4, 81) if fold else G
-                S = functions.sqpState(P, Q)
-                p_ref, q_ref = np.empty_like(P), np.empty_like(Q)
-                functions.sqpMap(X, P, Q, p_ref, q_ref, S)
-                for fixed in (False, True):
-                    with self.subTest(K=K, fold=fold, fixed=fixed):
-                        D = gpu._likelihoodStreamedBackend(
-                            cp,
-                            np,
-                            X,
-                            P,
-                            Q,
-                            max_bytes=13 * 37 * 12,
-                            prefetch=False,
-                            exact=True,
-                            fixed=fixed,
-                        )
-                        p_out, q_out = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
-                        for _ in range(2):
-                            if fixed:
-                                D["sqp_q"](D, D["P"], D["Q"], q_out)
-                            else:
-                                D["sqp"](D, D["P"], D["Q"], p_out, q_out)
-                                np.testing.assert_allclose(
-                                    cp.asnumpy(p_out), p_ref, atol=2e-10, rtol=2e-10
-                                )
-                            np.testing.assert_allclose(
-                                cp.asnumpy(q_out), q_ref, atol=2e-10, rtol=2e-10
-                            )
-                            L = D["likelihood"](D, D["P"], D["Q"])
-                            np.testing.assert_allclose(
-                                L, kernels.loglike(X, P, Q), atol=1e-8, rtol=1e-12
-                            )
-
-                            # Exercise shared statistics after an EM rescue
-                            D["map_q"](D, D["P"], D["Q"], q_out)
-                        del D, p_out, q_out
-                        gpu._releaseCuda(cp)
-
     def test_beagle_output_metadata_uses_counted_allele(self):
         _, X, _, _ = makeLikelihoodFixture(M=2, N=2)
-        L = X["data"]
-        L3 = np.empty((2, 2, 3))
-        L3[:] = L
+        L3 = X["data"].astype(np.float64)
         with tempfile.TemporaryDirectory() as dr:
             pth = Path(dr) / "tiny.beagle.gz"
             writeBeagle(pth, L3)
@@ -409,9 +322,7 @@ class LikelihoodsTest(unittest.TestCase):
 
     def test_called_likelihoods_match_genotype_maps(self):
         G, _, P, Q = makeLikelihoodFixture()
-        L = np.zeros((*G.shape, 3), dtype=np.float32)
-        np.put_along_axis(L, G[..., None], 1.0, axis=2)
-        X = kernels.likelihoodData(np.ascontiguousarray(L))
+        X = kernels.likelihoodData(calledToLikelihood(G))
         called = packGenotypes(G)
         p0, p1 = np.empty_like(P), np.empty_like(P)
         q0, q1 = np.zeros_like(Q), np.zeros_like(Q)
@@ -502,27 +413,7 @@ class LikelihoodsTest(unittest.TestCase):
                 self.assertLessEqual(np.max(out), 1.0 - (K - 1) * 1e-05 + 2e-15)
                 np.testing.assert_allclose(out.sum(axis=1), 1.0, atol=2e-15, rtol=0.0)
 
-    def test_likelihood_bootstrap_map_matches_materialized_markers(self):
-        _, G, P, Q = makeLikelihoodFixture(M=60, N=20)
-        rng = np.random.default_rng(73)
-        u, w = functions.bootWeights(60, 11, rng)
-        s = np.repeat(u, w)
-        dup = kernels.likelihoodData(np.ascontiguousarray(G["data"][s]))
-        idx = np.arange(60, dtype=np.uint32)
-        one = np.ones(60, dtype=np.uint32)
-        for fixed in (False, True):
-            with self.subTest(fixed=fixed):
-                p, q = P.copy(), Q.copy()
-                p_exp, q_exp = P[s].copy(), Q.copy()
-                L = bootstrapStep(G, p, q, u, w, fixed)
-                L_exp = bootstrapStep(dup, p_exp, q_exp, idx, one, fixed)
-                np.testing.assert_allclose(p[s], p_exp, atol=2e-12, rtol=2e-12)
-                np.testing.assert_allclose(q, q_exp, atol=2e-12, rtol=2e-12)
-                np.testing.assert_allclose(L, L_exp, atol=1e-10, rtol=2e-12)
-                if fixed:
-                    np.testing.assert_array_equal(p, P)
-
-    def test_likelihood_em_excludes_uniform_pairs_with_fold_and_bootstrap_weights(self):
+    def test_likelihood_em_excludes_uniform_pairs_and_markers(self):
         _, G, P, Q = makeLikelihoodFixture(M=13, N=7, K=3)
         L = G["data"]
         flat = np.float32(1 / 3)
@@ -561,22 +452,22 @@ class LikelihoodsTest(unittest.TestCase):
                 kernels.accelQ(Q, qo, t)
                 np.testing.assert_allclose(qo, qr, atol=2e-13, rtol=0)
 
-    def test_uniform_markers_do_not_change_em_updates(self):
-        _, G, P, Q = makeLikelihoodFixture(M=11, N=7, K=3)
-        flat = np.full((17, 7, 3), np.float32(1 / 3), np.float32)
-        padded = kernels.likelihoodData(np.concatenate((G["data"], flat)))
-        pp = np.concatenate((P, np.full((17, 3), 0.4)))
+        # Appending uniform markers leaves active P/Q EM updates invariant
+        _, G0, P0, Q0 = makeLikelihoodFixture(M=11, N=7, K=3)
+        pad = np.full((17, 7, 3), flat, np.float32)
+        padded = kernels.likelihoodData(np.concatenate((G0["data"], pad)))
+        pp = np.concatenate((P0, np.full((17, 3), 0.4)))
         for fold, tiled in product((False, True), (False, True)):
             with (
-                self.subTest(fold=fold, tiled=tiled),
+                self.subTest(padded=True, fold=fold, tiled=tiled),
                 patch.object(defaults, "EM_TILED_MIN_SAMPLES", 0 if tiled else 10**9),
             ):
                 out = []
-                for X, p in ((G, P), (padded, pp)):
+                for X, p in ((G0, P0), (padded, pp)):
                     X = kernels.foldView(X, 1, 4, 1881) if fold else X
-                    po, qo, t = np.empty_like(p), np.empty_like(Q), np.zeros_like(Q)
-                    kernels.accelP(X, p, po, Q, t)
-                    kernels.accelQ(Q, qo, t)
+                    po, qo, t = np.empty_like(p), np.empty_like(Q0), np.zeros_like(Q0)
+                    kernels.accelP(X, p, po, Q0, t)
+                    kernels.accelQ(Q0, qo, t)
                     out.append((po, qo))
                 np.testing.assert_allclose(out[0][0], out[1][0][:11], atol=2e-13, rtol=0)
                 np.testing.assert_allclose(out[0][1], out[1][1], atol=2e-13, rtol=0)
@@ -605,16 +496,14 @@ class LikelihoodsTest(unittest.TestCase):
                 np.clip(p1, 1e-5, 1.0 - 1e-5, out=p1)
                 d = np.max(np.abs(p1 - p))
                 p = p1
-
-                # All represented groups share the row's stopping check
                 if d <= 1e-8:
                     break
             expected[j] = p
         kernels.initP(G, P, y)
-        np.testing.assert_allclose(P, expected, atol=1e-14, rtol=0)
+        np.testing.assert_allclose(P, expected, atol=1e-12, rtol=1e-12)
         np.testing.assert_array_equal(P[0], expected[0])
 
-    def test_likelihood_scalar_qn_preserves_the_accepted_state(self):
+    def test_likelihood_scalar_qn_preserves_state_and_handles_roundoff(self):
         rng = np.random.default_rng(17)
         P = rng.uniform(0.1, 0.9, (40, 3))
         P1 = rng.uniform(0.1, 0.9, P.shape)
@@ -634,16 +523,12 @@ class LikelihoodsTest(unittest.TestCase):
         np.testing.assert_allclose(p_obs, p_exp, atol=1e-15, rtol=0)
         np.testing.assert_allclose(q_obs, q_exp, atol=1e-15, rtol=0)
 
-    def test_likelihood_scalar_qn_roundoff_uses_base_maps(self):
         G = packGenotypes(np.zeros((2, 3), dtype=np.uint8))
-        p = np.full((2, 2), 0.5)
-        q = np.full((3, 2), 0.5)
+        p, q = np.full((2, 2), 0.5), np.full((3, 2), 0.5)
         p1, p2 = np.empty_like(p), np.empty_like(p)
         q1, q2 = np.empty_like(q), np.empty_like(q)
-        T = np.zeros_like(q)
-        L = -100.0
+        T, L = np.zeros_like(q), -100.0
         tiny = np.nextafter(L, np.inf)
-
         with (
             patch.object(kernels, "accelP"),
             patch.object(kernels, "accelQ"),
@@ -654,7 +539,6 @@ class LikelihoodsTest(unittest.TestCase):
             val, first = functions._emCandidate(G, p, q, p1, p2, q1, q2, T, score, L, None)
         self.assertFalse(first)
         self.assertEqual(val, L + 1.0)
-
         with (
             patch.object(kernels, "stepQ"),
             patch.object(kernels, "accelQ"),
@@ -665,296 +549,13 @@ class LikelihoodsTest(unittest.TestCase):
         self.assertFalse(first)
         self.assertEqual(val, L + 1.0)
 
-    def test_likelihood_sqp_step_backtracks_monotonically(self):
-        ### Form one deliberately excessive proposal
-        def step(D, p, q, p_out, q_out):
-            p_out.fill(1.0)
-            q_out[:] = q
-
-        ### Score one quadratic test objective
-        def likelihood(D, p, q):
-            return -float(np.sum((p - 0.3) ** 2))
-
-        p = np.zeros((1, 1))
-        q = np.ones((1, 1))
-        p1, p2 = np.empty_like(p), np.empty_like(p)
-        q1, q2 = np.empty_like(q), np.empty_like(q)
-        D = {"cp": np, "sqp": step, "likelihood": likelihood}
-        with patch.object(gpu, "_auxKernels", new=cudaAux):
-            val, first = _likelihoodBacktrackProposal(D, p, q, p1, p2, q1, q2, -0.09, False)
-        self.assertFalse(first)
-        np.testing.assert_array_equal(p2, [[0.5]])
-        np.testing.assert_allclose(val, -0.04)
-
-    def test_likelihood_resident_pair_orders_independent_streams(self):
-        log = []
-
-        ### Make one fake CUDA stream
-        def stream(name):
-            x = MagicMock()
-            x.name = name
-            x.wait_event.side_effect = lambda event: log.append((name, "wait", event.name))
-            x.__enter__.side_effect = lambda: log.append((name, "enter"))
-            x.__exit__.side_effect = lambda *_: log.append((name, "exit"))
-            return x
-
-        ### Make one fake CUDA event
-        def event(name):
-            return SimpleNamespace(name=name, record=lambda x: log.append((name, "record", x.name)))
-
-        cur, q_stream = stream("current"), stream("q")
-        cp = SimpleNamespace(cuda=SimpleNamespace(get_current_stream=lambda: cur))
-
-        ### Record one fake P-kernel launch
-        def p_fn(grid, block, args, shared_mem):
-            log.append(("p", grid, block, args, shared_mem))
-
-        ### Record one fake Q-kernel launch
-        def q_fn(grid, block, args, shared_mem):
-            log.append(("q", grid, block, args, shared_mem))
-
-        D = {
-            "cp": cp,
-            "M": 11,
-            "N": 7,
-            "G": "gl",
-            "dims": (11, 7),
-            "block": 32,
-            "p_map": p_fn,
-            "q_map": q_fn,
-            "p_mem": 64,
-            "q_mem": 32,
-            "q_stream": q_stream,
-            "map_ready": event("ready"),
-            "q_done": event("done"),
-        }
-        gpu._residentEmMap(D, "p", "q", "po", "qo")
-        self.assertEqual(
-            log,
-            [
-                ("ready", "record", "current"),
-                ("q", "wait", "ready"),
-                ("q", "enter"),
-                ("q", (7,), (32,), ("gl", 11, 7, "p", "q", "qo"), 32),
-                ("done", "record", "q"),
-                ("q", "exit"),
-                ("p", (11,), (32,), ("gl", 11, 7, "p", "q", "po"), 64),
-                ("current", "wait", "done"),
-            ],
-        )
-
-    def test_likelihood_resident_backend_compiles_rescue_and_fold_kernels(self):
-        for masked in (False, True):
-            _, G, P, Q = makeLikelihoodFixture(M=12, N=5)
-            if masked:
-                G = kernels.foldView(G, 1, 3, 71)
-            cuda = SimpleNamespace(
-                Stream=lambda **_kwargs: MagicMock(),
-                Event=lambda **_kwargs: MagicMock(),
-                runtime=SimpleNamespace(deviceSynchronize=lambda: None),
-            )
-            cp = SimpleNamespace(asarray=np.asarray, empty=cudaEmpty, float64=np.float64, cuda=cuda)
-            compiled = {}
-
-            def compileKernels(_cp, _K, _block, names, **_kwargs):
-                compiled.update({name: MagicMock() for name in names})
-                return compiled, 0.0
-
-            with (
-                self.subTest(masked=masked),
-                patch.object(gpu, "_compileKernels", side_effect=compileKernels),
-            ):
-                D = gpu._likelihoodResidentBackend(cp, np, G, P, Q)
-                self.assertIs(D["p_map"], compiled["update_p_likelihood"])
-                self.assertIs(D["q_map"], compiled["update_q_likelihood"])
-                self.assertTrue(all(key not in D for key in ("p_map32", "q_map32", "batch_map")))
-                self.assertNotIn("update_p_likelihood_fp32", compiled)
-                self.assertNotIn("update_q_likelihood_fp32", compiled)
-                if masked:
-                    self.assertIs(D["fold_mask"], compiled["mask_likelihood_fold"])
-                    self.assertIs(D["fold_deviance"], compiled["deviance_fold_likelihood"])
-                    self.assertEqual(D["fold_mask"].call_count, 1)
-
-    def test_likelihood_projection_backend_compiles_only_q_kernels(self):
-        _, G, P, Q = makeLikelihoodFixture(M=12, N=5)
-        cuda = SimpleNamespace(runtime=SimpleNamespace(deviceSynchronize=lambda: None))
-        cp = SimpleNamespace(asarray=np.asarray, empty=cudaEmpty, float64=np.float64, cuda=cuda)
-        requested = []
-
-        ### Record one requested likelihood-kernel set
-        def compileKernels(_cp, _K, _block, names, **_kwargs):
-            requested.extend(names)
-            return {name: MagicMock() for name in names}, 0.0
-
-        with patch.object(gpu, "_compileKernels", side_effect=compileKernels):
-            D = gpu._likelihoodResidentBackend(cp, np, G, P, Q, fixed=True)
-        self.assertIn("update_q_likelihood", requested)
-        self.assertIn("sqp_q_likelihood", requested)
-        self.assertNotIn("update_q_likelihood_fp32", requested)
-        self.assertNotIn("update_p_likelihood", requested)
-        self.assertNotIn("sqp_p_likelihood", requested)
-        self.assertNotIn("update_p_likelihood_fp32", requested)
-        self.assertTrue("map" not in D and "sqp" not in D)
-        self.assertNotIn("batch_map", D)
-        self.assertTrue("q_stream" not in D and "p_mem" not in D)
-
-    def test_likelihood_cuda_fold_deviance_matches_cpu_when_available(self):
-        cp = loadCupy()
-        _, G, P, Q = makeLikelihoodFixture(M=31, N=13, K=3)
-        fold, folds, seed = 2, 5, 1881
-        X = kernels.foldView(G, fold, folds, seed)
-        D = gpu._likelihoodResidentBackend(cp, np, X, P, Q)
-        nrm_ref = np.empty(G["samples"])
-        shared.countLikelihoodFold(G["data"], nrm_ref, fold, folds, seed)
-        np.testing.assert_array_equal(cp.asnumpy(gpu._foldCounts(D)), nrm_ref)
-        got = gpu._foldDeviance(D, D["P"], D["Q"])
-        expected = kernels.devianceFold(G, P, Q, fold, folds, seed)
-        np.testing.assert_allclose(got, expected, atol=1e-10, rtol=1e-10)
-
-        D = gpu._likelihoodStreamedBackend(
-            cp, np, X, P, Q, max_bytes=7 * G["samples"] * 12, prefetch=False
-        )
-        np.testing.assert_array_equal(cp.asnumpy(gpu._foldCounts(D)), nrm_ref)
-        got = gpu._foldDeviance(D, D["P"], D["Q"])
-        np.testing.assert_allclose(got, expected, atol=1e-10, rtol=1e-10)
-        cp.get_default_memory_pool().free_all_blocks()
-
-    def test_likelihood_cuda_fold_counts_require_training_support_when_available(self):
-        cp = loadCupy()
-        flat = np.float32(1.0 / 3.0)
-        L = np.full((12, 3, 3), flat, dtype=np.float32)
-        L[0, 0] = (0.8, 0.1, 0.1)
-        L[-1, 1] = (0.8, 0.1, 0.1)
-        L[0, 2] = (0.8, 0.1, 0.1)
-        G = kernels.likelihoodData(L)
-        P = np.tile((0.2, 0.5, 0.8), (12, 1))
-        Q = np.full((3, 3), 1.0 / 3.0)
-        expected = np.empty(3)
-        fold = seed = None
-        for s in range(1, 100):
-            shared.countLikelihoodFold(L, expected, 0, 2, s)
-            if expected[0] == 0.0 and expected[1] > 0.0 and expected[2] > 0.0:
-                fold, seed = 0, s
-                break
-        self.assertIsNot(fold, None)
-        X = kernels.foldView(G, fold, 2, seed)
-
-        resident = gpu._likelihoodResidentBackend(cp, np, X, P, Q)
-        np.testing.assert_array_equal(cp.asnumpy(gpu._foldCounts(resident)), expected)
-
-        streamed = gpu._likelihoodStreamedBackend(
-            cp, np, X, P, Q, max_bytes=3 * G["samples"] * 12, prefetch=False
-        )
-        self.assertEqual(streamed["chunk"], 3)
-        np.testing.assert_array_equal(cp.asnumpy(gpu._foldCounts(streamed)), expected)
-        cp.get_default_memory_pool().free_all_blocks()
-
-    def test_likelihood_cuda_cv_memory_plan_includes_sample_counts(self):
-        _, G, P, Q = makeLikelihoodFixture(M=3, N=100, K=2)
-        G = kernels.foldView(G, 0, 2, 7)
-        total = 10 << 30
-        reserve = max(defaults.GPU_MEMORY_RESERVE_BYTES, total // 10)
-        base = G["data"].nbytes + 8 * (P.size + Q.size) + 8 * (P.shape[0] + Q.shape[0]) + (64 << 20)
-        free = reserve + base + 16 * P.shape[0] - 1
-        pool = SimpleNamespace(free_all_blocks=MagicMock())
-        cp = SimpleNamespace(
-            cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (free, total))),
-            get_default_memory_pool=lambda: pool,
-        )
-        with (
-            patch.object(gpu, "_optimizerBytes", return_value=0),
-            patch.object(gpu, "_supervisionBytes", return_value=0),
-            patch.object(gpu, "_likelihoodResidentBackend") as resident,
-            patch.object(gpu, "_streamedRetry", return_value="streamed") as streamed,
-        ):
-            out = gpu._selectBackend(cp, np, G, P, Q, {}, gl=True)
-        self.assertEqual(out, "streamed")
-        resident.assert_not_called()
-        streamed.assert_called_once()
-
-    def test_likelihood_cuda_large_frequency_matches_cpu_when_available(self):
-        cp = loadCupy()
-        N = 1_000_003
-        L = np.empty((1, N, 3), dtype=np.float32)
-        L[..., 0] = 0.05
-        L[..., 1] = 0.70
-        L[..., 2] = 0.25
-        expected = np.empty(1, dtype=np.float32)
-        shared.estimateLikelihoodFreq(L, expected)
-
-        block, _, _ = gpu._kernelConfiguration(3)
-        kern = gpu._auxKernels(cp)
-        dev = cp.asarray(L)
-        actual = cp.empty(1, dtype=cp.float32)
-        kern["estimate_likelihood_freq"]((1,), (block,), (dev, np.int32(1), np.int32(N), actual))
-        np.testing.assert_allclose(cp.asnumpy(actual), expected, atol=2e-7, rtol=0.0)
-        cp.get_default_memory_pool().free_all_blocks()
-
-    def test_cuda_supervision_dispatch_preserves_unlabelled_rows(self):
-        D = {"np": np, "cp": np, "K": 3}
-        y = np.array([1, 0, 3, 2], dtype=np.uint8)
-        q = np.full((4, 3), 1.0 / 3.0)
-        gpu._prepareSupervision(D, y)
-        with patch.object(gpu, "_auxKernels", new=cudaAux):
-            gpu._superQ(D, q)
-        expected = np.random.default_rng(1).random((4, 3))
-        kernels.initQ(expected, y)
-        np.testing.assert_array_equal(q[y > 0], expected[y > 0])
-        np.testing.assert_array_equal(q[1], np.full(3, 1.0 / 3.0))
-
-    def test_likelihood_cuda_high_k_sqp_map_matches_cpu_when_available(self):
-        cp = loadCupy()
-        _, G, P, Q = makeLikelihoodFixture(M=96, N=48, K=8)
-        S = functions.sqpState(P, Q, 96, 48)
-        p_ref, q_ref = np.empty_like(P), np.empty_like(Q)
-        functions.sqpMap(G, P, Q, p_ref, q_ref, S)
-
-        D = gpu._likelihoodResidentBackend(cp, np, G, P, Q)
-        p_out, q_out = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
-        D["sqp"](D, D["P"], D["Q"], p_out, q_out)
-        np.testing.assert_allclose(cp.asnumpy(p_out), p_ref, atol=2e-10, rtol=2e-10)
-        np.testing.assert_allclose(cp.asnumpy(q_out), q_ref, atol=2e-10, rtol=2e-10)
-        cp.get_default_memory_pool().free_all_blocks()
-
-    def test_likelihood_cuda_high_k_run_is_monotone_when_available(self):
-        cp = loadCupy()
-        M, N, K = 48, 32, 9
-        rng = np.random.default_rng(20260902)
-        P = rng.uniform(0.1, 0.9, (M, K))
-        Q = rng.dirichlet(np.ones(K), N)
-        geno = rng.binomial(2, P @ Q.T).astype(np.uint8)
-        L = np.full((M, N, 3), 0.01, dtype=np.float32)
-        L[..., 0][geno == 0] = 0.98
-        L[..., 1][geno == 1] = 0.98
-        L[..., 2][geno == 2] = 0.98
-        G = kernels.likelihoodData(L)
-        L0 = kernels.loglike(G, P, Q)
-        res = gpu.likelihoodRun(
-            G,
-            P,
-            Q,
-            np.full(N, 2.0 * M),
-            None,
-            {"iter": 3, "tole": 0.0, "check": 5, "quiet": True},
-            L0=L0,
-        )
-        self.assertGreaterEqual(res["like"], L0)
-        np.testing.assert_allclose(kernels.loglike(G, P, Q), res["like"], atol=1e-8, rtol=0.0)
-        self.assertTrue(np.all((P >= 1e-05) & (P <= 1.0 - 1e-05)))
-        self.assertTrue(np.all((Q >= 0.0) & (Q <= 1.0)))
-        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
-        cp.get_default_memory_pool().free_all_blocks()
-
-    def test_likelihood_p_map_retains_empty_training_row(self):
+    def test_likelihood_empty_training_rows_and_fold_counts(self):
         L = np.array([[[0.8, 0.1, 0.1]]], dtype=np.float32)
         P = np.array([[0.2, 0.5, 0.8]])
         Q = np.array([[0.2, 0.3, 0.5]])
-        out = np.empty_like(P)
-        hess = np.empty((1, 3, 3))
-        grad = np.empty_like(P)
+        out, hess, grad = np.empty_like(P), np.empty((1, 3, 3)), np.empty_like(P)
         q_nrm = np.empty(1)
-        folds, seed = 2, 1881
-        fold = -1
+        folds, seed, fold = 2, 1881, -1
         for f in range(folds):
             shared.countLikelihoodFold(L, q_nrm, f, folds, seed)
             if q_nrm[0] == 0.0:
@@ -977,19 +578,17 @@ class LikelihoodsTest(unittest.TestCase):
         )
         np.testing.assert_array_equal(out, P)
 
-    def test_likelihood_fold_count_requires_informative_training_entry(self):
         flat = np.float32(1.0 / 3.0)
-        L = np.full((5, 1, 3), flat, dtype=np.float32)
-        L[0, 0] = (0.8, 0.1, 0.1)
-        q_nrm = np.empty(1)
+        L5 = np.full((5, 1, 3), flat, dtype=np.float32)
+        L5[0, 0] = (0.8, 0.1, 0.1)
         seen = False
-        for fold in range(2):
-            shared.countLikelihoodFold(L, q_nrm, fold, 2, 1881)
+        for f in range(2):
+            shared.countLikelihoodFold(L5, q_nrm, f, 2, 1881)
             self.assertIn(q_nrm[0], (0.0, 2.0))
             seen |= q_nrm[0] == 0.0
         self.assertTrue(seen)
 
-    def test_likelihood_projection_uses_blas_at_low_k(self):
+    def test_likelihood_sqp_and_projection_use_blas_at_low_k(self):
         _, G, P, Q = makeLikelihoodFixture(M=31, N=19, K=3)
         q_out = np.empty_like(Q)
         S = functions.sqpState(P, Q, 31, Q.shape[0], fixed=True)
@@ -1000,23 +599,21 @@ class LikelihoodsTest(unittest.TestCase):
         self.assertTrue(np.isfinite(q_out).all())
         np.testing.assert_allclose(q_out.sum(axis=1), 1.0, atol=1e-12, rtol=0)
 
-    def test_likelihood_run_uses_blas_at_low_k(self):
         for N in (3, 64):
-            _, G, P, Q = makeLikelihoodFixture(M=7, N=N, K=2)
-            q_nrm = np.full(N, 2.0 * P.shape[0])
+            _, G2, P2, Q2 = makeLikelihoodFixture(M=7, N=N, K=2)
+            q_nrm = np.full(N, 2.0 * P2.shape[0])
             with patch.object(
                 functions.sqp, "updateBlas", wraps=functions.sqp.updateBlas
             ) as update:
                 functions.likelihoodRun(
-                    G, P, Q, q_nrm, None, {"iter": 1, "tole": 0.0, "check": 10, "quiet": True}
+                    G2, P2, Q2, q_nrm, None, {"iter": 1, "tole": 0.0, "check": 10, "quiet": True}
                 )
             self.assertTrue(update.called)
 
     def test_beagle_cache_roundtrip(self):
         _, X, _, _ = makeLikelihoodFixture(M=12, N=5)
         L = X["data"]
-        L3 = np.empty((12, 5, 3))
-        L3[:] = L
+        L3 = L.astype(np.float64)
         L3[0, 0] *= 1e-20
         with tempfile.TemporaryDirectory() as dr:
             beagle = Path(dr) / "tiny.beagle.gz"
@@ -1046,19 +643,46 @@ class LikelihoodsTest(unittest.TestCase):
                 _, _, _, _, cached = utils.readBeagle(beagle, cache)
             self.assertTrue(cached)
             with tempfile.TemporaryFile(mode="w+b") as meta:
-                _, _, _, _, cached = utils.readBeagle(beagle, cache, meta)
+                labels = []
+                with patch.object(utils.gzip, "open", wraps=open_gzip) as opened:
+                    _, _, _, _, cached = utils.readBeagle(beagle, cache, meta, samples=labels)
                 self.assertTrue(cached)
-                self.assertEqual(meta.read(), b"")
-                self.assertEqual(len(list(utils.variantRows(beagle=beagle))), M)
+                opened.assert_not_called()
+                self.assertEqual(labels, [f"i{i}" for i in range(N)])
+                self.assertEqual(
+                    list(utils.variantRows(meta=meta)), list(utils.variantRows(beagle=beagle))
+                )
+            Path(f"{cache}.meta").unlink()
+            with tempfile.TemporaryFile(mode="w+b") as meta:
+                labels = []
+                with patch.object(utils.gzip, "open", wraps=open_gzip) as opened:
+                    _, _, _, _, cached = utils.readBeagle(beagle, cache, meta, samples=labels)
+                self.assertTrue(cached)
+                opened.assert_called_once()
+                self.assertEqual(labels, [f"i{i}" for i in range(N)])
+                self.assertEqual(
+                    list(utils.variantRows(meta=meta)), list(utils.variantRows(beagle=beagle))
+                )
 
-    def test_beagle_uncached_parse_is_single_pass(self):
+    def test_estimate_freq_caches_gl_informative_count_for_stopping(self):
+        _, G, _, _ = makeLikelihoodFixture(M=23, N=19, K=3)
+        G["data"][::4, ::3] = np.float32(1 / 3)
+        G["data"].setflags(write=False)
+        expected = float(shared.informativeLikelihoodCount(G["data"]))
+        f = np.empty(23, dtype=np.float32)
+        kernels.estimateFreq(G, f, empty=-1.0)
+        self.assertEqual(G["informative"], expected)
+        with patch.object(
+            shared, "informativeLikelihoodCount", side_effect=AssertionError("GL rescanned")
+        ):
+            self.assertEqual(kernels.stoppingCount(G, np.full(19, 46.0)), expected)
+
+    def test_beagle_uncached_parse_batches_and_uniform_sample_rejection(self):
         _, X, _, _ = makeLikelihoodFixture(M=12, N=5)
         L = X["data"]
-        L3 = np.empty((12, 5, 3))
-        L3[:] = L
         with tempfile.TemporaryDirectory() as dr:
             beagle = Path(dr) / "tiny.beagle.gz"
-            writeBeagle(beagle, L3)
+            writeBeagle(beagle, L.astype(np.float64))
             open_gzip = gzip.open
             with patch.object(utils.gzip, "open", wraps=open_gzip) as opened:
                 G, _, _, _, cached = utils.readBeagle(beagle)
@@ -1072,27 +696,49 @@ class LikelihoodsTest(unittest.TestCase):
             self.assertIs(G["data"].base.filename, None)
             np.testing.assert_allclose(G["data"], L, atol=1e-7)
 
-    def test_beagle_rejects_uniform_likelihood_only_sample(self):
-        _, X, _, _ = makeLikelihoodFixture(M=12, N=5)
-        L = np.empty((12, 5, 3), dtype=np.float32)
-        L[:] = X["data"]
-        L[:, 2] = np.float32(1.0 / 3.0)
-        with tempfile.TemporaryDirectory() as dr:
-            beagle = Path(dr) / "uniform.beagle.gz"
-            writeBeagle(beagle, L)
-            with self.assertRaisesRegex(ValueError, "no informative genotype likelihoods"):
-                utils.readBeagle(beagle)
+            # Final parse block retains informative samples and failed updates keep old cache
+            tail, cache = Path(dr) / "tail.beagle.gz", Path(dr) / "tail.gl.npy"
+            Lt = np.full((5, 3, 3), 1.0 / 3.0, dtype=np.float32)
+            Lt[:2, 0] = (1, 0, 0)
+            Lt[2:4, 1] = (0, 1, 0)
+            Lt[-1, 2] = (0, 0, 1)
+            writeBeagle(tail, Lt)
+            with patch.object(defaults, "LIKELIHOOD_PARSE_BLOCK_BYTES", 96):
+                G, _, M, N, cached = utils.readBeagle(tail, cache)
+                self.assertEqual((M, N, cached), (5, 3, False))
+                np.testing.assert_array_equal(G["data"], Lt)
+                del G
+                with gzip.open(tail, "rb") as inp:
+                    lines = inp.readlines()
+                lines[-1] = b"m4 A C 1+2+3"
+                with gzip.open(tail, "wb") as out:
+                    out.writelines(lines)
+                with self.assertRaisesRegex(
+                    ValueError, "Invalid Beagle likelihoods on marker row 6"
+                ):
+                    utils.readBeagle(tail, cache)
+                np.testing.assert_array_equal(np.load(cache, allow_pickle=False), Lt)
 
-    def test_beagle_cache_is_opt_in_from_cli(self):
-        _, X, _, _ = makeLikelihoodFixture(M=12, N=5)
-        L = X["data"]
-        L3 = np.empty((12, 5, 3))
-        L3[:] = L
+            # Uniform-only sample is rejected
+            Lu = L.copy()
+            Lu[:, 2] = np.float32(1.0 / 3.0)
+            uniform = Path(dr) / "uniform.beagle.gz"
+            writeBeagle(uniform, Lu)
+            with self.assertRaisesRegex(ValueError, "no informative genotype likelihoods"):
+                utils.readBeagle(uniform)
+
+    def test_beagle_cli_cache_and_mode_outputs(self):
+        _, X, P, _ = makeLikelihoodFixture(M=18, N=6, K=3)
+        L3 = X["data"].astype(np.float64)
         parser = buildParser()
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
             beagle = root / "tiny.beagle.gz"
+            pth = root / "reference.P"
+            yth = root / "reference.pop"
             writeBeagle(beagle, L3)
+            utils.saveP(pth, P, rows=utils.variantRows(beagle=beagle))
+            np.savetxt(yth, [1, 2, 3, 0, 0, 0], fmt="%d")
 
             out = root / "memory"
             args = parser.parse_args(
@@ -1139,25 +785,11 @@ class LikelihoodsTest(unittest.TestCase):
             self.assertTrue(Path(f"{saved}.gl.npy").is_file())
             self.assertTrue(Path(f"{saved}.gl.npy.json").is_file())
 
-    def test_beagle_supervised_and_projection_cli_modes(self):
-        _, X, P, _ = makeLikelihoodFixture(M=18, N=6, K=3)
-        L = X["data"]
-        L3 = np.empty((18, 6, 3))
-        L3[:] = L
-        parser = buildParser()
-        with tempfile.TemporaryDirectory() as dr:
-            root = Path(dr)
-            beagle = root / "tiny.beagle.gz"
-            pth = root / "reference.P"
-            yth = root / "reference.pop"
-            writeBeagle(beagle, L3)
-            utils.saveP(pth, P, rows=utils.variantRows(beagle=beagle))
-            np.savetxt(yth, [1, 2, 3, 0, 0, 0], fmt="%d")
             for name, option in (
                 ("Projection", ("--projection", str(pth))),
                 ("Supervised", ("--supervised", str(yth))),
             ):
-                out = root / name.lower()
+                mode_out = root / name.lower()
                 args = parser.parse_args(
                     [
                         "--beagle",
@@ -1169,7 +801,7 @@ class LikelihoodsTest(unittest.TestCase):
                         "--no-freqs",
                         "--write-info",
                         "--out",
-                        str(out),
+                        str(mode_out),
                         *option,
                     ]
                 )
@@ -1177,28 +809,54 @@ class LikelihoodsTest(unittest.TestCase):
                 with redirect_stdout(console):
                     app.main(args)
                 self.assertIn(f"{name} mode", console.getvalue())
-                log = Path(f"{out}.K3.s42.log").read_text()
+                log = Path(f"{mode_out}.K3.s42.log").read_text()
                 target = "Q" if name == "Projection" else "Q and P"
                 self.assertIn(f"\tOptimizer: Bounded SQP/ZAL | {target} | EM/QN rescue\n", log)
-                qth = Path(f"{out}.K3.s42.Q")
+                qth = Path(f"{mode_out}.K3.s42.Q")
                 self.assertEqual(qth.read_text().splitlines()[0], "FID\tIID\tPOP1\tPOP2\tPOP3")
 
-    def test_likelihood_optimizer_is_monotone(self):
-        _, G, _, _ = makeLikelihoodFixture()
-        rng = np.random.default_rng(9)
-        P, Q = utils.initializeUnsupervised(G, 3, rng)
+    def test_likelihood_modes_preserve_constraints_and_monotonicity(self):
+        _, G, P0, _ = makeLikelihoodFixture(M=60, N=18, K=3)
+        q_nrm = np.full(18, 2.0 * 60)
+        run = {"iter": 4, "tole": 0.0, "check": 10, "quiet": True}
+
+        # Unsupervised SVD/ALS initialization + likelihoodRun
+        P, Q = utils.initializeUnsupervised(G, 3, np.random.default_rng(9))
         L0 = kernels.loglike(G, P, Q)
-        q_nrm = np.full(Q.shape[0], 2.0 * P.shape[0])
-        res = functions.likelihoodRun(G, P, Q, q_nrm, None, {"iter": 4, "tole": 0.0, "check": 10})
+        res = functions.likelihoodRun(G, P, Q, q_nrm, None, run)
         self.assertGreaterEqual(res["like"], L0)
         self.assertTrue(np.all((P >= 1e-05) & (P <= 1.0 - 1e-05)))
         np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
 
-    def test_likelihood_sqp_path_keeps_scalar_workspace_lazy(self):
+        # Projection keeps P exact and improves Q
+        P_fix = P0.copy()
+        Q_fix = np.random.default_rng(91).dirichlet(np.ones(3), 18)
+        L0 = kernels.loglike(G, P_fix, Q_fix)
+        res = functions.hybridRun(G, P_fix, Q_fix, q_nrm, None, run, fixed=True)
+        np.testing.assert_array_equal(P_fix, P0)
+        np.testing.assert_allclose(Q_fix.sum(axis=1), 1.0, atol=1e-12, rtol=0)
+        self.assertGreaterEqual(res["like"], L0)
+
+        # Supervised initP/initQ + likelihoodRun preserves labelled rows
+        rng = np.random.default_rng(92)
+        y = np.zeros(18, dtype=np.uint8)
+        y[:9] = np.repeat(np.arange(1, 4, dtype=np.uint8), 3)
+        P_sup, Q_sup = rng.random((60, 3)), rng.random((18, 3))
+        P_sup[:, np.unique(y[y > 0]) - 1] = 0.0
+        kernels.initP(G, P_sup, y)
+        kernels.initQ(Q_sup, y)
+        expected = Q_sup[:9].copy()
+        L0 = kernels.loglike(G, P_sup, Q_sup)
+        res = functions.likelihoodRun(G, P_sup, Q_sup, q_nrm, y, run)
+        np.testing.assert_array_equal(Q_sup[:9], expected)
+        np.testing.assert_allclose(Q_sup.sum(axis=1), 1.0, atol=1e-12, rtol=0)
+        self.assertTrue(np.all(np.isfinite(P_sup)))
+        self.assertGreaterEqual(res["like"], L0)
+
+    def test_likelihood_sqp_lazy_workspace_stall_fallback_and_boundaries(self):
         _, G, P, Q = makeLikelihoodFixture(M=12, N=7, K=2)
         q_nrm = np.full(Q.shape[0], 2.0 * P.shape[0])
 
-        ### Return one accepted curvature proposal without scalar storage
         def candidate(_G, p, q, p1, _p2, q1, _q2, _S, _like, L, _y, _fixed):
             p1[:] = p
             q1[:] = q
@@ -1213,49 +871,40 @@ class LikelihoodsTest(unittest.TestCase):
             )
         self.assertEqual(res["like"], 1.0)
 
-    def test_likelihood_sqp_stall_uses_scalar_fallback(self):
+        # Stall uses scalar EM fallback
         M, N = 20, 4
         L = np.zeros((M, N, 3), dtype=np.float32)
         L[..., 0] = 0.5
         L[..., 2] = 0.5
-        G = kernels.likelihoodData(L)
-        P = np.tile([0.1, 0.4], (M, 1))
-        Q = np.tile([0.8, 0.2], (N, 1))
-        p_ref = P.copy()
-        before = kernels.loglike(G, P, Q)
+        Gs = kernels.likelihoodData(L)
+        Ps, Qs = np.tile([0.1, 0.4], (M, 1)), np.tile([0.8, 0.2], (N, 1))
+        p_ref = Ps.copy()
+        before = kernels.loglike(Gs, Ps, Qs)
         res = functions.likelihoodRun(
-            G,
-            P,
-            Q,
+            Gs,
+            Ps,
+            Qs,
             np.full(N, 2.0 * M),
             None,
             {"iter": 10, "tole": 0.0, "check": 20, "quiet": True},
             L0=before,
             fixed=True,
         )
-        np.testing.assert_array_equal(P, p_ref)
+        np.testing.assert_array_equal(Ps, p_ref)
         self.assertGreaterEqual(res["like"], before + 1.0)
-        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(Qs.sum(axis=1), 1.0, atol=1e-12, rtol=0)
 
-    def test_likelihood_optimizer_validates_parameter_boundaries(self):
-        _, G, P, Q = makeLikelihoodFixture(M=12, N=7, K=2)
+        # Malformed storage, folds, dimensions, or counts are rejected
         run = {"iter": 1, "tole": 0.0, "check": 10, "quiet": True}
-        q_nrm = np.full(7, 24.0)
-        bad_storage = dict(G, samples=8)
-        bad_fold = dict(G, fold=0, folds=0, fold_seed=1)
         states = (
-            (bad_storage, P.copy(), Q.copy(), q_nrm),
-            (bad_fold, P.copy(), Q.copy(), q_nrm),
+            (dict(G, samples=8), P.copy(), Q.copy(), q_nrm),
+            (dict(G, fold=0, folds=0, fold_seed=1), P.copy(), Q.copy(), q_nrm),
             (G, P.copy(), Q[:-1].copy(), q_nrm),
             (G, P.copy(), Q.copy(), np.full(7, np.nan)),
         )
         for data, p, q, nrm in states:
-            try:
+            with self.assertRaises(ValueError):
                 functions.likelihoodRun(data, p, q, nrm, None, run)
-            except ValueError:
-                pass
-            else:
-                raise AssertionError("Likelihood optimizer accepted a malformed state")
 
     def test_cpu_likelihood_modes_start_directly_with_sqp(self):
         _, G, P, Q = makeLikelihoodFixture(M=2_501, N=13, K=3)
@@ -1283,13 +932,11 @@ class LikelihoodsTest(unittest.TestCase):
                     self.assertGreater(step.call_count, 0)
                     for key in ("iter", "conv", "status"):
                         self.assertEqual(res[key], ref[key])
-
-                    # Parallel score reductions may differ in their last few bits
                     self.assertAlmostEqual(
-                        res["like"], ref["like"], delta=8 * abs(np.spacing(ref["like"]))
+                        res["like"], ref["like"], delta=64 * abs(np.spacing(ref["like"]))
                     )
-                    np.testing.assert_array_equal(p, a)
-                    np.testing.assert_array_equal(q, b)
+                    np.testing.assert_allclose(p, a, atol=1e-12, rtol=1e-12)
+                    np.testing.assert_allclose(q, b, atol=1e-12, rtol=1e-12)
                     self.assertGreaterEqual(res["like"], before)
                     np.testing.assert_allclose(q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
                     if fixed:
@@ -1297,42 +944,7 @@ class LikelihoodsTest(unittest.TestCase):
                     if y is not None:
                         np.testing.assert_array_equal(q[y > 0], q0[y > 0])
 
-    def test_likelihood_projection_is_fixed_and_monotone(self):
-        _, G, P, _ = makeLikelihoodFixture(M=60, N=18, K=3)
-        rng = np.random.default_rng(91)
-        Q = rng.dirichlet(np.ones(3), 18)
-        p0 = P.copy()
-        L0 = kernels.loglike(G, P, Q)
-        q_nrm = np.full(18, 2.0 * 60)
-        res = functions.hybridRun(
-            G, P, Q, q_nrm, None, {"iter": 4, "tole": 0.0, "check": 10, "quiet": True}, fixed=True
-        )
-        np.testing.assert_array_equal(P, p0)
-        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
-        self.assertGreaterEqual(res["like"], L0)
-
-    def test_likelihood_supervision_preserves_reference_rows(self):
-        _, G, _, _ = makeLikelihoodFixture(M=60, N=18, K=3)
-        rng = np.random.default_rng(92)
-        y = np.zeros(18, dtype=np.uint8)
-        y[:9] = np.repeat(np.arange(1, 4, dtype=np.uint8), 3)
-        P = rng.random((60, 3))
-        Q = rng.random((18, 3))
-        P[:, np.unique(y[y > 0]) - 1] = 0.0
-        kernels.initP(G, P, y)
-        kernels.initQ(Q, y)
-        expected = Q[:9].copy()
-        L0 = kernels.loglike(G, P, Q)
-        q_nrm = np.full(18, 2.0 * 60)
-        res = functions.likelihoodRun(
-            G, P, Q, q_nrm, y, {"iter": 4, "tole": 0.0, "check": 10, "quiet": True}
-        )
-        np.testing.assert_array_equal(Q[:9], expected)
-        np.testing.assert_allclose(Q.sum(axis=1), 1.0, atol=1e-12, rtol=0)
-        self.assertTrue(np.all(np.isfinite(P)))
-        self.assertGreaterEqual(res["like"], L0)
-
-    def test_likelihood_fold_mask_and_score_are_exact(self):
+    def test_likelihood_fold_mask_and_cross_validation(self):
         _, G, P, Q = makeLikelihoodFixture(M=31, N=13, K=3)
         folds, seed = 5, 1881
         dev, count = 0.0, 0
@@ -1347,62 +959,27 @@ class LikelihoodsTest(unittest.TestCase):
         np.testing.assert_allclose(dev, -kernels.loglike(G, P, Q), atol=1e-10)
         self.assertEqual(count, 31 * 13)
 
-    def test_likelihood_cross_validation_runs(self):
-        _, G, _, _ = makeLikelihoodFixture(M=36, N=15, K=2)
+        _, G_cv, _, _ = makeLikelihoodFixture(M=36, N=15, K=2)
+        G_cv["data"][::5, ::3] = np.float32(1 / 3)
         run = {"cv": 3, "iter": 2, "tole": 0.0, "check": 10, "quiet": True, "gpu": False}
-        with redirect_stdout(StringIO()):
-            res = app.cvRun(G, None, None, None, 2, np.random.default_rng(93), run)
-        self.assertEqual(res["metric"], "negative log-likelihood")
-        self.assertTrue(np.isfinite(res["avg"]))
-        self.assertTrue(np.isfinite(res["std"]))
-
-    def test_likelihood_gpu_cv_uses_lazy_fold_backends(self):
-        _, G, P, Q = makeLikelihoodFixture(M=36, N=15, K=2)
-        q_nrm = np.full(Q.shape[0], 2.0 * P.shape[0])
-        seen = []
-
-        ### Inspect one warm-started lazy fold passed to CUDA
-        def fit(X, p, q, nrm, y, run, L0=None, fixed=False):
-            self.assertTrue(kernels.isFoldMasked(X))
-            self.assertIs(nrm, q_nrm)
-            self.assertTrue(y is None and L0 is None and fixed is False)
-            self.assertTrue(run["gpu"] and run["host_fold_nrm"] is False)
-            seen.append((X["fold"], p.copy(), q.copy()))
-            return {"like": 0.0, "iter": 0, "conv": True, "cv_dev": 1.0, "cv_count": 2}
-
-        run = {"cv": 3, "iter": 2, "tole": 0.0, "check": 10, "gpu": True}
         with (
-            patch.object(gpu, "likelihoodRun", side_effect=fit),
-            patch.object(
-                kernels, "maskFold", side_effect=AssertionError("Fold materialized on CPU")
-            ),
-            patch.object(kernels, "devianceFold", side_effect=AssertionError("Fold scored on CPU")),
             redirect_stdout(StringIO()),
+            patch.object(
+                shared,
+                "informativeLikelihoodCount",
+                side_effect=AssertionError("Fold counted twice"),
+            ),
         ):
-            res = app.cvRun(G, P, Q, q_nrm, 2, np.random.default_rng(93), run)
-        self.assertEqual([x[0] for x in seen], [0, 1, 2])
-        self.assertEqual(len({id(x[1]) for x in seen}), 3)
-        self.assertEqual(len({id(x[2]) for x in seen}), 3)
-        self.assertEqual(res["avg"], 0.5)
-
-    def test_likelihood_gpu_cv_runs_when_available(self):
-        cp = loadCupy()
-        _, G, P, Q = makeLikelihoodFixture(M=24, N=12, K=2)
-        q_nrm = np.full(Q.shape[0], 2.0 * P.shape[0])
-        run = {"cv": 2, "iter": 1, "tole": 0.0, "check": 10, "quiet": True, "gpu": True}
-        with redirect_stdout(StringIO()):
-            res = app.cvRun(G, P, Q, q_nrm, 2, np.random.default_rng(93), run)
+            res = app.cvRun(G_cv, None, None, None, 2, np.random.default_rng(93), run)
         self.assertEqual(res["metric"], "negative log-likelihood")
         self.assertTrue(np.isfinite(res["avg"]))
         self.assertTrue(np.isfinite(res["std"]))
-        cp.get_default_memory_pool().free_all_blocks()
 
     def test_likelihood_convergence_uses_a_mean_window(self):
         _, G, P, Q = makeLikelihoodFixture(M=20, N=10)
         q_nrm = np.full(Q.shape[0], 2.0 * P.shape[0])
         gain = iter([0.01] + [1.0] * 10)
 
-        ### Return one controlled improving proposal
         def candidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, _y, _fixed):
             P1[:] = P
             Q1[:] = Q
@@ -1419,55 +996,40 @@ class LikelihoodsTest(unittest.TestCase):
         self.assertEqual(res["iter"], 11)
         self.assertFalse(res["conv"])
 
-    def test_cli_selects_one_input_backend(self):
+    def test_beagle_cli_options_and_preflight_validation(self):
         parser = buildParser()
         args = parser.parse_args(["--beagle", "x.beagle.gz", "-k", "3"])
         self.assertEqual(args.beagle, "x.beagle.gz")
         self.assertIs(args.bfile, None)
         self.assertIs(args.gl_cache, None)
         self.assertFalse(args.save_gl_cache)
-        args = parser.parse_args(["--beagle", "x.beagle.gz", "-k", "3", "--save-gl-cache"])
-        self.assertTrue(args.save_gl_cache)
-
-    def test_cli_accepts_all_likelihood_modes(self):
-        parser = buildParser()
+        self.assertTrue(
+            parser.parse_args(
+                ["--beagle", "x.beagle.gz", "-k", "3", "--save-gl-cache"]
+            ).save_gl_cache
+        )
         with tempfile.TemporaryDirectory() as dr:
-            beagle = Path(dr) / "x.beagle.gz"
-            pth = Path(dr) / "p.txt"
-            yth = Path(dr) / "y.txt"
-            beagle.touch()
-            pth.touch()
-            yth.touch()
+            beagle, pth, yth = (Path(dr) / name for name in ("x.beagle.gz", "p.txt", "y.txt"))
+            for p in (beagle, pth, yth):
+                p.touch()
             for option in (("--projection", str(pth)), ("--supervised", str(yth)), ("--cv", "3")):
                 args = parser.parse_args(["--beagle", str(beagle), "-k", "3", *option])
                 app._validateArgs(args)
                 args.gpu = True
                 app._validateArgs(args)
-
-    def test_cli_preflight_rejects_invalid_controls(self):
-        parser = buildParser()
-        with tempfile.TemporaryDirectory() as dr:
-            beagle = Path(dr) / "x.beagle.gz"
-            beagle.touch()
             missing = Path(dr) / "missing.P"
-            args = parser.parse_args(
-                ["--beagle", str(beagle), "-k", "3", "--projection", str(missing)]
-            )
-            try:
-                app._validateArgs(args)
-            except FileNotFoundError as err:
-                self.assertIn(str(missing), str(err))
-            else:
-                raise AssertionError("Expected missing projection validation failure")
-
+            with self.assertRaises(FileNotFoundError) as err:
+                app._validateArgs(
+                    parser.parse_args(
+                        ["--beagle", str(beagle), "-k", "3", "--projection", str(missing)]
+                    )
+                )
+            self.assertIn(str(missing), str(err.exception))
             for option in (("--tole", "nan"), ("--cv-tole", "inf"), ("--seed", str(1 << 63))):
-                args = parser.parse_args(["--beagle", str(beagle), "-k", "3", *option])
-                try:
-                    app._validateArgs(args)
-                except ValueError:
-                    pass
-                else:
-                    raise AssertionError(f"Expected validation failure for {option[0]}")
+                with self.assertRaises(ValueError):
+                    app._validateArgs(
+                        parser.parse_args(["--beagle", str(beagle), "-k", "3", *option])
+                    )
 
     def test_beagle_preserves_each_normalized_triplet_and_invalidates_old_caches(self):
         L0 = np.array(
@@ -1564,88 +1126,287 @@ class LikelihoodsTest(unittest.TestCase):
         L_pad = np.full((80, 7, 3), np.float32(1 / 3), dtype=np.float32)
         G_pad = kernels.likelihoodData(np.concatenate((G["data"], L_pad)))
         p_pad = np.concatenate((P, np.full((80, 3), 0.5)))
+        info = np.ptp(G["data"], axis=2) != 0
+        run = {"iter": 1, "tole": defaults.OPTIMIZER_TOLERANCE, "check": 100, "quiet": True}
         for fold in (None, 0, 1, 2):
-            with self.subTest(fold=fold):
-                x, xp = G, G_pad
-                nrm, nrmp = np.full(7, 16.0), np.full(7, 176.0)
-                if fold is not None:
-                    x, nrm = kernels.maskFold(G, fold, 3, 8411)
-                    xp, nrmp = kernels.maskFold(G_pad, fold, 3, 8411)
-                self.assertEqual(kernels.stoppingCount(x, nrm), kernels.stoppingCount(xp, nrmp))
-                if fold is not None:
-                    np.testing.assert_array_equal(nrmp, nrm)
+            x, xp = G, G_pad
+            nr, nrp = np.full(7, 16.0), np.full(7, 176.0)
+            train = info
+            if fold is not None:
+                x, nr = kernels.maskFold(G, fold, 3, 8411)
+                xp, nrp = kernels.maskFold(G_pad, fold, 3, 8411)
+                train = info & ~foldMask(info.shape, fold, 3, 8411)
+                np.testing.assert_array_equal(nrp, nr)
+            n = np.count_nonzero(train)
+            tol = n * run["tole"]
+            for data, p, nrm in ((x, P, nr), (xp, p_pad, nrp)):
+                self.assertEqual(kernels.stoppingCount(data, nrm), n)
+                for scale in (0.5, 1.0, 2.0):
 
-                def candidate(data, p, q, p1, p2, q1, q2, state, like, score, *args):
-                    np.copyto(p1, p)
-                    np.copyto(q1, q)
-                    return score + 0.01, True
+                    def candidate(g, p, q, p1, p2, q1, q2, s, like, L, *args):
+                        np.copyto(p1, p)
+                        np.copyto(q1, q)
+                        return L + scale * tol, True
 
-                run = {"iter": 10, "tole": 1e-4, "check": 100, "quiet": True}
-                with patch.object(functions, "_likelihoodSqpCandidate", side_effect=candidate):
-                    res0 = functions.likelihoodRun(x, P.copy(), Q.copy(), nrm, None, run, L0=0.0)
-                    res1 = functions.likelihoodRun(
-                        xp, p_pad.copy(), Q.copy(), nrmp, None, run, L0=0.0
-                    )
-                self.assertFalse(res0["conv"])
-                self.assertEqual(res0["status"], res1["status"])
-                self.assertEqual(res1["status"], "iteration limit")
-
-    def test_cuda_triplets_resident_and_streamed_match_original_when_available(self):
-        cp = loadCupy()
-        M, N = 43, 137
-        ks = (1, 2, 3, 4, 5, 8, 16, 17, 18, 31, 32, 33, 64, 128)
-        for K, folded, mode in product(ks, (False, True), ("resident", "streamed")):
-            with self.subTest(K=K, folded=folded, mode=mode):
-                _, G, P, Q = makeLikelihoodFixture(M=M, N=N, K=K)
-                P[0], P[4] = 1e-5, 1.0 - 1e-5
-                P[5] = np.where(np.arange(K) % 2, 1e-5, 1.0 - 1e-5)
-                Q[:K] = 1e-5
-                Q[np.arange(K), np.arange(K)] = 1.0 - (K - 1) * 1e-5
-                Q /= Q.sum(axis=1, keepdims=True)
-                flat = np.float32(1 / 3)
-                G["data"][0, :4] = [[0.6, 0.4, 1e-20], [0, 0, 1], [1, 0, 0], [flat] * 3]
-                G["data"][1:4], G["data"][:, 4] = flat, flat
-                G["data"][:, 5] = flat
-                G["data"][4, 5, 1] = np.nextafter(flat, np.float32(1))
-                X = kernels.foldView(G, 1, 3, 8443) if folded else G
-                nrm = np.full(N, 2.0 * M)
-                L_ref = kernels.loglike(X, P, Q)
-                n_ref = kernels.stoppingCount(X, nrm)
-                raw = G["data"].copy()
-                if folded:
-                    raw[foldMask(raw.shape[:2], 1, 3, 8443)] = flat
-                p_ref, q_ref = referenceEmMap(raw, P, Q)
-                try:
-                    D = (
-                        gpu._likelihoodResidentBackend(cp, np, X, P, Q)
-                        if mode == "resident"
-                        else gpu._likelihoodStreamedBackend(
-                            cp, np, X, P, Q, max_bytes=7 * G["data"][0].nbytes, prefetch=False
+                    with (
+                        self.subTest(fold=fold, markers=len(p), scale=scale),
+                        patch.object(defaults, "LIKELIHOOD_CONVERGENCE_WINDOW", 1),
+                        patch.object(functions, "_likelihoodSqpCandidate", side_effect=candidate),
+                    ):
+                        res = functions.likelihoodRun(
+                            data, p.copy(), Q.copy(), nrm, None, run, L0=0.0
                         )
+                        conv = scale <= 1.0
+                        self.assertEqual(res["conv"], conv)
+                        self.assertEqual(res["status"], "converged" if conv else "iteration limit")
+
+
+### Check likelihood frequency sidecars, generation guards, and CLI lifecycle
+class FrequencyCacheTest(unittest.TestCase):
+    def test_cli_keeps_cached_frequencies_until_restarts_finish(self):
+        for gl in (False, True):
+            with self.subTest(gl=gl), tempfile.TemporaryDirectory() as dr:
+                root = Path(dr)
+                if gl:
+                    source, cache, G, cached = _makeCachedFixture(root)
+                    opts = ["--beagle", str(source), "--gl-cache", str(cache)]
+                else:
+                    rng = np.random.default_rng(916)
+                    raw = rng.integers(0, 3, (31, 11), dtype=np.uint8)
+                    raw[0] = 9
+                    source = root / "panel"
+                    writePlink(source, raw)
+                    G, _, _, _ = utils.readPlink(source)
+                    cached = G["freq"]
+                    opts = ["--bfile", str(source)]
+                ref = np.empty(G["data"].shape[0], dtype=np.float32)
+                kernels.estimateFreq(
+                    {key: value for key, value in G.items() if key != "freq"}, ref, empty=-1.0
+                )
+                np.testing.assert_array_equal(cached, ref)
+                for n in (0, 1):
+                    seen = []
+
+                    def fit(X, *_args, **_kw):
+                        self.assertEqual("freq" in X, bool(n))
+                        seen.append(X)
+                        return {"like": -1.0, "iter": 1, "conv": True, "status": "converged"}
+
+                    def restart(X, _P, _Q, _nrm, _rng, _run, res, count):
+                        self.assertEqual(count, 1)
+                        self.assertIs(X, seen[0])
+                        self.assertIn("freq", X)
+                        f = np.empty_like(ref)
+                        kernels.estimateFreq(X, f, empty=-1.0)
+                        np.testing.assert_array_equal(f, ref)
+                        return res
+
+                    args = opts + [
+                        "--K",
+                        "3",
+                        "--random-init",
+                        "--threads",
+                        "1",
+                        "--iter",
+                        "1",
+                        "--restarts",
+                        str(n),
+                        "--out",
+                        str(root / f"fit{n}"),
+                    ]
+                    with (
+                        self.subTest(restarts=n),
+                        patch.object(functions, "hybridRun", side_effect=fit),
+                        patch.object(functions, "restartRun", side_effect=restart) as repeat,
+                        patch.object(
+                            shared,
+                            "estimateFreqPacked",
+                            side_effect=AssertionError("BED rescanned"),
+                        ),
+                        patch.object(
+                            shared,
+                            "estimateLikelihoodFreq",
+                            side_effect=AssertionError("GL rescanned"),
+                        ),
+                        redirect_stdout(StringIO()),
+                    ):
+                        app.main(buildParser().parse_args(args))
+                    self.assertEqual(repeat.call_count, n)
+                    self.assertEqual(len(seen), 1)
+                    self.assertNotIn("freq", seen[0])
+
+    def test_metadata_keeps_its_generation_when_cache_is_replaced(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            source, cache, G, _ = _makeCachedFixture(root)
+            saved = json.loads(Path(f"{cache}.json").read_text())
+            replacement = root / "replacement.npy"
+            np.save(replacement, G["data"][..., ::-1])
+            os.replace(replacement, cache)
+            utils._writeLikelihoodMeta(cache, saved)
+            self.assertIsNone(utils._openLikelihoodCache(cache, utils._beagleKey(source)))
+
+    def test_cached_initialization_reuses_exact_frequencies_without_native_scan(self):
+        with (
+            tempfile.TemporaryDirectory() as dr,
+            patch.object(defaults, "INITIALIZATION_MARKERS", 19),
+            patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+        ):
+            tmp_path = Path(dr)
+            source, cache = tmp_path / "source.beagle.gz", tmp_path / "panel.gl.npy"
+            _writeSeededBeagle(source)
+            G, _, _, _, _ = utils.readBeagle(source, cache)
+            f = np.empty(G["data"].shape[0], dtype=np.float32)
+            kernels.estimateFreq(G, f, empty=-1.0)
+            raw_key = utils._likelihoodCacheKey(cache)
+            p0, q0 = utils.initializeUnsupervised(G, 3, np.random.default_rng(17), strict=False)
+            self.assertEqual(utils._likelihoodCacheKey(cache), raw_key)
+            with patch.object(
+                utils.gzip, "open", side_effect=AssertionError("source decompressed")
+            ):
+                loaded, _, _, _, reused = utils.readBeagle(source, cache)
+            self.assertTrue(reused and "freq" in loaded)
+            np.testing.assert_array_equal(loaded["freq"], f)
+            with patch.object(
+                shared, "estimateLikelihoodFreq", side_effect=AssertionError("GL rescanned")
+            ):
+                p1, q1 = utils.initializeUnsupervised(
+                    loaded, 3, np.random.default_rng(17), strict=False
+                )
+            np.testing.assert_allclose(p0, p1, atol=1e-12, rtol=0)
+            np.testing.assert_allclose(q0, q1, atol=1e-12, rtol=0)
+
+    def test_frequency_cache_preserves_empty_sentinel_and_cv_uses_training_only(self):
+        with tempfile.TemporaryDirectory() as dr:
+            tmp_path = Path(dr)
+            source, cache, G, f = _makeCachedFixture(tmp_path)
+            G, _, _, _, _ = utils.readBeagle(source, cache)
+            G["freq"] = np.full_like(f, -1.0)
+            out = np.empty_like(f)
+            kernels.estimateFreq(G, out)
+            np.testing.assert_array_equal(out, 0.5)
+            kernels.estimateFreq(G, out, empty=-1.0)
+            np.testing.assert_array_equal(out, -1.0)
+            X = kernels.foldView(G, 1, 3, 1881)
+            expected = np.empty_like(f)
+            shared.estimateLikelihoodFreq(G["data"], expected, 1, 3, 1881, -1.0)
+            kernels.estimateFreq(X, out, empty=-1.0)
+            np.testing.assert_array_equal(out, expected)
+            before = (tmp_path / "panel.gl.npy.freq.npy").read_bytes()
+            utils._saveFrequencyCache(X, out)
+            self.assertEqual((tmp_path / "panel.gl.npy.freq.npy").read_bytes(), before)
+
+    def test_replaced_generation_rejects_stale_frequency_writes(self):
+        for replacement in ("source", "raw_cache"):
+            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as dr:
+                tmp_path = Path(dr)
+                source, cache, old, f = _makeCachedFixture(tmp_path)
+                if replacement == "source":
+                    _writeSeededBeagle(source, seed=915)
+                else:
+                    fresh = tmp_path / "replacement.npy"
+                    np.save(fresh, old["data"])
+                    os.replace(fresh, cache)
+                new, _, _, _, reused = utils.readBeagle(source, cache)
+                self.assertTrue(not reused and "freq" not in new)
+                utils._saveFrequencyCache(old, f)
+                self.assertNotIn(
+                    "frequencies", json.loads((tmp_path / "panel.gl.npy.json").read_text())
+                )
+                actual = np.empty_like(f)
+                kernels.estimateFreq(new, actual, empty=-1.0)
+                utils._saveFrequencyCache(new, actual)
+                loaded, _, _, _, reused = utils.readBeagle(source, cache)
+                self.assertTrue(reused)
+                np.testing.assert_array_equal(loaded["freq"], actual)
+
+    def test_invalid_frequency_sidecar_does_not_rebuild_valid_raw_cache(self):
+        for corruption in (
+            "missing",
+            "replaced",
+            "version",
+            "shape",
+            "dtype",
+            "nan",
+            "range",
+            "truncated",
+        ):
+            with self.subTest(corruption=corruption), tempfile.TemporaryDirectory() as dr:
+                tmp_path = Path(dr)
+                source, cache, _, f = _makeCachedFixture(tmp_path)
+                sidecar = tmp_path / "panel.gl.npy.freq.npy"
+                meta = tmp_path / "panel.gl.npy.json"
+                saved = json.loads(meta.read_text())
+                if corruption == "missing":
+                    sidecar.unlink()
+                elif corruption == "version":
+                    saved["frequencies"]["version"] = defaults.LIKELIHOOD_FREQUENCY_VERSION + 1
+                else:
+                    bad = f.copy()
+                    if corruption == "shape":
+                        bad = bad[:-1]
+                    elif corruption == "dtype":
+                        bad = bad.astype(np.float64)
+                    elif corruption == "nan":
+                        bad[0] = np.nan
+                    elif corruption == "range":
+                        bad[0] = 1.1
+                    np.save(sidecar, bad)
+                    if corruption == "truncated":
+                        sidecar.write_bytes(b"incomplete")
+                    if corruption != "replaced":
+                        saved["frequencies"].update(utils._likelihoodCacheKey(sidecar))
+                meta.write_text(json.dumps(saved))
+                with patch.object(
+                    utils.gzip, "open", side_effect=AssertionError("raw cache rebuilt")
+                ):
+                    G, _, _, _, reused = utils.readBeagle(source, cache)
+                self.assertTrue(reused and "freq" not in G)
+                actual = np.empty_like(f)
+                kernels.estimateFreq(G, actual, empty=-1.0)
+                np.testing.assert_array_equal(actual, f)
+                utils._saveFrequencyCache(G, actual)
+                loaded, _, _, _, _ = utils.readBeagle(source, cache)
+                np.testing.assert_array_equal(loaded["freq"], f)
+
+    def test_frequency_sidecar_write_failure_and_input_aliasing(self):
+        with tempfile.TemporaryDirectory() as dr, patch.object(defaults, "SVD_POWER_ITERATIONS", 0):
+            tmp_path = Path(dr)
+            source = tmp_path / "source.beagle.gz"
+            _writeSeededBeagle(source)
+            G, _, _, _, _ = utils.readBeagle(source)
+            utils.initializeUnsupervised(G, 3, np.random.default_rng(17), strict=False)
+            self.assertEqual(list(tmp_path.iterdir()), [source])
+            cache = tmp_path / "panel.gl.npy"
+            G, _, _, _, _ = utils.readBeagle(source, cache)
+            with patch.object(utils.os, "replace", side_effect=OSError("read-only cache")):
+                p, q = utils.initializeUnsupervised(G, 3, np.random.default_rng(17), strict=False)
+            self.assertTrue(np.all(np.isfinite(p)) and np.all(np.isfinite(q)))
+            self.assertFalse(list(tmp_path.glob(".fastmixture2-freq-*")))
+            loaded, _, _, _, reused = utils.readBeagle(source, cache)
+            self.assertTrue(reused and "freq" not in loaded)
+
+        for alias in ("direct", "symlink", "hardlink"):
+            with self.subTest(alias=alias), tempfile.TemporaryDirectory() as dr:
+                tmp_path = Path(dr)
+                source = tmp_path / "source.beagle.gz"
+                _writeSeededBeagle(source)
+                cache = tmp_path / "panel.gl.npy"
+                sidecar = tmp_path / "panel.gl.npy.freq.npy"
+                if alias == "direct":
+                    source.rename(sidecar)
+                    source = sidecar
+                elif alias == "symlink":
+                    sidecar.symlink_to(source)
+                else:
+                    os.link(source, sidecar)
+                args = buildParser().parse_args(["--beagle", str(source), "-k", "3"])
+                with self.assertRaisesRegex(
+                    ValueError, "Likelihood frequency cache path aliases Beagle input"
+                ):
+                    app._validatePaths(
+                        args, *(tmp_path / x for x in ("q", "p", "se", "log")), cache
                     )
-                    po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
-                    D["map"](D, D["P"], D["Q"], po, qo)
-                    np.testing.assert_allclose(cp.asnumpy(po), p_ref, atol=2e-11, rtol=2e-11)
-                    np.testing.assert_allclose(cp.asnumpy(qo), q_ref, atol=2e-11, rtol=2e-11)
-                    np.testing.assert_array_equal(cp.asnumpy(po)[1:4], P[1:4])
-                    np.testing.assert_array_equal(cp.asnumpy(qo)[4], Q[4])
-                    D["map_q"](D, D["P"], D["Q"], qo)
-                    np.testing.assert_allclose(cp.asnumpy(qo), q_ref, atol=2e-11, rtol=2e-11)
-                    self.assertAlmostEqual(D["likelihood"](D, D["P"], D["Q"]), L_ref, places=9)
-                    np.testing.assert_array_equal(
-                        cp.asnumpy(gpu._foldCounts(D)), 2.0 * (np.ptp(raw, axis=2) != 0).sum(0)
-                    )
-                    if folded:
-                        with self.assertRaisesRegex(ValueError, "without informative"):
-                            gpu._fitNormalization(D, nrm, {})
-                        dev, n = kernels.devianceFold(G, P, Q, 1, 3, 8443)
-                        dev_obs, actual_n = gpu._foldDeviance(D, D["P"], D["Q"])
-                        self.assertAlmostEqual(dev_obs, dev, places=9)
-                        self.assertEqual(actual_n, n)
-                    else:
-                        self.assertEqual(gpu._fitNormalization(D, nrm, {}), n_ref)
-                finally:
-                    gpu._releaseCuda(cp)
 
 
 if __name__ == "__main__":

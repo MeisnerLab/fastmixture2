@@ -2,6 +2,8 @@
 
 __author__ = "Jonas Meisner"
 
+import sys
+from contextlib import nullcontext
 from functools import partial
 from time import perf_counter as time
 
@@ -11,11 +13,17 @@ from fastmixture2 import defaults, kernels, plink, shared, sqp
 from fastmixture2.kernels import genotypeShape, isLikelihood, scoreImproves
 
 
+### Show transient status only on interactive terminals
+def printPending(name):
+    if sys.stdout.isatty():
+        print(name, end="", flush=True)
+
+
 ### Print elapsed time at the shared tab stop
 def printTiming(name, sec, replace=False):
     col = len(name.expandtabs(8))
     tabs = "\t" * max(1, 6 - col // 8)
-    lead = "\r" if replace else ""
+    lead = "\r" if replace and sys.stdout.isatty() else ""
     print(f"{lead}{name}{tabs}({sec:.1f}s)", flush=True)
 
 
@@ -77,20 +85,29 @@ def finishRun(run, L, n, conv, status, sec):
     }
 
 
+### Form one EM or fixed-P Q update on all or weighted markers
+def _emMap(G, P, P_out, Q, Q_out, T, y=None, u=None, w=None, em=None):
+    kw = {} if em is None else {"em": em}
+    if u is not None:
+        if P_out is None:
+            kernels.stepBatchW(G, P, Q, T, u, w, **kw)
+        else:
+            kernels.batchW(G, P, P_out, Q, T, u, w, **kw)
+    elif P_out is None:
+        kernels.stepQ(G, P, Q, T, **kw)
+    else:
+        kernels.accelP(G, P, P_out, Q, T, **kw)
+    kernels.accelQ(Q, Q_out, T)
+    if y is not None:
+        kernels.superQ(Q_out, y)
+
+
 ### Form two simultaneous EM maps or fixed-P Q updates
 def _emMaps(G, P0, Q0, T, P1, P2, Q1, Q2, y=None):
-    fixed = P1 is None
-    scan = kernels.stepQ if fixed else kernels.accelP
-
     # Preserve supervision between the two EM maps
-    for p, q, po, qo in ((P0, Q0, P1, Q1), (P1, Q1, P2, Q2)):
-        if fixed:
-            scan(G, P0, q, T)
-        else:
-            scan(G, p, po, q, T)
-        kernels.accelQ(q, qo, T)
-        if y is not None:
-            kernels.superQ(qo, y)
+    em = {}
+    _emMap(G, P0, P1, Q0, Q1, T, y, em=em)
+    _emMap(G, P0 if P1 is None else P1, None if P1 is None else P2, Q1, Q2, T, y, em=em)
 
 
 ### Apply separate scalar QN extrapolations after two EM maps
@@ -123,6 +140,17 @@ def bootWeights(M, h, rng, chrom=None, out=None):
     if end != M:
         raise ValueError("Bootstrap chromosome segments do not cover 0..M")
 
+    if h == 1:
+        cap = 1_000_000
+        for a, z in seg:
+            n = z - a
+            for b in range(0, n, cap):
+                e = min(b + cap, n)
+                j = rng.integers(0, n, size=e - b, dtype=np.int64)
+                np.add.at(out[a:z], j, np.uint32(1))
+        u = np.flatnonzero(out).astype(np.uint32)
+        return u, out[u]
+
     # Accumulate interval differences in the weight buffer
     sub = np.uint32(0xFFFFFFFF)
     cap = 1_000_000
@@ -144,27 +172,30 @@ def bootWeights(M, h, rng, chrom=None, out=None):
     return u, out[u]
 
 
+### Accept an improved weighted bootstrap candidate into P and Q
+def _acceptBootstrap(P, Q, P1, P2, Q1, Q2, u, S, first, fixed, L1):
+    if not fixed:
+        kernels.acceptRows(P, P1 if first else P2, u)
+    np.copyto(Q, Q1 if first else Q2)
+    S["status"] = "accepted"
+    return L1
+
+
 ### Safeguard bootstrap refits with the weighted likelihood
 def _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, L, S, fixed=False):
     S["status"] = "stalled optimization"
-    if fixed:
-        kernels.stepBatchW(G, P, Q, T, u, w)
-    else:
-        kernels.batchW(G, P, P1, Q, T, u, w)
-    kernels.accelQ(Q, Q1, T)
-    if y is not None:
-        kernels.superQ(Q1, y)
+    if T is None:
+        T = S.get("T")
+        if T is None:
+            T = np.zeros_like(Q)
+            S["T"] = T
+    em = S.setdefault("em", {})
+    _emMap(G, P, None if fixed else P1, Q, Q1, T, y, u, w, em=em)
     L1 = kernels.loglikeWeighted(G, P if fixed else P1, Q1, u, w)
     if not np.isfinite(L1):
         S["status"] = "numerical failure"
         return L
-    if fixed:
-        kernels.stepBatchW(G, P, Q1, T, u, w)
-    else:
-        kernels.batchW(G, P1, P2, Q1, T, u, w)
-    kernels.accelQ(Q1, Q2, T)
-    if y is not None:
-        kernels.superQ(Q2, y)
+    _emMap(G, P if fixed else P1, None if fixed else P2, Q1, Q2, T, y, u, w, em=em)
     L2 = kernels.loglikeWeighted(G, P if fixed else P2, Q2, u, w)
 
     # Keep the first EM map if the second is worse or non-finite
@@ -179,11 +210,7 @@ def _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, L, S, fixed=False):
         first = scoreImproves(L3, max(L, L2))
         L1 = L3 if first else L2
     if scoreImproves(L1, L):
-        if not fixed:
-            kernels.acceptRows(P, P1 if first else P2, u)
-        np.copyto(Q, Q1 if first else Q2)
-        S["status"] = "accepted"
-        return L1
+        return _acceptBootstrap(P, Q, P1, P2, Q1, Q2, u, S, first, fixed, L1)
     return L
 
 
@@ -206,11 +233,7 @@ def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, S, Z, L, fixed=False):
         else:
             zalRestart(Z)
         if scoreImproves(L1, L):
-            if not fixed:
-                kernels.acceptRows(P, P1 if first else P2, u)
-            np.copyto(Q, Q1 if first else Q2)
-            S["status"] = "accepted"
-            return L1
+            return _acceptBootstrap(P, Q, P1, P2, Q1, Q2, u, S, first, fixed, L1)
     zalRestart(Z)
     return _bootstrapEmStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, L, S, fixed)
 
@@ -219,48 +242,69 @@ def _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, S, Z, L, fixed=False):
 def _bootSettings(run):
     n = run.get("boot_iter", defaults.BOOT_ITERATIONS)
     tol = run.get("boot_tole")
-    if not isinstance(n, (int, np.integer)) or n <= 0:
+    if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n <= 0:
         raise ValueError("Bootstrap refit iterations must be positive")
-    if tol is not None and (not np.isfinite(tol) or tol < 0.0):
+    if tol is not None and (isinstance(tol, (bool, np.bool_)) or not np.isfinite(tol) or tol < 0.0):
         raise ValueError("Bootstrap likelihood tolerance must be finite and non-negative")
     return n, tol
 
 
-### Estimate Q standard errors from moving-block refits
-def bootRun(G, P0, Q0, y, rng, run):
-    _bootSettings(run)
-    if run.get("gpu", False):
-        from fastmixture2 import gpu
+### Build an O(U) weighted informative-entry counter once before bootstrap replicates
+def _bootCounter(G):
+    counts = kernels.informativeCounts(G)
 
-        return gpu.bootRun(G, P0, Q0, y, rng, run)
-    M, N = genotypeShape(G)
+    ### Sum precomputed per-marker observation counts weighted by replicate multiplicity
+    def count(u, w):
+        return float(np.dot(w.astype(np.float64), counts[u]))
+
+    return count
+
+
+### Validate moving-block bootstrap inputs and configuration
+def _validateBoot(G, P, Q, y, run, label="Optimizer"):
+    _bootSettings(run)
     fixed = run.get("fixed", False)
     kernels.validateOptimizerState(
-        G, P0, Q0, np.full(N, 2.0 * M), y, fixed=fixed, likelihood=isLikelihood(G), write=False
+        G, P, Q, None, y, fixed=fixed, likelihood=isLikelihood(G), label=label, write=False
     )
     if kernels.isFoldMasked(G):
         raise ValueError("Bootstrap and CV cannot be combined")
     if run["boot"] < 2:
         raise ValueError("Bootstrap uncertainty requires at least two replicates")
+    return fixed
+
+
+### Estimate Q standard errors from moving-block refits
+def bootRun(G, P0, Q0, y, rng, run):
+    if run.get("gpu", False):
+        from fastmixture2 import gpu
+
+        return gpu.bootRun(G, P0, Q0, y, rng, run)
+    fixed = _validateBoot(G, P0, Q0, y, run)
+    M = genotypeShape(G)[0]
     if fixed:
         P = P0
         P1 = P2 = None
     else:
         P, P1, P2 = np.empty_like(P0), np.empty_like(P0), np.empty_like(P0)
     Q, Q1, Q2 = np.empty_like(Q0), np.empty_like(Q0), np.empty_like(Q0)
-    T = np.zeros_like(Q0)
+    T = None
     avg, var = np.zeros_like(Q0), np.zeros_like(Q0)
-    S = sqpState(P0, Q0, fixed=fixed)
-    Z = zalState(P0[:0] if fixed else P0, Q0)
-    Z["w"] = np.zeros(M, dtype=np.uint32)
+    E = P0[:0] if fixed else P0
+    S = sqpState(
+        E, Q0, fixed=fixed, mapped=kernels.isMemoryMapped(G), stats=False, markers=P0.shape[0]
+    )
+    S["split"] = P0.shape[0] > defaults.INITIALIZATION_MARKERS
+    Z = zalState(E, Q0)
+    Z["w"] = None if fixed else np.empty(M, dtype=np.uint32)
 
     ### Restore the full-data estimate before each weighted refit
     def reset(u, w):
         np.copyto(Q, Q0)
+        if y is not None:
+            kernels.superQ(Q, y)
         if not fixed:
-            np.copyto(P, P0)
-        Z["w"].fill(0)
-        Z["w"][u] = w
+            kernels.acceptRows(P, P0, u)
         zalRestart(Z)
         S["status"] = "accepted"
         return kernels.loglikeWeighted(G, P, Q, u, w)
@@ -270,47 +314,52 @@ def bootRun(G, P0, Q0, y, rng, run):
         return _bootstrapStep(G, P, Q, T, P1, P2, Q1, Q2, u, w, y, S, Z, L, fixed)
 
     run = dict(run)
-    run["boot_count"] = lambda u, w: kernels.stoppingCountWeighted(G, u, w)
+    if run.get("boot_tole") is not None:
+        run["boot_count"] = _bootCounter(G)
     run["boot_status"] = lambda: S.get("status", "accepted")
-    return bootLoop(M, (Q, Q1, Q2, avg, var), rng, run, reset, step)
+    with kernels.serialBlas(S["blas"][0]):
+        return bootLoop(M, (Q, Q1, Q2, avg, var), rng, run, reset, step, w0=Z["w"])
 
 
 ### Refit sampled blocks and accumulate Q variance
-def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
+def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU", *, w0=None):
     Q, Q1, Q2, avg, var = S
     B, h = run["boot"], run["block"]
     n_it, tol = _bootSettings(run)
 
-    # Reuse one genome-length weight buffer
-    w0 = np.empty(M, dtype=np.uint32)
+    if w0 is None:
+        w0 = np.empty(M, dtype=np.uint32)
     chrom = run.get("chrom")
     counts = {}
+    tty = sys.stdout.isatty()
 
-    print(f"\nBootstrap uncertainty using {B} replicates.")
+    print(f"\nBootstrap uncertainty using {B} replicates.", flush=True)
     print(f"Block length: {h} SNPs | Refit iteration limit: {n_it} | Backend: {backend}.")
     if tol is not None:
         print(f"Refit likelihood tolerance: {tol:g} per informative entry.")
-    print(f"Bootstrap replicates: 0/{B}", end="", flush=True)
+    if tty:
+        print(f"Bootstrap replicates: 0/{B}", end="", flush=True)
     ts = time()
     for r in range(1, B + 1):
         u, w = bootWeights(M, h, rng, chrom, w0)
         L = reset(u, w)
         if not np.isfinite(L):
             raise ValueError("Bootstrap initial weighted likelihood must be finite")
-        nrm = run["boot_count"](u, w) if tol is not None else 0.0
+        d = tol * run["boot_count"](u, w) if tol is not None else None
         status = "short refit" if tol is None else "iteration limit"
         for i in range(1, n_it + 1):
             L1 = step(L, u, w)
-            print(
-                f"\rBootstrap replicate: {r}/{B} | Refit: {i}/{n_it} | Log-like: {L1:.6f}",
-                end="",
-                flush=True,
-            )
+            if tty:
+                print(
+                    f"\rBootstrap replicate: {r}/{B} | Refit: {i}/{n_it} | Log-like: {L1:.6f}",
+                    end="",
+                    flush=True,
+                )
             term = run["boot_status"]() if "boot_status" in run else "accepted"
             if term in ("numerical failure", "stalled optimization"):
                 status = term
                 break
-            if tol is not None and L1 - L <= tol * nrm:
+            if d is not None and L1 - L <= d:
                 status = "converged"
                 break
             if L1 == L:
@@ -326,7 +375,8 @@ def bootLoop(M, S, rng, run, reset, step, lib=np, backend="CPU"):
         lib.subtract(Q, avg, out=Q2)
         lib.multiply(Q1, Q2, out=Q1)
         lib.add(var, Q1, out=var)
-        print(f"\rBootstrap replicates: {r}/{B}" + " " * 64, end="", flush=True)
+        if tty:
+            print(f"\rBootstrap replicates: {r}/{B}" + " " * 64, end="", flush=True)
 
     var *= 1.0 / (B - 1)
     lib.maximum(var, 0.0, out=var)
@@ -424,7 +474,7 @@ def _zalExtrapolate(P, Q, P1, P2, Q1, Q2, S, y=None, w=None):
     VP = S["vp"][:n].reshape(n, -1)
     UQ = S["uq"][:n].reshape(n, -1)
     VQ = S["vq"][:n].reshape(n, -1)
-    A, b = _zalProducts(UP, VP, UQ, VQ, min(i, n - 1), w)
+    A, b = _zalProducts(UP, VP, UQ, VQ, i, w)
 
     a = _zalSolve(A, b)
     if a is None:
@@ -449,23 +499,39 @@ def simplexBasis(K):
 
 
 ### Allocate bounded SQP workspaces
-def sqpState(P, Q, m_chunk=defaults.SQP_MARKER_CHUNK, n_chunk=None, fixed=False, score=False):
+def sqpState(
+    P,
+    Q,
+    m_chunk=defaults.SQP_MARKER_CHUNK,
+    n_chunk=None,
+    fixed=False,
+    score=False,
+    mapped=False,
+    stats=True,
+    markers=0,
+):
     K = defaults.validateK(Q.shape[1])
     m_chunk = defaults.sqpMarkerChunk(P.shape[0], K, m_chunk)
-    n_chunk = defaults.sqpSampleChunk(Q.shape[0], K, n_chunk)
+    n_chunk = defaults.sqpSampleChunk(Q.shape[0], K, n_chunk, mapped=mapped)
 
-    # Omit P curvature buffers in projection mode
+    # Omit P curvature buffers in projection mode and dead scratch in optimizer runs
     S = {
         "m": m_chunk,
         "n": n_chunk,
         "blas": sqp.blasWorkspace(
-            K, m_chunk, n_chunk, fixed, defaults.SQP_MARKER_WORKSPACE_BYTES, score=score
+            K,
+            max(m_chunk, markers),
+            n_chunk,
+            fixed,
+            defaults.SQP_MARKER_WORKSPACE_BYTES,
+            score=score,
         ),
         "B": simplexBasis(K),
-        "hp": None if fixed else np.empty((m_chunk, K, K)),
-        "gp": None if fixed else np.empty((m_chunk, K)),
-        "hq": np.empty((n_chunk, K, K)),
-        "gq": np.empty((n_chunk, K)),
+        "hp": None if fixed or not stats else np.empty((m_chunk, K, K)),
+        "gp": None if fixed or not stats else np.empty((m_chunk, K)),
+        "hq": None if not stats else np.empty((n_chunk, K, K)),
+        "gq": None if not stats else np.empty((n_chunk, K)),
+        "cache": {},
     }
     if score:
         # Cached Q is consumed before P statistics are reused
@@ -478,112 +544,293 @@ def sqpState(P, Q, m_chunk=defaults.SQP_MARKER_CHUNK, n_chunk=None, fixed=False,
     return S
 
 
+### Resolve native SQP storage arguments shared across Q, P, and paired updates
+def _sqpArgs(G, S, K):
+    gl = isLikelihood(G)
+    f, n, s = kernels._mask(G)
+    B = kernels.nativeData(G)
+    kw = {
+        "fold": f,
+        "folds": n,
+        "seed": s,
+        "radius": defaults.LIKELIHOOD_TRUST_RADIUS,
+        "limit": (
+            defaults.SQP_MARKER_WORKSPACE_BYTES
+            if K >= 64
+            else min(
+                defaults.SQP_MARKER_WORKSPACE_BYTES,
+                S["blas"][1].nbytes + defaults.SQP_BLAS_WORKSPACE_BYTES,
+            )
+            if S["blas"][1].nbytes >= defaults.SQP_BLAS_WORKSPACE_BYTES // 2
+            else defaults.SQP_BLAS_WORKSPACE_BYTES
+        ),
+        "mixed": S.get("mixed", False),
+    }
+    return gl, B, None if gl else B, B if gl else None, kernels.packedRows(G), kw
+
+
+### Copy a precomputed Q map when the scored inputs still match
+def _reuseScoredQ(G, P, Q, Q_out, S, mask, allow=True):
+    src = S.pop("src", None)
+    if allow and src is not None and src[0] is G and src[1] is P and src[2] is Q and src[3] == mask:
+        np.copyto(Q_out, S["q"])
+        return True
+    return False
+
+
+### Update Q in sequential marker slabs using shared accumulators
+def _updateSlabQ(g, L, P, Q, Q_out, pair, S, gl, N, rows, kw, release=False, n0=0, owner=None):
+    sqp.updateSlabQ(
+        g,
+        L,
+        P,
+        Q,
+        Q_out,
+        pair[0],
+        pair[1],
+        S["B"],
+        S["blas"][1],
+        gl,
+        N,
+        rows=rows,
+        release=release,
+        n0=n0,
+        owner=owner,
+        cache=S.get("cache"),
+        **kw,
+    )
+
+
+### Allocate or reuse sequential slab Q accumulators within the pair budget
+def _slabAccumulators(S, stop, K):
+    kp = K * (K + 1) // 2
+    if stop <= 0:
+        return None
+    batch = min(stop, defaults.SQP_PAIR_WORKSPACE_BYTES // max(1, 8 * (kp + K)))
+    if batch < 1:
+        return None
+    pair = S.get("pair", False)
+    if pair is False or (pair is not None and pair[0].shape != (batch, kp)):
+        try:
+            pair = np.empty((batch, kp)), np.empty((batch, K))
+        except MemoryError:
+            pair = None
+        S["pair"] = pair
+    return pair
+
+
 ### Apply bounded SQP updates in Q/P order
 def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=False):
-    gl = isLikelihood(G)
+    gl, B, g, L, rows, kw = _sqpArgs(G, S, Q.shape[1])
     if score and (gl or y is not None or markers is not None or weights is not None):
         raise ValueError("Scored Q updates require unweighted genotypes and unlabeled samples")
     T = S["blas"]
-    with T[0].limit(limits=1, user_api="blas"):
-        f, n, s = kernels._mask(G)
+    with kernels.serialBlas(T[0]):
         N = Q.shape[0]
         stop = N - y.shape[0] if y is not None and y.ndim == 2 else N
-        B = kernels.nativeData(G)
-        rows = kernels.packedRows(G)
-        r = defaults.LIKELIHOOD_TRUST_RADIUS
-        g = None if gl else B
-        L = B if gl else None
 
         # Update Q in sample shards before updating P in marker shards
-        src = S.pop("src", None)
-        reuse = (
-            not score
-            and y is None
-            and markers is None
-            and weights is None
-            and src is not None
-            and src[0] is G
-            and src[1] is P
-            and src[2] is Q
-            and src[3] == (f, n, s)
+        mask = (kw["fold"], kw["folds"], kw["seed"])
+        reuse = _reuseScoredQ(
+            G, P, Q, Q_out, S, mask, not score and y is None and markers is None and weights is None
         )
         ll = 0.0
-        if reuse:
-            np.copyto(Q_out, S["q"])
         c = S["n"]
         split = S.get("split", True)
-        hint = not reuse and N > c
-        mapped = (
+        over_ram = G.get("mapped", False) and plink.mappedExceedsRam(G["data"], np=np)
+        slab_q = (
             not reuse
+            and not score
+            and S.get("slab_q", False)
             and G.get("mapped", False)
             and markers is None
             and weights is None
-            and (
-                not B.flags.writeable
-                if rows is None
-                else all(not x.flags.writeable for x in G["data"]["parts"])
-            )
+            and (stop > c or over_ram)
+            and (pair := _slabAccumulators(S, stop, Q.shape[1])) is not None
         )
-        ahead = defaults.CPU_READAHEAD_BYTES if mapped and split and sqp.PREFETCH else 0
-        touch = hint and not gl and mapped and not ahead
-        if hint:
-            plink.mappedAdvice(G["data"], np, "MADV_RANDOM")
-        try:
-            for b in range(0, 0 if reuse else stop, c):
-                e = min(b + c, stop)
-                if y is not None and y.ndim == 1:
-                    # Trim fixed rows at shard boundaries
-                    u = y[b:e]
-                    if np.all(u):
-                        continue
-                    if u[0] or u[-1]:
-                        v = u == 0
-                        b, e = b + v.argmax(), e - v[::-1].argmax()
-                q = e - b
-                if touch:
-                    shared.prefaultPacked(g, b, e, rows=rows)
-                z = sqp.updateBlas(
-                    g,
-                    L,
-                    P,
-                    Q[b:e],
-                    Q_out[b:e],
-                    S["hq"][:q],
-                    S["gq"][:q],
-                    S["B"],
-                    T[1],
-                    True,
-                    gl,
-                    N,
-                    n0=b,
-                    fold=f,
-                    folds=n,
-                    seed=s,
-                    radius=r,
-                    markers=markers,
-                    weights=weights,
-                    score=score,
-                    rows=rows,
-                    split=split,
-                    ahead=ahead,
+        if slab_q:
+            release = over_ram
+            batch = pair[0].shape[0]
+            with plink.mappedStream(G["data"], np):
+                for b in range(0, stop, batch):
+                    e = min(b + batch, stop)
+                    m = e - b
+                    _updateSlabQ(
+                        g,
+                        L,
+                        P,
+                        Q[b:e],
+                        Q_out[b:e],
+                        (pair[0][:m], pair[1][:m]),
+                        S,
+                        gl,
+                        N,
+                        rows,
+                        kw,
+                        release=release,
+                        n0=b,
+                        owner=G["data"],
+                    )
+        else:
+            hint = not reuse and stop > c
+            mapped = (
+                not reuse
+                and G.get("mapped", False)
+                and markers is None
+                and weights is None
+                and (
+                    not B.flags.writeable
+                    if rows is None
+                    else all(not x.flags.writeable for x in G["data"]["parts"])
                 )
-                if score:
-                    ll += z
-        finally:
+            )
+            ahead = (
+                defaults.CPU_READAHEAD_BYTES
+                if mapped and (split or (gl and B.nbytes >= 1 << 30)) and sqp.PREFETCH
+                else 0
+            )
+            touch = hint and not gl and mapped and not ahead
+            cache_p = (
+                not reuse
+                and markers is None
+                and (stop > c or (stop > 64 and (S.get("fixed_p") or P.shape[0] > 64)))
+            )
+            if kw["mixed"] and cache_p:
+                if S.get("fixed_p") and S.get("p32_src") is P:
+                    p32, pprod32 = S["p32"]
+                else:
+                    p32, pprod32 = sqp.prepareCache32(
+                        P, defaults.SQP_MARKER_WORKSPACE_BYTES, outer=True, out=S.get("p32")
+                    )
+                    if p32 is not None:
+                        S["p32"] = p32, pprod32
+                        S["p32_src"] = P if S.get("fixed_p") else None
+            else:
+                p32 = pprod32 = None
+            if not kw["mixed"] and cache_p and Q.shape[1] >= 16:
+                if S.get("fixed_p") and S.get("p64_src") is P:
+                    pprod64 = S["pprod64"]
+                else:
+                    pprod64 = sqp.prepareProd64(
+                        P, defaults.SQP_MARKER_WORKSPACE_BYTES, out=S.get("pprod64")
+                    )
+                    if pprod64 is not None:
+                        S["pprod64"] = pprod64
+                        S["p64_src"] = P if S.get("fixed_p") else None
+            else:
+                pprod64 = None
             if hint:
-                plink.mappedAdvice(G["data"], np, "MADV_NORMAL")
+                plink.mappedAdvice(G["data"], np, "MADV_RANDOM")
+            try:
+                for b in range(0, 0 if reuse else stop, c):
+                    e = min(b + c, stop)
+                    if y is not None and y.ndim == 1:
+                        # Trim fixed rows at shard boundaries
+                        u = y[b:e]
+                        if np.all(u):
+                            continue
+                        if u[0] or u[-1]:
+                            v = u == 0
+                            b, e = b + v.argmax(), e - v[::-1].argmax()
+                    q = e - b
+                    if touch:
+                        shared.prefaultPacked(g, b, e, rows=rows)
+                    z = sqp.updateBlas(
+                        g,
+                        L,
+                        P,
+                        Q[b:e],
+                        Q_out[b:e],
+                        None if S["hq"] is None else S["hq"][:q],
+                        None if S["gq"] is None else S["gq"][:q],
+                        S["B"],
+                        T[1],
+                        True,
+                        gl,
+                        N,
+                        n0=b,
+                        markers=markers,
+                        weights=weights,
+                        score=score,
+                        rows=rows,
+                        split=split,
+                        ahead=ahead,
+                        p32=p32,
+                        pprod32=pprod32,
+                        pprod64=pprod64,
+                        cache=S.get("cache"),
+                        **kw,
+                    )
+                    if score:
+                        ll += z
+            finally:
+                if hint:
+                    plink.mappedAdvice(G["data"], np, "MADV_NORMAL")
         if y is not None:
             kernels.superQ(Q_out, y)
-        if P_out is None:
-            return ll if score else None
+        if P_out is not None:
+            _sqpPMarkers(G, P, Q_out, P_out, S, markers, weights)
+    return ll if score else None
 
-        # Cache large outer-product tiles within the marker budget
-        limit = (
-            defaults.SQP_MARKER_WORKSPACE_BYTES
-            if Q.shape[1] >= 64
-            else defaults.SQP_BLAS_WORKSPACE_BYTES
+
+### Update P in marker shards inside an active serial-BLAS scope
+def _sqpPMarkers(G, P, Q, P_out, S, markers=None, weights=None, stream=True):
+    gl, _, g, L, rows, kw = _sqpArgs(G, S, Q.shape[1])
+    N = Q.shape[0]
+    work = S["blas"][1]
+    c = S["m"]
+    mapped = kernels.isMemoryMapped(G)
+    release = mapped and plink.mappedExceedsRam(G["data"], np=np)
+    if release:
+        c = min(c, plink.mappedSlabRows(G["data"], max_rows=c))
+    if markers is not None:
+        if weights is None:
+            raise ValueError("Marker indices and weights must be paired")
+        if len(markers) != len(weights):
+            raise ValueError("Marker indices and weights must have matching lengths")
+        if len(markers) > 1 and not bool(np.all(markers[:-1] < markers[1:])):
+            order = np.argsort(markers, kind="stable")
+            markers = np.ascontiguousarray(markers[order])
+            weights = np.ascontiguousarray(weights[order])
+            if bool(np.any(markers[:-1] == markers[1:])):
+                raise ValueError("Weighted marker indices must be unique")
+        if len(markers) > 0 and (int(markers[0]) < 0 or int(markers[-1]) >= P.shape[0]):
+            raise ValueError("Weighted marker index is outside the P shard")
+    nm = P.shape[0] if markers is None else len(markers)
+    cache = S.get("cache")
+    if kw["mixed"] and nm > 64:
+        q_in = (cache.get("sq32"), cache.get("sqp32")) if cache is not None else S.get("q32")
+        q32, qprod32 = sqp.prepareCache32(
+            Q, defaults.SQP_MARKER_WORKSPACE_BYTES, outer=True, out=q_in
         )
-        c = S["m"]
+        if q32 is not None:
+            if cache is not None:
+                cache["sq32"] = q32.base if isinstance(q32.base, np.ndarray) else np.asarray(q32)
+                if qprod32 is not None:
+                    cache["sqp32"] = (
+                        qprod32.base
+                        if isinstance(qprod32.base, np.ndarray)
+                        else np.asarray(qprod32)
+                    )
+                else:
+                    cache.pop("sqp32", None)
+            else:
+                S["q32"] = q32, qprod32
+    else:
+        q32 = qprod32 = None
+    if not kw["mixed"] and nm > 64:
+        q64_in = cache.get("sq64") if cache is not None else S.get("qprod64")
+        qprod64 = sqp.prepareProd64(Q, defaults.SQP_MARKER_WORKSPACE_BYTES, out=q64_in)
+        if qprod64 is not None:
+            if cache is not None:
+                cache["sq64"] = (
+                    qprod64.base if isinstance(qprod64.base, np.ndarray) else np.asarray(qprod64)
+                )
+            else:
+                S["qprod64"] = qprod64
+    else:
+        qprod64 = None
+    with plink.mappedStream(G["data"], np) if mapped and stream else nullcontext():
         for b in range(0, P.shape[0], c):
             e = min(b + c, P.shape[0])
             m = e - b
@@ -591,32 +838,99 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
             if markers is not None:
                 a, z = np.searchsorted(markers, (b, e))
                 if a == z:
+                    if release:
+                        plink.mappedRelease(G["data"], b, e, np, checked=True)
                     continue
                 u, w = markers[a:z], weights[a:z]
             sqp.updateBlas(
                 g if gl or markers is not None or rows is not None else g[b:e],
                 L[b:e] if gl and markers is None else L,
                 P[b:e],
-                Q_out,
+                Q,
                 P_out[b:e],
-                S["hp"][:m],
-                S["gp"][:m],
+                None if S["hp"] is None else S["hp"][:m],
+                None if S["gp"] is None else S["gp"][:m],
                 S["B"],
-                T[1],
+                work,
                 False,
                 gl,
                 N,
                 m0=b,
-                fold=f,
-                folds=n,
-                seed=s,
-                radius=r,
                 markers=u,
                 weights=w,
                 rows=rows if markers is not None or rows is None else rows[b:e],
-                limit=limit,
+                q32=q32,
+                qprod32=qprod32,
+                qprod64=qprod64,
+                cache=S.get("cache"),
+                **kw,
             )
-        return ll if score else None
+            if release:
+                plink.mappedRelease(G["data"], b, e, np, checked=True)
+
+
+### Apply bounded SQP marker updates in marker shards
+def _sqpP(G, P, Q, P_out, S, markers=None, weights=None):
+    with kernels.serialBlas(S["blas"][0]):
+        _sqpPMarkers(G, P, Q, P_out, S, markers, weights)
+
+
+### Fuse mapped P1 and Q2 updates across sequential marker slabs
+def _sqpPair(G, P, Q, P1, P2, Q1, Q2, S, y=None):
+    if P1 is None or P.shape[0] == 0 or not G.get("mapped", False):
+        return False
+    N, K = Q.shape
+    stop = N - y.shape[0] if y is not None and y.ndim == 2 else N
+    pair = _slabAccumulators(S, stop, K)
+    if pair is None or pair[0].shape[0] != stop:
+        return False
+    gl, _, g, L, rows, kw = _sqpArgs(G, S, K)
+    mask = (kw["fold"], kw["folds"], kw["seed"])
+    reuse = _reuseScoredQ(G, P, Q, Q1, S, mask, y is None)
+    T = S["blas"]
+    release = plink.mappedExceedsRam(G["data"], np=np)
+    with kernels.serialBlas(T[0]), plink.mappedStream(G["data"], np):
+        if not reuse:
+            _updateSlabQ(
+                g,
+                L,
+                P,
+                Q[:stop],
+                Q1[:stop],
+                pair,
+                S,
+                gl,
+                N,
+                rows,
+                kw,
+                release=release,
+                owner=G["data"],
+            )
+            if y is not None:
+                kernels.superQ(Q1, y)
+        sqp.updatePairBlas(
+            g,
+            L,
+            P,
+            Q1,
+            P1,
+            Q2[:stop],
+            pair[0],
+            pair[1],
+            S["B"],
+            T[1],
+            gl,
+            N,
+            rows=rows,
+            release=release,
+            owner=G["data"],
+            cache=S.get("cache"),
+            **kw,
+        )
+        if y is not None:
+            kernels.superQ(Q2, y)
+        _sqpPMarkers(G, P1, Q2, P2, S, stream=False)
+    return True
 
 
 ### Score a candidate while preparing its next Q update
@@ -628,14 +942,15 @@ def _sqpScore(G, P, Q, S):
 
 ### Apply two SQP maps and one ZAL proposal
 def sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y=None):
-    sqpMap(G, P, Q, P1, Q1, S, y)
+    if not _sqpPair(G, P, Q, P1, P2, Q1, Q2, S, y):
+        sqpMap(G, P, Q, P1, Q1, S, y)
+        sqpMap(G, P if P1 is None else P1, Q1, P2, Q2, S, y)
     if "base" in S:
         a, b = S["base"]
         if a is not None:
             np.copyto(a, P1)
         np.copyto(b, Q1)
         S["base_src"] = G, P, Q, y, kernels._mask(G)
-    sqpMap(G, P if P1 is None else P1, Q1, P2, Q2, S, y)
 
     # Fixed-P fits keep only Q secants
     if P1 is None:
@@ -671,141 +986,48 @@ def _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, like, L, y=None, tol=0.0):
     return _zalScore(G, P, P1, P2, Q1, Q2, Z, like, L, ok, tol)
 
 
-### Run joint or fixed-P SQP/ZAL optimization
-def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
-    kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed)
-    if y is not None and y.ndim == 2:
-        kernels.superQ(Q, y)
-        L0 = None
-    n_it, tole, check = run["iter"], run["tole"], run["check"]
-    nrm = kernels.stoppingCount(G, q_nrm)
-    like = _loglike(G, q_nrm)
-    R_P, R_Q = P, Q
-    E = P[:0] if fixed else P
-    P1, P2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
-    Q1, Q2 = np.empty_like(Q), np.empty_like(Q)
-    off = run.get("off", 0)
-    S = sqpState(
-        E,
-        Q,
-        run.get("m_chunk", defaults.SQP_MARKER_CHUNK),
-        run.get("n_chunk"),
-        fixed=fixed,
-        score=(
-            y is None
-            and Q.shape[1] < sqp.CHOLESKY_MIN_COMPONENTS
-            and Q.nbytes <= defaults.SQP_MARKER_WORKSPACE_BYTES
-        ),
+### Select adaptive float32 CPU SQP statistics when supported
+def _cpuMixed(G, P, Q, n_it, off, subset):
+    return (
+        not (off or kernels.isFoldMasked(G))
+        and Q.shape[1] >= 2
+        and P.shape[0] * Q.shape[0] >= 1 << 20
+        and (subset or n_it > defaults.GPU_SQP_EXACT_POLISH_ITERATIONS)
     )
-    S["split"] = not subset and P.shape[0] > defaults.INITIALIZATION_MARKERS
-    score = partial(_sqpScore, S=S) if "q" in S else like
-    Z = zalState(E, Q)
-    L = like(G, P, Q) if L0 is None else L0
-    if not np.isfinite(L):
-        return finishRun(run, L, off, False, "numerical failure", 0.0)
-    save = run.get("save")
-    last = -1
-    if save is not None:
-        save(P, Q, L, off)
-        last = off
-    conv = False
-    quiet = run.get("quiet", False)
-    startRun(run, L, fixed)
-    ts = time()
-    lap = ts
-    T = None
-    it = 0
-    status = "iteration limit"
-    for it in range(1, n_it + 1):
-        rescued = False
-        L1, first = _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, score, L, y, tole * nrm)
 
-        if subset and not scoreImproves(L1, L):
-            status = "subset handoff"
-            break
 
-        if not scoreImproves(L1, L):
-            # Try the scalar EM/QN map before declaring a quadratic stall
-            rescued = True
-            S.pop("src", None)
-            zalRestart(Z)
-            if T is None:
-                T = np.zeros_like(Q)
-            L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
-        if not np.isfinite(L1) or (L1 < L and scoreImproves(L, L1)):
-            status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
-            break
+### Discard mixed Q statistics and secants before switching to float64
+def _exactSqp(S, Z, run, it):
+    S.pop("src", None)
+    S.pop("base_src", None)
+    S.pop("mixed", None)
+    S.pop("p32", None)
+    S.pop("p32_src", None)
+    S.pop("q32", None)
+    cache = S.get("cache")
+    if cache:
+        for key in ("single", "uq32", "uqp32", "up32", "upp32", "sp32", "spp32", "sq32", "sqp32"):
+            cache.pop(key, None)
+    zalRestart(Z)
+    logInfo(run, f"Iteration {it}: switching to float64 SQP statistics")
 
-        dL = max(0.0, L1 - L)
 
-        # Keep accepted buffers on scoring roundoff
-        if L1 >= L:
-            if first:
-                if not fixed:
-                    P, P1 = P1, P
-                Q, Q1 = Q1, Q
-            else:
-                if not fixed:
-                    P, P2 = P2, P
-                Q, Q2 = Q2, Q
-            L = L1
-
-        if subset and dL <= tole * nrm:
-            status = "subset handoff"
-            break
-
-        # Check a small SQP gain against the EM/QN map
-        if not rescued and dL <= tole * nrm:
-            S.pop("src", None)
-            if T is None:
-                T = np.zeros_like(Q)
-            L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
-            if scoreImproves(L1, L):
-                if first:
-                    if not fixed:
-                        P, P1 = P1, P
-                    Q, Q1 = Q1, Q
-                else:
-                    if not fixed:
-                        P, P2 = P2, P
-                    Q, Q2 = Q2, Q
-                dL += L1 - L
-                L = L1
-                zalRestart(Z)
-                logInfo(run, f"Iteration {off + it}: accepted final EM/QN improvement")
-            elif not np.isfinite(L1):
-                status = "numerical failure"
-                break
-        n = off + it
-        if save is not None and n % defaults.CHECKPOINT_INTERVAL == 0:
-            save(P, Q, L, n)
-            last = n
-        if not quiet and (it == 1 or it % check == 0):
-            now = time()
-            printProgress(n, L, now - lap)
-            lap = now
-        if dL <= tole * nrm:
-            conv = True
-            status = "converged"
-            break
-
-    # Copy accepted P/Q back to the caller
-    if not fixed and P is not R_P:
-        R_P[:] = P
-    if Q is not R_Q:
-        R_Q[:] = Q
-    n = off + it
-    if save is not None and n != last:
-        save(R_P, R_Q, L, n)
-    sec = time() - ts
-    return finishRun(run, L, n, conv, status, sec)
+### Swap the accepted proposal buffers into the active P and Q slots
+def _swapAccepted(P, P1, P2, Q, Q1, Q2, first, fixed):
+    if first:
+        if not fixed:
+            P, P1 = P1, P
+        Q, Q1 = Q1, Q
+    else:
+        if not fixed:
+            P, P2 = P2, P
+        Q, Q2 = Q2, Q
+    return P, P1, P2, Q, Q1, Q2
 
 
 ### Form and score a safeguarded EM/QN proposal
 def _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tol=0.0):
     fixed = P1 is None
-    if fixed and y is not None and y.ndim == 1:
-        y = None
     _emMaps(G, P, Q, T, P1, P2, Q1, Q2, y)
     if not fixed:
         kernels.extrapolateP(P, P1, P2)
@@ -865,139 +1087,215 @@ def _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed, ready=Fa
 def _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y=None, fixed=False):
     Z = S["Z"]
     S.pop("base_src", None)
+    if not S.get("mixed", False) and "base" not in S and S.get("allow_base", False):
+        # Allocate exact GL backtracking scratch only after mixed iterations finish
+        if Q.nbytes + (0 if fixed else P.nbytes) <= defaults.SQP_BLAS_WORKSPACE_BYTES:
+            S["base"] = None if fixed else np.empty_like(P), np.empty_like(Q)
+        S["allow_base"] = False
     ok = sqpZal(G, P, Q, P1, P2, Q1, Q2, S, Z, y)
     L1, first = _zalScore(G, P, P1, P2, Q1, Q2, Z, like, L, ok, S["tol"])
-    if scoreImproves(L1, L):
+    if S.get("mixed", False) or scoreImproves(L1, L):
         return L1, first
 
     # A rejected ZAL solve leaves the first map intact
     return _likelihoodBacktrack(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed, ready=not ok)
 
 
-### Run safeguarded SQP/ZAL likelihood optimization
-def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
-    kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed, likelihood=True)
+### Run safeguarded joint or fixed-P SQP/ZAL optimization
+def _optimizeRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False, gl=False):
+    kernels.validateOptimizerState(G, P, Q, q_nrm, y, fixed, likelihood=gl)
     if y is not None and y.ndim == 2:
         kernels.superQ(Q, y)
         L0 = None
     n_it, tole, check = run["iter"], run["tole"], run["check"]
     off = run.get("off", 0)
-    nrm = kernels.stoppingCount(G, q_nrm)
-    like = kernels.loglike
+    nrm = kernels.stoppingCount(G, q_nrm, run.get("host_fold_nrm", False))
+    tol = tole * nrm
+    like = kernels.loglike if gl else _loglike(G, q_nrm)
     R_P, R_Q = P, Q
+    E = P[:0] if fixed else P
     P1, P2 = (None, None) if fixed else (np.empty_like(P), np.empty_like(P))
     Q1, Q2 = np.empty_like(Q), np.empty_like(Q)
     T = None
 
+    mapped = kernels.isMemoryMapped(G)
+    K = Q.shape[1]
+    n_chunk = defaults.sqpSampleChunk(Q.shape[0], K, run.get("n_chunk"), mapped=mapped)
+    prefer_slab = mapped and (plink.mappedExceedsRam(G["data"], np=np) or Q.shape[0] > n_chunk)
     S = sqpState(
-        P, Q, run.get("m_chunk", defaults.SQP_MARKER_CHUNK), run.get("n_chunk"), fixed=fixed
+        E,
+        Q,
+        run.get("m_chunk", defaults.SQP_MARKER_CHUNK),
+        run.get("n_chunk"),
+        fixed=fixed,
+        mapped=mapped,
+        score=(
+            not gl
+            and y is None
+            and not prefer_slab
+            and K < sqp.CHOLESKY_MIN_COMPONENTS
+            and Q.nbytes <= defaults.SQP_MARKER_WORKSPACE_BYTES
+        ),
+        stats=False,
+        markers=P.shape[0],
     )
     S["split"] = not subset and P.shape[0] > defaults.INITIALIZATION_MARKERS
-    S["Z"] = zalState(P[:0] if fixed else P, Q)
-    S["tol"] = tole * nrm
+    if fixed:
+        S["fixed_p"] = True
+    if mapped:
+        S["slab_q"] = True
+    mixed = _cpuMixed(G, P, Q, n_it, off, subset)
+    n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
+    n_exact = 0 if subset else (n_tail if mixed else (0 if gl else 1))
+    n_mixed = n_it - n_exact if mixed else 0
+    if mixed:
+        S["mixed"] = True
+    Z = zalState(E, Q)
+    if gl:
+        S["Z"] = Z
+        S["tol"] = tol
+        S["allow_base"] = True
+    score = partial(_sqpScore, S=S) if "q" in S else like
+    with kernels.serialBlas(S["blas"][0]):
+        L = like(G, P, Q) if L0 is None else float(L0)
+        if not np.isfinite(L):
+            return finishRun(run, L, off, False, "numerical failure", 0.0)
+        save = run.get("save")
+        last = -1
+        if save is not None:
+            save(P, Q, L, off)
+            last = off
 
-    # Retain the first map for backtracking within the workspace budget
-    if Q.nbytes + (0 if fixed else P.nbytes) <= defaults.SQP_BLAS_WORKSPACE_BYTES:
-        S["base"] = None if fixed else np.empty_like(P), np.empty_like(Q)
-    L = like(G, P, Q) if L0 is None else float(L0)
-    if not np.isfinite(L):
-        return finishRun(run, L, off, False, "numerical failure", 0.0)
-    save = run.get("save")
-    last = -1
-    if save is not None:
-        save(P, Q, L, off)
-        last = off
+        quiet = run.get("quiet", False)
+        startRun(run, L, fixed, mixed=mixed)
+        ts = time()
+        lap = ts
+        conv = False
+        it = 0
+        exact = 0
+        status = "iteration limit"
+        win = 1 if K == 1 else defaults.LIKELIHOOD_CONVERGENCE_WINDOW
+        win_tol = win * tole * nrm
+        win_n, win_L = 0, L
 
-    quiet = run.get("quiet", False)
-    startRun(run, L, fixed)
-    ts = time()
-    lap = ts
-    conv = False
-    it = 0
-    status = "iteration limit"
-    win = defaults.LIKELIHOOD_CONVERGENCE_WINDOW
-    win_n, win_L = 0, L
-    for it in range(1, n_it + 1):
-        L1, first = _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed)
-        if subset and not scoreImproves(L1, L):
-            status = "subset handoff"
-            break
+        ### Evaluate one safeguarded SQP/ZAL step under the current precision
+        def candidate():
+            if gl:
+                return _likelihoodSqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, like, L, y, fixed)
+            use = score if it < (n_mixed if mixed else n_it) else like
+            return _sqpCandidate(G, P, Q, P1, P2, Q1, Q2, S, Z, use, L, y, tol)
 
-        if not scoreImproves(L1, L):
-            S.pop("base_src", None)
-            zalRestart(S["Z"])
-            if T is None:
-                T = np.zeros_like(Q)
-            L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tole * nrm)
-        if not np.isfinite(L1) or (L1 < L and scoreImproves(L, L1)):
-            status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
-            break
+        for it in range(1, n_it + 1):
+            if mixed and it > n_mixed:
+                _exactSqp(S, Z, run, off + it)
+                mixed = False
+            rescued = False
+            L1, first = candidate()
+            if not scoreImproves(L1, L):
+                if subset:
+                    status = "subset handoff"
+                    break
+                if mixed:
+                    _exactSqp(S, Z, run, off + it)
+                    mixed = False
+                    L1, first = candidate()
+                if not scoreImproves(L1, L):
+                    # Try the scalar EM/QN map before declaring a quadratic stall
+                    rescued = True
+                    S.pop("src", None)
+                    S.pop("base_src", None)
+                    zalRestart(Z)
+                    if T is None:
+                        T = np.zeros_like(Q)
+                    L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tol)
+            if not np.isfinite(L1) or (L1 < L and scoreImproves(L, L1)):
+                status = "numerical failure" if not np.isfinite(L1) else "stalled optimization"
+                break
 
-        dL = max(0.0, L1 - L)
+            dL = max(0.0, L1 - L)
 
-        # Keep accepted buffers on scoring roundoff
-        if L1 >= L:
-            if first:
-                if not fixed:
-                    P, P1 = P1, P
-                Q, Q1 = Q1, Q
-            else:
-                if not fixed:
-                    P, P2 = P2, P
-                Q, Q2 = Q2, Q
-            L = L1
+            # Keep accepted buffers on scoring roundoff
+            if L1 >= L:
+                P, P1, P2, Q, Q1, Q2 = _swapAccepted(P, P1, P2, Q, Q1, Q2, first, fixed)
+                L = L1
 
-        if subset and dL <= tole * nrm:
-            status = "subset handoff"
-            break
+            exact += not mixed
+            if subset and dL <= tol:
+                status = "subset handoff"
+                break
 
-        # Confirm a quiet window with an independent plain EM map
-        if win_n == 0:
-            win_L = L - dL
-        win_n += 1
-        if win_n == win:
-            if L - win_L <= win * tole * nrm:
-                S.pop("base_src", None)
+            if gl:
+                if mixed:
+                    # Confirm small gains with float64 statistics before convergence
+                    win_n = 0
+                    if dL <= tol:
+                        n_mixed = it
+                else:
+                    # Confirm a quiet window with an independent plain EM map
+                    if win_n == 0:
+                        win_L = L - dL
+                    win_n += 1
+                    if win_n == win:
+                        if L - win_L <= win_tol:
+                            S.pop("base_src", None)
+                            if T is None:
+                                T = np.zeros_like(Q)
+                            _emMap(G, P, None if fixed else P1, Q, Q1, T, y)
+                            L1 = like(G, P if fixed else P1, Q1)
+                            if scoreImproves(L1, L) and L1 - L > tol:
+                                P, P1, P2, Q, Q1, Q2 = _swapAccepted(
+                                    P, P1, P2, Q, Q1, Q2, True, fixed
+                                )
+                                L = L1
+                                zalRestart(Z)
+                                logInfo(run, f"Iteration {off + it}: accepted final EM improvement")
+                            elif not np.isfinite(L1):
+                                status = "numerical failure"
+                                break
+                            else:
+                                conv = True
+                                status = "converged"
+                        win_n = 0
+            elif not rescued and exact >= n_exact and dL <= tol:
+                # Check a small SQP gain against the EM/QN map
+                S.pop("src", None)
                 if T is None:
                     T = np.zeros_like(Q)
-                if fixed:
-                    kernels.stepQ(G, P, Q, T)
-                else:
-                    kernels.accelP(G, P, P1, Q, T)
-                kernels.accelQ(Q, Q1, T)
-                if y is not None:
-                    kernels.superQ(Q1, y)
-                L1 = like(G, P if fixed else P1, Q1)
-                if scoreImproves(L1, L) and L1 - L > tole * nrm:
-                    if not fixed:
-                        P, P1 = P1, P
-                    Q, Q1 = Q1, Q
+                L1, first = _emCandidate(G, P, Q, P1, P2, Q1, Q2, T, like, L, y, tol)
+                if scoreImproves(L1, L):
+                    P, P1, P2, Q, Q1, Q2 = _swapAccepted(P, P1, P2, Q, Q1, Q2, first, fixed)
+                    dL += L1 - L
                     L = L1
-                    zalRestart(S["Z"])
-                    logInfo(run, f"Iteration {off + it}: accepted final EM improvement")
+                    zalRestart(Z)
+                    logInfo(run, f"Iteration {off + it}: accepted final EM/QN improvement")
                 elif not np.isfinite(L1):
                     status = "numerical failure"
                     break
-                else:
+
+            n = off + it
+            if save is not None and n % defaults.CHECKPOINT_INTERVAL == 0:
+                save(P, Q, L, n)
+                last = n
+            if not quiet and (it == 1 or it % check == 0):
+                now = time()
+                printProgress(n, L, now - lap)
+                lap = now
+            if gl:
+                if conv:
+                    break
+            elif dL <= tol:
+                if mixed:
+                    n_mixed = it
+                elif exact >= n_exact:
                     conv = True
                     status = "converged"
-            win_n = 0
-        n = off + it
-        if save is not None and n % defaults.CHECKPOINT_INTERVAL == 0:
-            save(P, Q, L, n)
-            last = n
-        if not quiet and (it == 1 or it % check == 0):
-            now = time()
-            printProgress(n, L, now - lap)
-            lap = now
+                    break
 
-        if conv:
-            break
-
+    # Copy accepted P/Q back to the caller
     if not fixed and P is not R_P:
-        R_P[:] = P
+        np.copyto(R_P, P)
     if Q is not R_Q:
-        R_Q[:] = Q
+        np.copyto(R_Q, Q)
     n = off + it
     if save is not None and n != last:
         save(R_P, R_Q, L, n)
@@ -1005,8 +1303,18 @@ def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
     return finishRun(run, L, n, conv, status, sec)
 
 
+### Run joint or fixed-P SQP/ZAL optimization
+def sqpRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
+    return _optimizeRun(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed, subset=subset, gl=False)
+
+
+### Run safeguarded SQP/ZAL likelihood optimization
+def likelihoodRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False):
+    return _optimizeRun(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed, subset=subset, gl=True)
+
+
 ### Run joint or fixed-frequency ancestry optimization
-def hybridRun(G, P, Q, q_nrm, y, run, fixed=False):
+def hybridRun(G, P, Q, q_nrm, y, run, fixed=False, subset=False):
     gl = isLikelihood(G)
     L0 = run.get("L0")
     if run.get("gpu"):
@@ -1015,7 +1323,10 @@ def hybridRun(G, P, Q, q_nrm, y, run, fixed=False):
         fit = gpu.likelihoodRun if gl else gpu.sqpRun
     else:
         fit = likelihoodRun if gl else sqpRun
-    return fit(G, P, Q, q_nrm, y, run, L0=L0, fixed=fixed)
+    kw = {"L0": L0, "fixed": fixed}
+    if subset or run.get("subset", False):
+        kw["subset"] = True
+    return fit(G, P, Q, q_nrm, y, run, **kw)
 
 
 ### Run paired restart rounds with independent parents
@@ -1043,13 +1354,22 @@ def restartRun(G, P, Q, q_nrm, rng, run, res, n):
     quiet = run.get("quiet", False)
     ts = time()
     if not quiet:
-        width = len(f"Restart {n}/{n}: {res['like']:.6f} (unchanged)")
-        print(f"\nTrying {n} restart rounds.")
+        unit = "round" if n == 1 else "rounds"
+        print(f"\nTrying {n} restart {unit}.")
     f = None
     if m < M:
-        f = np.empty(M, dtype=np.float32)
-        kernels.estimateFreq(G, f, empty=-1.0)
+        cached = G.get("freq")
+        if cached is not None and cached.shape == (M,):
+            f = np.array(cached, dtype=np.float32, order="C", copy=True)
+        elif isLikelihood(G) and run.get("gpu") and N >= defaults.GPU_SVD_MIN_SAMPLES:
+            f = gpu._estimateFrequencies(G, limit)
+            utils._retainFrequencies(G, f)
+        else:
+            f = np.empty(M, dtype=np.float32)
+            kernels.estimateFreq(G, f, empty=-1.0)
+            utils._retainFrequencies(G, f)
         utils.prepareFrequencies(f, strict=False)
+    sub_opt = {**opt, "subset": True}
     for i in range(1, n + 1):
         lap = time()
         L0, cur = best["like"], None
@@ -1081,7 +1401,9 @@ def restartRun(G, P, Q, q_nrm, rng, run, res, n):
                 order = np.r_[np.flatnonzero(free), held]
                 del free, held
             if m < M or not t:
-                sub = utils._refineSubset(G, p, q, s, opt, hybridRun, limit, order=order)
+                sub = utils._refineSubset(
+                    G, p, q, s, sub_opt, hybridRun, limit, order=order, rng=draw if t else None
+                )
                 order = None
                 if sub is None:
                     msg = f"Restart {i}/{n}: {name} | skipped (sample without subset genotypes)"
@@ -1115,11 +1437,12 @@ def restartRun(G, P, Q, q_nrm, rng, run, res, n):
         tag = "skipped" if cur is None else "improved" if best["like"] > L0 else "unchanged"
         logInfo(
             run,
-            f"Restart {i}/{n} summary: best log-likelihood {best['like']:.17g} | {tag} | {sec:.1f} s",
+            f"Restart {i}/{n} summary: best log-likelihood "
+            f"{best['like']:.17g} | {tag} | {sec:.1f} s",
         )
         if not quiet:
             msg = f"Restart {i}/{n}: {best['like']:.6f} ({tag})"
-            printTiming(msg.ljust(width), sec)
+            printTiming(msg, sec)
     if win is not None:
         np.copyto(P, keep[win][0])
         np.copyto(Q, keep[win][1])

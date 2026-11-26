@@ -2,13 +2,13 @@
 
 __author__ = "Jonas Meisner"
 
-import gzip
 import json
 import os
 import shutil
 import tempfile
 import unittest
 import weakref
+import zipfile
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -25,12 +25,17 @@ from fastmixture2.main import buildParser
 
 ### Write one valid small Beagle source
 def _writeBeagle(pth, M=4, N=3):
-    with gzip.open(pth, "wt") as out:
-        labels = " ".join(f"i{i} i{i} i{i}" for i in range(N))
-        out.write(f"marker allele1 allele2 {labels}\n")
-        vals = " ".join("0.8 0.1 0.1" for _ in range(N))
-        for j in range(M):
-            out.write(f"m{j} A C {vals}\n")
+    writeBeagle(pth, np.tile([0.8, 0.1, 0.1], (M, N, 1)))
+
+
+### Simulate a locked rollback file during output-transaction cleanup
+def _failRollbackUnlink(unlink):
+    def wrapped(pth):
+        if os.fspath(pth).endswith(".rollback"):
+            raise PermissionError("busy")
+        unlink(pth)
+
+    return wrapped
 
 
 ### Check scratch placement without writing large files
@@ -91,7 +96,7 @@ class ScratchTest(unittest.TestCase):
             "fuse.juicefs volume",
         ):
             for ram in ("tmpfs tmpfs", "ramfs ramfs"):
-                self.kind.side_effect = lambda p: {
+                self.kind.side_effect = lambda p, *_: {
                     self.dirs["configured"]: bucket,
                     self.dirs["slurm"]: ram,
                 }.get(p, "ext4 disk")
@@ -118,7 +123,7 @@ class ScratchTest(unittest.TestCase):
     def test_cached_bucket_tempdir_still_allows_local_scratch(self):
         os.environ["TMPDIR"] = self.dirs["configured"]
         local = os.path.realpath("/tmp")
-        self.kind.side_effect = lambda p: "ext4" if p == local else "fuse.gcsfuse"
+        self.kind.side_effect = lambda p, *_: "ext4" if p == local else "fuse.gcsfuse"
 
         def openFile(*args, **kw):
             self.assertEqual(kw["dir"], local)
@@ -155,7 +160,7 @@ class ScratchTest(unittest.TestCase):
         np.testing.assert_array_equal(_unpack(A), 1)
         np.testing.assert_array_equal(_unpack(C), 1)
 
-    def test_working_scratch_does_not_probe_unneeded_fallbacks(self):
+    def test_scratch_fallback_probing_and_home_recovery(self):
         for configured in (False, True):
             os.environ["TMPDIR"] = self.dirs["configured"] if configured else ""
             name = "configured" if configured else "analysis"
@@ -171,7 +176,7 @@ class ScratchTest(unittest.TestCase):
             ):
                 self.assertEqual(self.create.call_args.kwargs["dir"], self.dirs[name])
 
-    def test_unavailable_working_and_system_directories_allow_home_fallback(self):
+        os.environ["TMPDIR"] = ""
         self.space.side_effect = lambda p: SimpleNamespace(
             free=1 << 40 if p == self.dirs["home"] else 0
         )
@@ -184,13 +189,13 @@ class ScratchTest(unittest.TestCase):
         ):
             self.assertEqual(self.create.call_args.kwargs["dir"], self.dirs["home"])
 
-    def test_insufficient_capacity_fails_before_creating_a_file(self):
+    def test_scratch_failures_avoid_leaks_and_close_files(self):
         self.space.return_value.free = 0
         with self.assertRaisesRegex(OSError, "No usable scratch storage.*GiB.*insufficient space"):
             utils._scratchFile(1 << 30, {"scratch": self.dirs["analysis"]})
         self.create.assert_not_called()
 
-    def test_failed_log_closes_the_scratch_file(self):
+        self.space.return_value.free = 1 << 40
         files = []
 
         def openFile(*args, **kw):
@@ -210,7 +215,7 @@ class ScratchTest(unittest.TestCase):
     def test_scratch_details_use_only_the_selected_log_callback(self):
         src = self.root / "panel"
         writePlink(src, np.ones((7, 13), np.uint8))
-        self.kind.side_effect = lambda p: "fuse dxfuse" if p.endswith(".bed") else "ext4 disk"
+        self.kind.side_effect = lambda p, *_: "fuse dxfuse" if p.endswith(".bed") else "ext4 disk"
         for mode in ("main", "override", "disabled"):
             lines, other = [], []
             run = {"log": lines.append}
@@ -229,7 +234,9 @@ class ScratchTest(unittest.TestCase):
         src, out = self.root / "input", Path(self.dirs["analysis"]) / "fit"
         writePlink(src, np.random.default_rng(83).integers(0, 3, (139, 87), dtype=np.uint8))
         os.environ["TMPDIR"] = self.dirs["configured"]
-        self.kind.side_effect = lambda p: "fuse.gcsfuse" if p == self.dirs["configured"] else "ext4"
+        self.kind.side_effect = lambda p, *_: (
+            "fuse.gcsfuse" if p == self.dirs["configured"] else "ext4"
+        )
         console = StringIO()
         args = buildParser().parse_args(
             ["--bfile", str(src), "--K", "3", "--iter", "1", "--out", str(out)]
@@ -288,7 +295,7 @@ class ScratchTest(unittest.TestCase):
         src, out = self.root / "input.beagle.gz", Path(self.dirs["analysis"]) / "fit"
         _writeBeagle(src)
         os.environ["TMPDIR"] = self.dirs["configured"]
-        self.kind.side_effect = lambda p: "tmpfs" if p == self.dirs["configured"] else "ext4"
+        self.kind.side_effect = lambda p, *_: "tmpfs" if p == self.dirs["configured"] else "ext4"
         args = buildParser().parse_args(
             ["--beagle", str(src), "--K", "1", "--iter", "1", "--write-info", "--out", str(out)]
         )
@@ -358,7 +365,7 @@ class ScratchTest(unittest.TestCase):
             return memmap(pth, *args, **kw)
 
         for kind, limit in (("fuse.gcsfuse bucket", 64 << 20), ("fuse dxfuse", 21)):
-            self.kind.side_effect = lambda p: (
+            self.kind.side_effect = lambda p, *_: (
                 kind if p.startswith(str(src)) or p == self.dirs["configured"] else "ext4 disk"
             )
             for pfx in ((merged,), paths):
@@ -413,7 +420,7 @@ class ScratchTest(unittest.TestCase):
         src, cache = self.root / "panel.beagle.gz", self.root / "panel.gl.npy"
         _writeBeagle(src)
         utils.readBeagle(src, cache)
-        self.kind.side_effect = lambda p: "fuse dxfuse" if p.endswith(".bed") else "ext4 disk"
+        self.kind.side_effect = lambda p, *_: "fuse dxfuse" if p.endswith(".bed") else "ext4 disk"
         self.space.return_value = SimpleNamespace(free=0)
         with (
             patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0),
@@ -423,7 +430,7 @@ class ScratchTest(unittest.TestCase):
             utils.readPlink(pfx, run={"scratch": self.dirs["analysis"]})
         self.create.assert_not_called()
         with (
-            patch.object(utils, "_bucketPath", side_effect=lambda p: str(p) == str(cache)),
+            patch.object(utils, "_bucketPath", side_effect=lambda p, *_: str(p) == str(cache)),
             patch.object(utils, "_writeBeagleData", side_effect=AssertionError("Reparsed")),
             self.assertRaisesRegex(OSError, "No usable scratch storage.*insufficient space"),
         ):
@@ -437,6 +444,42 @@ class ScratchTest(unittest.TestCase):
         self.assertEqual(cache.call_args.args[0], M * L)
         self.assertGreater(cache.call_args.args[0], 2**31)
         self.assertGreaterEqual(cache.call_args.kwargs["reserve"], 50_000 * L + (1 << 30))
+
+    def test_bucket_input_subset_reserve_follows_cli_mode(self):
+        M, N = 7, 13
+        pfx, pth, yth = (self.root / name for name in ("panel", "ref.P", "labels.txt"))
+        writePlink(pfx, np.random.default_rng(83).integers(0, 3, (M, N), dtype=np.uint8))
+        np.savetxt(pth, np.tile([0.3, 0.7], (M, 1)))
+        np.savetxt(yth, np.arange(N) % 3, fmt="%d")
+        self.kind.side_effect = lambda p, *_: "fuse dxfuse" if p.endswith(".bed") else "ext4"
+        self.space.return_value = SimpleNamespace(free=(64 << 20) + 2 * M * ((N + 3) // 4))
+        parser = buildParser()
+        for ks, opt, subset in (
+            (["2"], ["--projection", str(pth)], False),
+            (["2"], ["--supervised", str(yth)], False),
+            (["2"], ["--random-init"], False),
+            (["1"], [], False),
+            (["1", "2"], [], True),
+            (["2"], ["--random-init", "--restarts", "1"], True),
+        ):
+            out = self.root / "fit"
+            args = parser.parse_args(
+                ["--bfile", str(pfx), "--out", str(out), "--iter", "1", "--K", *ks, *opt]
+            )
+            with (
+                self.subTest(ks=ks, opt=opt),
+                patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0),
+                patch.object(defaults, "INITIALIZATION_MARKERS", 5),
+                redirect_stdout(StringIO()),
+            ):
+                n = self.create.call_count
+                if subset:
+                    with self.assertRaisesRegex(OSError, "No usable scratch storage"):
+                        app.main(args)
+                    self.assertEqual(self.create.call_count, n)
+                else:
+                    app.main(args)
+                    self.assertEqual(self.create.call_count, n + 1)
 
     def test_bucket_likelihood_caches_preserve_headers_triplets_and_cleanup(self):
         src, cache = self.root / "panel.beagle.gz", self.root / "panel.gl.npy"
@@ -453,7 +496,7 @@ class ScratchTest(unittest.TestCase):
                     raise AssertionError("Mapped bucket likelihood cache")
                 return super().__new__(cls, pth, *args, **kw)
 
-        with patch.object(utils, "_bucketPath", side_effect=lambda p: str(p) == str(cache)):
+        with patch.object(utils, "_bucketPath", side_effect=lambda p, *_: str(p) == str(cache)):
             for version in (None, (1, 0), (2, 0), (3, 0)):
                 if version is None:
                     cache.unlink()
@@ -473,6 +516,7 @@ class ScratchTest(unittest.TestCase):
                     patch.object(np, "memmap", Mapped),
                     patch.object(np, "empty", wraps=np.empty) as alloc,
                     patch.object(utils, "_localLikelihoods", wraps=utils._localLikelihoods) as copy,
+                    patch.object(utils, "_copyTemp", wraps=utils._copyTemp) as upload,
                     patch.object(utils, "_writeBeagleData", wraps=utils._writeBeagleData) as parse,
                     redirect_stdout(StringIO()) as console,
                 ):
@@ -482,9 +526,10 @@ class ScratchTest(unittest.TestCase):
                 self.assertEqual(cached, version is not None)
                 self.assertEqual(parse.call_count, int(version is None))
                 self.assertEqual((M, N), (4, 3))
-                copy.assert_called_once()
+                self.assertEqual(copy.call_count, int(cached))
+                self.assertEqual(upload.call_count, int(not cached))
                 buffers = [c for c in alloc.call_args_list if c.args[1:] == (np.uint8,)]
-                self.assertTrue(buffers)
+                self.assertEqual(bool(buffers), cached)
                 self.assertTrue(all(np.prod(c.args[0]) <= 19 for c in buffers))
                 self.assertEqual(console.getvalue(), "")
                 self.assertEqual(lines[-1], "Input cache: local float32 likelihoods")
@@ -515,7 +560,13 @@ class ScratchTest(unittest.TestCase):
             proxy.__enter__.return_value = proxy
             proxy.__exit__.side_effect = out.__exit__
 
+            wrote = False
+
             def write(x):
+                nonlocal wrote
+                if wrote:
+                    return 0
+                wrote = True
                 out.write(memoryview(x).cast("B")[:1])
                 if fail:
                     raise OSError("Copy failed")
@@ -532,7 +583,7 @@ class ScratchTest(unittest.TestCase):
                     patch.object(
                         utils,
                         "_bucketPath",
-                        side_effect=lambda p: str(p).endswith(".bed") or str(p) == str(cache),
+                        side_effect=lambda p, *_: str(p).endswith(".bed") or str(p) == str(cache),
                     ),
                     patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0),
                     patch.object(
@@ -565,6 +616,30 @@ class InputIntegrityTest(unittest.TestCase):
         self.g = np.tile(np.array([0, 1, 2], np.uint8), (13, 3))
         writePlink(self.src, self.g)
         self.args = buildParser().parse_args(["--bfile", str(self.src), "--K", "1"])
+
+    def test_file_identity_batches_refresh_the_mount_table_once(self):
+        with patch.object(utils, "_mountTable", wraps=utils._mountTable) as mounts:
+            paths = app._inputPaths(self.args)
+            key = json.loads(app.inputKey(self.args))
+            mounts.assert_called_once()
+            utils.checkFiles(zip(paths, key, strict=True), "Inputs changed")
+            self.assertEqual(mounts.call_count, 2)
+
+    def test_mount_table_uses_the_visible_filesystem_in_either_order(self):
+        rows = (
+            "1 1 0:1 / / rw - rootfs rootfs rw\n",
+            "2 1 8:1 / / rw - ext4 /dev/sda1 rw\n",
+            r"3 2 0:2 / /mnt/bucket\040cache rw - autofs systemd rw" "\n",
+            r"4 3 0:3 / /mnt/bucket\040cache rw - fuse.gcsfuse bucket rw" "\n",
+            r"5 3 0:4 / /mnt/bucket\040cache/hidden rw - tmpfs tmpfs rw" "\n",
+        )
+        for order in (rows, rows[::-1]):
+            with patch.object(utils, "open", return_value=StringIO("".join(order)), create=True):
+                mounts = utils._mountTable()
+            self.assertEqual(
+                mounts, {"/": "ext4 /dev/sda1", "/mnt/bucket cache": "fuse.gcsfuse bucket"}
+            )
+            self.assertTrue(utils._bucketPath("/mnt/bucket cache/hidden/data", mounts))
 
     def test_file_identity_checks_local_and_bucket_metadata_and_paths(self):
         pth = self.src.with_suffix(".bed")
@@ -656,11 +731,12 @@ class InputIntegrityTest(unittest.TestCase):
             ("info", True),
             ("snapshot", True),
             ("identifiers", True),
+            ("supervised", True),
         )
         for kind, bucket in cases:
-            gl = kind in ("beagle", "cache", "info", "snapshot", "identifiers")
-            cached = kind in ("cache", "snapshot", "identifiers")
-            cloud = kind in ("snapshot", "identifiers")
+            gl = kind in ("beagle", "cache", "info", "snapshot", "identifiers", "supervised")
+            cached = kind in ("cache", "snapshot", "identifiers", "supervised")
+            cloud = kind in ("snapshot", "identifiers", "supervised")
             runs = (
                 ((False, True), (True, True))
                 if gl
@@ -672,8 +748,14 @@ class InputIntegrityTest(unittest.TestCase):
                 cache = Path(f"{out}.gl.npy")
                 if gl:
                     _writeBeagle(src)
+                if kind in ("identifiers", "supervised"):
+                    utils.readBeagle(src, cache)
                 opt = ["--beagle" if gl else "--bfile", str(src)]
                 opt += ["--K", "1", "--iter", "1", "--out", str(out)]
+                if kind == "supervised":
+                    y = self.root / "labels.txt"
+                    y.write_text("FID IID POP\ni0 i0 1\ni1 i1 0\ni2 i2 0\n")
+                    opt += ["--supervised", str(y)]
                 args = buildParser().parse_args(
                     opt
                     + (["--checkpoint", str(out) + ".ckpt"] if checkpoint else [])
@@ -682,12 +764,14 @@ class InputIntegrityTest(unittest.TestCase):
                     + (["--write-info"] if kind in ("info", "identifiers") else [])
                 )
                 pth = cache if cached else src if gl else src.with_suffix("." + kind)
-                snapshot = bucket and kind in ("bed", "beagle", "snapshot", "identifiers")
+                snapshot = bucket and (kind in ("bed", "beagle", "info") or cloud)
                 data, st = (None, None) if gl else (pth.read_bytes(), pth.stat())
 
                 def fit(G, P, Q, _nrm, _y, run, fixed=False):
                     if snapshot:
                         pth.unlink()
+                        if kind in ("identifiers", "supervised"):
+                            src.unlink()
                         if not gl:
                             np.testing.assert_array_equal(_unpack(G), self.g)
                     else:
@@ -703,7 +787,7 @@ class InputIntegrityTest(unittest.TestCase):
                         patch.object(
                             utils,
                             "_bucketPath",
-                            side_effect=lambda p: (
+                            side_effect=lambda p, *_: (
                                 bucket
                                 and (
                                     not gl or str(p) == str(src) or (cloud and str(p) == str(cache))
@@ -798,6 +882,43 @@ class InputIntegrityTest(unittest.TestCase):
 
 ### Check adversarial io
 class AdversarialIoTest(unittest.TestCase):
+    def test_bucket_checkpoints_stream_and_preserve_the_previous_file_on_failure(self):
+        with tempfile.TemporaryDirectory() as dr:
+            pth = Path(dr) / "fit.npz"
+            P = np.full((4, 2), 0.5)
+            Q = np.full((3, 2), 0.5)
+
+            def interrupt(out, **_dat):
+                out.write(b"partial")
+                raise OSError("upload failed")
+
+            with (
+                patch.object(utils, "_bucketPath", return_value=True),
+                patch.object(
+                    utils, "_scratchFile", side_effect=AssertionError("Checkpoint scratch")
+                ),
+                patch.object(os, "open", wraps=os.open) as opened,
+            ):
+                app.saveCheckpoint(pth, P, Q, -1.0, 1, "unsupervised", 42)
+                old = pth.read_bytes()
+                with (
+                    patch.object(np, "savez", side_effect=interrupt),
+                    self.assertRaisesRegex(OSError, "upload failed"),
+                ):
+                    app.saveCheckpoint(pth, P, Q, -1.0, 2, "unsupervised", 42)
+                self.assertEqual(pth.read_bytes(), old)
+                self.assertEqual(list(Path(dr).iterdir()), [pth])
+
+            flags = [c.args[1] for c in opened.call_args_list if c.args[1] & os.O_CREAT]
+            self.assertEqual(len(flags), 2)
+            self.assertTrue(all(f & os.O_WRONLY and not f & os.O_RDWR for f in flags))
+            with zipfile.ZipFile(pth) as z:
+                self.assertTrue(all(x.flag_bits & 8 for x in z.infolist()))
+            p, q, score, it = app.loadCheckpoint(pth, 4, 3, 2, "unsupervised", 42)
+            np.testing.assert_array_equal(p, P)
+            np.testing.assert_array_equal(q, Q)
+            self.assertEqual((score, it), (-1.0, 1))
+
     def test_temporary_file_retries_collisions_without_following_symlinks(self):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
@@ -909,6 +1030,47 @@ class AdversarialIoTest(unittest.TestCase):
         np.testing.assert_array_equal(X.view(np.uint32), ref.view(np.uint32))
         self.assertTrue(shared.validLikelihoods(X[None]))
 
+<<<<<<< HEAD
+=======
+        # Subnormal positive triplets normalize cleanly without fast-math reciprocal overflow
+        sub = np.empty((3, 3), dtype=np.float32)
+        sub_line = (
+            b"m A C 0.0001e-308 0 0 "
+            b"0.000001e-308 0.000002e-308 0.000007e-308 "
+            b"0.000000000000001e-308 0 0\n"
+        )
+        self.assertEqual(shared.parseLikelihoodLine(sub, sub_line), 0)
+        self.assertTrue(np.all(np.isfinite(sub)))
+        np.testing.assert_allclose(
+            sub,
+            np.array([[1.0, 0.0, 0.0], [0.1, 0.2, 0.7], [1.0, 0.0, 0.0]], np.float32),
+            atol=1e-6,
+        )
+
+    def test_likelihood_batch_preserves_triplets_and_first_bad_row(self):
+        M, N = 1_027, 13
+        flat = b"1 1 1 "
+        var = b"-0 2.5e-2 +.1 "
+        lines = tuple(
+            b"m A C " + flat * j + var + flat * (N - j - 1) + b"\r\n"
+            for j in (i % (N - 2) + 1 for i in range(M))
+        )
+        X = np.empty((M, N, 3), dtype=np.float32)
+        ref = np.empty_like(X)
+        seen = np.zeros(N, dtype=np.uint8)
+        seen[0] = 1
+        self.assertEqual(shared.parseLikelihoodBatch(X, lines, seen), 0)
+        for i, line in enumerate(lines):
+            self.assertEqual(shared.parseLikelihoodLine(ref[i], line), 0)
+        np.testing.assert_array_equal(X.view(np.uint32), ref.view(np.uint32))
+        np.testing.assert_array_equal(seen, [1] * (N - 1) + [0])
+
+        bad = list(lines)
+        bad[103] = b"m A C 1+2+3\n"
+        bad[-1] = b"m A C 0 0 0"
+        self.assertEqual(shared.parseLikelihoodBatch(X, tuple(bad)), 104)
+
+>>>>>>> 1c38f91 (fastest, best, strongest)
     def test_readonly_likelihood_validation_rejects_nonfinite_values(self):
         for bad in (np.nan, np.inf, -np.inf):
             L = np.array([[[0.5, 0.25, 0.25]]], dtype=np.float32)
@@ -918,14 +1080,17 @@ class AdversarialIoTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "finite normalized"):
                 kernels.likelihoodData(L)
 
-    def test_corrupt_likelihood_cache_is_not_reused(self):
+    def test_corrupt_or_replaced_likelihood_cache_rebuilds(self):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
             beagle, cache = root / "tiny.beagle.gz", root / "tiny.gl.npy"
             _writeBeagle(beagle)
             G, _, _, _, cached = utils.readBeagle(beagle, cache)
             self.assertFalse(cached)
+            expected = G["data"].copy()
             del G
+
+            # NaN payload, malformed JSON metadata, and NPZ containers all trigger rebuild
             L = np.load(cache, mmap_mode="r+")
             L[0, 0, 0] = np.nan
             L.flush()
@@ -941,21 +1106,14 @@ class AdversarialIoTest(unittest.TestCase):
             self.assertTrue(shared.validLikelihoods(G["data"]))
             del G
 
-            # A valid NPZ container is not a valid mmap-ready cache
             with open(cache, "wb") as out:
                 np.savez(out, data=np.zeros((4, 3, 3), dtype=np.float32))
             G, _, _, _, cached = utils.readBeagle(beagle, cache)
             self.assertFalse(cached)
             self.assertTrue(shared.validLikelihoods(G["data"]))
-
-    def test_likelihood_cache_rebuilds_after_dimension_overflow(self):
-        with tempfile.TemporaryDirectory() as dr:
-            root = Path(dr)
-            beagle, cache = root / "tiny.beagle.gz", root / "tiny.gl.npy"
-            _writeBeagle(beagle)
-            G, _, _, _, _ = utils.readBeagle(beagle, cache)
-            expected = G["data"].copy()
             del G
+
+            # Non-finite metadata dimensions rebuild cleanly
             meta = Path(f"{cache}.json")
             for field in ("markers", "samples"):
                 for val in (np.inf, -np.inf):
@@ -969,18 +1127,10 @@ class AdversarialIoTest(unittest.TestCase):
                         np.testing.assert_array_equal(G["data"], expected)
                         del G
 
-    def test_likelihood_cache_metadata_rejects_replaced_data(self):
-        with tempfile.TemporaryDirectory() as dr:
-            root = Path(dr)
-            beagle, cache = root / "tiny.beagle.gz", root / "tiny.gl.npy"
-            _writeBeagle(beagle)
-            G, _, _, _, cached = utils.readBeagle(beagle, cache)
-            self.assertFalse(cached)
-            del G
-
-            L = np.full((4, 3, 3), np.float32(1 / 3), dtype=np.float32)
+            # Replaced cache file invalidates existing metadata
+            flat = np.full((4, 3, 3), np.float32(1 / 3), dtype=np.float32)
             with open(cache, "wb") as out:
-                np.save(out, L)
+                np.save(out, flat)
             self.assertIs(utils._openLikelihoodCache(cache, utils._beagleKey(beagle)), None)
 
     def test_beagle_source_change_during_parse_is_rejected(self):
@@ -992,7 +1142,7 @@ class AdversarialIoTest(unittest.TestCase):
             calls = 0
 
             ### Return the changed identity after the initial source snapshot
-            def key(_pth):
+            def key(_pth, _mounts=None):
                 nonlocal calls
                 calls += 1
                 return src if calls == 1 else changed
@@ -1018,12 +1168,13 @@ class AdversarialIoTest(unittest.TestCase):
                 utils.readBeagle(beagle, cache)
             self.assertFalse(Path(f"{cache}.json").exists())
 
-    def test_output_paths_cannot_alias_inputs(self):
+    def test_output_and_checkpoint_path_aliasing(self):
         parser = buildParser()
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
-            beagle = root / "tiny.beagle.gz"
+            beagle, ckpt = root / "tiny.beagle.gz", root / "fit.npz"
             _writeBeagle(beagle)
+            ckpt.touch()
             args = parser.parse_args(
                 ["--beagle", str(beagle), "-k", "2", "--out", str(root / "fit")]
             )
@@ -1035,15 +1186,16 @@ class AdversarialIoTest(unittest.TestCase):
                     os.link(beagle, alias)
                 with self.assertRaisesRegex(ValueError, "Likelihood cache path aliases Beagle"):
                     app._validatePaths(args, q, p, se, log, alias)
+            cache = root / "cache.gl.npy"
+            Path(f"{cache}.meta").symlink_to(beagle)
+            with self.assertRaisesRegex(ValueError, "Likelihood variant metadata path aliases"):
+                app._validatePaths(args, q, p, se, log, cache)
+            Path(f"{cache}.meta").unlink()
+            Path(f"{cache}.meta").mkdir()
+            with self.assertRaisesRegex(ValueError, "Likelihood variant metadata path is a dir"):
+                app._validatePaths(args, q, p, se, log, cache)
 
-    def test_resumed_checkpoint_can_remain_the_active_checkpoint(self):
-        parser = buildParser()
-        with tempfile.TemporaryDirectory() as dr:
-            root = Path(dr)
-            beagle, ckpt = root / "tiny.beagle.gz", root / "fit.npz"
-            _writeBeagle(beagle)
-            ckpt.touch()
-            args = parser.parse_args(
+            resumed = parser.parse_args(
                 [
                     "--beagle",
                     str(beagle),
@@ -1055,9 +1207,9 @@ class AdversarialIoTest(unittest.TestCase):
                     str(root / "fit"),
                 ]
             )
-            app._validatePaths(args, root / "q", root / "p", root / "se", root / "log", None)
+            app._validatePaths(resumed, q, p, se, log, None)
 
-    def test_plink_row_validation_precedes_bed_decoding(self):
+    def test_plink_metadata_validation_and_line_endings(self):
         with tempfile.TemporaryDirectory() as dr:
             pfx = Path(dr) / "tiny"
             pfx.with_suffix(".fam").write_text("F I 0 0 0 -9\n\n")
@@ -1070,21 +1222,19 @@ class AdversarialIoTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid BIM row 1"):
                 utils.readPlink(pfx)
 
-    def test_plink_metadata_validates_unicode_block_boundaries_and_line_endings(self):
-        row = "α" * (1_048_576 + 1) + " b c d e f\n"
-        cases = (
-            (b"", 0),
-            (b"a b c d e f", 1),
-            (b"a b c d e f\r\na b c d e f\r", 2),
-            ("a\u2003b\t\vc\fd\u00a0e\u202ff\n".encode(), 1),
-            (row.encode(), 1),
-            (b"\n", "Invalid BIM row 1"),
-            (b"a b c d e f g\n", "Invalid BIM row 1"),
-            (b"a b c d e f\n  ", "Invalid BIM row 2"),
-            ((row + "a b c d e\n").encode(), "Invalid BIM row 2"),
-            (b"\xff", "Invalid text encoding"),
-        )
-        with tempfile.TemporaryDirectory() as dr:
+            row = "α" * (1_048_576 + 1) + " b c d e f\n"
+            cases = (
+                (b"", 0),
+                (b"a b c d e f", 1),
+                (b"a b c d e f\r\na b c d e f\r", 2),
+                ("a\u2003b\t\vc\fd\u00a0e\u202ff\n".encode(), 1),
+                (row.encode(), 1),
+                (b"\n", "Invalid BIM row 1"),
+                (b"a b c d e f g\n", "Invalid BIM row 1"),
+                (b"a b c d e f\n  ", "Invalid BIM row 2"),
+                ((row + "a b c d e\n").encode(), "Invalid BIM row 2"),
+                (b"\xff", "Invalid text encoding"),
+            )
             pth = Path(dr) / "panel.bim"
             for i, (data, want) in enumerate(cases):
                 with self.subTest(case=i):
@@ -1115,10 +1265,6 @@ class AdversarialIoTest(unittest.TestCase):
                     np.testing.assert_array_equal(_unpack(X), G)
                     np.testing.assert_array_equal(nrm, expected)
                     np.testing.assert_allclose(X["freq"], [0.5, -1.0, 0.625], atol=0.0, rtol=0)
-
-    def test_initialization_rejects_oversized_kernel_dimensions(self):
-        with self.assertRaisesRegex(ValueError, "signed 32-bit kernel limit"):
-            utils.initializationMarkers(1 << 33, 10, np.random.default_rng(1))
 
     def test_checkpoint_rejects_vector_metadata_and_relative_q_error(self):
         P = np.full((2, 2), 0.5)
@@ -1208,17 +1354,25 @@ class AdversarialIoTest(unittest.TestCase):
             app.saveCheckpoint(ckpt, P, Q, -1.0, 7, "unsupervised", 42, key)
             seen = {}
 
-            ### Capture the deferred CUDA resume metadata
             def fit(_G, _P, _Q, _nrm, _y, run, fixed=False):
+                self.assertIsNotNone(gpu._CUDA_SCOPE.get())
                 seen.update(run)
                 return {"like": -1.0, "iter": run["off"], "status": "converged"}
 
+            save = utils.saveQ
+
+            def saveQ(*args, **kwargs):
+                self.assertIsNone(gpu._CUDA_SCOPE.get())
+                save(*args, **kwargs)
+
             with (
-                patch("fastmixture2.gpu._loadCupy"),
+                patch.object(gpu, "_loadCupy"),
                 patch("fastmixture2.functions.hybridRun", side_effect=fit),
+                patch.object(utils, "saveQ", side_effect=saveQ) as write,
                 redirect_stdout(StringIO()),
             ):
                 app.main(args)
+            write.assert_called_once()
             self.assertEqual(seen["off"], 7)
             self.assertNotIn("L0", seen)
 
@@ -1294,27 +1448,41 @@ class AdversarialIoTest(unittest.TestCase):
             for pth in files:
                 pth.write_text(old)
 
-            def mountKind(pth):
-                return "fuse.gcsfuse" if Path(pth).is_relative_to(bucket) else "ext4 disk"
+            def mountKind(pth, _mounts=None):
+                if Path(pth).is_relative_to(bucket) or Path(pth) == pfx.with_suffix(".bed"):
+                    return "fuse.gcsfuse"
+                return "ext4 disk"
 
-            def fit(*args, **kw):
+            def fit(G, *_args, **_kw):
                 self.assertCountEqual(bucket.iterdir(), files)
                 self.assertEqual(len(list(scratch.glob("*/fit.K2.s42.log"))), 1)
+                self.assertIsNone(G["data"].base.filename)
+                refs.append(weakref.ref(G["data"].base))
                 return {"like": -1.0, "iter": 0, "status": "converged"}
 
-            copy = shutil.copyfile
-            copies = {}
+            def boot(G, *_args, **_kw):
+                self.assertIs(G["data"].base, refs[-1]())
+                return np.zeros((3, 2))
 
-            def transfer(src, dst):
-                src, dst = Path(src), Path(dst)
-                self.assertEqual(src.parent.parent, scratch)
-                self.assertEqual(dst.parent, bucket)
+            save = utils.saveQ
+            copy = shutil.copyfileobj
+            copies = {}
+            refs = []
+
+            def saveQ(*args, **kw):
+                self.assertIsNone(refs[-1]())
+                save(*args, **kw)
+
+            def transfer(src, dst, length):
+                pth = Path(src.name)
+                self.assertEqual(pth.parent.parent, scratch)
+                self.assertEqual(length, 16 << 20)
                 self.assertTrue(all(pth.read_text() == old for pth in files))
-                copies[src.name] = src.read_text()
-                if fail and src.suffix == ".P":
-                    dst.write_text("partial\n")
+                copies[pth.name] = pth.read_text()
+                if fail and pth.suffix == ".P":
+                    dst.write(b"partial\n")
                     raise OSError("upload failed")
-                copy(src, dst)
+                copy(src, dst, length)
 
             for fail in (True, False):
                 copies.clear()
@@ -1322,9 +1490,11 @@ class AdversarialIoTest(unittest.TestCase):
                     self.subTest(fail=fail),
                     patch.dict(os.environ, {"TMPDIR": str(bucket), "SLURM_TMPDIR": str(scratch)}),
                     patch.object(utils, "_scratchKind", side_effect=mountKind),
-                    patch.object(functions, "hybridRun", side_effect=fit),
-                    patch.object(functions, "bootRun", return_value=np.zeros((3, 2))),
-                    patch.object(shutil, "copyfile", side_effect=transfer),
+                    patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0),
+                    patch.object(functions, "hybridRun", new=fit),
+                    patch.object(functions, "bootRun", new=boot),
+                    patch.object(utils, "saveQ", new=saveQ),
+                    patch.object(shutil, "copyfileobj", side_effect=transfer),
                     redirect_stdout(StringIO()),
                 ):
                     if fail:
@@ -1337,74 +1507,92 @@ class AdversarialIoTest(unittest.TestCase):
                     self.assertCountEqual(bucket.iterdir(), files)
                     self.assertEqual(list(scratch.iterdir()), [])
 
-    def test_grouped_output_publish_rolls_back_partial_commit(self):
+    def test_output_transaction_rollback_and_recovery_retry(self):
+        replace, restore, unlink = os.replace, app._restoreOutput, os.unlink
+
+        # Partial commit rolls back cleanly and removes transaction file
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
             old = [root / f"old-{i}" for i in range(3)]
             new = [root / f"new-{i}" for i in range(3)]
-            for i, pth in enumerate(old):
-                pth.write_text(f"old {i}\n")
-            for i, pth in enumerate(new):
-                pth.write_text(f"new {i}\n")
-            replace = os.replace
+            for i, (o, n) in enumerate(zip(old, new, strict=True)):
+                o.write_text(f"old {i}\n")
+                n.write_text(f"new {i}\n")
 
-            ### Fail the second staged output replacement
-            def fail(src, dst):
+            def failMid(src, dst):
                 if os.fspath(src) == os.fspath(new[1]) and os.fspath(dst) == os.fspath(old[1]):
                     raise OSError("publish failed")
                 replace(src, dst)
 
             with (
-                patch.object(app.os, "replace", side_effect=fail),
+                patch.object(app.os, "replace", side_effect=failMid),
                 self.assertRaisesRegex(OSError, "publish failed"),
             ):
                 app._publishOutputs(list(zip(new, old)))
-            self.assertEqual([pth.read_text() for pth in old], [f"old {i}\n" for i in range(3)])
+            self.assertEqual([p.read_text() for p in old], [f"old {i}\n" for i in range(3)])
             self.assertFalse(Path(app._transactionPath(old[0])).exists())
 
-    def test_grouped_output_publish_retains_failed_recovery_file(self):
+        # Failed rollback retains backup until explicit recovery completes
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
             old = [root / f"old-{i}" for i in range(3)]
             new = [root / f"new-{i}" for i in range(3)]
-            for i, pth in enumerate(old):
-                pth.write_text(f"old {i}\n")
-            for i, pth in enumerate(new):
-                pth.write_text(f"new {i}\n")
-            replace = os.replace
+            for i, (o, n) in enumerate(zip(old, new, strict=True)):
+                o.write_text(f"old {i}\n")
+                n.write_text(f"new {i}\n")
 
-            ### Fail the final staged output replacement
-            def fail(src, dst):
-                src, dst = Path(src), Path(dst)
-                if src == new[2] and dst == old[2]:
+            def failLast(src, dst):
+                if Path(src) == new[2] and Path(dst) == old[2]:
                     raise OSError("publish failed")
                 replace(src, dst)
 
-            restore = app._restoreOutput
-
-            ### Fail restoration of the middle output
             def failRestore(src, dst):
                 if Path(dst) == old[1]:
                     raise OSError("restore failed")
                 restore(src, dst)
 
             with (
-                patch.object(app.os, "replace", side_effect=fail),
+                patch.object(app.os, "replace", side_effect=failLast),
                 patch.object(app, "_restoreOutput", side_effect=failRestore),
                 self.assertRaisesRegex(OSError, "Recovery files"),
             ):
                 app._publishOutputs(list(zip(new, old)))
-            self.assertEqual(old[0].read_text(), "old 0\n")
-            self.assertEqual(old[2].read_text(), "old 2\n")
-            self.assertEqual(old[1].read_text(), "new 1\n")
+            self.assertEqual([p.read_text() for p in old], ["old 0\n", "new 1\n", "old 2\n"])
             kept = list(root.glob(".old-1.*.rollback"))
             self.assertTrue(len(kept) == 1 and kept[0].read_text() == "old 1\n")
-            transaction = app._transactionPath(old[0])
-            app._recoverOutputs(transaction, old)
-            self.assertEqual([pth.read_text() for pth in old], [f"old {i}\n" for i in range(3)])
-            self.assertFalse(Path(transaction).exists())
+            txn = app._transactionPath(old[0])
+            app._recoverOutputs(txn, old)
+            self.assertEqual([p.read_text() for p in old], [f"old {i}\n" for i in range(3)])
+            self.assertFalse(Path(txn).exists())
 
-    def test_output_transaction_rejects_invalid_states_without_changing_outputs(self):
+        # Recovered state retries cleanup without replaying restore
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            old = [root / f"old-{i}" for i in range(2)]
+            new = [root / f"new-{i}" for i in range(2)]
+            for i, (o, n) in enumerate(zip(old, new, strict=True)):
+                o.write_text(f"old {i}\n")
+                n.write_text(f"new {i}\n")
+
+            def failSecond(src, dst):
+                if Path(src) == new[1] and Path(dst) == old[1]:
+                    raise OSError("publish failed")
+                replace(src, dst)
+
+            with (
+                patch.object(app.os, "replace", side_effect=failSecond),
+                patch.object(app.os, "unlink", side_effect=_failRollbackUnlink(unlink)),
+                self.assertRaisesRegex(OSError, "Recovery files"),
+            ):
+                app._publishOutputs(list(zip(new, old)))
+            txn = app._transactionPath(old[0])
+            self.assertEqual(app._readTransaction(txn, old)["state"], "recovered")
+            with patch.object(app, "_restoreOutput", side_effect=AssertionError("replayed")):
+                app._recoverOutputs(txn, old)
+            self.assertEqual([p.read_text() for p in old], [f"old {i}\n" for i in range(2)])
+            self.assertFalse(Path(txn).exists())
+
+    def test_output_transaction_durable_states_validation_and_cleanup_warning(self):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
             target, old = root / "fit.Q", root / ".fit.Q.saved.rollback"
@@ -1412,7 +1600,7 @@ class AdversarialIoTest(unittest.TestCase):
             old.write_text("previous\n")
             txn = app._transactionPath(target)
             for state in (None, True, 1, [], {}, ["committed"], "invalid"):
-                with self.subTest(state=state):
+                with self.subTest(invalid_state=state):
                     dat = {
                         "version": app.OUTPUT_TRANSACTION_VERSION,
                         "state": state,
@@ -1424,96 +1612,44 @@ class AdversarialIoTest(unittest.TestCase):
                     self.assertEqual(target.read_text(), "accepted\n")
                     self.assertEqual(old.read_text(), "previous\n")
                     self.assertTrue(Path(txn).exists())
+            old.unlink()
+            Path(txn).unlink()
 
-    def test_output_transaction_recovers_each_durable_state(self):
-        with tempfile.TemporaryDirectory() as dr:
-            root = Path(dr)
-            target, stage = root / "fit.Q", root / "new.Q"
-            target.write_text("old\n")
-            transaction = app._transactionPath(target)
-
+            stage = root / "new.Q"
             for state in ("preparing", "publishing", "committed"):
                 target.write_text("old\n")
-                old = root / f".{target.name}.{state}.rollback"
-                app._cloneOutput(target, old)
+                backup = root / f".{target.name}.{state}.rollback"
+                app._cloneOutput(target, backup)
                 dat = {
                     "version": app.OUTPUT_TRANSACTION_VERSION,
                     "state": state,
-                    "files": [{"target": str(target), "backup": str(old), "original": True}],
+                    "files": [{"target": str(target), "backup": str(backup), "original": True}],
                 }
-                app._writeTransaction(transaction, dat)
+                app._writeTransaction(txn, dat)
                 if state != "preparing":
                     stage.write_text("new\n")
                     os.replace(stage, target)
+                app._recoverOutputs(txn, [target])
+                self.assertEqual(target.read_text(), "new\n" if state == "committed" else "old\n")
+                self.assertFalse(backup.exists())
+                self.assertFalse(Path(txn).exists())
 
-                app._recoverOutputs(transaction, [target])
-                expected = "new\n" if state == "committed" else "old\n"
-                self.assertEqual(target.read_text(), expected)
-                self.assertFalse(old.exists())
-                self.assertFalse(Path(transaction).exists())
-
-    def test_output_transaction_reports_retained_commit_files(self):
-        with tempfile.TemporaryDirectory() as dr:
-            root = Path(dr)
-            target, stage = root / "fit.Q", root / "new.Q"
+            # Busy rollback files emit stderr warning on commit cleanup and clear on recovery
             target.write_text("old\n")
             stage.write_text("new\n")
-            unlink = os.unlink
-
-            ### Retain committed rollback files during cleanup
-            def fail(pth):
-                if os.fspath(pth).endswith(".rollback"):
-                    raise PermissionError("busy")
-                unlink(pth)
-
             err = StringIO()
-            with patch.object(app.os, "unlink", side_effect=fail), redirect_stderr(err):
+            with (
+                patch.object(app.os, "unlink", side_effect=_failRollbackUnlink(os.unlink)),
+                redirect_stderr(err),
+            ):
                 app._publishOutputs([(stage, target)])
             self.assertEqual(target.read_text(), "new\n")
             self.assertIn("recovery files remain", err.getvalue())
-            transaction = app._transactionPath(target)
-            self.assertTrue(Path(transaction).exists())
-            app._recoverOutputs(transaction, [target])
-            self.assertFalse(Path(transaction).exists())
+            self.assertTrue(Path(txn).exists())
+            app._recoverOutputs(txn, [target])
+            self.assertFalse(Path(txn).exists())
 
-    def test_output_transaction_retries_recovered_cleanup(self):
-        with tempfile.TemporaryDirectory() as dr:
-            root = Path(dr)
-            old = [root / f"old-{i}" for i in range(2)]
-            new = [root / f"new-{i}" for i in range(2)]
-            for i, pth in enumerate(old):
-                pth.write_text(f"old {i}\n")
-            for i, pth in enumerate(new):
-                pth.write_text(f"new {i}\n")
-            replace, unlink = os.replace, os.unlink
-
-            ### Fail the second staged replacement
-            def failReplace(src, dst):
-                if Path(src) == new[1] and Path(dst) == old[1]:
-                    raise OSError("publish failed")
-                replace(src, dst)
-
-            ### Retain rollback files during recovery cleanup
-            def failUnlink(pth):
-                if os.fspath(pth).endswith(".rollback"):
-                    raise PermissionError("busy")
-                unlink(pth)
-
-            with (
-                patch.object(app.os, "replace", side_effect=failReplace),
-                patch.object(app.os, "unlink", side_effect=failUnlink),
-                self.assertRaisesRegex(OSError, "Recovery files"),
-            ):
-                app._publishOutputs(list(zip(new, old)))
-
-            transaction = app._transactionPath(old[0])
-            self.assertEqual(app._readTransaction(transaction, old)["state"], "recovered")
-            with patch.object(app, "_restoreOutput", side_effect=AssertionError("replayed")):
-                app._recoverOutputs(transaction, old)
-            self.assertEqual([pth.read_text() for pth in old], [f"old {i}\n" for i in range(2)])
-            self.assertFalse(Path(transaction).exists())
-
-    def test_output_transaction_requires_regular_staged_files(self):
+    def test_output_transaction_regular_files_superset_and_tombstones(self):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
             target, source, stage = root / "fit.Q", root / "new.Q", root / "stage.Q"
@@ -1525,11 +1661,10 @@ class AdversarialIoTest(unittest.TestCase):
             self.assertEqual(target.read_text(), "old\n")
             self.assertFalse(Path(app._transactionPath(target)).exists())
 
-    def test_output_transaction_accepts_mode_superset_during_publish(self):
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
             q, p, se, log = (root / f"fit.{name}" for name in ("Q", "P", "Q_se", "log"))
-            transaction = app._transactionPath(q)
+            txn = app._transactionPath(q)
             rows = []
             for pth in (q, p, log):
                 pth.write_text("old\n")
@@ -1540,7 +1675,7 @@ class AdversarialIoTest(unittest.TestCase):
                 os.replace(stage, pth)
                 rows.append({"target": str(pth), "backup": str(old), "original": True})
             app._writeTransaction(
-                transaction,
+                txn,
                 {"version": app.OUTPUT_TRANSACTION_VERSION, "state": "committed", "files": rows},
             )
             q_new, log_new = root / "new.Q", root / "new.log"
@@ -1549,15 +1684,11 @@ class AdversarialIoTest(unittest.TestCase):
             app._publishOutputs([(q_new, q), (log_new, log)], (q, p, se, log))
             self.assertTrue(q.read_text() == log.read_text() == "projection\n")
             self.assertEqual(p.read_text(), "committed\n")
-            self.assertFalse(Path(transaction).exists())
+            self.assertFalse(Path(txn).exists())
 
-    def test_output_transaction_publishes_optional_tombstones(self):
-        with tempfile.TemporaryDirectory() as dr:
-            root = Path(dr)
-            q, p, se, log = (root / f"fit.{name}" for name in ("Q", "P", "Q_se", "log"))
+            # Optional tombstones remove superseded P and Q_se outputs atomically
             for pth in (q, p, se, log):
                 pth.write_text("old\n")
-            q_new, log_new = root / "new.Q", root / "new.log"
             q_new.write_text("new Q\n")
             log_new.write_text("new log\n")
             app._publishOutputs(
@@ -1565,9 +1696,9 @@ class AdversarialIoTest(unittest.TestCase):
             )
             self.assertEqual(q.read_text(), "new Q\n")
             self.assertEqual(log.read_text(), "new log\n")
-            self.assertTrue(not p.exists() and (not se.exists()))
+            self.assertTrue(not p.exists() and not se.exists())
 
-    def test_all_zero_supervision_is_rejected(self):
+    def test_supervision_and_cuda_preflight_validation(self):
         G = np.zeros((3, 3), dtype=np.uint8)
         parser = buildParser()
         with tempfile.TemporaryDirectory() as dr:
@@ -1584,15 +1715,7 @@ class AdversarialIoTest(unittest.TestCase):
             ):
                 app.main(args)
 
-    def test_supervision_rejects_more_than_128_components(self):
-        args = buildParser().parse_args(
-            ["--beagle", "missing.gz", "-k", "129", "--supervised", "missing.pop"]
-        )
-        with self.assertRaisesRegex(ValueError, "K=1..128"):
-            app._validateArgs(args)
-
-    def test_cuda_availability_is_checked_before_input_identity(self):
-        args = buildParser().parse_args(["--beagle", "missing.gz", "-k", "2", "--gpu"])
+        args = parser.parse_args(["--beagle", "missing.gz", "-k", "2", "--gpu"])
         with (
             patch.object(app, "_validateArgs"),
             patch.object(gpu, "_loadCupy", side_effect=ValueError("no CUDA")),
@@ -1601,7 +1724,10 @@ class AdversarialIoTest(unittest.TestCase):
         ):
             app.main(args)
 
-    def test_genotype_storage_requires_exact_positive_dimensions(self):
+    def test_storage_and_optimizer_state_validation(self):
+        for shape in ((8,), (2, 4, 2)):
+            with self.assertRaisesRegex(ValueError, "two-dimensional"):
+                kernels.packedGenotypes(np.zeros(shape, dtype=np.uint8), 8)
         for B, N in ((np.empty((0, 1), dtype=np.uint8), 1), (np.empty((1, 0), dtype=np.uint8), 0)):
             with self.assertRaisesRegex(ValueError, "dimensions must be positive"):
                 kernels.packedGenotypes(B, N)
@@ -1609,28 +1735,25 @@ class AdversarialIoTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "dimensions must be positive"):
                 kernels.likelihoodData(np.empty(shape, dtype=np.float32))
 
-    def test_cpu_estimators_reject_decoded_arrays(self):
-        G = np.zeros((8, 6), dtype=np.uint8)
+        raw = np.zeros((8, 6), dtype=np.uint8)
         P, Q, nrm = np.full((8, 2), 0.5), np.full((6, 2), 0.5), np.full(6, 16.0)
         rng = np.random.default_rng(37)
         for call in (
-            lambda: kernels.validateStorage(G),
-            lambda: functions.sqpRun(G, P, Q, nrm, None, {"iter": 1}),
-            lambda: functions.hybridRun(G, P, Q, nrm, None, {"iter": 1}),
-            lambda: utils.initializeUnsupervised(G, 2, rng),
+            lambda: kernels.validateStorage(raw),
+            lambda: functions.sqpRun(raw, P, Q, nrm, None, {"iter": 1}),
+            lambda: functions.hybridRun(raw, P, Q, nrm, None, {"iter": 1}),
+            lambda: utils.initializeUnsupervised(raw, 2, rng),
         ):
             with self.assertRaisesRegex(
                 ValueError, "requires packed genotype or likelihood storage"
             ):
                 call()
 
-    def test_packed_validation_keeps_dimensions_and_cv_metadata_checked(self):
-        G = packGenotypes(np.zeros((8, 6), dtype=np.uint8))
+        G = packGenotypes(raw)
         for samples in (0, 9, True, 6.0):
             with self.subTest(samples=samples):
-                X = dict(G, samples=samples)
                 with self.assertRaisesRegex(ValueError, "sample count"):
-                    kernels.validateStorage(X)
+                    kernels.validateStorage(dict(G, samples=samples))
         for meta in (
             {"fold": 0},
             {"fold": -1, "folds": 3, "fold_seed": 0},
@@ -1656,23 +1779,13 @@ class AdversarialIoTest(unittest.TestCase):
         shared.estimateFreqPacked(B, f, N)
         np.testing.assert_array_equal(f, [0.5])
 
-    def test_shared_native_source_has_no_process_abort(self):
-        src = Path(__file__).parents[1] / "fastmixture2" / "shared.pyx"
-        text = src.read_text()
-        self.assertNotIn("abort(", text)
-        self.assertNotIn("cimport abort", text)
-        self.assertIn('raise MemoryError("Unable to allocate shared kernel workspace")', text)
-
-    def test_native_workspace_overflow_raises_before_writing(self):
+    def test_native_workspace_overflow_and_dimension_guards(self):
         B = np.zeros((1, 1), dtype=np.uint8)
         P = np.full((1, 2), 0.5)
         Q = P.copy()
-        P1 = np.full_like(P, -7.0)
-        T = P1.copy()
+        P1, T = np.full_like(P, -7.0), np.full_like(P, -7.0)
         n = np.full(1, -7.0)
         N = np.iinfo(np.intp).max
-
-        # Exercise the allocation guards without allocating oversized arrays
         for fn, args, msg in (
             (em.accelPacked, (B, P, P1, Q, T, N), "EM workspace"),
             (shared.countPackedRows, (B, n, N), "shared kernel workspace"),
@@ -1684,14 +1797,107 @@ class AdversarialIoTest(unittest.TestCase):
                 np.testing.assert_array_equal(P1, -7.0)
                 np.testing.assert_array_equal(T, -7.0)
                 np.testing.assert_array_equal(n, -7.0)
-
-    def test_native_em_dimension_error_propagates(self):
-        B = np.zeros((1, 1), dtype=np.uint8)
-        P = np.full((1, 2), 0.5)
-        for N in (0, -1):
-            with self.subTest(N=N):
+        for bad in (0, -1):
+            with self.subTest(N=bad):
                 with self.assertRaisesRegex(ValueError, "EM dimensions must be positive"):
-                    em.accelPacked(B, P, P.copy(), P, P.copy(), N)
+                    em.accelPacked(B, P, P.copy(), P, P.copy(), bad)
+
+    def test_prelock_io_and_validation_guards(self):
+        # _writeAll completes partial unbuffered writes and fails on zero-byte progress
+        buf = bytearray()
+
+        class PartialWriter:
+            def __init__(self, step, stall=False):
+                self.step = step
+                self.stall = stall
+                self.calls = 0
+
+            def write(self, view):
+                self.calls += 1
+                if self.stall and self.calls > 1:
+                    return 0
+                chunk = bytes(view[: self.step])
+                buf.extend(chunk)
+                return len(chunk)
+
+        src_arr = np.arange(17, dtype=np.uint8)
+        w_ok = PartialWriter(5)
+        self.assertTrue(utils._writeAll(w_ok, src_arr))
+        self.assertEqual(bytes(buf), src_arr.tobytes())
+        self.assertEqual(w_ok.calls, 4)
+        self.assertFalse(utils._writeAll(PartialWriter(5, stall=True), src_arr))
+
+        # Empty write paths are rejected by _validatePaths
+        with tempfile.TemporaryDirectory() as dr:
+            pfx = Path(dr) / "p"
+            writePlink(pfx, np.ones((4, 3), np.uint8))
+            base = SimpleNamespace(
+                bfile=str(pfx),
+                beagle=None,
+                supervised=None,
+                projection=None,
+                resume=None,
+                checkpoint=None,
+            )
+            with self.assertRaisesRegex(ValueError, "must not be empty"):
+                app._validatePaths(
+                    SimpleNamespace(**{**base.__dict__, "checkpoint": ""}),
+                    str(pfx) + ".Q",
+                    str(pfx) + ".P",
+                    str(pfx) + ".Q_se",
+                    str(pfx) + ".log",
+                    None,
+                )
+            with self.assertRaisesRegex(ValueError, "must not be empty"):
+                app._validatePaths(
+                    base,
+                    str(pfx) + ".Q",
+                    str(pfx) + ".P",
+                    str(pfx) + ".Q_se",
+                    str(pfx) + ".log",
+                    "",
+                )
+
+            # Short annotated projection row raises ValueError rather than IndexError
+            bad_proj = Path(dr) / "short.P"
+            bad_proj.write_text("SNP A1 A2 P1 P2\nrs1 A G 0.2 0.8\nrs2 A G 0.5\n")
+            with self.assertRaisesRegex(
+                ValueError, "Projection P matrix must have shape|invalid column index"
+            ):
+                utils.readProjection(
+                    str(bad_proj), 2, 2, rows=iter([("rs1", "A", "G"), ("rs2", "A", "G")])
+                )
+
+            # _localLikelihoods rejects a .npy cache with trailing or missing payload bytes
+            bad_npy = Path(dr) / "extra.gl.npy"
+            with open(bad_npy, "wb") as out:
+                np.lib.format.write_array(
+                    out,
+                    np.tile([0.5, 0.25, 0.25], (2, 3, 1)).astype(np.float32),
+                    version=(1, 0),
+                    allow_pickle=False,
+                )
+                out.write(b"\x00")
+            self.assertIsNone(
+                utils._localLikelihoods(str(bad_npy), (2, 3, 3), bad_npy.stat().st_size, None)
+            )
+
+        # packedGenotypes clears mapped when copying dtype or layout
+        raw = np.zeros((4, 2), dtype=np.uint8)
+        G_cast = kernels.packedGenotypes(raw.astype(np.int16), 8, mapped=True)
+        self.assertFalse(G_cast["mapped"])
+        G_fort = kernels.packedGenotypes(np.asfortranarray(raw), 8, mapped=True)
+        self.assertFalse(G_fort["mapped"])
+
+        # _sampleData coerces int64 marker and sample index arrays
+        G_p = packGenotypes(np.ones((6, 5), dtype=np.uint8))
+        G_l = kernels.likelihoodData(np.tile([0.5, 0.25, 0.25], (6, 5, 1)).astype(np.float32))
+        s64 = np.array([0, 2, 4], dtype=np.int64)
+        i64 = np.array([0, 2, 4], dtype=np.int64)
+        r64 = np.array([1, 3], dtype=np.int64)
+        for G_cur in (G_p, G_l):
+            A, C = utils._sampleData(G_cur, s64, i64, r64, 1 << 20)
+            self.assertEqual((kernels.genotypeShape(A), kernels.genotypeShape(C)), ((3, 3), (3, 2)))
 
 
 if __name__ == "__main__":

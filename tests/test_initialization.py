@@ -1,4 +1,4 @@
-"""Regression tests for initialization."""
+"""Regression tests for initialization, ALS, and packed SVD products."""
 
 __author__ = "Jonas Meisner"
 
@@ -10,14 +10,14 @@ from io import StringIO
 from unittest.mock import patch
 
 import numpy as np
-from helpers import assertSvd, assertValid, makeEmFixture, makeFixture, packGenotypes
+from helpers import assertSvd, assertValid, makeEmFixture, makeFixture, packGenotypes, svdProduct
 
-from fastmixture2 import defaults, gpu, kernels, svd, utils
+from fastmixture2 import defaults, gpu, kernels, plink, shared, svd, utils
 
 M, N, K, G, P, Q, BLOCK = makeFixture()
 
 
-### Check initialization
+### Check unsupervised, supervised, and random initialization
 class InitializationTest(unittest.TestCase):
     def test_initialization_logging_preserves_factors_rng_and_subset_summaries(self):
         for kind in ("packed", "likelihood"):
@@ -93,6 +93,10 @@ class InitializationTest(unittest.TestCase):
                 self.assertEqual(r0.bit_generator.state, r1.bit_generator.state)
 
     def test_random_initialization_is_seeded_and_bounded_without_scanning_data(self):
+        class Endpoints:
+            def random(self, size):
+                return np.resize(np.array([0.0, 1.0, 1e-8]), size)
+
         for kind in ("packed", "likelihood"):
             g, _, _, _ = makeEmFixture(kind, 131, 129, 3)
             g["data"].flags.writeable = False
@@ -130,59 +134,44 @@ class InitializationTest(unittest.TestCase):
                     self.assertGreaterEqual(q.min(), 1e-5)
             np.testing.assert_array_equal(g["data"], x)
 
-    def test_random_initialization_handles_endpoint_draws(self):
-        class Random:
-            def random(self, size):
-                return np.resize(np.array([0.0, 1.0, 1e-8]), size)
-
-        for kind in ("packed", "likelihood"):
-            g, _, _, _ = makeEmFixture(kind, 7, 5, 3)
+            small, _, _, _ = makeEmFixture(kind, 7, 5, 3)
             for k in (1, 3):
-                with self.subTest(kind=kind, K=k):
-                    p, q = utils.initializeRandom(g, k, Random())
-                    assertValid(p, q)
-                    self.assertEqual(p.min(), 1e-5)
-                    self.assertEqual(p.max(), 1.0 - 1e-5)
-                    if k == 1:
-                        np.testing.assert_array_equal(q, np.ones((5, 1)))
-                    if kind == "likelihood":
-                        self.assertGreaterEqual(q.min(), 1e-5)
+                p, q = utils.initializeRandom(small, k, Endpoints())
+                assertValid(p, q)
+                self.assertEqual((p.min(), p.max()), (1e-5, 1.0 - 1e-5))
+                if k == 1:
+                    np.testing.assert_array_equal(q, np.ones((5, 1)))
+                if kind == "likelihood":
+                    self.assertGreaterEqual(q.min(), 1e-5)
 
-    def test_random_initialization_rejects_invalid_components_and_dimensions(self):
+    def test_initialization_rejects_invalid_components_and_dimensions(self):
         for kind in ("packed", "likelihood"):
             for m, n, k in ((7, 5, 0), (131, 129, 129), (2, 7, 3), (7, 2, 3)):
                 g, _, _, rng = makeEmFixture(kind, m, n, 3)
                 with self.subTest(kind=kind, M=m, N=n, K=k), self.assertRaises(ValueError):
                     utils.initializeRandom(g, k, rng)
-
-    def test_initialization_rejects_k_exceeding_data_dimensions(self):
-        for kind in ("packed", "likelihood"):
             for m, n in ((2, 7), (7, 2)):
-                G, _, _, rng = makeEmFixture(kind, m, n, 3)
+                g, _, _, rng = makeEmFixture(kind, m, n, 3)
                 with (
-                    self.subTest(kind=kind, M=m, N=n),
+                    self.subTest(kind=kind, unsup=(m, n)),
                     patch.object(
                         kernels, "estimateFreq", side_effect=AssertionError("Scanned data")
                     ),
                     self.assertRaisesRegex(ValueError, "K exceeds the data matrix dimensions"),
                 ):
-                    utils.initializeUnsupervised(G, 3, rng, strict=False)
+                    utils.initializeUnsupervised(g, 3, rng, strict=False)
 
     def test_small_panel_svd_width_and_initialization(self):
         rng = np.random.default_rng(1)
         geno = rng.integers(0, 3, (8, 5), dtype=np.uint8)
         self.assertEqual(defaults.svdWidth(8, 5, 2), 4)
         p, q = utils.initializeUnsupervised(packGenotypes(geno), 3, rng)
-        self.assertTrue(np.all(np.isfinite(p)))
-        self.assertTrue(np.all(np.isfinite(q)))
         assertValid(p, q)
 
         # A zero oversampling direction requires the direct-SVD fallback
         rng = np.random.default_rng(4604)
         geno = rng.integers(0, 3, (4, 6), dtype=np.uint8)
         p, q = utils.initializeUnsupervised(packGenotypes(geno), 4, rng, strict=False)
-        self.assertTrue(np.all(np.isfinite(p)))
-        self.assertTrue(np.all(np.isfinite(q)))
         assertValid(p, q)
 
     def test_strict_initialization_rejects_empty_markers(self):
@@ -199,26 +188,18 @@ class InitializationTest(unittest.TestCase):
             p, q = utils.initializeUnsupervised(packed, K, np.random.default_rng(31), strict=False)
         assertValid(p, q)
 
-    def test_initialization_markers_are_stratified_and_unique(self):
-        M = 101
-        subset = 23
-        selected = utils.initializationMarkers(M, subset, np.random.default_rng(42), seed=42)
-        lower = np.arange(subset) * M // subset
-        upper = (np.arange(subset) + 1) * M // subset
-        self.assertEqual(selected.shape, (subset,))
-        self.assertEqual(np.unique(selected).shape, (subset,))
-        self.assertTrue(np.all(selected >= lower))
-        self.assertTrue(np.all(selected < upper))
-        draw = np.random.default_rng([42, M, subset, 0x534E5053])
-        expected = draw.integers(lower, upper)
+    def test_marker_plans_are_stratified_unique_and_cover_large_indices(self):
+        selected = utils.initializationMarkers(101, 23, np.random.default_rng(42), seed=42)
+        lower = np.arange(23) * 101 // 23
+        upper = (np.arange(23) + 1) * 101 // 23
+        expected = np.random.default_rng([42, 101, 23, 0x534E5053]).integers(lower, upper)
         np.testing.assert_array_equal(selected, expected)
         np.testing.assert_array_equal(
-            utils.initializationMarkers(subset, subset, np.random.default_rng(42)),
-            np.arange(subset),
+            utils.initializationMarkers(23, 23, np.random.default_rng(42)), np.arange(23)
         )
 
-    def test_marker_plans_cover_small_panels_tails_and_large_indices(self):
-        for M, m in (
+        rng = np.random.default_rng(42)
+        for m_all, m_sub in (
             (1, 1),
             (7, 11),
             (101, 23),
@@ -226,24 +207,36 @@ class InitializationTest(unittest.TestCase):
             (1_000_000, 50_000),
             (2**31 - 1, 50_000),
         ):
-            rng = np.random.default_rng(42)
-            s = utils.initializationMarkers(M, m, rng, seed=42)
+            s = utils.initializationMarkers(m_all, m_sub, rng, seed=42)
             self.assertEqual(s.dtype, np.uint32)
-            self.assertEqual(s.size, min(M, m))
+            self.assertEqual(s.size, min(m_all, m_sub))
             self.assertTrue(np.all(np.diff(s.astype(np.int64)) > 0))
-            self.assertTrue(np.all(s < M))
-            if m >= M:
-                np.testing.assert_array_equal(s, np.arange(M))
+            self.assertTrue(np.all(s < m_all))
+            if m_sub >= m_all:
+                np.testing.assert_array_equal(s, np.arange(m_all))
             else:
-                edges = np.arange(m + 1, dtype=np.int64) * M // m
+                edges = np.arange(m_sub + 1, dtype=np.int64) * m_all // m_sub
                 self.assertTrue(np.all((s >= edges[:-1]) & (s < edges[1:])))
-            np.testing.assert_array_equal(s, utils.initializationMarkers(M, m, rng, seed=42))
+            np.testing.assert_array_equal(
+                s, utils.initializationMarkers(m_all, m_sub, rng, seed=42)
+            )
         a = utils.initializationMarkers(1_000_000, 50_000, rng, seed=42)
         b = utils.initializationMarkers(1_000_000, 50_000, rng, seed=43)
         self.assertFalse(np.array_equal(a, b))
-        for M, m in ((0, 5), (1 << 33, 5), (17, 0), (17, -1)):
-            with self.subTest(M=M, m=m), self.assertRaises(ValueError):
-                utils.sampleMarkers(M, m, rng)
+
+        for m_all, m_sub in ((0, 5), (1 << 33, 5), (17, 0), (17, -1)):
+            with self.subTest(M=m_all, m=m_sub), self.assertRaises(ValueError):
+                utils.sampleMarkers(m_all, m_sub, rng)
+        with self.assertRaisesRegex(ValueError, "signed 32-bit kernel limit"):
+            utils.initializationMarkers(1 << 33, 10, np.random.default_rng(1))
+
+        for m_all, m_sub in ((29, 5), (29, 29), (29, 53), (100_003, 50_000)):
+            r0, r1 = np.random.default_rng(73), np.random.default_rng(73)
+            n = min(m_all, m_sub)
+            x = np.arange(n, dtype=np.int64)
+            want = r1.integers(x * m_all // n, (x + 1) * m_all // n).astype(np.uint32)
+            np.testing.assert_array_equal(utils.sampleMarkers(m_all, m_sub, r0), want)
+            self.assertEqual(r0.bit_generator.state, r1.bit_generator.state)
 
     def test_marker_selection_preserves_parent_generators(self):
         for cls in (np.random.PCG64, np.random.MT19937, np.random.Philox, np.random.SFC64):
@@ -266,26 +259,6 @@ class InitializationTest(unittest.TestCase):
                     np.testing.assert_array_equal(
                         rng.integers(0, 100, size=31), ref.integers(0, 100, size=31)
                     )
-
-    def test_shared_sampler_preserves_restart_draws(self):
-        for M, m in ((29, 5), (29, 29), (29, 53), (100_003, 50_000)):
-            rng, ref = np.random.default_rng(73), np.random.default_rng(73)
-            n = min(M, m)
-            x = np.arange(n, dtype=np.int64)
-            expected = ref.integers(x * M // n, (x + 1) * M // n).astype(np.uint32)
-            np.testing.assert_array_equal(utils.sampleMarkers(M, m, rng), expected)
-            self.assertEqual(rng.bit_generator.state, ref.bit_generator.state)
-
-    def test_subsampled_initialization_returns_genome_wide_parameters(self):
-        with (
-            patch.object(defaults, "ALS_MAX_ITERATIONS", 5),
-            patch.object(defaults, "INITIALIZATION_MARKERS", 80),
-            patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
-        ):
-            p, q = utils.initializeUnsupervised(packGenotypes(G), K, np.random.default_rng(31))
-        self.assertEqual(p.shape, (M, K))
-        self.assertEqual(q.shape, (N, K))
-        assertValid(p, q)
 
     def test_svd_releases_scratch_before_final_factorization(self):
         center, factor, empty = utils._centeredChunk, utils.eigSVD, np.empty_like
@@ -320,15 +293,13 @@ class InitializationTest(unittest.TestCase):
                     patch.object(utils, "eigSVD", new=eig),
                 ):
                     u, s, v = utils.randomSVD(g, f, 2, 61, 17, power, np.random.default_rng(37))
-                self.assertEqual(u.shape, (61, 2))
-                self.assertEqual(s.shape, (2,))
-                self.assertEqual(v.shape, (43, 2))
+                self.assertEqual((u.shape, s.shape, v.shape), ((61, 2), (2,), (43, 2)))
 
     def test_cached_svd_matches_streamed_tiles_and_honors_the_budget(self):
         for kind in ("packed", "likelihood"):
-            G, _, _, _ = makeEmFixture(kind, 137, 53, 3)
+            g_base, _, _, _ = makeEmFixture(kind, 137, 53, 3)
             for masked in (False, True):
-                g = kernels.foldView(G, 1, 3, 317) if masked else G
+                g = kernels.foldView(g_base, 1, 3, 317) if masked else g_base
                 f = np.empty(137, np.float32)
                 kernels.estimateFreq(g, f)
                 for s in (None, np.arange(1, 137, 2, dtype=np.uint32)):
@@ -354,11 +325,11 @@ class InitializationTest(unittest.TestCase):
                     assertSvd(*out)
 
     def test_svd_cache_allocation_failure_preserves_streamed_results(self):
-        G, _, _, _ = makeEmFixture("packed", 137, 53, 3)
+        g, _, _, _ = makeEmFixture("packed", 137, 53, 3)
         f = np.empty(137, np.float32)
-        kernels.estimateFreq(G, f)
+        kernels.estimateFreq(g, f)
         with patch.object(defaults, "SVD_WORKSPACE_BYTES", 0):
-            ref = utils.randomSVD(G, f, 2, 137, 17, 2, np.random.default_rng(8441))
+            ref = utils.randomSVD(g, f, 2, 137, 17, 2, np.random.default_rng(8441))
         empty, failed = np.empty, []
 
         def allocate(shape, *args, **kw):
@@ -368,7 +339,7 @@ class InitializationTest(unittest.TestCase):
             return empty(shape, *args, **kw)
 
         with patch.object(np, "empty", side_effect=allocate):
-            out = utils.randomSVD(G, f, 2, 137, 17, 2, np.random.default_rng(8441))
+            out = utils.randomSVD(g, f, 2, 137, 17, 2, np.random.default_rng(8441))
         self.assertEqual(failed, [(137, 53)])
         assertSvd(out, ref)
 
@@ -386,52 +357,9 @@ class InitializationTest(unittest.TestCase):
         p1, q1 = utils.factorSubStream(
             packed, U, S, V, f, s, 31, 5, 1e-5, np.random.default_rng(41)
         )
-
         # Tiled float32 BLAS products can round differently
         np.testing.assert_allclose(p1, p0, atol=2 * np.finfo(np.float32).eps, rtol=0.0)
         np.testing.assert_allclose(q1, q0, atol=3e-6, rtol=0.0)
-
-    def test_hoisted_als_scaling_matches_per_tile_float64_conversion(self):
-        packed = packGenotypes(G)
-        f = np.empty(M, dtype=np.float32)
-        kernels.estimateFreq(packed, f)
-        s = utils.initializationMarkers(M, 80, np.random.default_rng(37))
-        U, S, V = utils.randomSVD(packed, f, K - 1, s.size, 31, 1, np.random.default_rng(37), s)
-        X = G.astype(np.float32) - 2.0 * f[:, None]
-        X[G == 9] = 0.0
-        U1 = X @ (V * (1.0 / S))
-        U1[s] = U
-        block, normal = utils._alsBlock, utils._alsNormal
-
-        def oldBlock(X, b, e):
-            if not isinstance(X, tuple):
-                return block(X, b, e)
-            u, _, f = X
-            out = np.empty((e - b, u.shape[1] + 1), dtype=np.float64)
-            out[:, :-1] = u[b:e].astype(np.float64) * (0.5 * S.astype(np.float64))
-            out[:, -1] = f[b:e]
-            return out
-
-        for qr in (False, True):
-            for stream in (False, True):
-
-                def fit():
-                    rng = np.random.default_rng(41)
-                    if stream:
-                        return utils.factorSubStream(packed, U, S, V, f, s, 31, 5, 1e-5, rng)
-                    return utils.factorSub(U, U1, S, V, f, s, 5, 1e-5, rng)
-
-                with (
-                    self.subTest(qr=qr, streamed=stream),
-                    patch.object(
-                        utils, "_alsNormal", side_effect=(lambda *_: None) if qr else normal
-                    ),
-                ):
-                    with patch.object(utils, "_alsBlock", side_effect=oldBlock):
-                        p0, q0 = fit()
-                    p1, q1 = fit()
-                    np.testing.assert_allclose(p1, p0, atol=4 * np.finfo(np.float32).eps, rtol=0)
-                    np.testing.assert_allclose(q1, q0, atol=4 * np.finfo(np.float32).eps, rtol=0)
 
     def test_supervised_initialization_accepts_read_only_genotypes(self):
         geno = packGenotypes(G[:17, :13])
@@ -442,22 +370,16 @@ class InitializationTest(unittest.TestCase):
         self.assertTrue(np.all(np.isfinite(p)))
         self.assertTrue(np.all((p >= 1e-05) & (p <= 1.0 - 1e-05)))
 
-    def test_projected_als_preserves_parameter_domains(self):
-        rng = np.random.default_rng(37)
-        rank = K - 1
-        u = rng.normal(size=(M, rank)).astype(np.float32)
-        s = np.linspace(2.0, 1.0, rank, dtype=np.float32)
-        v = rng.normal(size=(N, rank)).astype(np.float32)
-        f = rng.uniform(0.1, 0.9, M).astype(np.float32)
-        p, q = utils.factorALS(u, s, v, f, 5, 1e-4, rng)
-        assertValid(p, q)
-
     def test_augmented_als_matches_direct_algebra(self):
         rng = np.random.default_rng(41)
         rank = K - 1
         z = rng.normal(size=(M, rank)).astype(np.float32)
+        s = np.linspace(2.0, 1.0, rank, dtype=np.float32)
         v = rng.normal(size=(N, rank)).astype(np.float32)
         f = rng.uniform(0.1, 0.9, M).astype(np.float32)
+        p_als, q_als = utils.factorALS(z, s, v, f, 5, 1e-4, np.random.default_rng(37))
+        assertValid(p_als, q_als)
+
         q = rng.dirichlet(np.ones(K), N).astype(np.float32)
         x = np.empty((M, K), dtype=np.float32)
         x[:, :-1] = 0.5 * z
@@ -467,10 +389,8 @@ class InitializationTest(unittest.TestCase):
         w[:, -1] = 1.0
 
         q64, z64, v64, f64 = (a.astype(np.float64) for a in (q, z, v, f))
-        QQ = q64.T @ q64
-        Qi = q64 @ np.linalg.pinv(QQ)
-        p_ref = 0.5 * (z64 @ (v64.T @ Qi)) + np.outer(f64, np.sum(Qi, axis=0))
-        p_ref = p_ref.astype(np.float32)
+        Qi = q64 @ np.linalg.pinv(q64.T @ q64)
+        p_ref = (0.5 * (z64 @ (v64.T @ Qi)) + np.outer(f64, np.sum(Qi, axis=0))).astype(np.float32)
         utils.svd.projectP(p_ref)
         p_obs = utils._alsStep(q, x, w, svd.projectP)
         np.testing.assert_allclose(p_obs, p_ref, atol=2e-7, rtol=2e-7)
@@ -485,8 +405,7 @@ class InitializationTest(unittest.TestCase):
         for name, p, q_out in (("augmented", p_ref, q_obs), ("fused", fused_p, fused_q)):
             with self.subTest(update=name):
                 p64 = p.astype(np.float64)
-                PP = p64.T @ p64
-                Pi = p64 @ np.linalg.pinv(PP)
+                Pi = p64 @ np.linalg.pinv(p64.T @ p64)
                 q_ref = 0.5 * (v @ (z.T @ Pi)) + f @ Pi
                 np.clip(q_ref, 1e-5, 1.0 - 1e-5, out=q_ref)
                 q_ref /= np.sum(q_ref, axis=1, keepdims=True)
@@ -510,21 +429,263 @@ class InitializationTest(unittest.TestCase):
                         A.astype(np.float64) @ C, A.astype(np.float64) @ ref, atol=2e-7, rtol=1e-6
                     )
 
-    def test_als_q_matches_double_precision_reference_with_collinear_components(self):
         rng = np.random.default_rng(8429)
-        P = rng.uniform(0.1, 0.9, (137, 3)).astype(np.float32)
-        P[:, 2] = P[:, 0]
+        p = rng.uniform(0.1, 0.9, (137, 3)).astype(np.float32)
+        p[:, 2] = p[:, 0]
         X = rng.normal(size=(137, 3)).astype(np.float32)
         W = rng.normal(size=(19, 3)).astype(np.float32)
         ref = (
             W.astype(np.float64)
-            @ np.linalg.lstsq(P.astype(np.float64), X.astype(np.float64), rcond=defaults.ALS_RCOND)[
+            @ np.linalg.lstsq(p.astype(np.float64), X.astype(np.float64), rcond=defaults.ALS_RCOND)[
                 0
             ].T
         )
         np.clip(ref, 1e-5, 1.0 - 1e-5, out=ref)
         ref /= ref.sum(axis=1, keepdims=True)
-        np.testing.assert_allclose(utils._alsStep(P, W, X, svd.projectQ), ref, atol=2e-7, rtol=2e-7)
+        np.testing.assert_allclose(utils._alsStep(p, W, X, svd.projectQ), ref, atol=2e-7, rtol=2e-7)
+
+
+### Check bounded packed and likelihood initialization products against dense algebra
+class SvdProductsTest(unittest.TestCase):
+    def checkProduct(self, out, a, b, dtype):
+        ref = a.astype(np.longdouble) @ b.astype(np.longdouble)
+        if dtype == np.float64:
+            np.testing.assert_allclose(out, ref, atol=2e-11, rtol=2e-13)
+        else:
+            # Bound dot-product rounding and the additional worker reduction
+            unit = np.finfo(dtype).eps / 2
+            steps = 2 * a.shape[1] + 32
+            error = steps * unit / (1 - steps * unit)
+            bound = error * (np.abs(a) @ np.abs(b.astype(float)))
+            self.assertTrue(np.all(np.abs(out - ref) <= bound + 1e-7))
+
+    def test_products_match_dense_algebra_at_byte_and_tile_tails(self):
+        old = shared.getThreads()
+        rng = np.random.default_rng(8751)
+        m, k = 259, 7
+        f = np.linspace(0, 1, m, dtype=np.float32)
+        f[:4] = [0.0, -0.0, 1e-30, 1.0]
+        idx = np.arange(m - 1, -1, -2, dtype=np.uint32)
+        try:
+            shared.setThreads(2)
+            for n, direct in (
+                (1_023, False),
+                (1_024, False),
+                (1_025, False),
+                (2_051, False),
+                (2_051, True),
+            ):
+                b = np.arange(m * ((n + 3) // 4), dtype=np.uint32).astype(np.uint8).reshape(m, -1)
+                b.setflags(write=False)
+                g = kernels.packedGenotypes(b, n)
+                parts = plink.packedFiles((b[:63], b[63:128], b[128:]))
+                for dtype in (np.float32, np.float64):
+                    double = dtype == np.float64
+                    tile = (128 if double else 64) * 1024
+                    item = 8 if double else 4
+                    limit = 2 * tile * item + n * k * item if direct else 64 << 20
+                    for indexed in (False, True):
+                        s = idx if indexed else None
+                        size = len(idx) if indexed else m
+                        x = np.empty((size, n), np.float32)
+                        utils._centeredChunk(g, x, f, 0, s)
+                        x = x.astype(float)
+                        a0 = rng.normal(size=(size, k)).astype(dtype)
+                        q = rng.normal(size=(n, k)).astype(dtype)
+                        h = np.empty_like(q)
+                        work = svd.packedWorkspace(size, n, k, double, 1 << 30, limit, True)
+                        self.assertIsNotNone(work)
+                        if direct:
+                            self.assertEqual(
+                                work.shape, (min(2, 1 + (size - 1) // (tile // 1024)), tile)
+                            )
+                        for partitioned in (False, True):
+                            data = {**g, "data": parts} if partitioned else g
+                            for stage in (0, 1) if direct else (0, 1, 2):
+                                a = a0.copy()
+                                svd.packedProducts(
+                                    kernels.nativeData(data),
+                                    f,
+                                    a,
+                                    q,
+                                    h if stage < 2 else None,
+                                    work,
+                                    stage,
+                                    idx=s,
+                                    rows=kernels.packedRows(data),
+                                )
+                                with self.subTest(
+                                    N=n,
+                                    direct=direct,
+                                    dtype=dtype,
+                                    indexed=indexed,
+                                    stage=stage,
+                                    partitioned=partitioned,
+                                ):
+                                    if stage > 0:
+                                        self.checkProduct(a, x, q, dtype)
+                                    else:
+                                        np.testing.assert_array_equal(a, a0)
+                                    if stage < 2:
+                                        self.checkProduct(h, x.T, a, dtype)
+        finally:
+            shared.setThreads(old)
+
+    def test_workspace_honors_budget_and_direct_slab_worker_team(self):
+        for double in (False, True):
+            with self.subTest(double=double):
+                work = svd.packedWorkspace(
+                    50_000, 63_000, 20, double, 512 << 20, 512 << 20, not double
+                )
+                self.assertIsNotNone(work)
+                self.assertLess(work.nbytes, 512 << 20)
+                with patch.object(np, "empty", side_effect=AssertionError("Unexpected allocation")):
+                    self.assertIsNone(
+                        svd.packedWorkspace(
+                            7, 13, 3, double, 7 * 13 * (8 if double else 4), 512 << 20
+                        )
+                    )
+                    self.assertIsNone(svd.packedWorkspace(50_000, 63_000, 20, double, 512 << 20, 1))
+                    self.assertIsNone(svd.packedWorkspace(2**31 - 1, 5, 2, double, 1, 1))
+
+        old = shared.getThreads()
+        limit = 512 << 20
+        svd.packedWorkspace(128, 1024, 20, False, limit, limit, True)
+        try:
+            shared.setThreads(32)
+            with patch.object(np, "empty", return_value=None) as empty:
+                svd.packedWorkspace(50_000, 504_000, 20, False, limit, limit, True)
+            empty.assert_called_once()
+            workers, width = empty.call_args.args[0]
+            self.assertEqual((workers, width), (32, 64 * 1024))
+            self.assertLess(4 * width * workers, limit)
+        finally:
+            shared.setThreads(old)
+
+    def test_projection_matches_dense_reference_and_allele_flips(self):
+        rng = np.random.default_rng(8753)
+        m, n, k = 513, 2_051, 5
+        g = rng.integers(0, 3, (m, n), dtype=np.uint8)
+        g[::7, ::11] = 9
+        data = packGenotypes(g)
+        f = np.empty(m, np.float32)
+        kernels.estimateFreq(data, f)
+        q = rng.dirichlet(np.ones(k), n)
+        q.setflags(write=False)
+        x = g.astype(np.float32) - 2 * f[:, None]
+        x[g == 9] = 0.0
+        ref = x.astype(float) @ np.ascontiguousarray(utils._projectCoef(q).T)
+        ref *= 0.5
+        ref += f[:, None]
+        np.clip(ref, 1e-5, 1 - 1e-5, out=ref)
+        with patch.object(svd, "packedProducts", wraps=svd.packedProducts) as apply:
+            p = utils._projectP(data, f, q)
+            self.assertEqual(apply.call_count, 1)
+        flip = np.where(g == 9, 9, 2 - g).astype(np.uint8)
+        p1 = utils._projectP(packGenotypes(flip), 1 - f, q)
+        np.testing.assert_allclose(p, ref, atol=2e-12, rtol=2e-12)
+        np.testing.assert_allclose(p1, 1 - p, atol=3e-6, rtol=0)
+
+    def test_tiled_svd_matches_streamed_reference_on_separated_components(self):
+        rng = np.random.default_rng(8752)
+        m, n, k = 4_097, 2_051, 3
+        p = rng.uniform(0.05, 0.95, (m, k))
+        q = rng.dirichlet(np.full(k, 0.05), n)
+        g = rng.binomial(2, p @ q.T).astype(np.uint8)
+        g[::7, ::11] = 9
+        data = packGenotypes(g)
+        f = np.empty(m, np.float32)
+        kernels.estimateFreq(data, f)
+        with patch.object(defaults, "SVD_WORKSPACE_BYTES", 16 << 20):
+            chunk = defaults.svdMarkerChunk(n)
+            with patch.object(svd, "packedProducts", wraps=svd.packedProducts) as apply:
+                out = utils.randomSVD(data, f, 2, m, chunk, 2, np.random.default_rng(43))
+                self.assertEqual(apply.call_count, 4)
+            with patch.object(svd, "packedWorkspace", return_value=None):
+                ref = utils.randomSVD(data, f, 2, m, chunk, 2, np.random.default_rng(43))
+        u, s, v = out
+        u0, s0, v0 = ref
+        sign = np.where(np.sum(v * v0, axis=0) < 0, -1, 1)
+        for a, b in ((s, s0), (u * sign, u0), (v * sign, v0)):
+            np.testing.assert_allclose(a, b, atol=2e-6, rtol=2e-6)
+        np.testing.assert_allclose(
+            svdProduct((u[:31], s, v[:65])),
+            svdProduct((u0[:31], s0, v0[:65])),
+            atol=2e-6,
+            rtol=2e-6,
+        )
+
+    def test_likelihood_products_and_projection_match_dense_algebra(self):
+        old = shared.getThreads()
+        rng = np.random.default_rng(8755)
+        m, n, k = 259, 2_051, 7
+        L = rng.uniform(0.01, 1.0, (m, n, 3)).astype(np.float32)
+        L /= L.sum(axis=2, keepdims=True)
+        L[::7, ::11] = np.float32(1 / 3)
+        L[1] = np.float32(1 / 3)
+        L.setflags(write=False)
+        data = kernels.likelihoodData(L)
+        f = np.empty(m, np.float32)
+        kernels.estimateFreq(data, f)
+        idx = np.arange(m - 1, -1, -2, dtype=np.uint32)
+        try:
+            shared.setThreads(2)
+            for dtype in (np.float32, np.float64):
+                double = dtype == np.float64
+                tile = (128 if double else 64) * 1024
+                item = 8 if double else 4
+                for direct in (False, True):
+                    limit = 2 * tile * item + n * k * item if direct else 64 << 20
+                    for indexed in (False, True):
+                        s = idx if indexed else None
+                        size = len(idx) if indexed else m
+                        x = np.empty((size, n), np.float32)
+                        utils._centeredChunk(data, x, f, 0, s)
+                        x = x.astype(float)
+                        a0 = rng.normal(size=(size, k)).astype(dtype)
+                        q = rng.normal(size=(n, k)).astype(dtype)
+                        h = np.empty_like(q)
+                        work = svd.packedWorkspace(size, n, k, double, 1 << 30, limit, True)
+                        self.assertIsNotNone(work)
+                        for stage in (0, 1) if direct else (0, 1, 2):
+                            a = a0.copy()
+                            svd.packedProducts(
+                                None, f, a, q, h if stage < 2 else None, work, stage, idx=s, L=L
+                            )
+                            with self.subTest(
+                                dtype=dtype, direct=direct, indexed=indexed, stage=stage
+                            ):
+                                if stage > 0:
+                                    self.checkProduct(a, x, q, dtype)
+                                else:
+                                    np.testing.assert_array_equal(a, a0)
+                                if stage < 2:
+                                    self.checkProduct(h, x.T, a, dtype)
+        finally:
+            shared.setThreads(old)
+        q = rng.dirichlet(np.ones(5), n)
+        x = np.empty((m, n), np.float32)
+        utils._centeredChunk(data, x, f, 0)
+        ref = x.astype(float) @ np.ascontiguousarray(utils._projectCoef(q).T)
+        ref *= 0.5
+        ref += f[:, None]
+        np.clip(ref, 1e-5, 1 - 1e-5, out=ref)
+        with patch.object(svd, "packedProducts", wraps=svd.packedProducts) as apply:
+            p = utils._projectP(data, f, q)
+            self.assertEqual(apply.call_count, 1)
+        np.testing.assert_allclose(p, ref, atol=2e-6, rtol=1e-6)
+        with patch.object(defaults, "SVD_WORKSPACE_BYTES", 1 << 20):
+            chunk = defaults.svdMarkerChunk(n)
+            with patch.object(svd, "packedProducts", wraps=svd.packedProducts) as apply:
+                out = utils.randomSVD(data, f, 2, m, chunk, 2, np.random.default_rng(43))
+                self.assertEqual(apply.call_count, 4)
+            with patch.object(svd, "packedWorkspace", return_value=None):
+                ref_svd = utils.randomSVD(data, f, 2, m, chunk, 2, np.random.default_rng(43))
+        u, s, v = out
+        u0, s0, v0 = ref_svd
+        sign = np.where(np.sum(v * v0, axis=0) < 0, -1, 1)
+        for a, b in ((s, s0), (u * sign, u0), (v * sign, v0)):
+            np.testing.assert_allclose(a, b, atol=2e-5, rtol=2e-5)
 
 
 if __name__ == "__main__":

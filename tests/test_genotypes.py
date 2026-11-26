@@ -1,9 +1,10 @@
-"""Regression tests for genotypes."""
+"""Regression tests for genotypes, PLINK I/O, and matrix formatting."""
 
 __author__ = "Jonas Meisner"
 
 import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
 from platform import machine
 from unittest.mock import patch
@@ -17,8 +18,42 @@ from fastmixture2.kernels import isMemoryMapped
 M, N, K, G, P, Q, BLOCK = makeFixture()
 
 
-### Check genotypes
+### Check genotypes, packed kernels, PLINK I/O, and annotated writers
 class GenotypesTest(unittest.TestCase):
+    def test_projection_fixed_text_matches_numpy_rounding(self):
+        rng = np.random.default_rng(712)
+        x = rng.integers(0, 10**10, size=(1_027, 9))
+        text = "1.0000000000 " + "0.0000000000 " * 7 + "0.0000000001\n"
+        text += "\n".join(" ".join(f"0.{n:010d}" for n in row) for row in x)
+        ref = np.loadtxt(StringIO(text))
+        P = np.empty_like(ref)
+        self.assertEqual(shared.projectionBlock(text, P, False), len(P))
+        np.testing.assert_array_equal(P.view(np.uint64), ref.view(np.uint64))
+
+    def test_projection_reads_mixed_text_once_across_block_boundaries(self):
+        with tempfile.TemporaryDirectory() as dr:
+            pth = Path(dr) / "panel.P"
+            data = (
+                "rs1\tA\tC\t0.0000000001\t1.0000000000\r\n"
+                "\r\n"
+                "rs2 c a .25 1e-8\r\n"
+                "rsé a c -0 0.33333333333333331"
+            )
+            pth.write_bytes(("\r\nSNP A1 A2 p1 p2\r\n" + data).encode())
+            ref = np.loadtxt(pth, usecols=(3, 4), skiprows=2)
+            ref[1] = 1.0 - ref[1]
+            rows = [("rs1", "A", "C"), ("rs2", "A", "C"), ("rsé", "A", "C")]
+            with (
+                patch.object(defaults, "PROJECTION_BLOCK_BYTES", 32),
+                patch("builtins.open", wraps=open) as opened,
+            ):
+                P, flips, ambig, pops = utils.readProjection(pth, 3, 2, rows)
+                self.assertEqual(sum(c.args[0] == pth for c in opened.call_args_list), 1)
+                with self.assertRaisesRegex(ValueError, "Projection P matrix must have shape"):
+                    utils.readProjection(pth, 2, 2, rows)
+            np.testing.assert_array_equal(P.view(np.uint64), ref.view(np.uint64))
+            self.assertEqual((flips, ambig, pops), (1, 0, ("p1", "p2")))
+
     def test_packed_simd_is_selected_on_arm64(self):
         if machine().lower() in ("arm64", "aarch64"):
             self.assertTrue(svd.PACKED_SIMD)
@@ -84,41 +119,19 @@ class GenotypesTest(unittest.TestCase):
                 self.assertEqual(kernels.stoppingCountWeighted(G, u, w), want)
                 np.testing.assert_array_equal(raw[[0, -1]], 0x55)
 
-    def test_packed_svd_decoder_covers_all_bytes_and_sample_tails(self):
-        f = np.linspace(0.0, 1.0, 256, dtype=np.float32)
-        markers = np.arange(255, -1, -1, dtype=np.uint32)
-        for n in (1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 15, 16):
-            B = np.tile(np.arange(256, dtype=np.uint8)[:, None], (1, (n + 3) // 4))
-            B.flags.writeable = False
-            G = kernels.packedGenotypes(B, n)
-            for fold in (False, True):
-                data = kernels.foldView(G, 1, 4, 73) if fold else G
-                geno = _unpack(data)
-                ref = geno.astype(np.float32) - 2.0 * f[:, None]
-                ref[geno == 9] = 0.0
-                out = np.full((258, n), np.float32(12_345))
-                mask = kernels._mask(data)
-                with self.subTest(N=n, fold=fold):
-                    svd.plinkChunkPacked(B, out[1:-1], f, n, 0, *mask)
-                    np.testing.assert_array_equal(out[1:-1], ref)
-                    np.testing.assert_array_equal(out[[0, -1]], np.full((2, n), 12_345))
-                    svd.plinkChunkPackedIndexed(B, out[1:-1], markers, f, n, 0, *mask)
-                    np.testing.assert_array_equal(out[1:-1], ref[markers])
-                    np.testing.assert_array_equal(out[[0, -1]], np.full((2, n), 12_345))
-
     def test_packed_svd_decoder_preserves_simd_tails_unaligned_rows_and_zero_signs(self):
         f = np.linspace(0.0, 1.0, 256, dtype=np.float32)
         f[1] = -0.0
         s = np.arange(255, -1, -1, dtype=np.uint32)
-        for n in (1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129):
+        for n in (*range(1, 10), *range(13, 18), 31, 32, 33, 63, 64, 65, 127, 128, 129):
             raw = np.empty(256 * ((n + 3) // 4) + 2, np.uint8)
             B = raw[1:-1].reshape(256, -1)
             for j in range(B.shape[1]):
                 B[:, j] = np.arange(256, dtype=np.uint8) ^ np.uint8((173 * j) & 255)
             B.flags.writeable = False
-            G = kernels.packedGenotypes(B, n)
+            G_n = kernels.packedGenotypes(B, n)
             for fold in (False, True):
-                data = kernels.foldView(G, 1, 4, 73) if fold else G
+                data = kernels.foldView(G_n, 1, 4, 73) if fold else G_n
                 geno = _unpack(data)
                 ref = geno.astype(np.float32) - np.float32(2.0) * f[:, None]
                 ref[geno == 9] = 0.0
@@ -133,6 +146,25 @@ class GenotypesTest(unittest.TestCase):
                         )
                         np.testing.assert_array_equal(out[[0, -1]], np.full((2, n), 12345))
                         np.testing.assert_array_equal(x[[0, -1]], [12345, 12345])
+        geno = G[:, :37].copy()
+        geno[::11, ::7] = 9
+        packed = packGenotypes(geno)
+        for data in (packed, kernels.foldView(packed, 1, 4, 73)):
+            ref = _unpack(data)
+            obs = ref != 9
+            count = 2 * obs.sum(axis=1)
+            f_tile = np.divide(
+                np.where(obs, ref, 0).sum(axis=1), count, out=np.full(M, 0.5), where=count > 0
+            ).astype(np.float32)
+            x = ref.astype(np.float32) - 2.0 * f_tile[:, None]
+            x[~obs] = 0.0
+            out = np.empty((31, 37), dtype=np.float32)
+            mask = kernels._mask(data)
+            svd.plinkChunkPacked(data["data"], out, f_tile, 37, 7, *mask)
+            np.testing.assert_array_equal(out, x[7:38])
+            markers = np.arange(M - 1, -1, -2, dtype=np.uint32)
+            svd.plinkChunkPackedIndexed(data["data"], out, markers, f_tile, 37, 3, *mask)
+            np.testing.assert_array_equal(out, x[markers[3:34]])
 
     def test_packed_float64_decoder_matches_float32_bits_and_tile_offsets(self):
         f = np.linspace(0.0, 1.0, 256, dtype=np.float32)
@@ -173,87 +205,86 @@ class GenotypesTest(unittest.TestCase):
 
     def test_specialized_and_generic_em_maps_match_reference(self):
         rng = np.random.default_rng(101)
-        M, N = 9, 67
-        G = rng.integers(0, 3, (M, N), dtype=np.uint8)
-        G[::3, ::11] = 9
-        G[0], G[:, 0] = 9, 9
-        B = packGenotypes(G)
-        for K in (*range(2, 17), 17):
-            P = rng.uniform(0.1, 0.9, (M, K))
-            Q = rng.dirichlet(np.ones(K), N)
-            q0 = Q[0].copy()
-            Q[:, -1] = 0.0
-            Q /= Q.sum(axis=1, keepdims=True)
-            Q[0] = q0
-            P_ref, Q_ref = referenceEmMap(G, P, Q)
+        m, n = 9, 67
+        g = rng.integers(0, 3, (m, n), dtype=np.uint8)
+        g[::3, ::11] = 9
+        g[0], g[:, 0] = 9, 9
+        B = packGenotypes(g)
+        for k in (*range(2, 17), 17):
+            p = rng.uniform(0.1, 0.9, (m, k))
+            q = rng.dirichlet(np.ones(k), n)
+            q0 = q[0].copy()
+            q[:, -1] = 0.0
+            q /= q.sum(axis=1, keepdims=True)
+            q[0] = q0
+            p_ref, q_ref = referenceEmMap(g, p, q)
             for tiled in (False, True):
-                with self.subTest(K=K, tiled=tiled):
-                    P1 = np.empty_like(P)
-                    Q1 = np.empty_like(Q)
-                    T = np.zeros_like(Q)
+                with self.subTest(K=k, tiled=tiled):
+                    p1 = np.empty_like(p)
+                    q1 = np.empty_like(q)
+                    t = np.zeros_like(q)
                     if tiled:
-                        em.tiledPacked(B["data"], P, P1, Q, T, N)
+                        em.tiledPacked(B["data"], p, p1, q, t, n)
                     else:
-                        kernels.accelP(B, P, P1, Q, T)
-                    em.accelQ(Q, Q1, T)
-                    np.testing.assert_allclose(P1, P_ref, atol=2e-13, rtol=2e-13)
-                    np.testing.assert_allclose(Q1, Q_ref, atol=2e-13, rtol=2e-13)
-                    np.testing.assert_array_equal(P1[0], P[0])
-                    np.testing.assert_array_equal(P1[:, -1], P[:, -1])
-                    np.testing.assert_array_equal(Q1[0], Q[0])
+                        kernels.accelP(B, p, p1, q, t)
+                    em.accelQ(q, q1, t)
+                    np.testing.assert_allclose(p1, p_ref, atol=2e-13, rtol=2e-13)
+                    np.testing.assert_allclose(q1, q_ref, atol=2e-13, rtol=2e-13)
+                    np.testing.assert_array_equal(p1[0], p[0])
+                    np.testing.assert_array_equal(p1[:, -1], p[:, -1])
+                    np.testing.assert_array_equal(q1[0], q[0])
                     if tiled:
-                        em.tiledPacked(B["data"], P, None, Q, T, N)
+                        em.tiledPacked(B["data"], p, None, q, t, n)
                     else:
-                        kernels.stepQ(B, P, Q, T)
-                    em.accelQ(Q, Q1, T)
-                    np.testing.assert_allclose(Q1, Q_ref, atol=2e-13, rtol=2e-13)
+                        kernels.stepQ(B, p, q, t)
+                    em.accelQ(q, q1, t)
+                    np.testing.assert_allclose(q1, q_ref, atol=2e-13, rtol=2e-13)
 
     def test_specialized_and_generic_likelihood_match_reference(self):
         rng = np.random.default_rng(103)
-        M, N = 7, 67
-        G = rng.integers(0, 3, (M, N), dtype=np.uint8)
-        G_m = G.copy()
-        G_m[::2, ::9] = 9
-        for K in (*range(2, 17), 17):
-            P = rng.uniform(0.1, 0.9, (M, K))
-            Q = rng.dirichlet(np.ones(K), N)
-            H = P @ Q.T
-            ref = np.sum(G * np.log(H) + (2.0 - G) * np.log1p(-H))
-            obs = G_m != 9
-            ref_m = np.sum(G_m[obs] * np.log(H[obs]) + (2.0 - G_m[obs]) * np.log1p(-H[obs]))
-            np.testing.assert_almost_equal(kernels.loglike(packGenotypes(G), P, Q), ref, decimal=10)
+        m, n = 7, 67
+        g = rng.integers(0, 3, (m, n), dtype=np.uint8)
+        g_m = g.copy()
+        g_m[::2, ::9] = 9
+        for k in (*range(2, 17), 17):
+            p = rng.uniform(0.1, 0.9, (m, k))
+            q = rng.dirichlet(np.ones(k), n)
+            H = p @ q.T
+            ref = np.sum(g * np.log(H) + (2.0 - g) * np.log1p(-H))
+            obs = g_m != 9
+            ref_m = np.sum(g_m[obs] * np.log(H[obs]) + (2.0 - g_m[obs]) * np.log1p(-H[obs]))
+            np.testing.assert_almost_equal(kernels.loglike(packGenotypes(g), p, q), ref, decimal=10)
             np.testing.assert_almost_equal(
-                kernels.loglikeMissing(packGenotypes(G_m), P, Q), ref_m, decimal=10
+                kernels.loglikeMissing(packGenotypes(g_m), p, q), ref_m, decimal=10
             )
 
     def test_packed_likelihood_sample_blocking_matches_dense_reference(self):
         rng = np.random.default_rng(314)
-        M, K = 7, 5
-        P = rng.uniform(0.1, 0.9, (M, K))
-        for N in (1, 3, 4, 5, 63, 64, 65, 65_535, 65_536, 65_537, 70_003):
-            Q = rng.dirichlet(np.ones(K), N)
-            G = rng.integers(0, 3, size=(M, N), dtype=np.uint8)
-            H = P @ Q.T
+        m, k = 7, 5
+        p = rng.uniform(0.1, 0.9, (m, k))
+        for n in (1, 3, 4, 5, 63, 64, 65, 65_535, 65_536, 65_537, 70_003):
+            q = rng.dirichlet(np.ones(k), n)
+            g = rng.integers(0, 3, size=(m, n), dtype=np.uint8)
+            H = p @ q.T
             for missing in (False, True):
-                with self.subTest(N=N, missing=missing):
+                with self.subTest(N=n, missing=missing):
                     if missing:
-                        G[::3, ::997] = 9
-                    B = packGenotypes(G)
-                    obs = G != 9
-                    ref = np.sum(G[obs] * np.log(H[obs]) + (2.0 - G[obs]) * np.log1p(-H[obs]))
+                        g[::3, ::997] = 9
+                    B = packGenotypes(g)
+                    obs = g != 9
+                    ref = np.sum(g[obs] * np.log(H[obs]) + (2.0 - g[obs]) * np.log1p(-H[obs]))
                     like = kernels.loglikeMissing if missing else kernels.loglike
-                    np.testing.assert_allclose(like(B, P, Q), ref, atol=1e-8, rtol=0.0)
+                    np.testing.assert_allclose(like(B, p, q), ref, atol=1e-8, rtol=0.0)
 
     def test_packed_em_reduction_is_reproducible(self):
         packed = packGenotypes(G)
-        p_res = []
-        q_res = []
+        p_res, q_res = [], []
         for _ in range(3):
-            P1 = np.empty_like(P)
-            T = np.zeros_like(Q)
-            kernels.accelP(packed, P, P1, Q, T)
-            p_res.append(P1)
-            q_res.append(T)
+            p1 = np.empty_like(P)
+            t = np.zeros_like(Q)
+            kernels.accelP(packed, P, p1, Q, t)
+            p_res.append(p1)
+            q_res.append(t)
         for res in p_res[1:]:
             np.testing.assert_array_equal(res, p_res[0])
         for res in q_res[1:]:
@@ -278,16 +309,13 @@ class GenotypesTest(unittest.TestCase):
         ref = np.sum(d * np.log(h[obs]) + (2 - d) * np.log1p(-h[obs]))
         np.testing.assert_almost_equal(kernels.loglikeMissing(packed, P, Q[:37]), ref, decimal=8)
 
-    def test_frequency_estimation_handles_empty_markers(self):
-        geno = np.full((3, 7), 9, dtype=np.uint8)
-        packed = packGenotypes(geno)
-        fold = kernels.foldView(packed, 0, 2, 73)
-        for data in (packed, fold):
+        empty = packGenotypes(np.full((3, 7), 9, dtype=np.uint8))
+        for data in (empty, kernels.foldView(empty, 0, 2, 73)):
             freq = np.empty(3, dtype=np.float32)
             kernels.estimateFreq(data, freq)
             np.testing.assert_array_equal(freq, np.full(3, 0.5, dtype=np.float32))
 
-    def test_plink_reader_preserves_physical_marker_order(self):
+    def test_plink_reader_handles_order_memmap_and_dimension_mismatch(self):
         geno = G[:17, :13].copy()
         geno[::5, ::4] = 9
         geno[0] = 9
@@ -295,71 +323,34 @@ class GenotypesTest(unittest.TestCase):
             prefix = Path(dr) / "tiny"
             writePlink(prefix, geno)
             packed, q_nrm, _, _ = utils.readPlink(str(prefix))
-        np.testing.assert_array_equal(q_nrm, 2.0 * np.sum(geno != 9, axis=0))
-        np.testing.assert_array_equal(_unpack(packed), geno)
-        obs = geno != 9
-        count = 2 * obs.sum(axis=1)
-        f_ref = np.divide(
-            np.where(obs, geno, 0).sum(axis=1),
-            count,
-            out=np.full(geno.shape[0], 0.5),
-            where=count > 0,
-        ).astype(np.float32)
-        f_obs = np.empty_like(f_ref)
-        kernels.estimateFreq(packed, f_obs)
-        np.testing.assert_array_equal(f_obs, f_ref)
-        with self.assertRaises(ValueError):
-            utils.initializeUnsupervised(packed, K, np.random.default_rng(31))
+            np.testing.assert_array_equal(q_nrm, 2.0 * np.sum(geno != 9, axis=0))
+            np.testing.assert_array_equal(_unpack(packed), geno)
+            obs = geno != 9
+            count = 2 * obs.sum(axis=1)
+            f_ref = np.divide(
+                np.where(obs, geno, 0).sum(axis=1),
+                count,
+                out=np.full(geno.shape[0], 0.5),
+                where=count > 0,
+            ).astype(np.float32)
+            f_obs = np.empty_like(f_ref)
+            kernels.estimateFreq(packed, f_obs)
+            np.testing.assert_array_equal(f_obs, f_ref)
+            with self.assertRaises(ValueError):
+                utils.initializeUnsupervised(packed, K, np.random.default_rng(31))
 
-    def test_plink_reader_memory_maps_large_packed_payload_without_shuffling(self):
-        geno = G[:17, :13].copy()
-        geno[::5, ::4] = 9
-        with tempfile.TemporaryDirectory() as dr:
-            prefix = Path(dr) / "mapped"
-            writePlink(prefix, geno)
             with patch.object(defaults, "MEMMAP_THRESHOLD_BYTES", 0):
-                mapped, q_nrm, _, _ = utils.readPlink(str(prefix))
+                mapped, m_nrm, _, _ = utils.readPlink(str(prefix))
                 self.assertTrue(isMemoryMapped(mapped))
                 np.testing.assert_array_equal(_unpack(mapped), geno)
-                np.testing.assert_array_equal(q_nrm, 2.0 * np.sum(geno != 9, axis=0))
+                np.testing.assert_array_equal(m_nrm, q_nrm)
                 del mapped
 
-    def test_plink_reader_rejects_dimension_mismatch(self):
-        geno = G[:17, :13]
-        with tempfile.TemporaryDirectory() as dr:
-            prefix = Path(dr) / "mismatch"
+            mismatch = Path(dr) / "mismatch"
             bim = "1 rs 0 1 A C\n" * (geno.shape[0] - 1)
-            writePlink(prefix, geno, bim=bim)
+            writePlink(mismatch, geno, bim=bim)
             with self.assertRaises(ValueError):
-                utils.readPlink(str(prefix))
-
-    def test_packed_svd_tiles_match_centered_reference(self):
-        geno = G[:, :37].copy()
-        geno[::11, ::7] = 9
-        packed = packGenotypes(geno)
-        for data in (packed, kernels.foldView(packed, 1, 4, 73)):
-            ref = _unpack(data)
-            obs = ref != 9
-            count = 2 * obs.sum(axis=1)
-            f = np.divide(
-                np.where(obs, ref, 0).sum(axis=1), count, out=np.full(M, 0.5), where=count > 0
-            ).astype(np.float32)
-            x = ref.astype(np.float32) - 2.0 * f[:, None]
-            x[~obs] = 0.0
-            out = np.empty((31, 37), dtype=np.float32)
-            mask = kernels._mask(data)
-            svd.plinkChunkPacked(data["data"], out, f, 37, 7, *mask)
-            np.testing.assert_array_equal(out, x[7:38])
-            markers = np.arange(M - 1, -1, -2, dtype=np.uint32)
-            svd.plinkChunkPackedIndexed(data["data"], out, markers, f, 37, 3, *mask)
-            np.testing.assert_array_equal(out, x[markers[3:34]])
-
-    def test_p_writer_preserves_physical_marker_order(self):
-        with tempfile.TemporaryDirectory() as dr:
-            output = Path(dr) / "frequencies.P"
-            utils.saveP(output, P, chunk=17)
-            actual = np.loadtxt(output)
-        np.testing.assert_allclose(actual, P, atol=5e-11, rtol=0.0)
+                utils.readPlink(str(mismatch))
 
     def test_matrix_blocks_match_savetxt_bytes_at_rounding_and_storage_edges(self):
         edge = np.array(
@@ -404,11 +395,18 @@ class GenotypesTest(unittest.TestCase):
                             save(path, a, chunk=chunk)
                             self.assertEqual(path.read_bytes(), expected.read_bytes())
 
-    def test_annotated_blocks_preserve_exact_text_and_streamed_metadata(self):
+    def test_matrix_writers_preserve_order_precision_and_metadata(self):
         rng = np.random.default_rng(229)
         x = rng.uniform(1e-5, 1.0 - 1e-5, (2741, 3))
         x[:2] = [0.0, -0.0, 0.12345678905]
+        q = np.array([[0.123456789123, 0.4, 0.476543210877], [1e-5, 0.5, 0.49999]])
+        p = np.array([[1e-5, 0.123456789123, 0.5], [1.0 - 1e-5, 0.7, 0.3]])
+        se = np.array([[0.0, 1e-12, 0.123456789123], [1e-7, 0.1, 0.2]])
         with tempfile.TemporaryDirectory() as dr:
+            ordered = Path(dr) / "frequencies.P"
+            utils.saveP(ordered, P, chunk=17)
+            np.testing.assert_allclose(np.loadtxt(ordered), P, atol=5e-11, rtol=0.0)
+
             for save, head in ((utils.saveP, ("SNP", "A1", "A2")), (utils.saveQ, ("FID", "IID"))):
                 rows = [tuple(f"{key}α{i}" for key in head) for i in range(len(x))]
                 fmt = "\t".join([defaults.OUTPUT_FORMAT] * x.shape[1]) + "\n"
@@ -422,24 +420,19 @@ class GenotypesTest(unittest.TestCase):
                         save(path, x, rows=iter(rows), chunk=chunk)
                         self.assertEqual(path.read_bytes(), expected.read_bytes())
 
-    def test_matrix_writers_use_fixed_precision_and_dimensions(self):
-        q = np.array([[0.123456789123, 0.4, 0.476543210877], [1e-5, 0.5, 0.49999]])
-        p = np.array([[1e-5, 0.123456789123, 0.5], [1.0 - 1e-5, 0.7, 0.3]])
-        se = np.array([[0.0, 1e-12, 0.123456789123], [1e-7, 0.1, 0.2]])
-        with tempfile.TemporaryDirectory() as dr:
-            for ext, x, save, head in (
+            for ext, mat, save, head in (
                 ("Q", q, utils.saveQ, ("FID", "IID")),
                 ("P", p, utils.saveP, ("SNP", "A1", "A2")),
                 ("Q_se", se, utils.saveQ, ("FID", "IID")),
             ):
                 for info in (False, True):
                     with self.subTest(matrix=ext, annotated=info):
-                        rows = [tuple(f"{key}{i}" for key in head) for i in range(len(x))]
+                        rows = [tuple(f"{key}{i}" for key in head) for i in range(len(mat))]
                         pth = Path(dr) / f"matrix.{ext}"
-                        save(pth, x, rows=iter(rows) if info else None, chunk=1)
+                        save(pth, mat, rows=iter(rows) if info else None, chunk=1)
                         lines = pth.read_text().splitlines()
                         n = len(head) if info else 0
-                        self.assertEqual(len(lines), len(x) + info)
+                        self.assertEqual(len(lines), len(mat) + info)
                         if info:
                             self.assertEqual(lines[0].split(), [*head, "POP1", "POP2", "POP3"])
                             self.assertEqual(
@@ -449,7 +442,7 @@ class GenotypesTest(unittest.TestCase):
                         actual = np.loadtxt(
                             pth, skiprows=int(info), usecols=range(n, n + 3), ndmin=2
                         )
-                        np.testing.assert_allclose(actual, x, atol=5e-11, rtol=0.0)
+                        np.testing.assert_allclose(actual, mat, atol=5e-11, rtol=0.0)
                         if ext == "P":
                             self.assertEqual(lines[int(info)].split()[n], "0.0000100000")
                             self.assertEqual(lines[int(info) + 1].split()[n], "0.9999900000")
@@ -549,6 +542,56 @@ class GenotypesTest(unittest.TestCase):
             self.assertEqual(flips, 1)
             self.assertEqual(ambiguous, 2)
             self.assertEqual(pops, ("POP1", "POP2"))
+
+
+### Check fixed-point rounding and general-format fallback
+class WriterTest(unittest.TestCase):
+    def checkText(self, x):
+        for sep in (" ", "\t"):
+            fmt = sep.join(["%.10f"] * x.shape[1]) + "\n"
+            want = (fmt * len(x)) % tuple(x.flat)
+            with self.subTest(sep=sep, shape=x.shape):
+                self.assertEqual("".join(utils._matrixText(x, sep, 65_536)), want)
+                if shared.FIXED_TEXT:
+                    self.assertEqual(shared.fixedText(x, sep == "\t"), want)
+
+    def test_fixed_text_preserves_half_even_ties_and_neighbors(self):
+        x = np.arange(2049, dtype=np.float64) / 2048
+        x = np.column_stack((np.nextafter(x, 0), x, np.nextafter(x, 1)))
+        x.flags.writeable = False
+        self.checkText(x)
+
+    def test_fixed_text_preserves_double_payloads_and_bounded_batches(self):
+        rng = np.random.default_rng(1409)
+        bits = rng.integers(0, 0x3FF0000000000001, (1537, 7), dtype=np.uint64)
+        x = bits.view(np.float64)
+        x[::3] = rng.uniform(0, 1, x[::3].shape)
+        self.checkText(x)
+
+        big = np.full((65_536, 7), 0.25)
+        parts = list(utils._matrixText(big, " ", 65_536))
+        self.assertEqual(sum(t.count("\n") for t in parts), len(big))
+        self.assertLessEqual(max(map(len, parts)), 4 << 20)
+        self.assertIsNone(shared.fixedText(np.empty((0, 7))))
+        self.assertIsNone(shared.fixedText(np.empty((3, 0))))
+
+    def test_fixed_text_falls_back_without_changing_general_output(self):
+        x = np.array([[0.0, -0.0, -1.0], [np.inf, -np.inf, np.nan], [1.1, 1e200, 1e-300]])
+        self.assertIsNone(shared.fixedText(x))
+        with patch.object(shared, "fixedText", wraps=shared.fixedText) as call:
+            fmt = "%.10f %.10f %.10f\n"
+            self.assertEqual("".join(utils._matrixText(x, " ", 2)), (fmt * 3) % tuple(x.flat))
+            self.assertEqual(call.call_count, 2 if shared.FIXED_TEXT else 0)
+        with np.errstate(over="ignore"):
+            small = x.astype(np.float32)
+        for arr in (small, x[:, ::-1]):
+            with self.subTest(dtype=arr.dtype, strides=arr.strides):
+                self.assertEqual(
+                    "".join(utils._matrixText(arr, " ", 2)), (fmt * 3) % tuple(arr.flat)
+                )
+        y = np.array([[0.2, 0.8]])
+        with patch.object(defaults, "OUTPUT_FORMAT", "%.3e"):
+            self.assertEqual("".join(utils._matrixText(y, " ", 2)), "2.000e-01 8.000e-01\n")
 
 
 if __name__ == "__main__":

@@ -4,10 +4,41 @@
 
 # Shared genotype decoding, likelihood, and reproducible CV helpers
 
-from libc.stdint cimport uint8_t, uint64_t, uintptr_t
+from cpython.pycapsule cimport PyCapsule_GetName, PyCapsule_GetPointer
+from libc.stdint cimport int64_t, uint8_t, uint64_t, uintptr_t
 
 ctypedef uint8_t u8
 ctypedef float f32
+ctypedef double f64
+ctypedef fused real:
+    f32
+    f64
+
+ctypedef void (*dgemm32)(
+    char*, char*, int*, int*, int*, f64*, f64*, int*,
+    f64*, int*, f64*, f64*, int*
+) noexcept nogil
+ctypedef void (*dgemm64)(
+    char*, char*, int64_t*, int64_t*, int64_t*, f64*, f64*, int64_t*,
+    f64*, int64_t*, f64*, f64*, int64_t*
+) noexcept nogil
+ctypedef void (*sgemm32)(
+    char*, char*, int*, int*, int*, f32*, f32*, int*,
+    f32*, int*, f32*, f32*, int*
+) noexcept nogil
+ctypedef void (*sgemm64)(
+    char*, char*, int64_t*, int64_t*, int64_t*, f32*, f32*, int64_t*,
+    f32*, int64_t*, f32*, f32*, int64_t*
+) noexcept nogil
+
+
+### Store resolved Fortran BLAS entry points and threading capability
+cdef struct BlasApi:
+    dgemm32 d32
+    dgemm64 d64
+    sgemm32 s32
+    sgemm64 s64
+    bint parallel
 
 
 cdef extern from *:
@@ -15,204 +46,535 @@ cdef extern from *:
     #include <stddef.h>
     #include <stdint.h>
     #include <string.h>
+    #if defined(_MSC_VER) && defined(_M_X64)
+    #include <intrin.h>
+    #endif
+    #if defined(__AVX512F__) && defined(__AVX512BW__) && \
+            defined(__AVX512DQ__) && defined(__AVX512VL__) && \
+            defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    #define FM_AVX512 1
+    #define FM_AVX512_NATIVE 1
+    #define FM_TARGET_AVX512
+    #define fm_avx512 1
+    #elif defined(FASTMIXTURE2_DISPATCH) && \
+            (defined(__x86_64__) || defined(__i386__)) && \
+            (defined(__GNUC__) || defined(__clang__)) && \
+            !defined(__INTEL_COMPILER) && !defined(__NVCOMPILER)
+    #define FM_AVX512 1
+    #define FM_AVX512_NATIVE 0
+    #define FM_TARGET_AVX512 \
+        __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")))
+    static int fm_avx512 = 0;
+    #else
+    #define FM_AVX512 0
+    #define FM_AVX512_NATIVE 0
+    #define FM_TARGET_AVX512
+    #define fm_avx512 0
+    #endif
+    #if defined(__AVX2__) && (defined(__FMA__) || defined(_MSC_VER))
+    #define FM_AVX2_FMA 1
+    #define FM_AVX2_FMA_NATIVE 1
+    #define FM_TARGET_AVX2_FMA
+    #define fm_avx2_fma 1
+    #elif defined(FASTMIXTURE2_DISPATCH) && \
+            (defined(__x86_64__) || defined(__i386__)) && \
+            (defined(__GNUC__) || defined(__clang__)) && \
+            !defined(__INTEL_COMPILER) && !defined(__NVCOMPILER)
+    #define FM_AVX2_FMA 1
+    #define FM_AVX2_FMA_NATIVE 0
+    #define FM_TARGET_AVX2_FMA __attribute__((target("avx2,fma")))
+    static int fm_avx2_fma = 0;
+    #else
+    #define FM_AVX2_FMA 0
+    #define FM_AVX2_FMA_NATIVE 0
+    #define FM_TARGET_AVX2_FMA
+    #define fm_avx2_fma 0
+    #endif
     #if defined(__AVX2__)
     #define FM_AVX2 1
+    #define FM_AVX2_NATIVE 1
     #define FM_TARGET_AVX2
     #define fm_avx2 1
     #elif defined(FASTMIXTURE2_DISPATCH) && \
-            (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
+            (defined(__x86_64__) || defined(__i386__)) && \
+            (defined(__GNUC__) || defined(__clang__)) && \
+            !defined(__INTEL_COMPILER) && !defined(__NVCOMPILER)
     #define FM_AVX2 1
+    #define FM_AVX2_NATIVE 0
     #define FM_TARGET_AVX2 __attribute__((target("avx2")))
     static int fm_avx2 = 0;
     #else
     #define FM_AVX2 0
+    #define FM_AVX2_NATIVE 0
     #define FM_TARGET_AVX2
     #define fm_avx2 0
     #endif
-    #if FM_AVX2
-    #include <immintrin.h>
+    #if FM_AVX512 && !FM_AVX512_NATIVE
+    #define FM_DEF_AVX512(M) M(_avx512, FM_TARGET_AVX512)
+    #define FM_TRY_AVX512(FN, ...) if (fm_avx512) { FN##_avx512(__VA_ARGS__); break; }
+    #define FM_TRY_AVX512_RET(FN, ...) if (fm_avx512) return FN##_avx512(__VA_ARGS__);
+    #else
+    #define FM_DEF_AVX512(M)
+    #define FM_TRY_AVX512(FN, ...)
+    #define FM_TRY_AVX512_RET(FN, ...)
     #endif
-    #if defined(__aarch64__) || defined(__arm64__)
+    #if FM_AVX2_FMA && !FM_AVX2_FMA_NATIVE && !FM_AVX512_NATIVE
+    #define FM_DEF_AVX2_FMA(M) M(_avx2_fma, FM_TARGET_AVX2_FMA)
+    #define FM_TRY_AVX2_FMA(FN, ...) if (fm_avx2_fma) { FN##_avx2_fma(__VA_ARGS__); break; }
+    #define FM_TRY_AVX2_FMA_RET(FN, ...) if (fm_avx2_fma) return FN##_avx2_fma(__VA_ARGS__);
+    #else
+    #define FM_DEF_AVX2_FMA(M)
+    #define FM_TRY_AVX2_FMA(FN, ...)
+    #define FM_TRY_AVX2_FMA_RET(FN, ...)
+    #endif
+    #if FM_AVX2 && !FM_AVX2_NATIVE && !FM_AVX512_NATIVE
+    #define FM_DEF_AVX2(M) M(_avx2, FM_TARGET_AVX2)
+    #define FM_TRY_AVX2(FN, ...) if (fm_avx2) { FN##_avx2(__VA_ARGS__); break; }
+    #define FM_TRY_AVX2_RET(FN, ...) if (fm_avx2) return FN##_avx2(__VA_ARGS__);
+    #else
+    #define FM_DEF_AVX2(M)
+    #define FM_TRY_AVX2(FN, ...)
+    #define FM_TRY_AVX2_RET(FN, ...)
+    #endif
+    #define FM_INSTANTIATE_X86(M) FM_DEF_AVX512(M) FM_DEF_AVX2(M) M(_base, )
+    #define FM_INSTANTIATE_X86_FMA(M) \
+        FM_DEF_AVX512(M) FM_DEF_AVX2_FMA(M) FM_DEF_AVX2(M) M(_base, )
+    #define FM_DISPATCH_X86_VOID(FN, ...) do { \
+        FM_TRY_AVX512(FN, __VA_ARGS__) \
+        FM_TRY_AVX2(FN, __VA_ARGS__) \
+        FN##_base(__VA_ARGS__); \
+    } while (0)
+    #define FM_DISPATCH_X86_FMA_VOID(FN, ...) do { \
+        FM_TRY_AVX512(FN, __VA_ARGS__) \
+        FM_TRY_AVX2_FMA(FN, __VA_ARGS__) \
+        FM_TRY_AVX2(FN, __VA_ARGS__) \
+        FN##_base(__VA_ARGS__); \
+    } while (0)
+    #define FM_DISPATCH_X86_FMA_RET(FN, ...) do { \
+        FM_TRY_AVX512_RET(FN, __VA_ARGS__) \
+        FM_TRY_AVX2_FMA_RET(FN, __VA_ARGS__) \
+        FM_TRY_AVX2_RET(FN, __VA_ARGS__) \
+        return FN##_base(__VA_ARGS__); \
+    } while (0)
+    #if FM_AVX2
+    #if FM_AVX2_FMA && !FM_AVX2_FMA_NATIVE
+    #define FM_DEFINE_AVX2_FMA(M) M(_avx2, FM_TARGET_AVX2) M(_avx2_fma, FM_TARGET_AVX2_FMA)
+    #define FM_CALL_AVX2_FMA(FN, ...) \
+        (fm_avx2_fma ? FN##_avx2_fma(__VA_ARGS__) : FN##_avx2(__VA_ARGS__))
+    #else
+    #define FM_DEFINE_AVX2_FMA(M) M(_avx2, FM_TARGET_AVX2)
+    #define FM_CALL_AVX2_FMA(FN, ...) FN##_avx2(__VA_ARGS__)
+    #endif
+    #endif
+    #define PRO_MIN 1e-5
+    #define PRO_MAX (1.0 - 1e-5)
+    #if FM_AVX2 || FM_AVX512
+    #include <immintrin.h>
+
+    // Deinterleave contiguous float32 genotype-likelihood triplets without gathers
+    #define FM_GL_LOAD4(ptr, l0, l1, l2) do {                                        \
+        const float *_fm_g = (ptr);                                                  \
+        const __m128 _fm_x0 = _mm_loadu_ps(_fm_g);                                   \
+        const __m128 _fm_x1 = _mm_loadu_ps(_fm_g + 4);                               \
+        const __m128 _fm_x2 = _mm_loadu_ps(_fm_g + 8);                               \
+        const __m128 _fm_a0 = _mm_shuffle_ps(                                        \
+            _fm_x1, _fm_x2, _MM_SHUFFLE(2, 1, 3, 2));                                \
+        const __m128 _fm_b0 = _mm_shuffle_ps(                                        \
+            _fm_x0, _fm_x1, _MM_SHUFFLE(1, 0, 2, 1));                                \
+        (l0) = _mm_shuffle_ps(_fm_x0, _fm_a0, _MM_SHUFFLE(2, 0, 3, 0));              \
+        (l1) = _mm_shuffle_ps(_fm_b0, _fm_a0, _MM_SHUFFLE(3, 1, 2, 0));              \
+        (l2) = _mm_shuffle_ps(_fm_b0, _fm_x2, _MM_SHUFFLE(3, 0, 3, 1));              \
+    } while (0)
+
+    #define FM_GL_LOAD8(ptr, l0, l1, l2) do {                                        \
+        const float *_fm_g = (ptr);                                                  \
+        const __m256 _fm_x0 = _mm256_insertf128_ps(                                  \
+            _mm256_castps128_ps256(_mm_loadu_ps(_fm_g)),                             \
+            _mm_loadu_ps(_fm_g + 12), 1);                                            \
+        const __m256 _fm_x1 = _mm256_insertf128_ps(                                  \
+            _mm256_castps128_ps256(_mm_loadu_ps(_fm_g + 4)),                         \
+            _mm_loadu_ps(_fm_g + 16), 1);                                            \
+        const __m256 _fm_x2 = _mm256_insertf128_ps(                                  \
+            _mm256_castps128_ps256(_mm_loadu_ps(_fm_g + 8)),                         \
+            _mm_loadu_ps(_fm_g + 20), 1);                                            \
+        const __m256 _fm_a0 = _mm256_shuffle_ps(                                     \
+            _fm_x1, _fm_x2, _MM_SHUFFLE(2, 1, 3, 2));                                \
+        const __m256 _fm_b0 = _mm256_shuffle_ps(                                     \
+            _fm_x0, _fm_x1, _MM_SHUFFLE(1, 0, 2, 1));                                \
+        (l0) = _mm256_shuffle_ps(_fm_x0, _fm_a0, _MM_SHUFFLE(2, 0, 3, 0));           \
+        (l1) = _mm256_shuffle_ps(_fm_b0, _fm_a0, _MM_SHUFFLE(3, 1, 2, 0));           \
+        (l2) = _mm256_shuffle_ps(_fm_b0, _fm_x2, _MM_SHUFFLE(3, 0, 3, 1));           \
+    } while (0)
+    #endif
+
+    #if FM_AVX512
+    #define FM_GL_LOAD16(ptr, l0, l1, l2) do {                                       \
+        const float *_fm_g = (ptr);                                                  \
+        const __m512 _fm_x0 = _mm512_loadu_ps(_fm_g);                                \
+        const __m512 _fm_x1 = _mm512_loadu_ps(_fm_g + 16);                           \
+        const __m512 _fm_x2 = _mm512_loadu_ps(_fm_g + 32);                           \
+        const __m512i _fm_p0a = _mm512_setr_epi32(                                   \
+            0, 3, 6, 9, 12, 15, 18, 21, 24, 27, 30, 0, 0, 0, 0, 0);                  \
+        const __m512i _fm_p0b = _mm512_setr_epi32(                                   \
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 17, 20, 23, 26, 29);                   \
+        const __m512i _fm_p1a = _mm512_setr_epi32(                                   \
+            1, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 0, 0, 0, 0, 0);                 \
+        const __m512i _fm_p1b = _mm512_setr_epi32(                                   \
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 18, 21, 24, 27, 30);                   \
+        const __m512i _fm_p2a = _mm512_setr_epi32(                                   \
+            2, 5, 8, 11, 14, 17, 20, 23, 26, 29, 0, 0, 0, 0, 0, 0);                  \
+        const __m512i _fm_p2b = _mm512_setr_epi32(                                   \
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 19, 22, 25, 28, 31);                   \
+        (l0) = _mm512_permutex2var_ps(                                               \
+            _mm512_permutex2var_ps(_fm_x0, _fm_p0a, _fm_x1), _fm_p0b, _fm_x2);       \
+        (l1) = _mm512_permutex2var_ps(                                               \
+            _mm512_permutex2var_ps(_fm_x0, _fm_p1a, _fm_x1), _fm_p1b, _fm_x2);       \
+        (l2) = _mm512_permutex2var_ps(                                               \
+            _mm512_permutex2var_ps(_fm_x0, _fm_p2a, _fm_x1), _fm_p2b, _fm_x2);       \
+    } while (0)
+    #endif
+    #if (defined(__aarch64__) || defined(__arm64__)) && \
+            !defined(__AARCH64EB__) && \
+            !(defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
     #define FM_NEON 1
     #include <arm_neon.h>
     #else
     #define FM_NEON 0
     #endif
 
-    static inline int fm_simd_init(void) {
-        #if FM_AVX2 && !defined(__AVX2__)
-        __builtin_cpu_init();
-        fm_avx2 = __builtin_cpu_supports("avx2") != 0;
-        #endif
-        return fm_avx2 || FM_NEON;
-    }
+    #if defined(__GNUC__) || defined(__clang__)
+    #define FM_UNUSED __attribute__((unused))
+    #else
+    #define FM_UNUSED
+    #endif
+    #if defined(FASTMIXTURE2_DISPATCH) && \
+            (defined(__x86_64__) || defined(__i386__)) && \
+            (defined(__GNUC__) || defined(__clang__)) && \
+            !defined(__INTEL_COMPILER) && !defined(__NVCOMPILER)
+    #define FM_ALWAYS_INLINE inline __attribute__((always_inline))
+    #else
+    #define FM_ALWAYS_INLINE inline
+    #endif
 
-    #if FM_AVX2
-    static inline FM_TARGET_AVX2 ptrdiff_t fm_packed_center_avx2(
-            const uint8_t *row, float *out, ptrdiff_t n, float center) {
-        ptrdiff_t i = 0;
+    #if (FM_AVX2 && !FM_AVX2_NATIVE) \
+            || (FM_AVX2_FMA && !FM_AVX2_FMA_NATIVE) \
+            || (FM_AVX512 && !FM_AVX512_NATIVE)
+    #include <cpuid.h>
 
-        // Preserve FP32 subtraction and zero signs under fast-math
-        const __m128 t4 = _mm_blend_ps(
-            _mm_sub_ps(_mm_setr_ps(2.0f, 0.0f, 1.0f, 0.0f), _mm_set1_ps(center)),
-            _mm_setzero_ps(), 2);
-        const __m256 t8 = _mm256_insertf128_ps(_mm256_castps128_ps256(t4), t4, 1);
-        const __m256i sh0 = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
-        const __m256i sh1 = _mm256_setr_epi32(16, 18, 20, 22, 24, 26, 28, 30);
-        const __m256i mask = _mm256_set1_epi32(3);
-        for (; i + 16 <= n; i += 16) {
-            uint32_t b;
-            memcpy(&b, row + (i >> 2), sizeof(b));
-            const __m256i v = _mm256_set1_epi32(b);
-            const __m256i c0 = _mm256_and_si256(_mm256_srlv_epi32(v, sh0), mask);
-            const __m256i c1 = _mm256_and_si256(_mm256_srlv_epi32(v, sh1), mask);
-            _mm256_storeu_ps(out + i, _mm256_permutevar8x32_ps(t8, c0));
-            _mm256_storeu_ps(out + i + 8, _mm256_permutevar8x32_ps(t8, c1));
-        }
-        if (i + 8 <= n) {
-            uint16_t b;
-            memcpy(&b, row + (i >> 2), sizeof(b));
-            const __m256i c = _mm256_and_si256(
-                _mm256_srlv_epi32(_mm256_set1_epi32(b), sh0), mask);
-            _mm256_storeu_ps(out + i, _mm256_permutevar8x32_ps(t8, c));
-            i += 8;
-        }
-        return i;
+    // Read XCR0 without requiring -mxsave at compile time
+    static inline uint32_t fm_xgetbv0(void) {
+        uint32_t lo = 0, hi = 0;
+        __asm__ volatile(".byte 0x0f, 0x01, 0xd0" : "=a"(lo), "=d"(hi) : "c"(0));
+        return lo;
     }
     #endif
 
-    #if FM_NEON
-    static inline ptrdiff_t fm_packed_center_neon(
-            const uint8_t *row, float *out, ptrdiff_t n, float center) {
-        ptrdiff_t i = 0;
-        const float32x4_t d = {2.0f, 0.0f, 1.0f, 0.0f};
-        const int32x4_t sh = {0, -2, -4, -6};
-
-        // Preserve FP32 subtraction and zero signs under fast-math
-        const uint8x16_t t = vreinterpretq_u8_f32(vsetq_lane_f32(
-            0.0f, vsubq_f32(d, vdupq_n_f32(center)), 1));
-        for (; i + 4 <= n; i += 4) {
-            const uint32x4_t c = vandq_u32(
-                vshlq_u32(vdupq_n_u32(row[i >> 2]), sh), vdupq_n_u32(3));
-            const uint32x4_t ix = vorrq_u32(
-                vmulq_n_u32(c, 0x04040404), vdupq_n_u32(0x03020100));
-            vst1q_f32(out + i, vreinterpretq_f32_u8(
-                vqtbl1q_u8(t, vreinterpretq_u8_u32(ix))));
+    static inline FM_UNUSED int fm_simd_init(void) {
+        #if (FM_AVX2 && !FM_AVX2_NATIVE) \
+                || (FM_AVX2_FMA && !FM_AVX2_FMA_NATIVE) \
+                || (FM_AVX512 && !FM_AVX512_NATIVE)
+        unsigned int a = 0, b = 0, c = 0, d = 0;
+        __cpuid(0, a, b, c, d);
+        if (a >= 7) {
+            __cpuid(1, a, b, c, d);
+            const int osxsave = (c & (1U << 27)) != 0;
+            const int has_avx = (c & (1U << 28)) != 0;
+            const int has_fma = (c & (1U << 12)) != 0;
+            if (osxsave && has_avx) {
+                const uint32_t xcr0 = fm_xgetbv0();
+                const int os_avx = (xcr0 & 0x6U) == 0x6U;
+                const int os_avx512 = (xcr0 & 0xe6U) == 0xe6U;
+                __cpuid_count(7, 0, a, b, c, d);
+                const int has_avx2 = (b & (1U << 5)) != 0;
+                const int has_512 = (b & (1U << 16)) != 0
+                    && (b & (1U << 17)) != 0
+                    && (b & (1U << 30)) != 0
+                    && (b & (1U << 31)) != 0;
+                (void)has_fma;
+                (void)os_avx;
+                (void)os_avx512;
+                (void)has_avx2;
+                (void)has_512;
+                #if FM_AVX2 && !FM_AVX2_NATIVE
+                fm_avx2 = os_avx && has_avx2;
+                #endif
+                #if FM_AVX2_FMA && !FM_AVX2_FMA_NATIVE
+                fm_avx2_fma = os_avx && has_avx2 && has_fma;
+                #endif
+                #if FM_AVX512 && !FM_AVX512_NATIVE
+                fm_avx512 = os_avx && os_avx512 && has_avx2 && has_fma && has_512;
+                #endif
+            }
         }
-        return i;
-    }
-    #endif
-
-    static inline ptrdiff_t fm_packed_center(
-            const uint8_t *row, float *out, ptrdiff_t n, float center) {
-        #if FM_AVX2
-        if (fm_avx2) return fm_packed_center_avx2(row, out, n, center);
-        #elif FM_NEON
-        return fm_packed_center_neon(row, out, n, center);
         #endif
+        return fm_avx512 || fm_avx2_fma || fm_avx2 || FM_NEON;
+    }
+
+    #ifdef __APPLE__
+    #include <dlfcn.h>
+    #include <pthread.h>
+
+    static int (*fm_apple_get_fn)(void) = NULL;
+    static int (*fm_apple_set_fn)(int) = NULL;
+
+    static void fm_apple_blas_once(void) {
+        void *lib = dlopen(
+            "/System/Library/Frameworks/Accelerate.framework/Accelerate",
+            RTLD_LAZY | RTLD_LOCAL);
+        if (lib == NULL) return;
+        int (*get_fn)(void) = (int (*)(void))dlsym(lib, "BLASGetThreading");
+        int (*set_fn)(int) = (int (*)(int))dlsym(lib, "BLASSetThreading");
+        if (get_fn != NULL && set_fn != NULL) {
+            fm_apple_get_fn = get_fn;
+            fm_apple_set_fn = set_fn;
+        } else {
+            dlclose(lib);
+        }
+    }
+
+    // Accelerate stores its BLAS threading mode on each calling thread
+    static inline FM_UNUSED int fm_blas_ctrl(int op, int val) {
+        static pthread_once_t once = PTHREAD_ONCE_INIT;
+        if (op == 0) {
+            pthread_once(&once, fm_apple_blas_once);
+            return fm_apple_get_fn != NULL && fm_apple_set_fn != NULL;
+        }
+        if (op == 1) {
+            if (fm_apple_get_fn == NULL || fm_apple_set_fn == NULL) return -1;
+            const int old = fm_apple_get_fn();
+            return fm_apple_set_fn(1) == 0 ? old : -1;
+        }
+        if (val >= 0 && fm_apple_set_fn != NULL) fm_apple_set_fn(val);
         return 0;
     }
 
-    #if FM_AVX2
-    static inline FM_TARGET_AVX2 ptrdiff_t fm_packed_center64_avx2(
-            const uint8_t *row, double *out, ptrdiff_t n, float center) {
-        ptrdiff_t i = 0;
+    static inline FM_UNUSED int fm_blas_init(void) { return fm_blas_ctrl(0, 0); }
+    static inline FM_UNUSED int fm_blas_serial(void) { return fm_blas_ctrl(1, 0); }
+    static inline FM_UNUSED void fm_blas_restore(int old) { (void)fm_blas_ctrl(2, old); }
+    static inline FM_UNUSED void fm_blas_set_mkl(uintptr_t ptr) { (void)ptr; }
+    #else
+    typedef int (*fm_mkl_local_fn)(int);
+    static fm_mkl_local_fn fm_mkl_local = NULL;
 
-        // Widen the same FP32 lookup used by SVD
-        const __m128 t4 = _mm_blend_ps(
-            _mm_sub_ps(_mm_setr_ps(2.0f, 0.0f, 1.0f, 0.0f), _mm_set1_ps(center)),
-            _mm_setzero_ps(), 2);
-        const __m256 t8 = _mm256_insertf128_ps(_mm256_castps128_ps256(t4), t4, 1);
-        const __m256i sh0 = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
-        const __m256i sh1 = _mm256_setr_epi32(16, 18, 20, 22, 24, 26, 28, 30);
-        const __m256i mask = _mm256_set1_epi32(3);
-        for (; i + 16 <= n; i += 16) {
-            uint32_t b;
-            memcpy(&b, row + (i >> 2), sizeof(b));
-            const __m256i v = _mm256_set1_epi32(b);
-            const __m256 a = _mm256_permutevar8x32_ps(t8,
-                _mm256_and_si256(_mm256_srlv_epi32(v, sh0), mask));
-            const __m256 c = _mm256_permutevar8x32_ps(t8,
-                _mm256_and_si256(_mm256_srlv_epi32(v, sh1), mask));
-            _mm256_storeu_pd(out + i, _mm256_cvtps_pd(_mm256_castps256_ps128(a)));
-            _mm256_storeu_pd(out + i + 4, _mm256_cvtps_pd(_mm256_extractf128_ps(a, 1)));
-            _mm256_storeu_pd(out + i + 8, _mm256_cvtps_pd(_mm256_castps256_ps128(c)));
-            _mm256_storeu_pd(out + i + 12, _mm256_cvtps_pd(_mm256_extractf128_ps(c, 1)));
-        }
-        if (i + 8 <= n) {
-            uint16_t b;
-            memcpy(&b, row + (i >> 2), sizeof(b));
-            const __m256 a = _mm256_permutevar8x32_ps(t8, _mm256_and_si256(
-                _mm256_srlv_epi32(_mm256_set1_epi32(b), sh0), mask));
-            _mm256_storeu_pd(out + i, _mm256_cvtps_pd(_mm256_castps256_ps128(a)));
-            _mm256_storeu_pd(out + i + 4, _mm256_cvtps_pd(_mm256_extractf128_ps(a, 1)));
-            i += 8;
-        }
-        return i;
+    // Serialize Intel MKL on every OpenMP worker thread when linked against another runtime
+    static inline FM_UNUSED void fm_blas_set_mkl(uintptr_t ptr) {
+        fm_mkl_local_fn fn = NULL;
+        memcpy(&fn, &ptr, sizeof(fn));
+        fm_mkl_local = fn;
+    }
+
+    static inline FM_UNUSED int fm_blas_init(void) { return 1; }
+    static inline FM_UNUSED int fm_blas_serial(void) {
+        return fm_mkl_local != NULL ? fm_mkl_local(1) : -1;
+    }
+    static inline FM_UNUSED void fm_blas_restore(int old) {
+        if (old >= 0 && fm_mkl_local != NULL) (void)fm_mkl_local(old);
     }
     #endif
 
-    #if FM_NEON
-    static inline ptrdiff_t fm_packed_center64_neon(
-            const uint8_t *row, double *out, ptrdiff_t n, float center) {
-        ptrdiff_t i = 0;
-        const float32x4_t d = {2.0f, 0.0f, 1.0f, 0.0f};
-        const int32x4_t sh = {0, -2, -4, -6};
-        const uint8x16_t t = vreinterpretq_u8_f32(vsetq_lane_f32(
-            0.0f, vsubq_f32(d, vdupq_n_f32(center)), 1));
-        for (; i + 4 <= n; i += 4) {
-            const uint32x4_t c = vandq_u32(
-                vshlq_u32(vdupq_n_u32(row[i >> 2]), sh), vdupq_n_u32(3));
-            const uint32x4_t ix = vorrq_u32(
-                vmulq_n_u32(c, 0x04040404), vdupq_n_u32(0x03020100));
-            const float32x4_t a = vreinterpretq_f32_u8(
-                vqtbl1q_u8(t, vreinterpretq_u8_u32(ix)));
-            vst1q_f64(out + i, vcvt_f64_f32(vget_low_f32(a)));
-            vst1q_f64(out + i + 2, vcvt_f64_f32(vget_high_f32(a)));
-        }
-        return i;
+    static inline FM_UNUSED void fm_barrier(void) {
+        #pragma omp barrier
     }
-    #endif
 
-    static inline void fm_packed_center64(
-            const uint8_t *row, double *out, ptrdiff_t n, float center) {
-        ptrdiff_t i = 0;
-        #if FM_AVX2
-        if (fm_avx2) i = fm_packed_center64_avx2(row, out, n, center);
-        #elif FM_NEON
-        i = fm_packed_center64_neon(row, out, n, center);
+    // Read raw IEEE-754 bits across an optimizer barrier so -ffast-math cannot fold NaN/Inf
+    static inline FM_UNUSED uint64_t fm_double_bits(double x) {
+        #if defined(__GNUC__) || defined(__clang__)
+        uint64_t bits;
+        memcpy(&bits, &x, sizeof(bits));
+        __asm__("" : "+r"(bits));
+        return bits;
+        #else
+        union { double d; uint64_t u; } v;
+        v.d = x;
+        return *(const volatile uint64_t *)&v.u;
         #endif
-        if (i < n) {
-            // Round the scalar lookup in FP32 before widening
-            volatile float zero = 0.0f;
-            const float t[4] = {2.0f - center, 0.0f, 1.0f - center, zero - center};
-            const double d[4] = {t[0], t[1], t[2], t[3]};
-            for (; i + 4 <= n; i += 4) {
-                const uint8_t b = row[i >> 2];
-                out[i] = d[b & 3];
-                out[i + 1] = d[(b >> 2) & 3];
-                out[i + 2] = d[(b >> 4) & 3];
-                out[i + 3] = d[b >> 6];
-            }
-            for (; i < n; ++i)
-                out[i] = d[(row[i >> 2] >> ((i & 3) << 1)) & 3];
-        }
     }
 
-    static inline uint64_t fm_fold_reduce(
+    // Inspect IEEE-754 exponent bits so NaN and Inf checks survive -ffast-math
+    static inline FM_UNUSED int fm_isfinite64(double x) {
+        return (fm_double_bits(x) & UINT64_C(0x7ff0000000000000))
+            != UINT64_C(0x7ff0000000000000);
+    }
+
+    static inline FM_UNUSED uint64_t fm_fold_reduce(
             uint64_t value, uint64_t folds) {
     #if defined(__SIZEOF_INT128__)
         return (uint64_t)(((__uint128_t)value * folds) >> 64);
+    #elif defined(_MSC_VER) && defined(_M_X64)
+        unsigned __int64 hi = 0;
+        (void)_umul128(value, folds, &hi);
+        return (uint64_t)hi;
     #else
-        return value % folds;
+        const uint64_t a0 = value & UINT64_C(0xffffffff), a1 = value >> 32;
+        const uint64_t b0 = folds & UINT64_C(0xffffffff), b1 = folds >> 32;
+        const uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+        const uint64_t mid = (p00 >> 32) + (p01 & UINT64_C(0xffffffff))
+            + (p10 & UINT64_C(0xffffffff));
+        return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
     #endif
     }
 
+    // Return a quiet NaN that -ffast-math cannot fold away
+    static inline FM_UNUSED double fm_qnan(void) {
+        uint64_t bits = UINT64_C(0x7ff8000000000000);
+        #if defined(__GNUC__) || defined(__clang__)
+        __asm__("" : "+r"(bits));
+        #else
+        const volatile uint64_t v = bits;
+        bits = v;
+        #endif
+        double x;
+        memcpy(&x, &bits, sizeof(x));
+        return x;
+    }
+
+    // Return posterior float64 EM weights at one frequency and complement
+    static inline FM_UNUSED void fm_em_gl_ratio(
+            const float *gl, double h, double u, double *a, double *b) {
+        const double l0 = gl[0], l1 = gl[1], l2 = gl[2];
+        const double w1 = 2.0 * l1 * h * u, w2 = l2 * h * h;
+        const double den = l0 * u * u + w1 + w2;
+        if (den < 1e-300) {
+            const double d = (w1 + 2.0 * w2) / 1e-300;
+            *a = d / h;
+            *b = (2.0 - d) / u;
+        } else {
+            const double inv = 2.0 / den;
+            *a = (l1 * u + l2 * h) * inv;
+            *b = (l0 * u + l1 * h) * inv;
+        }
+    }
+
     """
+    const f64 PRO_MIN
+    const f64 PRO_MAX
     int fm_simd_init() noexcept nogil
+    int fm_blas_init() noexcept nogil
+    int fm_blas_serial() noexcept nogil
+    void fm_blas_restore(int) noexcept nogil
+    void fm_blas_set_mkl(uintptr_t) noexcept nogil
+    void fm_barrier() noexcept nogil
+    int fm_isfinite64(double) noexcept nogil
+    double fm_qnan() noexcept nogil
     uint64_t fm_fold_reduce(uint64_t, uint64_t) noexcept nogil
-    Py_ssize_t fm_packed_center(const u8*, f32*, Py_ssize_t, f32) noexcept nogil
-    void fm_packed_center64(const u8*, double*, Py_ssize_t, f32) noexcept nogil
+    void fm_em_gl_ratio(const f32*, double, double, double*, double*) noexcept nogil
+
+
+### Bind SciPy Fortran BLAS symbols once per native module
+cdef inline void bindBlas(BlasApi* api) except *:
+    if api.d32 != NULL or api.d64 != NULL:
+        return
+    import ctypes
+    import scipy
+    from scipy.linalg import cython_blas
+
+    cdef:
+        const char* d_name
+        const char* s_name
+        void* d_ptr
+        void* s_ptr
+        bint ilp64 = False
+        bint has_blas_ctrl = False
+
+    cap = cython_blas.__pyx_capi__["dgemm"]
+    single = cython_blas.__pyx_capi__["sgemm"]
+    d_name = PyCapsule_GetName(cap)
+    s_name = PyCapsule_GetName(single)
+    d_ptr = PyCapsule_GetPointer(cap, d_name)
+    s_ptr = PyCapsule_GetPointer(single, s_name)
+    if d_ptr == NULL or s_ptr == NULL:
+        raise RuntimeError("SciPy cython_blas entry points are unavailable")
+
+    # Detect ILP64 ABI directly from the Cython capsule signature before consulting metadata
+    sig = d_name.decode("ascii", "ignore") if d_name != NULL else ""
+    info = {}
+    try:
+        cfg = scipy.show_config(mode="dicts")
+        if isinstance(cfg, dict):
+            info = cfg.get("Build Dependencies", {}).get("blas", {}) or {}
+    except Exception:
+        info = {}
+    if "(" in sig and ")" in sig:
+        args = sig.split("(", 1)[1].split(")", 1)[0].split(",")
+        arg = args[2].replace(" ", "") if len(args) >= 3 else ""
+        if arg in ("int*", "int32_t*"):
+            ilp64 = False
+        elif "64" in arg or "long" in arg:
+            ilp64 = True
+        else:
+            ilp64 = bool(info.get("cython blas ilp64", False))
+    else:
+        ilp64 = bool(info.get("cython blas ilp64", False))
+
+    try:
+        from threadpoolctl import ThreadpoolController
+
+        ctrl = ThreadpoolController()
+        for p in ctrl.lib_controllers:
+            if p.user_api == "blas":
+                has_blas_ctrl = True
+                if p.internal_api == "mkl":
+                    fn = getattr(p.dynlib, "MKL_Set_Num_Threads_Local", None)
+                    if fn is not None:
+                        fm_blas_set_mkl(<uintptr_t>ctypes.cast(fn, ctypes.c_void_p).value)
+    except Exception:
+        pass
+
+    if ilp64:
+        api.d64 = <dgemm64>d_ptr
+        api.s64 = <sgemm64>s_ptr
+    else:
+        api.d32 = <dgemm32>d_ptr
+        api.s32 = <sgemm32>s_ptr
+    api.parallel = fm_blas_init() != 0 or has_blas_ctrl
+
+
+### Multiply row-major matrices through the portable Fortran BLAS binding
+cdef inline void blasGemm(
+        const BlasApi* api, char ta, char tb, int m, int n, int k,
+        const real* a, int lda, const real* b, int ldb,
+        real beta, real* c, int ldc
+    ) noexcept nogil:
+    cdef:
+        real one = 1.0
+        int64_t m64 = m, n64 = n, k64 = k
+        int64_t la64 = lda, lb64 = ldb, lc64 = ldc
+    if real is f64:
+        if api.d32 != NULL:
+            api.d32(&tb, &ta, &n, &m, &k, &one, <f64*>b, &ldb, <f64*>a, &lda, &beta, c, &ldc)
+        else:
+            api.d64(
+                &tb, &ta, &n64, &m64, &k64, &one,
+                <f64*>b, &lb64, <f64*>a, &la64, &beta, c, &lc64
+            )
+    else:
+        if api.s32 != NULL:
+            api.s32(&tb, &ta, &n, &m, &k, &one, <f32*>b, &ldb, <f32*>a, &lda, &beta, c, &ldc)
+        else:
+            api.s64(
+                &tb, &ta, &n64, &m64, &k64, &one,
+                <f32*>b, &lb64, <f32*>a, &la64, &beta, c, &lc64
+            )
+
+
+### Clamp one allele frequency to the interior of the unit interval
+cdef inline f64 clampP(const f64 val) noexcept nogil:
+    return min(max(val, PRO_MIN), PRO_MAX)
+
+
+### Clamp one float32 allele frequency to the interior of the unit interval
+cdef inline f32 clampP32(const f32 val) noexcept nogil:
+    return min(max(val, <f32>1e-5), <f32>(1.0 - 1e-5))
+
+
+### Compute one inner product between marker and sample factors
+cdef inline f64 dotRow(const f64* p, const f64* q, const int K) noexcept nogil:
+    cdef:
+        int k
+        f64 h = 0.0
+    for k in range(K):
+        h += p[k] * q[k]
+    return h
 
 
 ### Decode one PLINK two-bit genotype code
@@ -258,7 +620,7 @@ cdef inline bint heldOut(
         const Py_ssize_t j, const Py_ssize_t i, const Py_ssize_t N,
         const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
     ) noexcept nogil:
-    return entryFold(j * N + i, seed, folds) == fold
+    return entryFold(<uint64_t>j * <uint64_t>N + <uint64_t>i, seed, folds) == fold
 
 
 ### Resolve one packed row without changing the numerical kernels

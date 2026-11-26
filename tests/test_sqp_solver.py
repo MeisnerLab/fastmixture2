@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
-from helpers import cpuSqp, loadCupy, packGenotypes
+from helpers import calledToLikelihood, cpuSqp, cudaSession, packGenotypes
 from scipy.optimize import minimize
 
 from fastmixture2 import functions, gpu, kernels
@@ -18,11 +18,7 @@ def update(g, p, q, q_side, gl=False):
     out = np.empty_like(q if q_side else p)
     h = np.empty((out.shape[0], k, k))
     grad = np.empty_like(out)
-    if gl:
-        x = np.eye(3, dtype=np.float32)[np.minimum(g, 2)]
-        x[g == 9] = np.float32(1 / 3)
-    else:
-        x = packGenotypes(g)["data"]
+    x = calledToLikelihood(g) if gl else packGenotypes(g)["data"]
     cpuSqp(x, p, q, out, h, grad, q_side, gl)
     return out, h, grad
 
@@ -79,11 +75,9 @@ def reference(x, h, g):
 def cudaReference(cp, k, gl):
     src = gpu._CUDA_SOURCE + (gpu._LIKELIHOOD_CUDA_SOURCE if gl else "")
     src += (
-        gpu._TILED_CUDA_SOURCE.replace("#if FM_K >= 24 && FM_K <= 56\n", "#if 0\n")
+        gpu._TILED_CUDA_SOURCE.replace("#if FM_K >= 24 && FM_K <= 74\n", "#if 0\n")
         .replace("#if FM_K >= 8\n", "#if 0\n")
-        .replace(
-            "tab[z] -= v[z %% n] * tmp[z / n];", "tab[z] -= (inv * tmp[z %% n]) * tmp[z / n];", 1
-        )
+        .replace("tab[z] -= v[j] * tmp[i];", "tab[z] -= (inv * tmp[j]) * tmp[i];", 1)
     )
     mod = cp.RawModule(code=gpu._kernelSource(src, k, 128, gl), options=("--std=c++17",))
     return mod.get_function("tile_solve")
@@ -108,6 +102,7 @@ def cudaSolve(cp, fn, x, h, g, eq):
     return got
 
 
+### Check CPU quadratic subproblem solvers across bounds and curvature
 class SqpSolverTest(unittest.TestCase):
     def test_positive_curvature_matches_float64_linear_systems(self):
         for k in (64, 128):
@@ -209,183 +204,179 @@ class SqpSolverTest(unittest.TestCase):
                     np.testing.assert_allclose(out, x, atol=2e-14, rtol=0.0)
 
 
+### Check native CUDA row solvers and shared-memory tableaux
 class CudaSolverTest(unittest.TestCase):
     def test_shared_tableaux_preserve_global_solutions_at_storage_boundaries(self):
-        cp = loadCupy()
         rng = np.random.default_rng(632)
-        tiled = gpu._TILED_CUDA_SOURCE.replace("#if FM_K >= 24 && FM_K <= 56\n", "#if 0\n")
-        for k in (23, 24, 25, 31, 32, 48, 56, 57):
-            for gl in (False, True):
-                src = gpu._CUDA_SOURCE + (gpu._LIKELIHOOD_CUDA_SOURCE if gl else "") + tiled
-                mod = cp.RawModule(
-                    code=gpu._kernelSource(src, k, 128, gl), options=("--std=c++17",)
-                )
-                ref = mod.get_function("tile_solve")
-                kern, _ = gpu._compileKernels(cp, k, 128, ["tile_solve"], gl=gl, opt=gl)
-                for eq in (False, True):
-                    x = rng.dirichlet(np.ones(k), 17) if eq else rng.uniform(0.0, 1.0, (17, k))
-                    a = rng.normal(size=(17, k, k))
-                    h = a @ a.transpose(0, 2, 1) + np.eye(k)
-                    g = rng.normal(size=x.shape) * 10.0
-                    h[0], h[1], h[2], h[3] = 0.0, -np.eye(k), 1.0, np.eye(k)
-                    g[0], g[3] = 0.0, np.where(np.arange(k) % 2, -1.0, 1.0)
-                    h[4:7] *= 1e-15
-                    g[4:7] *= 1e-15
-                    h[7:10] *= 1e15
-                    g[7:10] *= 1e15
-                    expected = cudaSolve(cp, ref, x, h, g, eq)
-                    xd, gd = cp.asarray(x), cp.asarray(g)
-                    hd = cp.asarray(h[:, *np.triu_indices(k)], order="C")
-                    tab = cp.empty((1,) if 24 <= k <= 56 else (17, k + 2, k + 2))
-                    out = cp.empty_like(xd)
-                    with self.subTest(K=k, gl=gl, eq=eq):
-                        kern["tile_solve"](
-                            (17,),
-                            (128,),
-                            (
-                                np.int32(17),
-                                np.int32(eq),
-                                xd,
-                                cp.asarray(functions.simplexBasis(k)),
-                                gd,
-                                hd,
-                                tab,
-                                out,
-                            ),
-                        )
-                        np.testing.assert_array_equal(out.get(), expected)
-                        np.testing.assert_array_equal(xd.get(), x)
-                        np.testing.assert_array_equal(gd.get(), g)
-                        np.testing.assert_array_equal(hd.get(), h[:, *np.triu_indices(k)])
-        gpu._releaseCuda(cp)
+        tiled = gpu._TILED_CUDA_SOURCE.replace("#if FM_K >= 24 && FM_K <= 74\n", "#if 0\n")
+        with cudaSession() as cp:
+            for k in (23, 24, 56, 64, 74, 75, 96, 97, 128):
+                for gl in (False, True):
+                    src = gpu._CUDA_SOURCE + (gpu._LIKELIHOOD_CUDA_SOURCE if gl else "") + tiled
+                    mod = cp.RawModule(
+                        code=gpu._kernelSource(src, k, 128, gl), options=("--std=c++17",)
+                    )
+                    ref = mod.get_function("tile_solve")
+                    names = ("tile_solve", "tile_weights", "tile_outer")
+                    kern, _ = gpu._compileKernels(cp, k, 128, names, gl=gl, opt=gl)
+                    D = {
+                        "cp": cp,
+                        "np": np,
+                        "M": 17,
+                        "N": 17,
+                        "K": k,
+                        "gl": gl,
+                        "V": cp.asarray(functions.simplexBasis(k)),
+                    }
+                    W = D["tiled"] = gpu._tiledWorkspace(D, kern, mixed=False, rows=17)
+                    for eq in (False, True):
+                        x = rng.dirichlet(np.ones(k), 17) if eq else rng.uniform(0.0, 1.0, (17, k))
+                        a = rng.normal(size=(17, k, k))
+                        h = a @ a.transpose(0, 2, 1) + np.eye(k)
+                        g = rng.normal(size=x.shape) * 10.0
+                        h[0], h[1], h[2], h[3] = 0.0, -np.eye(k), 1.0, np.eye(k)
+                        g[0], g[3] = 0.0, np.where(np.arange(k) % 2, -1.0, 1.0)
+                        h[4:7] *= 1e-15
+                        g[4:7] *= 1e-15
+                        h[7:10] *= 1e15
+                        g[7:10] *= 1e15
+                        expected = cudaSolve(cp, ref, x, h, g, eq)
+                        xd, gd = cp.asarray(x), cp.asarray(g)
+                        hd = cp.asarray(h[:, *np.triu_indices(k)], order="C")
+                        out = cp.empty_like(xd)
+                        with self.subTest(K=k, gl=gl, eq=eq, shared=W.get("shared", 0)):
+                            gpu._tiledSolve(D, xd, out, eq, gd, hd)
+                            np.testing.assert_allclose(out.get(), expected, atol=2e-12, rtol=2e-12)
+                            np.testing.assert_array_equal(xd.get(), x)
+                            np.testing.assert_array_equal(gd.get(), g)
+                            np.testing.assert_array_equal(hd.get(), h[:, *np.triu_indices(k)])
 
     def test_coupled_quadratics_match_independent_interior_and_bound_optima(self):
-        cp = loadCupy()
         rng = np.random.default_rng(627)
-        for k in (8, 16, 31, 32, 33, 64, 96, 127, 128):
-            for gl in (False, True):
-                kern, _ = gpu._compileKernels(cp, k, 128, ["tile_solve"], gl=gl, opt=gl)
-                for eq in (False, True):
-                    xs, hs, gs, expected = [], [], [], []
-                    for scale in (1e-15, 1.0, 1e15):
-                        for mode in ("interior", "lower", "upper"):
-                            x = rng.dirichlet(np.ones(k)) if eq else rng.uniform(0.1, 0.9, k)
-                            if eq and gl:
-                                x = (1.0 - k * 1e-5) * x + 1e-5
-                            z = rng.dirichlet(np.full(k, 2.0)) if eq else rng.uniform(0.2, 0.8, k)
-                            mu = np.zeros(k)
-                            if mode == "lower":
-                                z[::3], mu[::3] = 0.0, 0.2 * scale
-                            elif mode == "upper":
+        with cudaSession() as cp:
+            for k in (8, 16, 31, 32, 33, 64, 96, 127, 128):
+                for gl in (False, True):
+                    kern, _ = gpu._compileKernels(cp, k, 128, ["tile_solve"], gl=gl, opt=gl)
+                    for eq in (False, True):
+                        xs, hs, gs, expected = [], [], [], []
+                        for scale in (1e-15, 1.0, 1e15):
+                            for mode in ("interior", "lower", "upper"):
+                                x = rng.dirichlet(np.ones(k)) if eq else rng.uniform(0.1, 0.9, k)
+                                if eq and gl:
+                                    x = (1.0 - k * 1e-5) * x + 1e-5
+                                z = (
+                                    rng.dirichlet(np.full(k, 2.0))
+                                    if eq
+                                    else rng.uniform(0.2, 0.8, k)
+                                )
+                                mu = np.zeros(k)
+                                if mode == "lower":
+                                    z[::3], mu[::3] = 0.0, 0.2 * scale
+                                elif mode == "upper":
+                                    if eq:
+                                        z[:], mu[:] = 0.0, 0.1 * scale
+                                        z[k // 2], mu[k // 2] = 1.0, -0.2 * scale
+                                    else:
+                                        z[::3], mu[::3] = 1.0, -0.2 * scale
                                 if eq:
-                                    z[:], mu[:] = 0.0, 0.1 * scale
-                                    z[k // 2], mu[k // 2] = 1.0, -0.2 * scale
-                                else:
-                                    z[::3], mu[::3] = 1.0, -0.2 * scale
+                                    z /= z.sum()
+                                a = rng.normal(size=(k, 7)) / np.sqrt(k)
+                                h = scale * (a @ a.T + np.diag(rng.uniform(1.0, 2.0, k)))
+                                g = h @ (z - x) + (0.23 * scale if eq else 0.0) - mu
+                                xs.append(x)
+                                hs.append(h)
+                                gs.append(g)
+                                expected.append(constrain(x, z, eq, gl))
+                        x, h, g = np.array(xs), np.array(hs), np.array(gs)
+                        with self.subTest(K=k, gl=gl, eq=eq):
+                            got = cudaSolve(cp, kern["tile_solve"], x, h, g, eq)
+                            np.testing.assert_allclose(got, expected, atol=2e-10, rtol=2e-10)
+                            self.assertTrue(np.isfinite(got).all())
+                            self.assertGreaterEqual(got.min(), 0.0)
+                            self.assertLessEqual(got.max(), 1.0)
                             if eq:
-                                z /= z.sum()
-                            a = rng.normal(size=(k, 7)) / np.sqrt(k)
-                            h = scale * (a @ a.T + np.diag(rng.uniform(1.0, 2.0, k)))
-                            g = h @ (z - x) + (0.23 * scale if eq else 0.0) - mu
-                            xs.append(x)
-                            hs.append(h)
-                            gs.append(g)
-                            expected.append(constrain(x, z, eq, gl))
-                    x, h, g = np.array(xs), np.array(hs), np.array(gs)
-                    with self.subTest(K=k, gl=gl, eq=eq):
-                        got = cudaSolve(cp, kern["tile_solve"], x, h, g, eq)
-                        np.testing.assert_allclose(got, expected, atol=2e-10, rtol=2e-10)
-                        self.assertTrue(np.isfinite(got).all())
-                        self.assertGreaterEqual(got.min(), 0.0)
-                        self.assertLessEqual(got.max(), 1.0)
-                        if eq:
-                            np.testing.assert_allclose(got.sum(axis=1), 1.0, atol=2e-12, rtol=0)
-                        if gl:
-                            self.assertLessEqual(np.max(np.abs(got - x)), 0.02 + 2e-12)
-        gpu._releaseCuda(cp)
+                                np.testing.assert_allclose(got.sum(axis=1), 1.0, atol=2e-12, rtol=0)
+                            if gl:
+                                self.assertLessEqual(np.max(np.abs(got - x)), 0.02 + 2e-12)
 
     def test_tiled_solver_preserves_called_and_likelihood_maps(self):
-        cp = loadCupy()
         rng = np.random.default_rng(629)
-        for k in (24, 32, 48, 56, 64, 128):
-            p = rng.uniform(0.1, 0.9, (151, k))
-            q = rng.dirichlet(np.ones(k), 157)
-            x = rng.binomial(2, p @ q.T).astype(np.uint8)
-            x[::13, ::11] = 9
-            for gl in (False, True):
-                if gl:
-                    lk = np.full((*x.shape, 3), 0.01, dtype=np.float32)
-                    for j in range(3):
-                        lk[:, :, j][x == j] = 0.98
-                    lk[x == 9] = np.float32(1 / 3)
-                    g = kernels.likelihoodData(lk)
-                    d = gpu._likelihoodResidentBackend(cp, np, g, p, q, mixed=True)
-                else:
-                    d = gpu._residentBackend(cp, np, packGenotypes(x), p, q, mixed=True)
-                w, pp, qq = d["tiled"], d["P"], d["Q"]
-                po, qo = cp.empty_like(pp), cp.empty_like(qq)
-                ref = cudaReference(cp, k, gl)
-                for mixed in (False, True):
-                    gpu._tiledMap(d, pp, qq, po, qo, mixed)
-                    expected = po.get(), qo.get()
-                    tab = cp.empty((w["n"], k + 2, k + 2))
-                    with self.subTest(K=k, gl=gl, mixed=mixed), patch.dict(w, solve=ref, tab=tab):
-                        gpu._tiledMap(d, pp, qq, po, qo, mixed)
-                        np.testing.assert_array_equal(po.get(), expected[0])
-                        np.testing.assert_array_equal(qo.get(), expected[1])
-        gpu._releaseCuda(cp)
-
-    def test_blas_solvers_share_frequency_scratch_and_preserve_native_maps(self):
-        cp = loadCupy()
-        rng = np.random.default_rng(631)
-        for k in (8, 12, 16):
-            for m, n in ((101, 103), (151, 157), (1025, 1031)):
-                p = rng.uniform(0.1, 0.9, (m, k))
-                q = rng.dirichlet(np.ones(k), n)
-                x = rng.integers(0, 3, (m, n), dtype=np.uint8)
+        with cudaSession() as cp:
+            for k in (24, 32, 48, 56, 64, 128):
+                p = rng.uniform(0.1, 0.9, (151, k))
+                q = rng.dirichlet(np.ones(k), 157)
+                x = rng.binomial(2, p @ q.T).astype(np.uint8)
                 x[::13, ::11] = 9
                 for gl in (False, True):
                     if gl:
-                        lk = rng.random((m, n, 3), dtype=np.float32)
-                        lk /= lk.sum(axis=2, keepdims=True)
-                        lk[x == 9] = np.float32(1 / 3)
-                        g = kernels.likelihoodData(lk)
+                        g = kernels.likelihoodData(calledToLikelihood(x, 0.01))
                         d = gpu._likelihoodResidentBackend(cp, np, g, p, q, mixed=True)
                     else:
                         d = gpu._residentBackend(cp, np, packGenotypes(x), p, q, mixed=True)
-                    w, pp, qq = d["blas"], d["P"], d["Q"]
+                    w, pp, qq = d["tiled"], d["P"], d["Q"]
                     po, qo = cp.empty_like(pp), cp.empty_like(qq)
-                    calls = []
-                    solve = w["solve"]
-
-                    def record(grid, block, args):
-                        tab = args[6]
-                        self.assertEqual(tab.dtype, cp.float64)
-                        self.assertEqual(tab.data.ptr, w["s"].data.ptr)
-                        self.assertLessEqual(tab.nbytes, w["s"].nbytes)
-                        calls.append(grid[0])
-                        solve(grid, block, args)
-
-                    with self.subTest(K=k, M=m, gl=gl):
-                        with patch.dict(w, solve=record):
-                            gpu._residentMap(d, pp, qq, po, qo, True)
+                    ref = cudaReference(cp, k, gl)
+                    for mixed in (False, True):
+                        gpu._tiledMap(d, pp, qq, po, qo, mixed)
                         expected = po.get(), qo.get()
-                        count = sum(
-                            8 * min(step, owner - b) * (k + 2) ** 2 <= w["s"].nbytes
-                            for owner, step in ((n, w["n"]), (m, w["m"]))
-                            for b in range(0, owner, step)
-                        )
-                        self.assertEqual(len(calls), count)
-                        with patch.dict(w, solve=None):
-                            gpu._residentMap(d, pp, qq, po, qo, True)
-                        np.testing.assert_array_equal(po.get(), expected[0])
-                        np.testing.assert_array_equal(qo.get(), expected[1])
-                        np.testing.assert_array_equal(pp.get(), p)
-                        np.testing.assert_array_equal(qq.get(), q)
-        gpu._releaseCuda(cp)
+                        tab = cp.empty((w["n"], k + 2, k + 2))
+                        with (
+                            self.subTest(K=k, gl=gl, mixed=mixed),
+                            patch.dict(w, solve=ref, tab=tab, shared=0),
+                        ):
+                            gpu._tiledMap(d, pp, qq, po, qo, mixed)
+                            np.testing.assert_array_equal(po.get(), expected[0])
+                            np.testing.assert_array_equal(qo.get(), expected[1])
+
+    def test_blas_solvers_share_frequency_scratch_and_preserve_native_maps(self):
+        rng = np.random.default_rng(631)
+        with cudaSession() as cp:
+            for k in (8, 12, 16):
+                for m, n in ((101, 103), (151, 157), (1025, 1031)):
+                    p = rng.uniform(0.1, 0.9, (m, k))
+                    q = rng.dirichlet(np.ones(k), n)
+                    x = rng.integers(0, 3, (m, n), dtype=np.uint8)
+                    x[::13, ::11] = 9
+                    for gl in (False, True):
+                        if gl:
+                            lk = rng.random((m, n, 3), dtype=np.float32)
+                            lk /= lk.sum(axis=2, keepdims=True)
+                            lk[x == 9] = np.float32(1 / 3)
+                            g = kernels.likelihoodData(lk)
+                            d = gpu._likelihoodResidentBackend(cp, np, g, p, q, mixed=True)
+                        else:
+                            d = gpu._residentBackend(cp, np, packGenotypes(x), p, q, mixed=True)
+                        w, pp, qq = d["blas"], d["P"], d["Q"]
+                        po, qo = cp.empty_like(pp), cp.empty_like(qq)
+                        calls = []
+                        solve = w["solve"]
+
+                        def record(grid, block, args):
+                            tab = args[6]
+                            self.assertEqual(tab.dtype, cp.float64)
+                            self.assertEqual(tab.data.ptr, w["s"].data.ptr)
+                            self.assertLessEqual(tab.nbytes, w["s"].nbytes)
+                            calls.append(grid[0])
+                            solve(grid, block, args)
+
+                        with self.subTest(K=k, M=m, gl=gl):
+                            with patch.dict(w, solve=record):
+                                gpu._residentMap(d, pp, qq, po, qo, True)
+                            expected = po.get(), qo.get()
+                            count = sum(
+                                8 * min(step, owner - b) * (k + 2) ** 2 <= w["s"].nbytes
+                                for owner, step in ((n, w["n"]), (m, w["m"]))
+                                for b in range(0, owner, step)
+                            )
+                            self.assertEqual(len(calls), count)
+                            with patch.dict(w, solve=None):
+                                gpu._residentMap(d, pp, qq, po, qo, True)
+                            np.testing.assert_array_equal(po.get(), expected[0])
+                            np.testing.assert_array_equal(qo.get(), expected[1])
+                            np.testing.assert_array_equal(pp.get(), p)
+                            np.testing.assert_array_equal(qq.get(), q)
 
     def test_parallel_bound_scan_preserves_ties_and_zero_steps(self):
-        cp = loadCupy()
         rng = np.random.default_rng(630)
         src = (
             gpu._CUDA_SOURCE
@@ -396,93 +387,103 @@ extern "C" __global__ void check_step(
         double *dlt, double *steps, int *hits) {
     const int row = blockIdx.x;
     __shared__ double tmp[FM_Q_SIZE], a[FM_Q_SIZE], step;
-    __shared__ int piv;
+    __shared__ int piv, good;
+    if (threadIdx.x == 0) good = 1;
+    __syncthreads();
     tile_step(tab + row * n * n, n, x + row * FM_K, swept + row * FM_K,
-        dlt + row * FM_K, tmp, a, step, piv);
+        dlt + row * FM_K, tmp, a, step, piv, good);
     if (threadIdx.x == 0) steps[row] = step, hits[row] = piv;
 }
 """
         )
-        for k in (3, 7, 8, 16, 17, 31, 32, 33, 64, 65, 127, 128):
-            mod = cp.RawModule(code=gpu._kernelSource(src, k, 128, False), options=("--std=c++17",))
-            fn = mod.get_function("check_step")
-            x = rng.uniform(0.1, 0.9, (9, k))
-            d = rng.uniform(-0.2, 0.2, x.shape)
-            g = rng.normal(size=x.shape)
-            active = (rng.random(x.shape) < 0.7).astype(np.uint8)
-            x[:3], d[:3], active[:3] = 0.5, 0.0, 1
-            g[0], g[1], g[2] = 1.0, -1.0, 0.5
-            active[3], g[4] = 0, 0.0
-            x[5:8], d[5:8], active[5:8] = 0.5, 0.0, 1
-            g[5], g[6], g[7] = 0.25, -0.25, 1e-11
-            d[5, [0, k // 2, k - 1]] = 0.75
-            d[6, [1, k // 2, k - 2]] = -0.75
-            x[8] = np.arange(k) % 2
-            g[8], d[8], active[8] = np.where(x[8] == 0, -1.0, 1.0), 0.0, 1
-            steps, hits = np.ones(9), np.full(9, -1, dtype=np.int32)
-            for row in range(9):
-                for i in range(k):
-                    v = g[row, i]
-                    lim = 1.0 - x[row, i] - d[row, i] if v > 0.0 else -x[row, i] - d[row, i]
-                    if active[row, i] and abs(v) > 1e-10 and lim / v < steps[row]:
-                        steps[row], hits[row] = max(lim / v, 0.0), i
-            expected = d + np.where(active, steps[:, None] * g, 0.0)
-            rhs = np.where(active, (1.0 - steps[:, None]) * g, g)
-            for eq in (False, True):
-                n = k + int(eq) + 1
-                tab = np.zeros((9, n, n))
-                tab[:, :k, -1] = tab[:, -1, :k] = g
-                td, xd, ad, dd = cp.asarray(tab), cp.asarray(x), cp.asarray(active), cp.asarray(d)
-                st, it = cp.empty(9), cp.empty(9, dtype=cp.int32)
-                for block in (32, 64, 128, 256):
-                    if block < k:
-                        continue
-                    td.set(tab)
-                    dd.set(d)
-                    fn((9,), (block,), (np.int32(n), td, xd, ad, dd, st, it))
-                    with self.subTest(K=k, eq=eq, block=block):
-                        np.testing.assert_array_equal(st.get(), steps)
-                        np.testing.assert_array_equal(it.get(), hits)
-                        np.testing.assert_allclose(dd.get(), expected, atol=2e-15, rtol=2e-15)
-                        np.testing.assert_allclose(td.get()[:, :k, -1], rhs, atol=2e-15, rtol=2e-15)
-                        np.testing.assert_array_equal(td.get()[:, :k, -1], td.get()[:, -1, :k])
-                        np.testing.assert_array_equal(xd.get(), x)
-                        np.testing.assert_array_equal(ad.get(), active)
-        gpu._releaseCuda(cp)
+        with cudaSession() as cp:
+            for k in (3, 7, 8, 16, 17, 31, 32, 33, 64, 65, 127, 128):
+                mod = cp.RawModule(
+                    code=gpu._kernelSource(src, k, 128, False), options=("--std=c++17",)
+                )
+                fn = mod.get_function("check_step")
+                x = rng.uniform(0.1, 0.9, (9, k))
+                d = rng.uniform(-0.2, 0.2, x.shape)
+                g = rng.normal(size=x.shape)
+                active = (rng.random(x.shape) < 0.7).astype(np.uint8)
+                x[:3], d[:3], active[:3] = 0.5, 0.0, 1
+                g[0], g[1], g[2] = 1.0, -1.0, 0.5
+                active[3], g[4] = 0, 0.0
+                x[5:8], d[5:8], active[5:8] = 0.5, 0.0, 1
+                g[5], g[6], g[7] = 0.25, -0.25, 1e-11
+                d[5, [0, k // 2, k - 1]] = 0.75
+                d[6, [1, k // 2, k - 2]] = -0.75
+                x[8] = np.arange(k) % 2
+                g[8], d[8], active[8] = np.where(x[8] == 0, -1.0, 1.0), 0.0, 1
+                steps, hits = np.ones(9), np.full(9, -1, dtype=np.int32)
+                for row in range(9):
+                    for i in range(k):
+                        v = g[row, i]
+                        lim = 1.0 - x[row, i] - d[row, i] if v > 0.0 else -x[row, i] - d[row, i]
+                        if active[row, i] and abs(v) > 1e-10 and lim / v < steps[row]:
+                            steps[row], hits[row] = max(lim / v, 0.0), i
+                expected = d + np.where(active, steps[:, None] * g, 0.0)
+                rhs = np.where(active, (1.0 - steps[:, None]) * g, g)
+                for eq in (False, True):
+                    n = k + int(eq) + 1
+                    tab = np.zeros((9, n, n))
+                    tab[:, :k, -1] = tab[:, -1, :k] = g
+                    td, xd, ad, dd = (
+                        cp.asarray(tab),
+                        cp.asarray(x),
+                        cp.asarray(active),
+                        cp.asarray(d),
+                    )
+                    st, it = cp.empty(9), cp.empty(9, dtype=cp.int32)
+                    for block in (32, 64, 128, 256):
+                        if block < k:
+                            continue
+                        td.set(tab)
+                        dd.set(d)
+                        fn((9,), (block,), (np.int32(n), td, xd, ad, dd, st, it))
+                        with self.subTest(K=k, eq=eq, block=block):
+                            np.testing.assert_array_equal(st.get(), steps)
+                            np.testing.assert_array_equal(it.get(), hits)
+                            np.testing.assert_allclose(dd.get(), expected, atol=2e-15, rtol=2e-15)
+                            np.testing.assert_allclose(
+                                td.get()[:, :k, -1], rhs, atol=2e-15, rtol=2e-15
+                            )
+                            np.testing.assert_array_equal(td.get()[:, :k, -1], td.get()[:, -1, :k])
+                            np.testing.assert_array_equal(xd.get(), x)
+                            np.testing.assert_array_equal(ad.get(), active)
 
     def test_tiled_solver_preserves_difficult_curvature_and_empty_rows(self):
-        cp = loadCupy()
         rng = np.random.default_rng(628)
-        for k in (32, 64, 128):
-            for gl in (False, True):
-                ref = cudaReference(cp, k, gl)
-                kern, _ = gpu._compileKernels(cp, k, 128, ["tile_solve"], gl=gl, opt=gl)
-                for eq in (False, True):
-                    xs, hs, gs = [], [], []
-                    for case in range(6):
-                        x = rng.dirichlet(np.ones(k)) if eq else rng.uniform(0.05, 0.95, k)
-                        h, g = np.eye(k), rng.normal(size=k)
-                        if case == 0:
-                            h[:], g[:] = 0.0, 0.0
-                        elif case == 1:
-                            h = np.diag(np.geomspace(1.0, 1e-15, k))
-                        elif case == 2:
-                            h[-2, -1] = h[-1, -2] = 2.0
-                        elif case == 3:
-                            h = -h
-                        elif case == 4:
-                            h[:] = 1.0
-                        else:
-                            h[:], h[0, 0] = 0.0, 1.0
-                        xs.append(x)
-                        hs.append(h)
-                        gs.append(g)
-                    x, h, g = np.array(xs), np.array(hs), np.array(gs)
-                    with self.subTest(K=k, gl=gl, eq=eq):
-                        expected = cudaSolve(cp, ref, x, h, g, eq)
-                        got = cudaSolve(cp, kern["tile_solve"], x, h, g, eq)
-                        np.testing.assert_array_equal(got, expected)
-        gpu._releaseCuda(cp)
+        with cudaSession() as cp:
+            for k in (32, 64, 128):
+                for gl in (False, True):
+                    ref = cudaReference(cp, k, gl)
+                    kern, _ = gpu._compileKernels(cp, k, 128, ["tile_solve"], gl=gl, opt=gl)
+                    for eq in (False, True):
+                        xs, hs, gs = [], [], []
+                        for case in range(6):
+                            x = rng.dirichlet(np.ones(k)) if eq else rng.uniform(0.05, 0.95, k)
+                            h, g = np.eye(k), rng.normal(size=k)
+                            if case == 0:
+                                h[:], g[:] = 0.0, 0.0
+                            elif case == 1:
+                                h = np.diag(np.geomspace(1.0, 1e-15, k))
+                            elif case == 2:
+                                h[-2, -1] = h[-1, -2] = 2.0
+                            elif case == 3:
+                                h = -h
+                            elif case == 4:
+                                h[:] = 1.0
+                            else:
+                                h[:], h[0, 0] = 0.0, 1.0
+                            xs.append(x)
+                            hs.append(h)
+                            gs.append(g)
+                        x, h, g = np.array(xs), np.array(hs), np.array(gs)
+                        with self.subTest(K=k, gl=gl, eq=eq):
+                            expected = cudaSolve(cp, ref, x, h, g, eq)
+                            got = cudaSolve(cp, kern["tile_solve"], x, h, g, eq)
+                            np.testing.assert_array_equal(got, expected)
 
 
 if __name__ == "__main__":

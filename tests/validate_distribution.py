@@ -20,12 +20,12 @@ _PKG_FILES = {
     "fastmixture2/gpu.py",
     "fastmixture2/kernels.py",
     "fastmixture2/main.py",
+    "fastmixture2/math.pxd",
     "fastmixture2/packed.pxd",
     "fastmixture2/plink.py",
     "fastmixture2/shared.pyx",
     "fastmixture2/sqp.pyx",
     "fastmixture2/svd.pyx",
-    "fastmixture2/threads.pxd",
     "fastmixture2/utils.py",
 }
 _EXTENSIONS = {"em", "shared", "sqp", "svd"}

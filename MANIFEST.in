@@ -7,5 +7,4 @@ prune releases
 prune tmp
 prune .agents
 prune .codex
-exclude SCALING_REVIEW.md
 global-exclude .DS_Store *.py[cod] *.so *.pyd

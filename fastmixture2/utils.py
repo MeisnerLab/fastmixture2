@@ -2,6 +2,7 @@
 
 __author__ = "Jonas Meisner"
 
+import errno
 import gzip
 import json
 import os
@@ -10,15 +11,17 @@ import struct
 import tempfile
 import uuid
 import zlib
-from contextlib import suppress
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from copy import deepcopy
 from functools import partial
+from io import BytesIO, StringIO, TextIOWrapper
 from itertools import zip_longest
 from os.path import getsize
 
 import numpy as np
 
-from fastmixture2 import defaults, plink, shared, svd
+from fastmixture2 import defaults, kernels, plink, shared, svd
 from fastmixture2.kernels import (
     genotypeShape,
     isFoldMasked,
@@ -43,19 +46,48 @@ _BUCKET_FS = (
     "mountpoint-s3",
     "mount-s3",
     "juicefs",
+    "ossfs",
+    "alluxio",
+    "fusion",
+    "s3backer",
+    "s3ql",
+    "yas3fs",
+    "cloudfuse",
+    "objectivefs",
+    "cosfs",
+    "obsfs",
+    "cvmfs",
+    "sshfs",
+)
+_NETWORK_FS = (
+    "lustre",
+    "gpfs",
+    "nfs",
+    "nfs4",
+    "beegfs",
+    "ceph",
+    "panfs",
+    "cifs",
+    "smb3",
+    "glusterfs",
+    "wekafs",
+    "weka",
+    "afs",
+    "orangefs",
+    "pvfs2",
 )
 
 
-### Identify the filesystem containing one scratch candidate on Linux
-def _scratchKind(dr):
-    kind, length = "", -1
+### Read mount types once for a batch of path checks
+def _mountTable():
+    rows = {}
     try:
-        with open("/proc/self/mountinfo") as src:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as src:
             for line in src:
                 info, sep, fs = line.partition(" - ")
                 if not sep:
                     continue
-                mount = info.split()[4]
+                i, p, _, _, mount, *_ = info.split()
                 for code, val in (
                     (r"\040", " "),
                     (r"\011", "\t"),
@@ -63,26 +95,104 @@ def _scratchKind(dr):
                     (r"\134", "\\"),
                 ):
                     mount = mount.replace(code, val)
-                if (dr == mount or dr.startswith(mount.rstrip("/") + "/")) and len(mount) > length:
-                    kind, length = " ".join(fs.split()[:2]).lower(), len(mount)
-    except OSError:
+                rows[i] = p, mount, " ".join(fs.split()[:2]).lower()
+    except (OSError, UnicodeError):
         pass
-    return kind
+
+    # A child at the same path covers its parent and the parent's other mounts
+    over = {p: i for i, (p, m, _) in rows.items() if p != i and p in rows and rows[p][1] == m}
+    mounts = {}
+    for i, (p, m, fs) in rows.items():
+        if i in over:
+            continue
+        while over and p in rows and p != i:
+            if p in over and over[p] != i:
+                break
+            i, p = p, rows[p][0]
+        else:
+            mounts[m] = fs
+    return mounts
 
 
-### Identify bucket-backed paths before mapping their contents
-def _bucketPath(pth):
-    kind = _scratchKind(os.path.realpath(pth))
+### Identify the nearest containing mount
+def _scratchKind(dr, mounts=None):
+    mounts = _mountTable() if mounts is None else mounts
+    while mounts:
+        if dr in mounts:
+            return mounts[dr]
+        parent = os.path.dirname(dr)
+        if parent == dr:
+            break
+        dr = parent
+    return ""
+
+
+### Check whether a mount filesystem string names a bucket fuse driver
+def _isBucketKind(kind):
+    fs, sep, _ = kind.partition(" ")
+    if sep and fs not in ("fuse", "fuse3") and not fs.startswith("fuse."):
+        return False
     return any(name in kind for name in _BUCKET_FS)
 
 
-### Describe local files strictly and bucket objects by size and modification time
-def fileKey(pth):
+### Check whether a mount filesystem string names a shared network filesystem
+def _isNetworkKind(kind):
+    fs = kind.split(" ", 1)[0]
+    return fs in _NETWORK_FS or fs.removeprefix("fuse.") in _NETWORK_FS
+
+
+### Flush one file descriptor while tolerating non-POSIX FUSE and NFS backends
+def _fsyncFd(fd, readonly=False):
+    ignore = {errno.EINVAL, errno.ENOTSUP, errno.ENOSYS, errno.EOPNOTSUPP}
+    if readonly:
+        ignore.update((errno.EBADF, errno.EPERM, errno.EROFS, errno.EACCES))
+    try:
+        os.fsync(fd)
+    except OSError as err:
+        if err.errno not in ignore:
+            raise
+
+
+### Drop written page-cache ranges on Linux to protect cgroup memory budgets
+def _fadviseDrop(fd, length):
+    drop = getattr(os, "POSIX_FADV_DONTNEED", None)
+    if drop is None or length <= 0:
+        return
+    try:
+        os.posix_fadvise(fd, 0, length, drop)
+    except (AttributeError, OSError):
+        pass
+
+
+### Open one gzipped stream with a 4 MiB sequential read buffer
+@contextmanager
+def _openGzip(pth):
+    with open(pth, "rb", buffering=4 << 20) as raw, gzip.open(raw, "rb") as src:
+        yield src
+
+
+### Identify bucket-backed paths before mapping their contents
+def _bucketPath(pth, mounts=None):
+    return _isBucketKind(_scratchKind(os.path.realpath(pth), mounts))
+
+
+### Describe local files strictly and network or bucket objects cleanly across nodes
+def fileKey(pth, mounts=None):
     st = os.stat(pth)
-    key = {"path": os.path.realpath(pth), "size": st.st_size, "mtime_ns": st.st_mtime_ns}
-    if not _bucketPath(pth):
-        key.update(device=st.st_dev, inode=st.st_ino, ctime_ns=st.st_ctime_ns)
+    real = os.path.realpath(pth)
+    key = {"path": real, "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    mounts = _mountTable() if mounts is None else mounts
+    if not _bucketPath(pth, mounts):
+        if not _isNetworkKind(_scratchKind(real, mounts)):
+            key["device"] = st.st_dev
+        key.update(inode=st.st_ino, ctime_ns=st.st_ctime_ns)
     return key
+
+
+### Capture file identities against one mount table
+def fileKeys(paths):
+    mounts = _mountTable()
+    return [fileKey(pth, mounts) for pth in paths]
 
 
 ### Report the first changed field in a captured file identity
@@ -94,9 +204,10 @@ def checkKey(old, new, message, pth):
 
 ### Check files still used by the analysis without reading their contents
 def checkFiles(files, message):
+    mounts = _mountTable()
     for pth, key in files:
         try:
-            cur = fileKey(pth)
+            cur = fileKey(pth, mounts)
         except OSError as err:
             raise ValueError(f"{message}: {pth} (unavailable: {err.strerror or err})") from err
         checkKey(key, cur, message, pth)
@@ -105,9 +216,16 @@ def checkFiles(files, message):
 ### Select scratch storage and check available space
 def _scratch(create, size, run, reserve=0, **kw):
     opt = {} if run is None else run
-    dirs = (
+    explicit = (
         os.environ.get("TMPDIR"),
         os.environ.get("SLURM_TMPDIR"),
+        os.environ.get("PBS_JOBFS"),
+        os.environ.get("LS_JOBTMP"),
+        os.environ.get("LOCAL_SCRATCH"),
+        os.environ.get("SCRATCH_LOCAL"),
+        os.environ.get("JOB_TMPDIR"),
+    )
+    fallback = (
         opt.get("scratch"),
         os.getcwd,
         tempfile.gettempdir,
@@ -115,32 +233,25 @@ def _scratch(create, size, run, reserve=0, **kw):
         "/var/tmp",
         partial(os.path.expanduser, "~"),
     )
-    seen, errors = set(), []
+    seen, errors, deferred, ram_deferred = set(), [], [], []
+    mounts = _mountTable()
     need = (0 if size is None else size) + reserve + (64 << 20)
-    for entry in dirs:
-        if not entry:
-            continue
-        name = getattr(entry, "__name__", "home") if callable(entry) else os.fspath(entry)
+
+    ### Attempt to create scratch storage inside one resolved directory
+    def tryDir(dr, ram_cap=False):
         try:
-            dr = os.path.realpath(entry() if callable(entry) else entry)
-            name = dr
-            if dr in seen:
-                continue
-            seen.add(dr)
-            kind = _scratchKind(dr)
-            if any(x in kind for x in _BUCKET_FS):
-                errors.append(f"{dr} (bucket mount)")
-                continue
-            if kind.split(" ", 1)[0] in ("tmpfs", "ramfs") and (size is None or size > 64 << 20):
-                errors.append(f"{dr} (RAM-backed storage)")
-                continue
-            if shutil.disk_usage(dr).free < need:
+            avail = shutil.disk_usage(dr).free
+            if ram_cap:
+                ram = plink._hostRamBytes()
+                if ram > 0:
+                    avail = min(avail, ram // 2)
+            if avail < need:
                 errors.append(f"{dr} (insufficient space)")
-                continue
+                return None
             out = create(dir=dr, **kw)
         except OSError as err:
-            errors.append(f"{name} ({err.strerror or err})")
-            continue
+            errors.append(f"{dr} ({err.strerror or err})")
+            return None
         log = opt.get("scratch_log", opt.get("log"))
         if log is not None and size != 0:
             msg = f"Scratch: {dr}"
@@ -152,16 +263,59 @@ def _scratch(create, size, run, reserve=0, **kw):
                 with out:
                     raise
         return out
+
+    for prefer, group in ((True, explicit), (False, fallback)):
+        for entry in group:
+            if not entry:
+                continue
+            name = getattr(entry, "__name__", "home") if callable(entry) else os.fspath(entry)
+            try:
+                dr = os.path.realpath(entry() if callable(entry) else entry)
+            except OSError as err:
+                errors.append(f"{name} ({err.strerror or err})")
+                continue
+            if dr in seen:
+                continue
+            seen.add(dr)
+            kind = _scratchKind(dr, mounts)
+            if _isBucketKind(kind):
+                errors.append(f"{dr} (bucket mount)")
+                continue
+            if kind.split(" ", 1)[0] in ("tmpfs", "ramfs") and (size is None or size > 64 << 20):
+                ram_deferred.append(dr)
+                continue
+            if not prefer and _isNetworkKind(kind):
+                deferred.append(dr)
+                continue
+            out = tryDir(dr)
+            if out is not None:
+                return out
+    for dr in deferred:
+        out = tryDir(dr)
+        if out is not None:
+            return out
+    for dr in ram_deferred:
+        out = tryDir(dr, ram_cap=True)
+        if out is not None:
+            return out
     space = "" if size is None else f" for {need / (1 << 30):.2f} GiB"
     raise OSError(f"No usable scratch storage{space}. Tried: " + " | ".join(errors))
 
 
+### Open a temporary file on verified local scratch storage
 def _scratchFile(size=0, run=None, reserve=0, **kw):
     return _scratch(tempfile.TemporaryFile, size, run, reserve, **kw)
 
 
+### Create a temporary directory on verified local scratch storage
 def _scratchDir():
     return _scratch(tempfile.TemporaryDirectory, None, None, prefix=".fastmixture2-output-")
+
+
+### Remove a temporary file if present
+def _removeFile(pth):
+    with suppress(FileNotFoundError):
+        os.unlink(pth)
 
 
 ### Reserve a temporary file with standard permissions beside its target
@@ -169,13 +323,27 @@ def _tempFile(pth, suffix=".tmp"):
     pth = os.path.abspath(pth)
     dr = os.path.dirname(pth)
     os.makedirs(dr, exist_ok=True)
-    flags = os.O_CREAT | os.O_EXCL | os.O_RDWR | getattr(os, "O_BINARY", 0)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
     while True:
         tmp = os.path.join(dr, f".{os.path.basename(pth)}.{uuid.uuid4().hex}{suffix}")
         try:
             return os.open(tmp, flags, 0o666), tmp
         except FileExistsError:
             continue
+
+
+### Upload a completed file sequentially before publishing it
+def _copyTemp(src, pth, suffix=".tmp"):
+    fd, tmp = _tempFile(pth, suffix)
+    try:
+        with os.fdopen(fd, "wb") as out:
+            shutil.copyfileobj(src, out, 16 << 20)
+            out.flush()
+            _fsyncFd(out.fileno())
+    except BaseException:
+        _removeFile(tmp)
+        raise
+    return tmp
 
 
 ### Check native and CUDA dimension limits
@@ -187,11 +355,13 @@ def _validateDimensions(M, N):
 
 
 ### Count and validate one PLINK metadata table
-def _plinkRowCount(pth, fields, name):
+def _plinkRowCount(pth, fields, name, ref=None):
     state = np.zeros(3, dtype=np.intp)
     last = "\n"
     try:
-        with open(pth, "r", buffering=1024 * 1024) as src:
+        with (
+            open(pth, "r", buffering=1024 * 1024) if ref is None else TextIOWrapper(BytesIO(ref))
+        ) as src:
             while block := src.read(1 << 20):
                 bad = shared.textRows(block, state, fields)
                 if bad:
@@ -206,17 +376,17 @@ def _plinkRowCount(pth, fields, name):
     return int(state[0])
 
 
-### Verify identical sample IDs and order without retaining FAM tables
-def _sameSamples(a, b):
+### Verify identical sample IDs and order across FAM files
+def _sameSamples(a, b, raw=None):
     # Skip reparsing identical copies of the validated FAM
-    with open(a, "rb") as ref, open(b, "rb") as src:
+    with open(a, "rb") if raw is None else BytesIO(raw) as ref, open(b, "rb") as src:
         while block := ref.read(1 << 20):
             if block != src.read(len(block)):
                 break
         else:
             if not src.read(1):
                 return
-    with open(a) as ref, open(b) as src:
+    with open(a) if raw is None else TextIOWrapper(BytesIO(raw)) as ref, open(b) as src:
         for i, (x, y) in enumerate(zip_longest(ref, src), start=1):
             if x is None or y is None:
                 raise ValueError(f"PLINK sample counts differ in {b}")
@@ -231,19 +401,28 @@ def _sameSamples(a, b):
 def readPlink(bfile, run=None):
     pfx = plink.prefixes(bfile)
     fam = f"{pfx[0]}.fam"
-    N = _plinkRowCount(fam, 6, "FAM")
+    raw = None
+    if len(pfx) > 1 and getsize(fam) <= defaults.INPUT_COPY_BYTES:
+        # Reuse a bounded copy of the reference FAM across chromosomes
+        with open(fam, "rb") as src:
+            raw = src.read(defaults.INPUT_COPY_BYTES + 1)
+        if len(raw) > defaults.INPUT_COPY_BYTES:
+            raw = None
+    N = _plinkRowCount(fam, 6, "FAM", raw)
     if N == 0:
         raise ValueError("PLINK .fam file contains no samples")
     L = (N + 3) // 4
     sizes, seen, M = [], set(), 0
+    mounts = _mountTable()
     for i, name in enumerate(pfx):
         if i:
-            _sameSamples(fam, f"{name}.fam")
+            _sameSamples(fam, f"{name}.fam", raw)
         bed = f"{name}.bed"
         with open(bed, "rb") as src:
             if src.read(3) != b"\x6c\x1b\x01":
                 raise ValueError("Invalid SNP-major PLINK .bed file")
-        size = getsize(bed) - 3
+            st = os.fstat(src.fileno())
+        size = st.st_size - 3
         if size % L != 0:
             raise ValueError("PLINK .bed size does not match the .fam sample count")
         m = size // L
@@ -253,36 +432,73 @@ def readPlink(bfile, run=None):
         _validateDimensions(M, N)
         if _plinkRowCount(f"{name}.bim", 6, "BIM") != m:
             raise ValueError("PLINK .bim marker count does not match the .bed file")
-        if len(pfx) > 1:
-            st = os.stat(bed)
+        if len(pfx) > 1 and st.st_ino != 0:
             key = st.st_dev, st.st_ino
-            if key in seen:
+            if key in seen and not _bucketPath(f"{name}.bed", mounts):
                 raise ValueError("PLINK BED inputs must be distinct files")
             seen.add(key)
         sizes.append(size)
+    del raw
     mapped = len(pfx) > 1 or sizes[0] >= defaults.MEMMAP_THRESHOLD_BYTES
-    bucket = tuple(os.path.realpath(f"{p}.bed") for p in pfx if _bucketPath(f"{p}.bed"))
-    keys = [(pth, fileKey(pth)) for pth in bucket]
-    if mapped and bucket:
+    bucket = tuple(os.path.realpath(f"{p}.bed") for p in pfx if _bucketPath(f"{p}.bed", mounts))
+    keys = [(pth, fileKey(pth, mounts)) for pth in bucket]
+    stage_fd = False
+    if mapped and len(pfx) > 1 and not bucket:
+        try:
+            import resource
+
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            need_fd = len(pfx) + 64
+            if 0 < soft < need_fd:
+                target = need_fd if hard < 0 else min(hard, need_fd)
+                if target > soft:
+                    with suppress(OSError, ValueError):
+                        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+                        soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+                if 0 < soft < need_fd:
+                    stage_fd = True
+        except (AttributeError, ImportError, OSError, ValueError):
+            pass
+    if mapped and (bucket or stage_fd):
         G, q_nrm, M, N = _localPlink(pfx, sizes, N, run)
     else:
         parts = []
-        for name, size in zip(pfx, sizes, strict=True):
-            bed = f"{name}.bed"
-            if mapped:
-                B = np.memmap(bed, mode="r", dtype=np.uint8, offset=3, shape=(size // L, L))
-            else:
-                with open(bed, "rb") as src:
-                    src.seek(3)
-                    B = np.fromfile(src, dtype=np.uint8).reshape(size // L, L)
-            parts.append(B)
+        try:
+            for name, size in zip(pfx, sizes, strict=True):
+                bed = f"{name}.bed"
+                if mapped:
+                    B = np.memmap(bed, mode="r", dtype=np.uint8, offset=3, shape=(size // L, L))
+                else:
+                    with open(bed, "rb") as src:
+                        src.seek(3)
+                        B = np.fromfile(src, dtype=np.uint8, count=size)
+                        if B.size != size or src.read(1):
+                            raise OSError(f"PLINK input changed while reading: {bed}")
+                        B = B.reshape(size // L, L)
+                parts.append(B)
+        except BaseException:
+            for part in parts:
+                mm = getattr(part, "_mmap", None)
+                if mm is not None:
+                    with suppress(OSError):
+                        mm.close()
+            raise
         B = parts[0] if len(parts) == 1 else plink.packedFiles(parts)
         del parts
         G = packedGenotypes(B, N, mapped=mapped)
         del B
         q_nrm = np.empty(N)
         f = np.empty(M, dtype=np.float32)
-        shared.inspectPackedRows(nativeData(G), f, q_nrm, N, -1.0, rows=packedRows(G))
+        release = mapped and plink.mappedExceedsRam(G["data"], np=np)
+        with plink.mappedStream(G["data"], np) if mapped else nullcontext():
+            if release:
+                q_nrm.fill(0.0)
+                tmp = np.empty(N)
+                for b, e, B, _, rows in kernels._mappedSlabs(G, M):
+                    shared.inspectPackedRows(B, f[b:e], tmp, N, -1.0, rows=rows)
+                    q_nrm += tmp
+            else:
+                shared.inspectPackedRows(nativeData(G), f, q_nrm, N, -1.0, rows=packedRows(G))
         G["freq"] = f
     if bucket:
         checkFiles(keys, "PLINK input changed while reading")
@@ -290,32 +506,55 @@ def readPlink(bfile, run=None):
     return G, q_nrm, M, N
 
 
+### Budget temporary space alongside a staged input
+def _inputReserve(M, row, size, run):
+    m = defaults.initializationMarkerCount(M)
+    reserve = min(size, 1 << 30)
+    if m < M and (run is None or run.get("reserve_subset", True)):
+        reserve += m * row
+    return reserve
+
+
+### Write a complete contiguous buffer to an unbuffered binary file
+def _writeAll(out, X):
+    view = memoryview(X).cast("B")
+    while view:
+        n = out.write(view)
+        if n is None or n <= 0:
+            return False
+        view = view[n:]
+    return True
+
+
 ### Stage bucket-backed packed rows once for every analysis mode
 def _localPlink(pfx, sizes, N, run):
     L = (N + 3) // 4
     size = sum(sizes)
     M = size // L
-    m = defaults.initializationMarkerCount(M)
-    reserve = (m * L if m < M else 0) + min(size, 1 << 30)
+    reserve = _inputReserve(M, L, size, run)
     with _scratchFile(
         size, run, reserve=reserve, prefix=".fastmixture2-input-", buffering=0
     ) as out:
         r = min(M, max(1, defaults.INPUT_COPY_BYTES // L))
         B = np.empty((r, L), np.uint8)
         f, nrm, tmp = np.empty(M, np.float32), np.zeros(N), np.empty(N)
+        ram = plink._hostRamBytes()
+        drop = ram > 0 and size > ram // 2
         b = 0
         for name, n in zip(pfx, sizes, strict=True):
-            with open(f"{name}.bed", "rb") as src:
+            with open(f"{name}.bed", "rb", buffering=4 << 20) as src:
                 if src.read(3) != b"\x6c\x1b\x01":
                     raise ValueError("Invalid SNP-major PLINK .bed file")
                 for j in range(0, n // L, r):
                     m = min(r, n // L - j)
                     X = B[:m]
-                    if src.readinto(X) != X.nbytes or out.write(X) != X.nbytes:
+                    if src.readinto(X) != X.nbytes or not _writeAll(out, X):
                         raise OSError(f"Incomplete local BED copy: {name}.bed")
                     shared.inspectPackedRows(X, f[b : b + m], tmp, N, -1.0)
                     nrm += tmp
                     b += m
+                    if drop:
+                        _fadviseDrop(out.fileno(), b * L)
                 if src.read(1):
                     raise OSError(f"PLINK BED size changed while copying: {name}.bed")
         del B, X, tmp
@@ -351,8 +590,18 @@ def bootBlock(bfile, M, block=None):
     count = 0
     span = 0.0
     n_int = 0
+    split = 3 if block is None else 1
+
+    ### Record the completed chromosome segment and its genetic span
+    def finish():
+        nonlocal span, n_int
+        chrom.append((start, count))
+        if block is None and prev > first:
+            span += prev - first
+            n_int += count - start - 1
+
     for i, line in enumerate(_bimLines(bfile), start=1):
-        row = line.split()
+        row = line.split(None, split)
         if not row:
             raise ValueError(f"Invalid BIM row {i}")
         curr = row[0]
@@ -360,25 +609,19 @@ def bootBlock(bfile, M, block=None):
             if curr in seen:
                 raise ValueError("PLINK .bim chromosomes are not contiguous")
             if key is not None:
-                chrom.append((start, count))
-                if block is None and prev > first:
-                    span += prev - first
-                    n_int += count - start - 1
+                finish()
             seen.add(curr)
             key, start = curr, count
-        if block is None and len(row) < 3:
-            raise ValueError("PLINK .bim lacks genetic-map positions. Use --bootstrap-block")
         if block is None:
+            if len(row) < 3:
+                raise ValueError("PLINK .bim lacks genetic-map positions. Use --bootstrap-block")
+            bad = "PLINK .bim has invalid genetic-map positions. Use --bootstrap-block"
             try:
                 cm = float(row[2])
             except ValueError as err:
-                raise ValueError(
-                    "PLINK .bim has invalid genetic-map positions. Use --bootstrap-block"
-                ) from err
+                raise ValueError(bad) from err
             if not np.isfinite(cm):
-                raise ValueError(
-                    "PLINK .bim has invalid genetic-map positions. Use --bootstrap-block"
-                )
+                raise ValueError(bad)
             if count == start:
                 first = prev = cm
             else:
@@ -389,10 +632,7 @@ def bootBlock(bfile, M, block=None):
                 prev = cm
         count += 1
     if key is not None:
-        chrom.append((start, count))
-        if block is None and prev > first:
-            span += prev - first
-            n_int += count - start - 1
+        finish()
     if count != M:
         raise ValueError("PLINK .bim marker count does not match the genotype matrix")
     if block is None:
@@ -425,11 +665,10 @@ def _byteFields(line, limit=None):
 
 ### Validate one ANGSD Beagle sample header
 def _beagleSamples(header, names=False):
-    if not names:
-        try:
-            header.decode()
-        except UnicodeDecodeError as err:
-            raise ValueError("Invalid text encoding in ANGSD Beagle header") from err
+    try:
+        header.decode()
+    except UnicodeDecodeError as err:
+        raise ValueError("Invalid text encoding in ANGSD Beagle header") from err
     fields = iter(_byteFields(header))
     try:
         for _ in range(3):
@@ -451,10 +690,7 @@ def _beagleSamples(header, names=False):
         if a != b or a != c:
             raise ValueError("Beagle sample labels must occur in triplets")
         if names:
-            try:
-                labels.append(a.decode())
-            except UnicodeDecodeError as err:
-                raise ValueError("Invalid text encoding in ANGSD Beagle header") from err
+            labels.append(a.decode())
         N += 1
     if N == 0:
         raise ValueError("Invalid ANGSD Beagle header")
@@ -462,33 +698,36 @@ def _beagleSamples(header, names=False):
 
 
 ### Describe the Beagle source used to validate a binary cache
-def _beagleKey(beagle):
+def _beagleKey(beagle, mounts=None):
     # Validate cache identity without rereading the compressed source
-    key = fileKey(beagle)
+    key = fileKey(beagle, mounts)
     key["source"] = key.pop("path")
     return {"version": defaults.LIKELIHOOD_CACHE_VERSION, **key}
 
 
 ### Record the cache file identity
-def _likelihoodCacheKey(cache):
-    return {f"cache_{k}": v for k, v in fileKey(cache).items() if k != "path"}
+def _likelihoodCacheKey(cache, mounts=None):
+    return {f"cache_{k}": v for k, v in fileKey(cache, mounts).items() if k != "path"}
 
 
 ### Stage a bucket likelihood cache without mapping the original file
 def _localLikelihoods(cache, shape, size, run):
     M, N, _ = shape
-    m = defaults.initializationMarkerCount(M)
-    reserve = (12 * m * N if m < M else 0) + min(size, 1 << 30)
+    reserve = _inputReserve(M, 12 * N, size, run)
     with _scratchFile(
         size, run, reserve=reserve, prefix=".fastmixture2-input-", buffering=0
     ) as out:
         r = max(1, min(size, defaults.INPUT_COPY_BYTES))
-        B = X = np.empty(r, np.uint8)
-        with open(cache, "rb") as src:
+        B = np.empty(r, np.uint8)
+        ram = plink._hostRamBytes()
+        drop = ram > 0 and size > ram // 2
+        with open(cache, "rb", buffering=4 << 20) as src:
             for b in range(0, size, r):
                 X = B[: min(r, size - b)]
-                if src.readinto(X) != X.nbytes or out.write(X) != X.nbytes:
+                if src.readinto(X) != X.nbytes or not _writeAll(out, X):
                     raise OSError(f"Incomplete local likelihood copy: {cache}")
+                if drop:
+                    _fadviseDrop(out.fileno(), b + X.nbytes)
             if src.read(1):
                 raise OSError(f"Likelihood cache size changed while copying: {cache}")
         del B, X
@@ -503,18 +742,17 @@ def _localLikelihoods(cache, shape, size, run):
             else:
                 return None
             dims, order, dt = read(out)
-            if dims != shape or order or dt != np.float32:
+            off = out.tell()
+            if dims != shape or order or dt != np.float32 or off + 12 * M * N != size:
                 return None
-            L = np.memmap(out, mode="r", dtype=dt, offset=out.tell(), shape=shape)
-        except (EOFError, OverflowError, TypeError, ValueError):
+            L = np.memmap(out, mode="r", dtype=dt, offset=off, shape=shape)
+        except (EOFError, OSError, OverflowError, TypeError, ValueError):
             return None
-    if run is not None and (log := run.get("scratch_log", run.get("log"))) is not None:
-        log("Input cache: local float32 likelihoods")
     return L
 
 
 ### Open a valid three-likelihood cache when available
-def _openLikelihoodCache(cache, key, run=None):
+def _openLikelihoodCache(cache, key, run=None, mounts=None):
     if cache is None:
         return None
     meta = f"{cache}.json"
@@ -525,7 +763,7 @@ def _openLikelihoodCache(cache, key, run=None):
             return None
         if any(saved.get(name) != value for name, value in key.items()):
             return None
-        cache_key = _likelihoodCacheKey(cache)
+        cache_key = _likelihoodCacheKey(cache, mounts)
         if any(saved.get(name) != value for name, value in cache_key.items()):
             return None
         M, N = int(saved["markers"]), int(saved["samples"])
@@ -535,7 +773,7 @@ def _openLikelihoodCache(cache, key, run=None):
     except (EOFError, KeyError, OSError, OverflowError, TypeError, ValueError):
         return None
     shape = (M, N, 3)
-    if _bucketPath(cache):
+    if _bucketPath(cache, mounts):
         L = _localLikelihoods(cache, shape, cache_key["cache_size"], run)
     else:
         try:
@@ -543,37 +781,51 @@ def _openLikelihoodCache(cache, key, run=None):
         except (EOFError, OSError, OverflowError, TypeError, ValueError):
             return None
     try:
-        if _likelihoodCacheKey(cache) != cache_key:
+        if _likelihoodCacheKey(cache, mounts) != cache_key:
+            mm = getattr(L, "_mmap", None)
+            if mm is not None:
+                with suppress(OSError):
+                    mm.close()
             return None
     except OSError:
+        mm = getattr(L, "_mmap", None)
+        if mm is not None:
+            with suppress(OSError):
+                mm.close()
         return None
     if not isinstance(L, np.ndarray):
         close = getattr(L, "close", None)
         if close is not None:
             close()
         return None
-    # Matching metadata identifies the validated cache generation
     if L.dtype != np.float32 or L.shape != shape or not L.flags.c_contiguous:
+        mm = getattr(L, "_mmap", None)
+        if mm is not None:
+            with suppress(OSError):
+                mm.close()
         return None
-    return L, cache_key
+    return L, cache_key, saved
 
 
 ### Reuse pooled frequencies from the matching cache generation
-def _readFrequencyCache(cache, M, key):
+def _readFrequencyCache(cache, M, key, mounts=None, saved=None):
     pth = f"{cache}.freq.npy"
     try:
-        with open(f"{cache}.json") as src:
-            saved = json.load(src)
+        if saved is None:
+            with open(f"{cache}.json") as src:
+                saved = json.load(src)
         if any(saved.get(name) != val for name, val in key.items()):
             return None
         freq = saved.get("frequencies", {})
         if freq.get("version") != defaults.LIKELIHOOD_FREQUENCY_VERSION:
             return None
-        freq_key = _likelihoodCacheKey(pth)
+        freq_key = _likelihoodCacheKey(pth, mounts)
         if any(freq.get(name) != val for name, val in freq_key.items()):
             return None
-        f = np.load(pth, mmap_mode="r", allow_pickle=False)
-        if _likelihoodCacheKey(pth) != freq_key:
+        if freq_key["cache_size"] > 4 * M + 4096:
+            return None
+        f = np.load(pth, allow_pickle=False)
+        if _likelihoodCacheKey(pth, mounts) != freq_key:
             return None
         if not isinstance(f, np.ndarray):
             f.close()
@@ -584,7 +836,7 @@ def _readFrequencyCache(cache, M, key):
         # Accept the empty-marker sentinel or frequencies in [0, 1]
         if not np.all(np.isfinite(f)) or np.any((f != -1.0) & ((f < 0.0) | (f > 1.0))):
             return None
-        return np.array(f, copy=True)
+        return np.ascontiguousarray(f)
     except (OSError, EOFError, ValueError, TypeError, AttributeError):
         return None
 
@@ -597,62 +849,143 @@ def _saveFrequencyCache(G, f):
     cache, key = info
     pth = f"{cache}.freq.npy"
     tmp = None
+    mounts = _mountTable()
     try:
-        if _likelihoodCacheKey(cache) != key:
+        if _likelihoodCacheKey(cache, mounts) != key:
             return
         with open(f"{cache}.json") as src:
             saved = json.load(src)
         if any(saved.get(name) != val for name, val in key.items()):
             return
-        if _readFrequencyCache(cache, f.size, key) is not None:
+        if _readFrequencyCache(cache, f.size, key, mounts, saved) is not None:
             return
         fd, tmp = _tempFile(pth)
         with os.fdopen(fd, "wb") as out:
             np.save(out, f, allow_pickle=False)
             out.flush()
-            os.fsync(out.fileno())
+            _fsyncFd(out.fileno())
         os.replace(tmp, pth)
         tmp = None
-        if _likelihoodCacheKey(cache) != key:
+        if _likelihoodCacheKey(cache, mounts) != key:
             return
         saved["frequencies"] = {
             "version": defaults.LIKELIHOOD_FREQUENCY_VERSION,
-            **_likelihoodCacheKey(pth),
+            **_likelihoodCacheKey(pth, mounts),
         }
-        _writeLikelihoodMeta(cache, saved)
+        if "informative" in G:
+            saved["informative"] = int(G["informative"])
+        _writeLikelihoodMeta(cache, saved, mounts)
     except (OSError, ValueError, TypeError, AttributeError):
         # Frequency reuse is optional even when an existing cache is read-only
         pass
     finally:
         if tmp is not None:
-            with suppress(FileNotFoundError):
-                os.unlink(tmp)
+            _removeFile(tmp)
 
 
 ### Atomically save likelihood-cache metadata
-def _writeLikelihoodMeta(cache, key):
+def _writeLikelihoodMeta(cache, key, mounts=None):
     meta = f"{cache}.json"
+    key = {**_likelihoodCacheKey(cache, mounts), **key}
     fd, tmp = _tempFile(meta)
     try:
-        key = {**_likelihoodCacheKey(cache), **key}
         with os.fdopen(fd, "w") as out:
             json.dump(key, out, sort_keys=True)
             out.write("\n")
             out.flush()
-            os.fsync(out.fileno())
+            _fsyncFd(out.fileno())
         os.replace(tmp, meta)
     except BaseException:
-        with suppress(FileNotFoundError):
-            os.unlink(tmp)
+        _removeFile(tmp)
         raise
 
 
 ### Parse one Beagle marker in counted-allele order
 def _beagleVariant(line, i):
-    fields = tuple(_byteFields(line, 3))
+    head = line[:256].split(None, 3)
+    if len(head) >= 4 or (len(head) == 3 and len(line) <= 256):
+        fields = head
+    else:
+        fields = tuple(_byteFields(line, 3))
     if len(fields) < 3:
         raise ValueError(f"Invalid Beagle marker row {i}")
     return fields[0], fields[2].upper(), fields[1].upper()
+
+
+### Capture sample labels while validating the header
+def _beagleHeader(line, samples, cache_meta=None):
+    if samples is None and cache_meta is None:
+        return _beagleSamples(line)
+    names = _beagleSamples(line, names=True)
+    if samples is not None:
+        samples[:] = names
+    if cache_meta is not None:
+        cache_meta.write(("\t".join(names) + "\n").encode())
+    return len(names)
+
+
+### Format and UTF-8 validate one variant row in counted-allele order
+def _formatBeagleVariant(line, i):
+    row = b"\t".join(_beagleVariant(line, i))
+    try:
+        row.decode()
+    except UnicodeDecodeError as err:
+        raise ValueError(f"Invalid text encoding on Beagle marker row {i}") from err
+    return row + b"\n"
+
+
+### Reuse cached Beagle sample and variant metadata when intact
+def _readCachedBeagleMeta(cache, key, meta, samples, M, N, mounts=None, saved=None):
+    pth = f"{cache}.meta"
+    try:
+        if saved is None:
+            with open(f"{cache}.json") as src:
+                saved = json.load(src)
+        if any(saved.get(name) != val for name, val in key.items()):
+            return False
+        meta_key = saved.get("metadata")
+        if not isinstance(meta_key, dict):
+            return False
+        cur_key = _likelihoodCacheKey(pth, mounts)
+        if any(meta_key.get(name) != val for name, val in cur_key.items()):
+            return False
+        with open(pth, "rb", buffering=1024 * 1024) as src:
+            hdr = src.readline()
+            if not hdr:
+                return False
+            names = hdr.rstrip(b"\r\n").decode().split("\t")
+            if len(names) != N or any(not x for x in names):
+                return False
+            if meta is not None:
+                count = 0
+                for raw in src:
+                    fields = raw.rstrip(b"\r\n").decode().split("\t")
+                    if len(fields) != 3 or any(not x for x in fields):
+                        return False
+                    meta.write(raw)
+                    count += 1
+                if count != M:
+                    return False
+        if _likelihoodCacheKey(pth, mounts) != cur_key:
+            return False
+        if samples is not None:
+            samples[:] = names
+        return True
+    except (OSError, UnicodeDecodeError, ValueError, TypeError, AttributeError):
+        return False
+
+
+### Snapshot the metadata requested alongside a reused likelihood cache
+def _readBeagleMeta(beagle, meta, samples, M, N):
+    with _openGzip(beagle) as src:
+        if _beagleHeader(src.readline(), samples) != N:
+            raise ValueError("Beagle sample count differs from the likelihood cache")
+        if meta is not None:
+            i = 1
+            for i, line in enumerate(src, start=2):
+                meta.write(_formatBeagleVariant(line, i))
+            if i != M + 1:
+                raise ValueError("Beagle marker count differs from the likelihood cache")
 
 
 ### Write one fixed-size NumPy likelihood-cache header
@@ -676,118 +1009,236 @@ def _writeLikelihoodHeader(out, M, N):
     out.write(b"\n")
 
 
+### Bound both the number of markers and the decompressed text per batch
+def _beagleBatches(src, rows, limit=None):
+    lines = []
+    size = 0
+    limit = defaults.LIKELIHOOD_PARSE_BLOCK_BYTES if limit is None else limit
+    for line in src:
+        lines.append(line)
+        size += len(line)
+        if len(lines) == rows or size >= limit:
+            yield tuple(lines)
+            lines.clear()
+            size = 0
+    if lines:
+        yield tuple(lines)
+
+
+### Read one batch ahead while the current batch is parsed
+def _prefetchBeagle(batches, pool):
+    job = pool.submit(next, batches, None)
+    while (lines := job.result()) is not None:
+        job = pool.submit(next, batches, None)
+        yield lines
+
+
 ### Parse one Beagle stream into fixed-header binary storage
-def _writeBeagleData(beagle, out, meta=None):
-    with gzip.open(beagle, "rb") as src:
-        N = _beagleSamples(src.readline())
+def _writeBeagleData(beagle, out, meta=None, samples=None, cache_meta=None, info=None):
+    pool = ThreadPoolExecutor(max_workers=1) if shared.getThreads() > 1 else nullcontext()
+    with _openGzip(beagle) as src, pool as worker:
+        N = _beagleHeader(src.readline(), samples, cache_meta)
         _validateDimensions(1, N)
-        rows = max(1, defaults.LIKELIHOOD_PARSE_BLOCK_BYTES // (12 * N))
+        workers = max(1, shared.getThreads() - 1)
+        cap = defaults.LIKELIHOOD_PARSE_BLOCK_BYTES
+        if cap >= (1 << 20) and workers > 1 and 12 * N * workers > cap:
+            cap = min(256 << 20, max(cap, 12 * N * workers))
+        rows = max(1, min(32_768, cap // (12 * N)))
+        text_cap = cap if cap < (1 << 20) else max(cap, min(512 << 20, 3 * cap))
         X = np.empty((rows, N, 3), dtype=np.float32)
         seen = np.zeros(N, dtype=np.uint8)
         _writeLikelihoodHeader(out, 0, N)
         M = 0
-        for line in src:
-            if M == _KERNEL_DIMENSION_LIMIT:
+        ram = plink._hostRamBytes()
+        written = defaults.LIKELIHOOD_CACHE_HEADER_BYTES
+        batches = _beagleBatches(src, rows, text_cap)
+        if worker is not None:
+            batches = _prefetchBeagle(batches, worker)
+        for lines in batches:
+            n = len(lines)
+            if n > _KERNEL_DIMENSION_LIMIT - M:
                 raise ValueError("Genotype dimensions exceed the signed 32-bit kernel limit")
-            i = M % rows
-            if shared.parseLikelihoodLine(X[i], line, seen):
-                raise ValueError(f"Invalid Beagle likelihoods on marker row {M + 2}")
-            if meta is not None:
-                row = _beagleVariant(line, M + 2)
-                try:
-                    for val in row:
-                        val.decode()
-                except UnicodeDecodeError as err:
-                    raise ValueError(f"Invalid text encoding on Beagle marker row {M + 2}") from err
-                meta.write(b"\t".join(row) + b"\n")
-            M += 1
-            if M % rows == 0:
-                X.tofile(out)
+            bad = shared.parseLikelihoodBatch(X, lines, seen, worker is not None, info=info)
+            if bad:
+                raise ValueError(f"Invalid Beagle likelihoods on marker row {M + bad + 1}")
+            if meta is not None or cache_meta is not None:
+                payload = b"".join(
+                    _formatBeagleVariant(line, i) for i, line in enumerate(lines, start=M + 2)
+                )
+                if meta is not None:
+                    meta.write(payload)
+                if cache_meta is not None:
+                    cache_meta.write(payload)
+            M += n
+            X[:n].tofile(out)
+            written += n * N * 12
+            if ram > 0 and written > ram // 2:
+                _fadviseDrop(out.fileno(), written)
+            del lines
+            if seen is not None and np.all(seen):
+                seen = None
         if M == 0:
             raise ValueError("Beagle input contains no markers")
-        if np.min(seen) == 0:
+        if seen is not None:
             raise ValueError("At least one sample has no informative genotype likelihoods")
-        if M % rows:
-            X[: M % rows].tofile(out)
         _writeLikelihoodHeader(out, M, N)
     return M, N
 
 
+### Map the likelihoods already parsed into a local file
+def _mapBeagle(out, M, N):
+    return np.memmap(
+        out,
+        mode="r",
+        dtype=np.float32,
+        offset=defaults.LIKELIHOOD_CACHE_HEADER_BYTES,
+        shape=(M, N, 3),
+    )
+
+
 ### Parse Beagle input into temporary binary storage
-def _temporaryBeagle(beagle, meta=None, run=None):
-    with _scratchFile(None, run, prefix=".fastmixture2-gl-", buffering=0) as out:
-        M, N = _writeBeagleData(beagle, out, meta)
-        L = np.memmap(
-            out,
-            mode="r",
-            dtype=np.float32,
-            offset=defaults.LIKELIHOOD_CACHE_HEADER_BYTES,
-            shape=(M, N, 3),
-        )
+def _temporaryBeagle(beagle, meta=None, run=None, samples=None, info=None):
+    reserve = getsize(beagle)
+    with _scratchFile(None, run, reserve=reserve, prefix=".fastmixture2-gl-", buffering=0) as out:
+        M, N = _writeBeagleData(beagle, out, meta, samples, info=info)
+        L = _mapBeagle(out, M, N)
         if L.nbytes < defaults.MEMMAP_THRESHOLD_BYTES:
             L = np.array(L, copy=True, order="C")
         return L, M, N
 
 
 ### Parse and atomically cache Beagle input in one pass
-def _cacheBeagle(beagle, cache, meta=None, run=None):
-    fd, tmp = _tempFile(cache)
+def _cacheBeagle(beagle, cache, meta=None, run=None, samples=None, mounts=None, info=None):
+    bucket = _bucketPath(cache, mounts)
+    tmp = meta_tmp = L = None
+    meta_pth = f"{cache}.meta"
     try:
-        with os.fdopen(fd, "w+b", buffering=0) as out:
-            M, N = _writeBeagleData(beagle, out, meta)
-            os.fsync(out.fileno())
+        with ExitStack() as files:
+            if bucket:
+                out = files.enter_context(
+                    _scratchFile(
+                        None, run, reserve=getsize(beagle), prefix=".fastmixture2-gl-", buffering=0
+                    )
+                )
+                cmeta = files.enter_context(
+                    _scratchFile(None, run, mode="w+b", prefix=".fastmixture2-meta-")
+                )
+            else:
+                fd, tmp = _tempFile(cache)
+                out = files.enter_context(os.fdopen(fd, "wb", buffering=0))
+                mfd, meta_tmp = _tempFile(meta_pth)
+                cmeta = files.enter_context(os.fdopen(mfd, "wb", buffering=1024 * 1024))
+            M, N = _writeBeagleData(beagle, out, meta, samples, cache_meta=cmeta, info=info)
+            cmeta.flush()
+            if bucket:
+                L = _mapBeagle(out, M, N)
+                out.seek(0)
+                tmp = _copyTemp(out, cache)
+                ram = plink._hostRamBytes()
+                if ram > 0 and L.nbytes > ram // 2:
+                    _fadviseDrop(out.fileno(), defaults.LIKELIHOOD_CACHE_HEADER_BYTES + L.nbytes)
+                cmeta.seek(0)
+                mfd, meta_tmp = _tempFile(meta_pth)
+                with os.fdopen(mfd, "wb") as dst:
+                    shutil.copyfileobj(cmeta, dst, length=defaults.INPUT_COPY_BYTES)
+                    dst.flush()
+                    _fsyncFd(dst.fileno())
+            else:
+                _fsyncFd(cmeta.fileno())
+                _fsyncFd(out.fileno())
 
         # Remove old metadata before replacing the cache
-        with suppress(FileNotFoundError):
-            os.unlink(f"{cache}.json")
+        _removeFile(f"{cache}.json")
+        _removeFile(meta_pth)
+        _removeFile(f"{cache}.freq.npy")
         os.replace(tmp, cache)
         tmp = None
-        key = _likelihoodCacheKey(cache)
-        L = (
-            _localLikelihoods(cache, (M, N, 3), key["cache_size"], run)
-            if _bucketPath(cache)
-            else np.load(cache, mmap_mode="r", allow_pickle=False)
-        )
-        if L is None:
+        os.replace(meta_tmp, meta_pth)
+        meta_tmp = None
+        key = _likelihoodCacheKey(cache, mounts)
+        if key["cache_size"] != defaults.LIKELIHOOD_CACHE_HEADER_BYTES + 12 * M * N:
             raise ValueError(f"Invalid likelihood cache: {cache}")
-        checkKey(key, _likelihoodCacheKey(cache), "Likelihood cache changed while reading", cache)
-        return L, M, N, key
+        meta_key = _likelihoodCacheKey(meta_pth, mounts)
+        if L is None:
+            L = np.load(cache, mmap_mode="r", allow_pickle=False)
+            checkKey(
+                key,
+                _likelihoodCacheKey(cache, mounts),
+                "Likelihood cache changed while reading",
+                cache,
+            )
+        return L, M, N, key, meta_key
     finally:
         if tmp is not None:
-            with suppress(FileNotFoundError):
-                os.unlink(tmp)
+            _removeFile(tmp)
+        if meta_tmp is not None:
+            _removeFile(meta_tmp)
 
 
 ### Read one gzipped ANGSD Beagle dataset with an optional cache
-def readBeagle(beagle, cache=None, meta=None, run=None):
+def readBeagle(beagle, cache=None, meta=None, run=None, samples=None):
     try:
         if meta is not None:
             meta.seek(0)
             meta.truncate()
 
-        src_key = _beagleKey(beagle)
-        loaded = _openLikelihoodCache(cache, src_key, run)
+        mounts = _mountTable()
+        src_key = _beagleKey(beagle, mounts)
+        loaded = _openLikelihoodCache(cache, src_key, run, mounts)
         cached = loaded is not None
+        freq = informative = None
         if cached:
-            L, key = loaded
+            L, key, saved = loaded
             M, N = L.shape[:2]
+            if (meta is not None or samples is not None) and not _readCachedBeagleMeta(
+                cache, key, meta, samples, M, N, mounts, saved
+            ):
+                if meta is not None:
+                    meta.seek(0)
+                    meta.truncate()
+                _readBeagleMeta(beagle, meta, samples, M, N)
+            freq = _readFrequencyCache(cache, M, key, mounts, saved)
+            val = saved.get("informative")
+            if isinstance(val, int) and not isinstance(val, bool) and N <= val <= M * N:
+                informative = float(val)
         elif cache is None:
-            L, M, N = _temporaryBeagle(beagle, meta, run)
+            info = np.zeros(1, dtype=np.intp)
+            L, M, N = _temporaryBeagle(beagle, meta, run, samples, info=info)
+            informative = float(info[0])
         else:
-            L, M, N, key = _cacheBeagle(beagle, cache, meta, run)
-            _writeLikelihoodMeta(cache, {**src_key, **key, "markers": M, "samples": N})
-        freq = None
+            info = np.zeros(1, dtype=np.intp)
+            L, M, N, key, meta_key = _cacheBeagle(
+                beagle, cache, meta, run, samples, mounts, info=info
+            )
+            informative = float(info[0])
+            _writeLikelihoodMeta(
+                cache,
+                {
+                    **src_key,
+                    **key,
+                    "markers": M,
+                    "samples": N,
+                    "informative": int(info[0]),
+                    "metadata": meta_key,
+                },
+                mounts,
+            )
         if cache is not None:
-            freq = _readFrequencyCache(cache, M, key)
             checkKey(
-                key, _likelihoodCacheKey(cache), "Likelihood cache changed while reading", cache
+                key,
+                _likelihoodCacheKey(cache, mounts),
+                "Likelihood cache changed while reading",
+                cache,
             )
 
         # Detect replacement during cache validation or parsing
-        checkKey(src_key, _beagleKey(beagle), "Beagle input changed while reading", beagle)
+        checkKey(src_key, _beagleKey(beagle, mounts), "Beagle input changed while reading", beagle)
         if meta is not None:
             meta.seek(0)
+        L.setflags(write=False)
         G = likelihoodData(L, mapped=isinstance(L, np.memmap), check=False)
+        if informative is not None:
+            G["informative"] = informative
         if cache is not None:
             G["frequency_cache"] = (cache, key)
             G["cache_key"] = {
@@ -795,10 +1246,13 @@ def readBeagle(beagle, cache=None, meta=None, run=None):
                 **{k.removeprefix("cache_"): v for k, v in key.items()},
             }
         bucket = tuple(
-            os.path.realpath(p) for p in (beagle, cache) if p is not None and _bucketPath(p)
+            os.path.realpath(p) for p in (beagle, cache) if p is not None and _bucketPath(p, mounts)
         )
         if bucket:
             G["staged"] = bucket
+            if cache is not None and os.path.realpath(cache) in bucket:
+                if run is not None and (log := run.get("scratch_log", run.get("log"))) is not None:
+                    log("Input cache: local float32 likelihoods")
         if freq is not None:
             G["freq"] = freq
         q_nrm = np.full(N, 2.0 * M)
@@ -807,14 +1261,13 @@ def readBeagle(beagle, cache=None, meta=None, run=None):
         raise ValueError("Invalid compressed Beagle file") from err
 
 
-### Read the first nonempty text row and its physical line number
-def _textHeader(pth):
-    with open(pth, "r", buffering=1024 * 1024) as src:
-        for i, line in enumerate(src, start=1):
-            fields = line.split()
-            if fields:
-                return fields, i
-    raise ValueError(f"No data found in {pth}")
+### Read the first nonempty row without rewinding the input
+def _readTextHeader(src):
+    for i, line in enumerate(src, start=1):
+        fields = line.split()
+        if fields:
+            return fields, i, line
+    raise ValueError(f"No data found in {src.name}")
 
 
 ### Stream FID/IID in physical genotype sample order
@@ -825,13 +1278,13 @@ def sampleRows(bfile=None, beagle=None):
         pth = f"{plink.prefixes(bfile)[0]}.fam"
         with open(pth, "r", buffering=1024 * 1024) as src:
             for i, line in enumerate(src, start=1):
-                fields = line.split()
+                fields = line.split(None, 2)
                 if len(fields) < 2:
                     raise ValueError(f"Invalid FAM row {i}")
                 yield fields[0], fields[1]
         return
 
-    with gzip.open(beagle, "rb") as src:
+    with _openGzip(beagle) as src:
         labels = _beagleSamples(src.readline(), names=True)
     for label in labels:
         yield label, label
@@ -858,10 +1311,10 @@ def variantRows(bfile=None, beagle=None, meta=None):
             yield tuple(field.decode() for field in fields)
         return
 
-    with gzip.open(beagle, "rb") as src:
+    with _openGzip(beagle) as src:
         _beagleSamples(src.readline())
         for i, line in enumerate(src, start=2):
-            # Beagle counts allele2. PLINK counts A1
+            # Beagle counts allele2 while PLINK counts A1
             yield tuple(field.decode() for field in _beagleVariant(line, i))
 
 
@@ -870,17 +1323,11 @@ def _alleleFlip(t_a1, t_a2, p_a1, p_a2):
     t1, t2 = t_a1.upper(), t_a2.upper()
     p1, p2 = p_a1.upper(), p_a2.upper()
     ambig = _BASE_COMPLEMENT.get(t1) == t2
-    if p1 == t1 and p2 == t2:
-        return False, ambig
-    if p1 == t2 and p2 == t1:
-        return True, ambig
-    p1, p2 = _BASE_COMPLEMENT.get(p1), _BASE_COMPLEMENT.get(p2)
-    if p1 is None or p2 is None:
-        raise ValueError("Alleles do not match")
-    if p1 == t1 and p2 == t2:
-        return False, ambig
-    if p1 == t2 and p2 == t1:
-        return True, ambig
+    for a1, a2 in ((p1, p2), (_BASE_COMPLEMENT.get(p1), _BASE_COMPLEMENT.get(p2))):
+        if a1 == t1 and a2 == t2:
+            return False, ambig
+        if a1 == t2 and a2 == t1:
+            return True, ambig
     raise ValueError("Alleles do not match")
 
 
@@ -889,119 +1336,142 @@ def _isProjectionHeader(header):
     return len(header) >= 3 and tuple(x.upper() for x in header[:3]) == ("SNP", "A1", "A2")
 
 
-### Detect an annotated projection file
-def projectionAnnotated(pth):
-    header, _ = _textHeader(pth)
-    return _isProjectionHeader(header)
-
-
-### Validate annotated supervision against physical sample order
-def _validateSupervision(pth, rows, skip, N):
-    if rows is None:
-        raise ValueError("Annotated supervision requires genotype sample metadata")
-    ref = iter(rows)
-    count = 0
-    missing = object()
-    with open(pth, "r", buffering=1024 * 1024) as src:
-        for _ in range(skip):
-            next(src, None)
-        for i, line in enumerate(src, start=skip + 1):
-            fields = line.split()
-            if not fields:
-                continue
-            row = next(ref, missing)
-            if len(fields) != 3:
-                raise ValueError(f"Invalid annotated supervision row {i}")
-            if row is missing or (fields[0], fields[1]) != row:
-                raise ValueError("FID/IID or sample order differ in supervision file")
-            count += 1
-    if count != N or next(ref, missing) is not missing:
-        raise ValueError("Supervision and genotype samples differ in length")
-
-
 ### Read plain or FID/IID-annotated supervision labels
 def readSupervision(pth, N, rows=None):
-    header, skip = _textHeader(pth)
-    info = len(header) >= 2 and tuple(x.upper() for x in header[:2]) == ("FID", "IID")
-    if info:
-        if len(header) != 3:
-            raise ValueError("Annotated supervision requires FID, IID, and POP columns")
-        y = np.loadtxt(pth, dtype=np.int64, usecols=2, skiprows=skip, ndmin=1)
-        _validateSupervision(pth, rows, skip, N)
-    else:
-        y = np.loadtxt(pth, dtype=np.int64, ndmin=1)
+    with open(pth, "r", buffering=1024 * 1024) as src:
+        header, skip, _ = _readTextHeader(src)
+        info = len(header) >= 2 and tuple(x.upper() for x in header[:2]) == ("FID", "IID")
+        if info:
+            if len(header) != 3:
+                raise ValueError("Annotated supervision requires FID, IID, and POP columns")
+            if rows is None:
+                raise ValueError("Annotated supervision requires genotype sample metadata")
+            y = np.empty(N, dtype=np.int64)
+            ref = iter(rows)
+            count = 0
+            missing = object()
+            for i, line in enumerate(src, start=skip + 1):
+                fields = line.split()
+                if not fields:
+                    continue
+                if len(fields) != 3:
+                    raise ValueError(f"Invalid annotated supervision row {i}")
+                row = next(ref, missing)
+                if row is missing or (fields[0], fields[1]) != row:
+                    raise ValueError("FID/IID or sample order differ in supervision file")
+                val = int(fields[2])
+                if count >= N:
+                    raise ValueError("Supervision and genotype samples differ in length")
+                y[count] = val
+                count += 1
+            if count != N or next(ref, missing) is not missing:
+                raise ValueError("Supervision and genotype samples differ in length")
+            return y, True
+        src.seek(0)
+        y = np.loadtxt(src, dtype=np.int64, ndmin=1)
     if y.shape != (N,):
         raise ValueError("Supervision file does not match the sample count")
-    return y, info
+    return y, False
 
 
-### Validate and orient annotated frequencies against physical marker order
-def _alignProjection(pth, P, rows, skip, allow_ambiguous=False):
-    if rows is None:
-        raise ValueError("Annotated projection requires genotype variant metadata")
-    ref = iter(rows)
-    missing = object()
-    count = 0
-    flips = 0
-    n_amb = 0
-    with open(pth, "r", buffering=1024 * 1024) as src:
-        for _ in range(skip):
-            next(src, None)
-        for i, line in enumerate(src, start=skip + 1):
-            fields = line.split()
-            if not fields:
-                continue
-            row = next(ref, missing)
-            if len(fields) != P.shape[1] + 3:
-                raise ValueError(f"Invalid annotated projection row {i}")
-            if row is missing or fields[0] != row[0]:
-                raise ValueError("SNP identifiers or variant order differ in projection file")
-            try:
-                flip, ambig = _alleleFlip(row[1], row[2], fields[1], fields[2])
-            except ValueError as err:
-                raise ValueError(f"Projection alleles differ at {row[0]}") from err
-
-            # Complementary allele pairs cannot identify strand orientation
-            if ambig:
-                if not allow_ambiguous:
-                    raise ValueError(
-                        f"Strand-ambiguous projection variant {row[0]}. "
-                        "remove it or use --allow-ambiguous"
-                    )
-                n_amb += 1
-            if flip:
-                P[count] = 1.0 - P[count]
-                flips += 1
-            count += 1
-    if count != P.shape[0] or next(ref, missing) is not missing:
+### Validate and orient annotated frequencies while their text is resident
+def _alignProjection(text, P, ref, skip, allow_ambiguous, fast):
+    count = flips = n_amb = 0
+    split = 3 if fast else -1
+    width = 4 if fast else P.shape[1] + 3
+    for i, line in enumerate(text.split("\n"), start=skip + 1):
+        fields = line.split(None, split)
+        if not fields:
+            continue
+        if len(fields) != width:
+            raise ValueError(f"Invalid annotated projection row {i}")
+        row = next(ref, None)
+        if row is None or fields[0] != row[0]:
+            raise ValueError("SNP identifiers or variant order differ in projection file")
+        if count == P.shape[0]:
+            raise ValueError("Projection and genotype variants differ in length")
+        try:
+            flip, ambig = _alleleFlip(row[1], row[2], fields[1], fields[2])
+        except ValueError as err:
+            raise ValueError(f"Projection alleles differ at {row[0]}") from err
+        if ambig:
+            if not allow_ambiguous:
+                raise ValueError(
+                    f"Strand-ambiguous projection variant {row[0]}. "
+                    "Remove it or use --allow-ambiguous"
+                )
+            n_amb += 1
+        if flip:
+            P[count] = 1.0 - P[count]
+            flips += 1
+        count += 1
+    if count != P.shape[0]:
         raise ValueError("Projection and genotype variants differ in length")
     return flips, n_amb
 
 
 ### Read plain or SNP/A1/A2-annotated ancestral frequencies
 def readProjection(pth, M, K, rows=None, allow_ambiguous=False):
-    header, skip = _textHeader(pth)
+    with open(pth, "r", buffering=1024 * 1024) as src:
+        return _readProjection(src, _readTextHeader(src), M, K, rows, allow_ambiguous)
+
+
+### Fill the fixed P matrix in bounded text blocks
+def _readProjection(src, head, M, K, rows, allow_ambiguous):
+    header, skip, line = head
     info = _isProjectionHeader(header)
     if allow_ambiguous and not info:
         raise ValueError("--allow-ambiguous requires an annotated projection file")
     if info:
         if len(header) != K + 3 or len(set(header[3:])) != K:
             raise ValueError(f"Annotated projection requires SNP, A1, A2, and {K} populations")
+        if rows is None:
+            raise ValueError("Annotated projection requires genotype variant metadata")
         pops = tuple(header[3:])
-        P = np.loadtxt(pth, dtype=float, usecols=range(3, K + 3), skiprows=skip, ndmin=2)
+        ref = iter(rows)
+        line = ""
     else:
         pops = None
-        P = np.loadtxt(pth, dtype=float, ndmin=2)
-    if P.shape != (M, K):
+    P = np.empty((M, K))
+    b = flips = n_amb = 0
+    while text := line + src.read(defaults.PROJECTION_BLOCK_BYTES):
+        line = ""
+        if not text.endswith("\n"):
+            text += src.readline()
+        n = shared.projectionBlock(text, P[b:], info)
+        fast = n >= 0
+        if not fast:
+            # Preserve NumPy's accepted formats and FP64 rounding
+            try:
+                X = np.loadtxt(
+                    StringIO(text),
+                    usecols=range(3, K + 3) if info else None,
+                    comments=None if info else "#",
+                    ndmin=2,
+                )
+            except IndexError as err:
+                raise ValueError(f"Projection P matrix must have shape ({M}, {K})") from err
+            n = X.shape[0]
+            if n and X.shape[1] != K:
+                raise ValueError(f"Projection P matrix must have shape ({M}, {K})")
+            if n and not (0.0 <= np.min(X) and np.max(X) <= 1.0):
+                raise ValueError("Projection frequencies must lie between zero and one")
+        e = b + n
+        if e > M:
+            raise ValueError(f"Projection P matrix must have shape ({M}, {K})")
+        if not fast and n:
+            P[b:e] = X
+        if info:
+            f, a = _alignProjection(text, P[b:e], ref, skip, allow_ambiguous, fast)
+            flips += f
+            n_amb += a
+            skip += text.count("\n")
+        b = e
+    if b != M:
         raise ValueError(f"Projection P matrix must have shape ({M}, {K})")
-    lo, hi = float(np.min(P)), float(np.max(P))
-    if not (0.0 <= lo and hi <= 1.0):
-        raise ValueError("Projection frequencies must lie between zero and one")
-    if info:
-        flips, n_amb = _alignProjection(pth, P, rows, skip, allow_ambiguous)
-    else:
-        flips, n_amb = None, None
-    return np.ascontiguousarray(P), flips, n_amb, pops
+    if info and next(ref, None) is not None:
+        raise ValueError("Projection and genotype variants differ in length")
+    return P, flips if info else None, n_amb if info else None, pops
 
 
 ### Validate and bound pooled frequencies for initialization
@@ -1017,6 +1487,13 @@ def prepareFrequencies(f, strict):
         raise ValueError("Please perform MAF filtering before running fastmixture2")
     if not strict:
         np.clip(f, 1e-5, 1.0 - 1e-5, out=f)
+
+
+### Retain raw pooled frequencies before applying initialization bounds
+def _retainFrequencies(G, f):
+    if isLikelihood(G) and not isFoldMasked(G) and "freq" not in G:
+        G["freq"] = f.copy()
+        _saveFrequencyCache(G, f)
 
 
 ### Initialize constrained random P/Q without scanning the data
@@ -1039,17 +1516,15 @@ def initializeRandom(G, K, rng):
 
 ### Initialize P/Q from pooled frequencies or SVD/ALS and subset refinement
 def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=None):
-    from fastmixture2 import kernels
-
     K = defaults.validateK(K)
-    M, N, gl = kernels.validateStorage(G)
+    M, N, gl = validateStorage(G)
     if K > min(M, N):
         raise ValueError("K exceeds the data matrix dimensions")
     if run is not None:
         run.pop("init", None)
     f = np.empty(M, dtype=np.float32)
     kernels.estimateFreq(G, f, empty=-1.0)
-    _saveFrequencyCache(G, f)
+    _retainFrequencies(G, f)
     prepareFrequencies(f, strict)
     if K == 1:
         return np.clip(f[:, None].astype(float), 1e-5, 1.0 - 1e-5), np.ones((N, 1))
@@ -1060,7 +1535,9 @@ def initializeUnsupervised(G, K, rng, strict=True, run=None, fit=None, limit=Non
     seed = None if run is None else run.get("seed")
     s = initializationMarkers(M, m, rng, seed) if m < M else None
     c = defaults.svdMarkerChunk(N)
-    U, S, V = randomSVD(G, f, K - 1, m, c, defaults.SVD_POWER_ITERATIONS, rng, s)
+    cache = None if run is None else run.get("init_cache")
+    opt = {} if cache is None else {"cache": cache}
+    U, S, V = randomSVD(G, f, K - 1, m, c, defaults.SVD_POWER_ITERATIONS, rng, s, **opt)
     if s is not None and not refine:
         return factorSubStream(
             G, U, S, V, f, s, c, defaults.ALS_MAX_ITERATIONS, defaults.ALS_TOLERANCE, rng, log=log
@@ -1109,6 +1586,7 @@ def _mergeSplit(P, Q, rng, i):
     P[:, u] = (a * P[:, u] + b * P[:, v]) / (a + b)
     np.clip(P[:, u], 1e-5, 1.0 - 1e-5, out=P[:, u])
     Q[:, u] += Q[:, v]
+    np.minimum(Q[:, u], 1.0, out=Q[:, u])
     z = rng.uniform(0.25, 0.75, len(Q))
     Q[:, v] = Q[:, c] * z
     Q[:, c] *= 1.0 - z
@@ -1116,60 +1594,89 @@ def _mergeSplit(P, Q, rng, i):
     np.clip(P[:, c] + d, 1e-5, 1.0 - 1e-5, out=P[:, c])
 
 
+### Wrap materialized or mapped subset arrays as a genotype dictionary
+def _wrapStorage(X, N, gl, mapped):
+    if gl:
+        return likelihoodData(X, mapped=mapped, check=False)
+    return packedGenotypes(X, N, mapped=mapped)
+
+
 ### Gather selected rows within the copy budget
 def _subsetData(G, s, limit, order=None, run=None):
     X = G["data"]
     gl = isLikelihood(G)
+    N = G["samples"]
     shape, dt, size = plink.layout(X)
     row = size // shape[0]
+    sparse = len(s) * 2 <= shape[0]
     shape = (len(s), *shape[1:])
     mapped = len(s) * row > limit
-    if mapped or order is not None:
-        r = max(
-            1, min(defaults.SVD_CHUNK_MARKERS, limit // ((8 if order is not None else 1) * row))
-        )
-        out = (
+    r = max(1, min(defaults.SVD_CHUNK_MARKERS, limit // row))
+    release_in = (
+        kernels.isMemoryMapped(G)
+        and plink.mappedExceedsRam(X, np=np)
+        and len(s) > 0
+        and bool(np.all(s[:-1] <= s[1:]))
+    )
+    nrm = np.zeros(N) if mapped and not gl else None
+    tmp = np.empty(N) if nrm is not None else None
+    with (
+        plink.mappedStream(X, np, random=sparse),
+        (
             _scratchFile(len(s) * row, run, prefix=".fastmixture2-init-", buffering=0)
             if mapped
-            else None
-        )
-        try:
-            Y = None if mapped else np.empty(shape, dtype=dt)
+            else nullcontext()
+        ) as out,
+    ):
+        if order is not None:
+            idx = np.asarray(order, dtype=np.uint32, order="C")
+            s_u32 = np.asarray(s, dtype=np.uint32, order="C")
+            B = G["data"] if gl else nativeData(G)
+            select = (
+                shared.selectLikelihoodSamples
+                if gl
+                else partial(shared.selectSamples, rows=packedRows(G))
+            )
+        if mapped:
+            ram = plink._hostRamBytes()
+            drop = ram > 0 and len(s) * row > ram // 2
+            buf = np.empty((min(r, len(s)), *shape[1:]), dtype=dt)
             for b in range(0, len(s), r):
                 e = min(b + r, len(s))
-                x = plink.takeRows(X, s[b:e])
+                x = buf[: e - b]
                 if order is not None:
-                    if gl:
-                        x = np.ascontiguousarray(x[:, order])
-                    else:
-                        z = np.full(x.shape, 0x55, dtype=np.uint8)
-                        for j in range(4):
-                            idx = order[j::4]
-                            code = (x[:, idx // 4] >> (2 * (idx % 4)).astype(np.uint8)) & 3
-                            block = z[:, : len(idx)]
-                            block &= np.uint8(255 ^ (3 << (2 * j)))
-                            block |= code << (2 * j)
-                        x = z
-                        del z, block, code
-                if mapped:
-                    x.tofile(out)
+                    select(B, x, s_u32[b:e], idx)
                 else:
-                    Y[b:e] = x
-                del x
-            X = np.memmap(out, mode="r", dtype=dt, shape=shape) if mapped else Y
-        finally:
-            if out is not None:
-                out.close()
-    else:
-        X = plink.takeRows(X, s)
-    if gl:
-        return likelihoodData(X, mapped=mapped, check=False)
-    return packedGenotypes(X, G["samples"], mapped=mapped)
+                    plink.takeRows(X, s[b:e], out=x)
+                if nrm is not None:
+                    shared.countPackedRows(x, tmp, N)
+                    nrm += tmp
+                x.tofile(out)
+                if release_in:
+                    plink.mappedRelease(X, int(s[b]), int(s[e - 1]) + 1, np, checked=True)
+                if drop:
+                    _fadviseDrop(out.fileno(), e * row)
+            del buf, x
+        elif order is not None:
+            Y = np.empty(shape, dtype=dt)
+            select(B, Y, s_u32, idx)
+        else:
+            Y = plink.takeRows(X, s)
+        if order is not None:
+            del idx, s_u32
+        X = np.memmap(out, mode="r", dtype=dt, shape=shape) if mapped else Y
+    res = _wrapStorage(X, N, gl, mapped)
+    if nrm is not None:
+        res["nrm"] = nrm
+    return res
 
 
 ### Split both sample panels directly within the copy budget
 def _sampleData(G, s, idx, rest, limit, run=None):
     gl = isLikelihood(G)
+    s = np.asarray(s, dtype=np.uint32, order="C")
+    idx = np.asarray(idx, dtype=np.uint32, order="C")
+    rest = np.asarray(rest, dtype=np.uint32, order="C")
     a, b = (len(idx), len(rest)) if gl else ((len(idx) + 3) // 4, (len(rest) + 3) // 4)
     m = len(s)
     tail, dt = ((3,), np.float32) if gl else ((), np.uint8)
@@ -1179,51 +1686,92 @@ def _sampleData(G, s, idx, rest, limit, run=None):
         shared.splitLikelihoodSamples if gl else partial(shared.splitSamples, rows=packedRows(G))
     )
     mapped = m * row > limit
-    if mapped:
-        r = max(1, min(m, defaults.SVD_CHUNK_MARKERS, limit // row))
-        A, C = np.empty((r, a, *tail), dt), np.empty((r, b, *tail), dt)
-        size = m * b * (12 if gl else 1)
-        with (
-            _scratchFile(
-                m * row - size, run, reserve=size, prefix=".fastmixture2-init-", buffering=0
-            ) as out,
-            _scratchFile(size, run, prefix=".fastmixture2-init-", buffering=0) as other,
-        ):
-            for j in range(0, m, r):
-                e = min(j + r, m)
-                x, z = A[: e - j], C[: e - j]
-                split(B, x, z, s[j:e], idx, rest)
-                x.tofile(out)
-                z.tofile(other)
-            del A, C, x, z
-            A = np.memmap(out, mode="r", dtype=dt, shape=(m, a, *tail))
-            C = np.memmap(other, mode="r", dtype=dt, shape=(m, b, *tail))
-    else:
-        A, C = np.empty((m, a, *tail), dt), np.empty((m, b, *tail), dt)
-        split(B, A, C, s, idx, rest)
-    if gl:
-        return likelihoodData(A, mapped=mapped, check=False), likelihoodData(
-            C, mapped=mapped, check=False
-        )
-    return packedGenotypes(A, len(idx), mapped), packedGenotypes(C, len(rest), mapped)
+    r = max(1, min(m, defaults.SVD_CHUNK_MARKERS, limit // row)) if mapped else m
+    A, C = np.empty((r, a, *tail), dt), np.empty((r, b, *tail), dt)
+    size = m * b * (12 if gl else 1)
+    release_in = (
+        mapped
+        and kernels.isMemoryMapped(G)
+        and plink.mappedExceedsRam(G["data"], np=np)
+        and m > 0
+        and bool(np.all(s[:-1] <= s[1:]))
+    )
+    nrm_a = np.zeros(len(idx)) if mapped and not gl else None
+    nrm_c = np.zeros(len(rest)) if mapped and not gl else None
+    tmp_a = np.empty(len(idx)) if nrm_a is not None else None
+    tmp_c = np.empty(len(rest)) if nrm_c is not None else None
+    with plink.mappedStream(G["data"], np, random=m * 2 <= genotypeShape(G)[0]):
+        if mapped:
+            ram = plink._hostRamBytes()
+            drop = ram > 0 and m * row > ram // 2
+            a_row = a * (12 if gl else 1)
+            b_row = b * (12 if gl else 1)
+            with (
+                _scratchFile(
+                    m * row - size, run, reserve=size, prefix=".fastmixture2-init-", buffering=0
+                ) as out,
+                _scratchFile(size, run, prefix=".fastmixture2-init-", buffering=0) as other,
+            ):
+                for j in range(0, m, r):
+                    e = min(j + r, m)
+                    x, z = A[: e - j], C[: e - j]
+                    split(B, x, z, s[j:e], idx, rest)
+                    if nrm_a is not None:
+                        shared.countPackedRows(x, tmp_a, len(idx))
+                        shared.countPackedRows(z, tmp_c, len(rest))
+                        nrm_a += tmp_a
+                        nrm_c += tmp_c
+                    x.tofile(out)
+                    z.tofile(other)
+                    if release_in:
+                        plink.mappedRelease(
+                            G["data"], int(s[j]), int(s[e - 1]) + 1, np, checked=True
+                        )
+                    if drop:
+                        _fadviseDrop(out.fileno(), e * a_row)
+                        _fadviseDrop(other.fileno(), e * b_row)
+                del A, C, x, z
+                A = np.memmap(out, mode="r", dtype=dt, shape=(m, a, *tail))
+                C = np.memmap(other, mode="r", dtype=dt, shape=(m, b, *tail))
+        else:
+            split(B, A, C, s, idx, rest)
+    ra, rc = _wrapStorage(A, len(idx), gl, mapped), _wrapStorage(C, len(rest), gl, mapped)
+    if nrm_a is not None:
+        ra["nrm"] = nrm_a
+        rc["nrm"] = nrm_c
+    return ra, rc
 
 
 ### Refine selected individuals and project remaining Q at fixed P
-def _refineSamples(G, P, Q, s, fit, sub, limit, rng):
+def _refineSamples(G, P, Q, s, fit, sub, limit, rng, cache=None):
     N, m = len(Q), len(s)
     n = defaults.INITIALIZATION_SAMPLES
-    idx = np.sort(rng.choice(N, n, replace=False)).astype(np.uint32)
-    mask = np.ones(N, dtype=bool)
-    mask[idx] = False
-    rest = np.flatnonzero(mask).astype(np.uint32)
-    del mask
-    X, Z = _sampleData(G, s, idx, rest, limit, run=sub)
-    nrm = np.full(N, 2.0 * m)
-    if not isLikelihood(G):
-        shared.countPackedRows(X["data"], nrm[:n], n)
-        shared.countPackedRows(Z["data"], nrm[n:], N - n)
-        if np.min(nrm) == 0:
-            return
+    panel = None if cache is None else cache.get("panel")
+    if panel is None:
+        idx = np.sort(rng.choice(N, n, replace=False)).astype(np.uint32)
+        mask = np.ones(N, dtype=bool)
+        mask[idx] = False
+        rest = np.flatnonzero(mask).astype(np.uint32)
+        del mask
+        X, Z = _sampleData(G, s, idx, rest, limit, run=sub)
+        nrm = np.full(N, 2.0 * m)
+        if not isLikelihood(G):
+            if "nrm" in X and "nrm" in Z:
+                nrm[:n], nrm[n:] = X.pop("nrm"), Z.pop("nrm")
+            else:
+                shared.countPackedRows(X["data"], nrm[:n], n)
+                shared.countPackedRows(Z["data"], nrm[n:], N - n)
+        if cache is not None and (
+            X["mapped"] or X["data"].nbytes + Z["data"].nbytes <= defaults.BATCH_CACHE_BYTES
+        ):
+            if isLikelihood(G):
+                X["data"].setflags(write=False)
+                Z["data"].setflags(write=False)
+            cache["panel"] = X, Z, idx, rest, nrm
+    else:
+        X, Z, idx, rest, nrm = panel
+    if not isLikelihood(G) and np.min(nrm) == 0:
+        return
     q = np.ascontiguousarray(Q[idx])
     res = fit(X, P, q, nrm[:n], None, sub)
     Q[idx] = q
@@ -1259,30 +1807,48 @@ def _refineSubset(G, P, Q, s, run, fit, limit=None, order=None, rng=None):
         "quiet": True,
         "gpu": opt.get("gpu", False),
     }
+    if opt.get("subset"):
+        sub["subset"] = True
     if "scratch" in opt:
         sub["scratch"] = opt["scratch"]
     if (log := opt.get("scratch_log", opt.get("log"))) is not None:
         sub["scratch_log"] = log
+    cache = opt.get("init_cache")
+    if order is not None or (cache is not None and not cache.get("keep_panel")):
+        cache = None
     if rng is not None and order is None and N > defaults.INITIALIZATION_SAMPLES:
         if "seed" in opt:
             # Keep sample selection independent of SVD/ALS draws
             rng = np.random.default_rng([opt["seed"], N, 0x53414D50, 0])
-        res = _refineSamples(G, P, Q, s, fit, sub, limit, rng)
+        res = _refineSamples(G, P, Q, s, fit, sub, limit, rng, cache)
         if res is None:
             return
     else:
-        X = _subsetData(G, s, limit, order=order, run=sub)
-        nrm = np.full(N, 2.0 * m)
-        if not isLikelihood(G):
-            shared.countPackedRows(X["data"], nrm, N)
-            if np.min(nrm) == 0:
-                return
+        panel = None if cache is None else cache.get("panel")
+        if panel is None:
+            X = _subsetData(G, s, limit, order=order, run=sub)
+            nrm = np.full(N, 2.0 * m)
+            if not isLikelihood(G):
+                if "nrm" in X:
+                    nrm = X.pop("nrm")
+                else:
+                    shared.countPackedRows(X["data"], nrm, N)
+            if cache is not None and (
+                X["mapped"] or X["data"].nbytes <= defaults.BATCH_CACHE_BYTES
+            ):
+                if isLikelihood(G):
+                    X["data"].setflags(write=False)
+                cache["panel"] = X, nrm
+        else:
+            X, nrm = panel
+        if not isLikelihood(G) and np.min(nrm) == 0:
+            return
         y = None
         dst = Q
         if order is not None:
             Q = np.ascontiguousarray(Q[order])
             if N > 1:
-                sub["n_chunk"] = defaults.sqpSampleChunk(N - N // 2, Q.shape[1])
+                sub["n_chunk"] = defaults.sqpSampleChunk(N - N // 2, Q.shape[1], mapped=X["mapped"])
                 y = Q[N - N // 2 :].copy()
         res = fit(X, P, Q, nrm, y, sub)
         if order is not None:
@@ -1306,45 +1872,66 @@ def _subsetMarkers(G, run):
     M, _ = genotypeShape(G)
     m = defaults.initializationMarkerCount(M)
     opt = {} if run is None else run
-    if isFoldMasked(G) or m == M or opt.get("iter", 1000) <= 0:
+    if isFoldMasked(G) or m == M or opt.get("iter", 1000) <= 0 or not opt.get("subset_init", True):
         return 0
-
     return m
 
 
 ### Fit full-marker frequencies at fixed ancestry proportions
 def _projectP(G, f, Q):
+    if isFoldMasked(G):
+        raise ValueError("Full-marker frequency projection does not support fold masks")
     M, N = genotypeShape(G)
     A = np.ascontiguousarray(_projectCoef(Q).T)
     gl = isLikelihood(G)
     r = max(1, min(M, defaults.SVD_CHUNK_MARKERS, defaults.SVD_WORKSPACE_BYTES // (8 * N)))
-    work = (
-        None
-        if gl
-        else svd.packedWorkspace(M, N, Q.shape[1], True, 8 * r * N, defaults.SVD_WORKSPACE_BYTES)
-    )
+    work = svd.packedWorkspace(M, N, Q.shape[1], True, 8 * M * N, defaults.SVD_WORKSPACE_BYTES)
+    release = kernels.isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
     if work is not None:
         P = np.empty((M, Q.shape[1]), dtype=np.float64)
-        svd.packedProducts(nativeData(G), f, P, A, None, work, 2, rows=packedRows(G))
-        P *= 0.5
-        P += f[:, None]
-        np.clip(P, 1e-5, 1.0 - 1e-5, out=P)
+        B = None if gl else nativeData(G)
+        rows = None if gl else packedRows(G)
+        L = G["data"] if gl else None
+        step = plink.mappedSlabRows(G["data"], max_rows=defaults.SQP_MARKER_CHUNK) if release else M
+        with plink.mappedStream(G["data"], np):
+            for b in range(0, M, step):
+                e = min(b + step, M)
+                p = P[b:e]
+                svd.packedProducts(
+                    None if B is None else (B if rows is not None else B[b:e]),
+                    f[b:e],
+                    p,
+                    A,
+                    None,
+                    work,
+                    2,
+                    rows=None if rows is None else rows[b:e],
+                    L=None if L is None else L[b:e],
+                )
+                p *= 0.5
+                p += f[b:e, None]
+                np.clip(p, 1e-5, 1.0 - 1e-5, out=p)
+                if release:
+                    plink.mappedRelease(G["data"], b, e, np, checked=True)
         return P
     X = np.empty((r, N), dtype=np.float64)
     P = np.empty((M, Q.shape[1]), dtype=np.float64)
     B, rows = nativeData(G), packedRows(G)
-    for b in range(0, M, r):
-        e = min(b + r, M)
-        x = X[: e - b]
-        p = P[b:e]
-        if gl:
-            _centeredChunk(G, x, f, b)
-        else:
-            svd.plinkChunkPacked64(B, x, f, N, b, rows=rows)
-        np.matmul(x, A, out=p)
-        p *= 0.5
-        p += f[b:e, None]
-        np.clip(p, 1e-5, 1.0 - 1e-5, out=p)
+    with plink.mappedStream(G["data"], np):
+        for b in range(0, M, r):
+            e = min(b + r, M)
+            x = X[: e - b]
+            p = P[b:e]
+            if gl:
+                _centeredChunk(G, x, f, b)
+            else:
+                svd.plinkChunkPacked64(B, x, f, N, b, rows=rows)
+            np.matmul(x, A, out=p)
+            p *= 0.5
+            p += f[b:e, None]
+            np.clip(p, 1e-5, 1.0 - 1e-5, out=p)
+            if release:
+                plink.mappedRelease(G["data"], b, e, np, checked=True)
     return P
 
 
@@ -1377,7 +1964,7 @@ def initializationMarkers(M, B, rng, seed=None):
 
 ### Decode and center one SVD marker tile
 def _centeredChunk(G, X, f, m, s=None):
-    fold, folds, seed = (G["fold"], G["folds"], G["fold_seed"]) if isFoldMasked(G) else (-1, 1, 0)
+    fold, folds, seed = kernels._mask(G)
     if isLikelihood(G):
         if s is None:
             fn = svd.likelihoodChunk64 if X.dtype == np.float64 else svd.likelihoodChunk
@@ -1402,38 +1989,23 @@ def _atomicText(pth, write, *args, **kwargs):
     try:
         with os.fdopen(fd, "w", buffering=8 * 1024 * 1024) as out:
             write(out, *args, **kwargs)
+            out.flush()
+            _fsyncFd(out.fileno())
         os.replace(tmp, pth)
         tmp = None
     finally:
         if tmp is not None:
-            with suppress(FileNotFoundError):
-                os.unlink(tmp)
+            _removeFile(tmp)
 
 
-### Write one matrix with streamed row identifiers
-def _saveInfo(pth, X, rows, head, pops, chunk):
-    meta = iter(rows)
-    pops = tuple(f"POP{k + 1}" for k in range(X.shape[1])) if pops is None else tuple(pops)
-    if len(pops) != X.shape[1] or len(set(pops)) != len(pops):
-        raise ValueError("Output population names do not match the matrix columns")
-    _atomicText(pth, _writeInfo, X, meta, head, pops, chunk)
-
-
-### Stream matrix rows and their identifiers to an open output
-def _writeInfo(out, X, rows, head, pops, chunk):
-    miss = object()
-    out.write("\t".join((*head, *pops)) + "\n")
-    chunk = min(chunk, max(1, 8_192 // max(1, X.shape[1])))
-    for text in _matrixText(X, "\t", chunk):
-        buf = []
-        for line in text.splitlines(keepends=True):
-            row = next(rows, miss)
-            if row is miss or len(row) != len(head):
-                raise ValueError("Output metadata do not match the matrix rows")
-            buf.append("\t".join(row) + "\t" + line)
-        out.writelines(buf)
-    if next(rows, miss) is not miss:
-        raise ValueError("Output metadata do not match the matrix rows")
+### Write one matrix with optional streamed row identifiers
+def _saveMatrix(pth, X, rows=None, head=None, pops=None, chunk=65_536):
+    if rows is not None:
+        rows = iter(rows)
+        pops = tuple(f"POP{k + 1}" for k in range(X.shape[1])) if pops is None else tuple(pops)
+        if len(pops) != X.shape[1] or len(set(pops)) != len(pops):
+            raise ValueError("Output population names do not match the matrix columns")
+    _atomicText(pth, _writeMatrix, X, chunk, rows, head, pops)
 
 
 ### Format matrix text in bounded blocks
@@ -1463,8 +2035,22 @@ def _matrixText(X, sep, chunk):
         yield (fmt * len(x)) % tuple(x.flat)
 
 
-### Stream a plain matrix in bounded scalar blocks
-def _writeMatrix(out, X, chunk):
+### Stream a plain or identifier-annotated matrix in bounded blocks
+def _writeMatrix(out, X, chunk, rows=None, head=None, pops=None):
+    if rows is not None:
+        miss = object()
+        out.write("\t".join((*head, *pops)) + "\n")
+        for text in _matrixText(X, "\t", chunk):
+            buf = []
+            for line in text.splitlines(keepends=True):
+                row = next(rows, miss)
+                if row is miss or len(row) != len(head):
+                    raise ValueError("Output metadata do not match the matrix rows")
+                buf.append("\t".join(row) + "\t" + line)
+            out.writelines(buf)
+        if next(rows, miss) is not miss:
+            raise ValueError("Output metadata do not match the matrix rows")
+        return
     X = np.asarray(X)
     if X.ndim == 2 and not np.iscomplexobj(X):
         out.writelines(_matrixText(X, " ", chunk))
@@ -1475,18 +2061,12 @@ def _writeMatrix(out, X, chunk):
 
 ### Write Q with optional FID/IID columns
 def saveQ(pth, Q, rows=None, pops=None, chunk=65_536):
-    if rows is None:
-        _atomicText(pth, _writeMatrix, Q, chunk)
-    else:
-        _saveInfo(pth, Q, rows, ("FID", "IID"), pops, chunk)
+    _saveMatrix(pth, Q, rows, ("FID", "IID"), pops, chunk)
 
 
 ### Write P with optional SNP/allele columns
 def saveP(pth, P, rows=None, pops=None, chunk=65_536):
-    if rows is None:
-        _atomicText(pth, _writeMatrix, P, chunk)
-    else:
-        _saveInfo(pth, P, rows, ("SNP", "A1", "A2"), pops, chunk)
+    _saveMatrix(pth, P, rows, ("SNP", "A1", "A2"), pops, chunk)
 
 
 ### Compute a thin SVD through its smaller Gram matrix
@@ -1512,18 +2092,34 @@ def eigSVD(C, K=None):
 
 
 ### Compute a bounded randomized SVD of centered genotypes
-def randomSVD(G, f, K, M, chunk, power, rng, s=None):
+def randomSVD(G, f, K, M, chunk, power, rng, s=None, cache=None):
     N = genotypeShape(G)[1]
+    rank = K if cache is None else max(K, cache.get("svd_rank", K))
+    L = defaults.svdWidth(M, N, rank)
+    saved = None if cache is None else cache.get("svd")
+    if saved is not None and saved[0] == L:
+        _, A, Q, state = saved
+        rng.bit_generator.state = state
+    else:
+        A, Q = _svdSketch(G, f, M, N, L, chunk, power, rng, s)
+        if cache is not None and A.nbytes + Q.nbytes <= defaults.BATCH_CACHE_BYTES:
+            cache["svd"] = L, A, Q, rng.bit_generator.state
+    U, S, V = eigSVD(A, K)
+    return U, S, np.ascontiguousarray(np.dot(Q, V))
+
+
+### Iterate the common randomized basis before extracting a rank
+def _svdSketch(G, f, M, N, L, chunk, power, rng, s):
     W = (M + chunk - 1) // chunk
     a = 0.0
-    L = defaults.svdWidth(M, N, K)
     H = np.zeros((N, L), dtype=np.float32)
     Ht = np.empty_like(H)
 
     # Retain centered rows within the SVD budget
+    gl = isLikelihood(G)
     r = M if 4 * (M * N + L * (M + 3 * N)) <= defaults.SVD_WORKSPACE_BYTES else min(chunk, M)
     work = None
-    if r < M and not isLikelihood(G) and not isFoldMasked(G):
+    if r < M and not isFoldMasked(G):
         work = svd.packedWorkspace(M, N, L, False, 4 * r * N, defaults.SVD_WORKSPACE_BYTES, True)
     X = None
     if work is None:
@@ -1536,64 +2132,75 @@ def randomSVD(G, f, K, M, chunk, power, rng, s=None):
             X = np.empty((r, N), dtype=np.float32)
     cached = r == M
     A = rng.standard_normal(size=(M, L), dtype=np.float32)
+    B = None if gl else nativeData(G)
+    rows = None if gl else packedRows(G)
+    gl_data = G["data"] if gl else None
+    release = s is None and kernels.isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
+
+    ### Execute one randomized SVD sweep across all markers
+    def runPass(mode, rhs, out=None, tmp=None):
+        if work is not None:
+            if release:
+                step = plink.mappedSlabRows(G["data"], max_rows=max(chunk, 65_536))
+                for b in range(0, M, step):
+                    e = min(b + step, M)
+                    if mode < 2:
+                        tmp.fill(0.0)
+                    svd.packedProducts(
+                        None if B is None else (B if rows is not None else B[b:e]),
+                        f[b:e],
+                        A[b:e],
+                        rhs,
+                        tmp if mode < 2 else None,
+                        work,
+                        mode,
+                        idx=None,
+                        rows=None if rows is None else rows[b:e],
+                        L=None if gl_data is None else gl_data[b:e],
+                    )
+                    if mode < 2:
+                        out += tmp
+                    plink.mappedRelease(G["data"], b, e, np, checked=True)
+                return
+            svd.packedProducts(B, f, A, rhs, out, work, mode, idx=s, rows=rows, L=gl_data)
+            return
+        for w in range(W):
+            m = w * chunk
+            n = min(chunk, M - m)
+            Xw = X[m : m + n] if cached else X[:n]
+            Aw = A[m : m + n]
+            if mode == 0 or not cached:
+                _centeredChunk(G, Xw, f, m, s)
+            if mode >= 1:
+                np.dot(Xw, rhs, out=Aw)
+            if mode <= 1:
+                np.dot(Xw.T, Aw, out=tmp)
+                out += tmp
+            if release and not cached:
+                plink.mappedRelease(G["data"], m, m + n, np, checked=True)
 
     # Prime the randomized range finder
-    Xw = Aw = None
-    if work is not None:
-        svd.packedProducts(nativeData(G), f, A, H, H, work, 0, idx=s, rows=packedRows(G))
-    else:
-        for w in range(W):
-            m = w * chunk
-            n = min(chunk, M - m)
-            Xw = X[m : m + n] if cached else X[:n]
-            Aw = A[m : m + n]
-            _centeredChunk(G, Xw, f, m, s)
-            np.dot(Xw.T, Aw, out=Ht)
-            H += Ht
-    Q, _, _ = eigSVD(H)
-    H.fill(0.0)
-
-    # Refine the sample-space basis with dynamic shifts
-    for _ in range(power):
-        if work is not None:
-            svd.packedProducts(nativeData(G), f, A, Q, H, work, 1, idx=s, rows=packedRows(G))
-        else:
-            for w in range(W):
-                m = w * chunk
-                n = min(chunk, M - m)
-                Xw = X[m : m + n] if cached else X[:n]
-                Aw = A[m : m + n]
-                if not cached:
-                    _centeredChunk(G, Xw, f, m, s)
-                np.dot(Xw, Q, out=Aw)
-                np.dot(Xw.T, Aw, out=Ht)
-                H += Ht
-        if a:
-            np.multiply(Q, a, out=Ht)
-            H -= Ht
-        Q, S, _ = eigSVD(H)
+    sparse = s is not None and len(s) * 2 <= genotypeShape(G)[0]
+    with plink.mappedStream(G["data"], np, random=sparse):
+        runPass(0, H, H, Ht)
+        Q, _, _ = eigSVD(H)
         H.fill(0.0)
-        if S[-1] > a:
-            a = 0.5 * (S[-1] + a)
-    del H, Ht
 
-    # Extract the requested singular vectors
-    if work is not None:
-        svd.packedProducts(nativeData(G), f, A, Q, None, work, 2, idx=s, rows=packedRows(G))
-    else:
-        for w in range(W):
-            m = w * chunk
-            n = min(chunk, M - m)
-            Xw = X[m : m + n] if cached else X[:n]
-            Aw = A[m : m + n]
-            if not cached:
-                _centeredChunk(G, Xw, f, m, s)
-            np.dot(Xw, Q, out=Aw)
-    del X, Xw, Aw, work
-    U, S, V = eigSVD(A, K)
-    del A
-    V = np.ascontiguousarray(np.dot(Q, V))
-    return U, S, V
+        # Refine the sample-space basis with dynamic shifts
+        for _ in range(power):
+            runPass(1, Q, H, Ht)
+            if a:
+                np.multiply(Q, a, out=Ht)
+                H -= Ht
+            Q, S, _ = eigSVD(H)
+            H.fill(0.0)
+            if S[-1] > a:
+                a = 0.5 * (S[-1] + a)
+        del H, Ht
+
+        # Extract the requested singular vectors
+        runPass(2, Q)
+    return A, Q
 
 
 ### Construct augmented ALS marker and sample factors
@@ -1609,7 +2216,7 @@ def _alsFactors(U, S, V, f):
 
 
 ### Promote an ALS tile before multiplication
-def _alsBlock(X, b, e):
+def _alsBlock(X, b, e, buf=None):
     if callable(X):
         return np.asarray(X(b, e), dtype=np.float64)
     if isinstance(X, tuple):
@@ -1618,6 +2225,12 @@ def _alsBlock(X, b, e):
         np.multiply(U[b:e], S, out=out[:, :-1], dtype=np.float64)
         out[:, -1] = f[b:e]
         return out
+    if X.dtype == np.float64:
+        return X[b:e]
+    if buf is not None:
+        dst = buf[: e - b]
+        np.copyto(dst, X[b:e], casting="unsafe")
+        return dst
     return np.asarray(X[b:e], dtype=np.float64)
 
 
@@ -1647,12 +2260,13 @@ def _alsQR(A, B, chunk):
 
 
 ### Fit ALS coefficients with float64 contractions
-def _alsRegression(A, B, chunk=defaults.ALS_BLOCK_ROWS):
+def _alsRegression(A, B, chunk=defaults.ALS_BLOCK_ROWS, bufs=None):
     AA = np.zeros((A.shape[1], A.shape[1]), dtype=np.float64)
     AB = None
+    ba, bb = (None, None) if bufs is None else bufs
     for b in range(0, A.shape[0], chunk):
         e = min(b + chunk, A.shape[0])
-        a, x = _alsBlock(A, b, e), _alsBlock(B, b, e)
+        a, x = _alsBlock(A, b, e, ba), _alsBlock(B, b, e, bb)
         if AB is None:
             AB = np.zeros((a.shape[1], x.shape[1]), dtype=np.float64)
         AA += a.T @ a
@@ -1662,19 +2276,26 @@ def _alsRegression(A, B, chunk=defaults.ALS_BLOCK_ROWS):
 
 
 ### Apply ALS coefficients into float32 storage
-def _alsApply(X, C, rows=None, chunk=defaults.ALS_BLOCK_ROWS):
-    if rows is None:
-        rows = X[0].shape[0] if isinstance(X, tuple) else X.shape[0]
-    out = np.empty((rows, C.shape[1]), dtype=np.float32)
+def _alsApply(X, C, chunk=defaults.ALS_BLOCK_ROWS, out=None, bufs=None):
+    rows = X[0].shape[0] if isinstance(X, tuple) else X.shape[0]
+    if out is None:
+        out = np.empty((rows, C.shape[1]), dtype=np.float32)
+    bx, by = (None, None) if bufs is None else bufs
     for b in range(0, rows, chunk):
         e = min(b + chunk, rows)
-        out[b:e] = _alsBlock(X, b, e) @ C
+        x = _alsBlock(X, b, e, bx)
+        if by is not None:
+            y = by[: e - b, : C.shape[1]]
+            np.matmul(x, C, out=y)
+            np.copyto(out[b:e], y, casting="unsafe")
+        else:
+            out[b:e] = x @ C
     return out
 
 
 ### Fit and project one ALS parameter matrix
-def _alsStep(A, X, B, project):
-    out = _alsApply(X, _alsRegression(A, B).T)
+def _alsStep(A, X, B, project, out=None, bufs=None):
+    out = _alsApply(X, _alsRegression(A, B, bufs=bufs).T, out=out, bufs=bufs)
     project(out)
     return out
 
@@ -1704,15 +2325,19 @@ def _factorALS(X, W, iter, tole, rng, log=None):
             X, W = X.astype(np.float64, copy=False), W.astype(np.float64, copy=False)
         except MemoryError:
             pass
+    rows = min(defaults.ALS_BLOCK_ROWS, max(X.shape[0], W.shape[0]))
+    cols = X.shape[1]
+    bufs = (np.empty((rows, cols), dtype=np.float64), np.empty((rows, cols), dtype=np.float64))
     P = rng.random(size=X.shape, dtype=np.float32)
     np.clip(P, 1e-5, 1.0 - 1e-5, out=P)
-    Q = _alsStep(P, W, X, svd.projectQ)
+    Q = _alsStep(P, W, X, svd.projectQ, bufs=bufs)
+    Q0 = np.empty_like(Q)
 
     n = 0
     for n in range(1, iter + 1):
-        Q0 = Q
-        P = _alsStep(Q, X, W, svd.projectP)
-        Q = _alsStep(P, W, X, svd.projectQ)
+        Q0, Q = Q, Q0
+        _alsStep(Q0, X, W, svd.projectP, out=P, bufs=bufs)
+        _alsStep(P, W, X, svd.projectQ, out=Q, bufs=bufs)
 
         if svd.rmseQ(Q, Q0) < tole:
             break
@@ -1757,10 +2382,14 @@ def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng, log=None):
     T = np.empty((min(chunk, M), N), dtype=np.float32)
     H = np.empty((min(chunk, M), r), dtype=np.float32)
 
-    # Regenerate augmented tiles for the QR fallback
+    release = kernels.isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
+
+    ### Regenerate augmented tiles for the QR fallback
     def projected(b, e):
         X, U1 = T[: e - b], H[: e - b]
         _centeredChunk(G, X, f, b)
+        if release:
+            plink.mappedRelease(G["data"], b, e, np, checked=True)
         np.dot(X, Z, out=U1)
         lo, hi = np.searchsorted(s, (b, e), side="left")
         U1[s[lo:hi] - b] = U[lo:hi]
@@ -1769,17 +2398,18 @@ def factorSubStream(G, U, S, V, f, s, chunk, iter, tole, rng, log=None):
     P = np.empty((M, Q.shape[1]), dtype=np.float32)
     PP = np.zeros((Q.shape[1], Q.shape[1]), dtype=np.float64)
     PX = np.zeros((Q.shape[1], r + 1), dtype=np.float64)
-    for b in range(0, M, chunk):
-        e = min(b + chunk, M)
-        X = projected(b, e)
-        P[b:e] = X @ A
-        svd.projectP(P[b:e])
-        p = P[b:e].astype(np.float64)
-        PP += p.T @ p
-        PX += p.T @ X
-    C = _alsNormal(PP, PX)
-    if C is None:
-        C = _alsQR(P, projected, chunk)
+    with plink.mappedStream(G["data"], np):
+        for b in range(0, M, chunk):
+            e = min(b + chunk, M)
+            X = projected(b, e)
+            P[b:e] = X @ A
+            svd.projectP(P[b:e])
+            p = P[b:e].astype(np.float64)
+            PP += p.T @ p
+            PX += p.T @ X
+        C = _alsNormal(PP, PX)
+        if C is None:
+            C = _alsQR(P, projected, chunk)
     del projected
     T = H = Z = None
     Q = _alsApply(W, C.T)

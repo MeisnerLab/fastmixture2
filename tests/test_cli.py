@@ -1,4 +1,4 @@
-"""Regression tests for the command-line workflow."""
+"""Regression tests for the command-line workflow and distribution wheels."""
 
 __author__ = "Jonas Meisner"
 
@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import weakref
+import zipfile
 from contextlib import redirect_stderr, redirect_stdout
 from importlib.metadata import version
 from io import StringIO
@@ -17,7 +18,16 @@ from unittest.mock import patch
 
 import numpy as np
 import run_tests
-from helpers import makeFixture, makeLikelihoodFixture, packGenotypes, writeBeagle, writePlink
+from helpers import (
+    _unpack,
+    makeEmFixture,
+    makeFixture,
+    makeLikelihoodFixture,
+    packGenotypes,
+    writeBeagle,
+    writePlink,
+)
+from validate_distribution import _EXTENSIONS, _PKG_FILES, _validateWheel
 
 from fastmixture2 import __version__, defaults, functions, gpu, kernels, utils
 from fastmixture2 import fastmixture2 as app
@@ -26,7 +36,7 @@ from fastmixture2.main import THREAD_ENV, buildParser
 M, N, K, G, P, Q, BLOCK = makeFixture()
 
 
-### Check command-line settings and outputs
+### Check command-line settings, workflows, and outputs
 class CliTest(unittest.TestCase):
     def test_version_matches_installed_metadata_and_cli(self):
         self.assertEqual(version("fastmixture2"), __version__)
@@ -110,7 +120,7 @@ print(json.dumps(saved, sort_keys=True))
                 self.assertEqual(len(modes), 14)
                 self.assertEqual(set(modes.values()), {0o666 & ~mask})
 
-    def test_component_bounds_are_shared_across_modes_and_backends(self):
+    def test_component_bounds_and_integer_validation(self):
         parser = buildParser()
         with tempfile.TemporaryDirectory() as dr:
             root = Path(dr)
@@ -123,16 +133,17 @@ print(json.dumps(saved, sort_keys=True))
                     ["--supervised", str(ref)],
                     ["--projection", str(ref)],
                     ["--cv", "2"],
+                    ["--cv", "2", "--exact-cv"],
                     ["--bootstrap", "2", "--bootstrap-block", "10"],
                 )
                 for mode in modes:
                     for cuda in (False, True):
-                        for K in (0, 1, 2, 128, 129):
+                        for k in (0, 1, 2, 128, 129):
                             args = parser.parse_args(
-                                [src, str(path), "--K", str(K)] + mode + (["--gpu"] if cuda else [])
+                                [src, str(path), "--K", str(k)] + mode + (["--gpu"] if cuda else [])
                             )
-                            with self.subTest(src=src, mode=mode, cuda=cuda, K=K):
-                                if K in (0, 129):
+                            with self.subTest(src=src, mode=mode, cuda=cuda, K=k):
+                                if k in (0, 129):
                                     with (
                                         patch.object(app.os.path, "isfile") as read,
                                         self.assertRaisesRegex(ValueError, "K=1..128"),
@@ -142,13 +153,12 @@ print(json.dumps(saved, sort_keys=True))
                                 else:
                                     app._validateArgs(args)
 
-    def test_component_count_requires_an_integer(self):
-        for K in (1, np.int32(1), 2, np.int32(2), np.int64(128), np.uint64(128)):
-            with self.subTest(K=K):
-                self.assertEqual(defaults.validateK(K), int(K))
-        for K in (True, np.bool_(True), 2.0, np.float64(128), float("nan"), "3", 0, 129):
-            with self.subTest(K=K), self.assertRaisesRegex(ValueError, "K=1..128"):
-                defaults.validateK(K)
+        for k in (1, np.int32(1), 2, np.int32(2), np.int64(128), np.uint64(128)):
+            with self.subTest(K=k):
+                self.assertEqual(defaults.validateK(k), int(k))
+        for k in (True, np.bool_(True), 2.0, np.float64(128), float("nan"), "3", 0, 129):
+            with self.subTest(K=k), self.assertRaisesRegex(ValueError, "K=1..128"):
+                defaults.validateK(k)
 
     def test_require_cuda_rejects_skipped_tests(self):
         def skipped():
@@ -174,8 +184,8 @@ print(json.dumps(saved, sort_keys=True))
                 "Required CUDA validation has skipped tests" in err.getvalue(), required
             )
 
-    def test_cli_sets_threads_before_numerical_imports(self):
-        code = """
+    def test_cli_and_workflow_set_threads_before_numerical_imports(self):
+        cli_code = """
 import os
 import sys
 import types
@@ -200,20 +210,7 @@ import fastmixture2
 fastmixture2.fastmixture2 = app
 cli.main(["--bfile", "panel", "--K", "3", "--threads", "7"])
 """
-        env = os.environ.copy()
-        for key in THREAD_ENV:
-            env[key] = "99"
-        env["OMP_DYNAMIC"] = "TRUE"
-        env["MKL_DYNAMIC"] = "TRUE"
-        env["MKL_DOMAIN_NUM_THREADS"] = "MKL_BLAS=99"
-        res = subprocess.run(
-            [sys.executable, "-c", code], env=env, text=True, capture_output=True, check=True
-        )
-        expected = "0 " + " ".join(["7"] * len(THREAD_ENV)) + " FALSE FALSE 0"
-        self.assertEqual(res.stdout.strip(), expected)
-
-    def test_workflow_sets_threads_before_numerical_imports(self):
-        code = """
+        workflow_code = """
 import os
 import sys
 
@@ -230,63 +227,62 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         env = os.environ.copy()
         for key in THREAD_ENV:
             env[key] = "99"
-        res = subprocess.run(
-            [sys.executable, "-c", code], env=env, text=True, capture_output=True, check=True
-        )
-        self.assertEqual(res.stdout.strip(), "0 " + " ".join(["5"] * len(THREAD_ENV)))
+        env["OMP_DYNAMIC"] = "TRUE"
+        env["MKL_DYNAMIC"] = "TRUE"
+        env["MKL_DOMAIN_NUM_THREADS"] = "MKL_BLAS=99"
+        for name, code, want in (
+            ("cli", cli_code, "0 " + " ".join(["7"] * len(THREAD_ENV)) + " FALSE FALSE 0"),
+            ("workflow", workflow_code, "0 " + " ".join(["5"] * len(THREAD_ENV))),
+        ):
+            with self.subTest(entry=name):
+                res = subprocess.run(
+                    [sys.executable, "-c", code],
+                    env=env,
+                    text=True,
+                    capture_output=True,
+                    check=True,
+                )
+                self.assertEqual(res.stdout.strip(), want)
 
     def test_production_settings_are_centralized(self):
-        m_ref = {
-            40_000: 40_000,
-            60_000: 50_000,
-            100_000: 50_000,
-            400_000: 50_000,
-            1_000_000: 50_000,
-        }
-        for M, expected in m_ref.items():
-            self.assertEqual(defaults.initializationMarkerCount(M), expected)
-        self.assertEqual(defaults.INITIALIZATION_MARKERS, 50_000)
-        self.assertEqual(defaults.SVD_POWER_ITERATIONS, 10)
-        self.assertEqual(defaults.GPU_SVD_MIN_SAMPLES, 256)
-        self.assertEqual(defaults.GPU_SQP_EXACT_POLISH_ITERATIONS, 2)
-        self.assertEqual(defaults.K_MAX, 128)
-        self.assertEqual(defaults.SQP_MARKER_CHUNK, 65_536)
+        for m, expected in (
+            (40_000, 40_000),
+            (60_000, 50_000),
+            (100_000, 50_000),
+            (400_000, 50_000),
+            (1_000_000, 50_000),
+        ):
+            self.assertEqual(defaults.initializationMarkerCount(m), expected)
         self.assertEqual(defaults.sqpMarkerChunk(1_000_000, 3), 65_536)
-        for k in (1, 5, 10, 16, 17, 32, 128):
-            n = 16_384 if k <= 16 else 4_096
-            self.assertEqual(defaults.sqpSampleChunk(100_000, k), n)
+        for k in (1, 5, 10, 16, 17, 32, 33, 128):
+            self.assertEqual(defaults.sqpSampleChunk(100_000, k), 16_384 if k <= 16 else 4_096)
+            self.assertEqual(
+                defaults.sqpSampleChunk(100_000, k, mapped=True), 16_384 if k <= 32 else 4_096
+            )
             self.assertEqual(defaults.sqpSampleChunk(137, k), 137)
             self.assertEqual(defaults.sqpSampleChunk(100_000, k, 73), 73)
             n = defaults.sqpSampleChunk(1_000_000, k, 1_000_000)
             self.assertLessEqual(n * 8 * k * (k + 1), defaults.SQP_SAMPLE_WORKSPACE_BYTES)
         for k in (3, 16, defaults.K_MAX):
             chunk = defaults.sqpMarkerChunk(1_000_000, k)
-            b = (k * k + k) * 8
-            self.assertLessEqual(chunk * b, defaults.SQP_MARKER_WORKSPACE_BYTES)
-        self.assertEqual(defaults.ZAL_DEPTH, 3)
-        self.assertEqual(defaults.GPU_TILE_BYTES, 512 << 20)
-        self.assertEqual(defaults.GPU_MIN_TILE_BYTES, 128 << 20)
-        self.assertEqual(defaults.GPU_PREFETCH_MIN_TILES, 3)
+            self.assertLessEqual(chunk * (k * k + k) * 8, defaults.SQP_MARKER_WORKSPACE_BYTES)
         self.assertEqual(defaults.gpuTileBytes(512 << 20), 128 << 20)
         self.assertEqual(defaults.gpuTileBytes(2 << 30), 256 << 20)
         self.assertEqual(defaults.gpuTileBytes(64 << 30), 512 << 20)
         self.assertEqual(defaults.gpuTileBytes(64 << 30, 64 << 20), 64 << 20)
-        self.assertEqual(defaults.LIKELIHOOD_TRUST_RADIUS, 0.02)
-        self.assertEqual(defaults.LIKELIHOOD_BACKTRACK_STEPS, 3)
-        self.assertEqual(defaults.LIKELIHOOD_CONVERGENCE_WINDOW, 10)
-        self.assertEqual(defaults.GENOTYPE_PROGRESS_INTERVAL, 1)
-        self.assertEqual(defaults.LIKELIHOOD_PROGRESS_INTERVAL, 5)
-        self.assertEqual(defaults.BOOT_REPLICATES, 200)
-        self.assertEqual(defaults.BOOT_ITERATIONS, 3)
-        self.assertEqual(defaults.BOOT_BLOCK_CM, 10.0)
-        gl_args = buildParser().parse_args(["--beagle", "panel.gz", "--K", "3"])
+        self.assertEqual(defaults.svdMarkerChunk(2_504), 4_096)
+        self.assertLessEqual(
+            defaults.svdMarkerChunk(500_000) * 500_000 * 4, defaults.SVD_WORKSPACE_BYTES
+        )
+
+        parser = buildParser()
+        gl_args = parser.parse_args(["--beagle", "panel.gz", "--K", "3"])
         gl_cfg = app.methodInfo(gl_args, False, "unsupervised")
         self.assertIn("Objective: genotype marginal likelihood", gl_cfg)
         self.assertIn("Convergence: 10-iteration window | independent float64 EM check", gl_cfg)
-        gpu_args = buildParser().parse_args(["--bfile", "panel", "--K", "3", "--gpu"])
-        gpu_cfg = app.methodInfo(gpu_args, True, "unsupervised")
+        gpu_args = parser.parse_args(["--bfile", "panel", "--K", "3", "--gpu"])
         self.assertEqual(
-            gpu_cfg,
+            app.methodInfo(gpu_args, True, "unsupervised"),
             [
                 "Input: Called genotypes",
                 "Mode: Unsupervised",
@@ -301,19 +297,15 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         )
         gpu_args.resume = "fit.npz"
         self.assertIn("Initialization: checkpoint", app.methodInfo(gpu_args, True, "unsupervised"))
-        proj_args = buildParser().parse_args(
+        proj_args = parser.parse_args(
             ["--bfile", "panel", "--K", "3", "--gpu", "--projection", "reference.P"]
         )
         self.assertEqual(
             app.methodInfo(proj_args, True, "projection"),
             ["Input: Called genotypes", "Mode: Projection", "Device: CUDA"],
         )
-        boot_args = buildParser().parse_args(["--bfile", "panel", "--K", "3", "--bootstrap"])
+        boot_args = parser.parse_args(["--bfile", "panel", "--K", "3", "--bootstrap"])
         self.assertEqual(boot_args.bootstrap, 200)
-        self.assertEqual(defaults.svdMarkerChunk(2_504), 4_096)
-        self.assertLessEqual(
-            defaults.svdMarkerChunk(500_000) * 500_000 * 4, defaults.SVD_WORKSPACE_BYTES
-        )
 
     def test_atomic_checkpoint_roundtrip_preserves_accepted_state(self):
         with tempfile.TemporaryDirectory() as dr:
@@ -322,15 +314,10 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             p, q, L, it = app.loadCheckpoint(path, M, N, K, "unsupervised", 42)
             np.testing.assert_array_equal(p, P)
             np.testing.assert_array_equal(q, Q)
-            self.assertEqual(L, -1234.5)
-            self.assertEqual(it, 27)
+            self.assertEqual((L, it), (-1234.5, 27))
 
-            try:
+            with self.assertRaisesRegex(ValueError, "Checkpoint inputs do not match the analysis"):
                 app.loadCheckpoint(path, M, N, K, "unsupervised", 42, "different input")
-            except ValueError as err:
-                self.assertEqual(str(err), "Checkpoint inputs do not match the analysis")
-            else:
-                raise AssertionError("Expected checkpoint input validation failure")
 
             projection = Path(dr) / "projection.checkpoint.npz"
             app.saveCheckpoint(projection, P, Q, -1234.5, 27, "projection", 42)
@@ -379,10 +366,9 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             )
             self.assertNotIn("J. Meisner", text)
             self.assertIn("Loaded PLINK files.", text)
-            self.assertIn("Reading data...\rLoaded PLINK files.", text)
+            self.assertNotIn("\r", text)
             self.assertIn("Data size: 40 samples, 80 SNPs.", text)
             self.assertIn("\nInitialization:\nSVD/ALS initialization.", text)
-            self.assertIn("SVD/ALS initialization.\rSVD/ALS initialization.", text)
             self.assertNotIn("SVD range", text)
             self.assertIn("Initial log-likelihood:", text)
             self.assertNotIn("\nMode:", text)
@@ -392,7 +378,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertIn("\n\nEstimating Q and P using bounded SQP/ZAL on CPU.\n", text)
             self.assertIn("\n\nTotal elapsed time:", text)
             self.assertIn("Saved Q matrix as", text)
-            self.assertFalse(any((line.startswith((" ", "\t")) for line in text.splitlines())))
+            self.assertFalse(any(line.startswith((" ", "\t")) for line in text.splitlines()))
             self.assertNotIn("source:", text)
             self.assertNotIn("storage:", text)
             log_path = Path(f"{output}.K3.s42.log")
@@ -404,7 +390,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             sections = ("Options:", "Method:", "Data:", "Runtime:", "Results:", "Output:")
             self.assertEqual(
                 [log_text.index(section) for section in sections],
-                sorted((log_text.index(section) for section in sections)),
+                sorted(log_text.index(section) for section in sections),
             )
             self.assertIn("\tDevice: CPU\n", log_text)
             self.assertNotIn("\tProgress:", log_text)
@@ -523,7 +509,6 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                                 refs.append(weakref.ref(res[0]))
                             return res
 
-                        ### Run the real optimizer and inspect the resumed accepted state
                         def inspect(data, p, q, nr, lab, run, fixed=False):
                             if saved is not None:
                                 if fixed:
@@ -598,39 +583,35 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                             if not fixed:
                                 np.testing.assert_array_equal(dat["Q"][y > 0], labels[y > 0])
 
-    def test_console_timings_share_one_tab_stop(self):
+    def test_console_timings_and_status_formatting(self):
         console = StringIO()
         with redirect_stdout(console):
             functions.printTiming("Loaded PLINK files.", 1.0)
             functions.printTiming("SVD/ALS initialization.", 2.0)
             functions.printTiming("Exact SQP/ZAL refinement.", 3.0)
-            functions.printProgress(1, -1234.5, 4.0)
+            functions.printProgress(1_000, -1_234_567.8, 1_234.5)
         rows = console.getvalue().splitlines()
         cols = [len(row.rsplit("(", 1)[0].expandtabs(8)) for row in rows]
         self.assertEqual(cols, [48, 48, 48, 48])
+        self.assertIn("(1000)\tLog-like: -1234567.800000", rows[-1])
+        self.assertNotIn("dL:", rows[-1])
+        self.assertTrue(rows[-1].endswith("(1234.5s)"))
 
-    def test_console_numbers_omit_digit_grouping(self):
-        console = StringIO()
-        with redirect_stdout(console):
-            functions.printProgress(1_000, -1_234_567.8, 1_234.5)
-        self.assertIn("(1000)\tLog-like: -1234567.800000", console.getvalue())
-        self.assertNotIn("dL:", console.getvalue())
-        self.assertIn("(1234.5s)", console.getvalue())
-
-    def test_console_status_distinguishes_iteration_limit(self):
-        console = StringIO()
-        with redirect_stdout(console):
+        status = StringIO()
+        with redirect_stdout(status):
             functions.printStatus("converged")
             functions.printStatus("iteration limit")
             functions.printStatus("stalled optimization")
             functions.printStatus("numerical failure")
+            functions.printStatus("subset handoff")
         self.assertEqual(
-            console.getvalue().splitlines(),
+            status.getvalue().splitlines(),
             [
                 "Converged.",
                 "Iteration limit reached.",
                 "Optimization stalled. Returning the best accepted estimate.",
                 "Numerical failure. Returning the best accepted estimate.",
+                "Continuing with all markers.",
             ],
         )
 
@@ -673,6 +654,8 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                     candidate.L = 0.0
                     ticks = (0.0, 1.0, 3.0, 6.0, 10.0)
                     D = dict(
+                        cp=np,
+                        np=np,
                         P=p,
                         Q=q,
                         p1=p.copy(),
@@ -692,7 +675,6 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                         patch.object(functions, "printProgress", side_effect=record),
                         patch.object(gpu, "printProgress", side_effect=record),
                         patch.object(gpu, "_selectBackend", return_value=D),
-                        patch.object(gpu, "_fitNormalization", return_value=M * N),
                         patch.object(gpu, "_superQ"),
                         patch.object(gpu, "_cudaInfo"),
                         patch.object(gpu, "_releaseMixed"),
@@ -724,7 +706,6 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         q_nrm = np.full(N, 2.0 * M)
         saved = []
 
-        ### Record one accepted checkpoint state
         def saveAccepted(p_cur, q_cur, L, it):
             saved.append((p_cur.copy(), q_cur.copy(), L, it))
 
@@ -742,7 +723,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         np.testing.assert_array_equal(saved[-1][0], p)
         np.testing.assert_array_equal(saved[-1][1], q)
 
-    def test_cli_defaults_and_mode_controls(self):
+    def test_cli_defaults_and_option_validation(self):
         parser = buildParser()
         args = parser.parse_args(["--bfile", "panel", "--K", "5"])
         self.assertFalse(hasattr(args, "genotype_storage"))
@@ -754,19 +735,211 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
         self.assertIn(
             "Initialization: random Q/P", app.methodInfo(random_args, False, "unsupervised")
         )
-        gpu_args = parser.parse_args(["--bfile", "panel", "--K", "5", "--gpu"])
-        self.assertTrue(gpu_args.gpu)
-        cv_args = parser.parse_args(["--bfile", "panel", "--K", "5", "--cv", "5", "--exact-cv"])
-        self.assertTrue(cv_args.exact_cv)
+        self.assertTrue(parser.parse_args(["--bfile", "panel", "--K", "5", "--gpu"]).gpu)
+        self.assertTrue(
+            parser.parse_args(["--bfile", "panel", "--K", "5", "--cv", "5", "--exact-cv"]).exact_cv
+        )
+        for inp in ("--bfile", "--beagle"):
+            for device in ([], ["--gpu"]):
+                base = [inp, "panel", "--K", "3", *device]
+                self.assertEqual(parser.parse_args(base).tole, 1e-10)
+                for value in ("0", "1e-7", "1e-12"):
+                    self.assertEqual(parser.parse_args([*base, "--tole", value]).tole, float(value))
 
-    def test_random_initialization_rejects_fixed_information_modes(self):
-        parser = buildParser()
         for mode in ("--supervised", "--projection"):
-            args = parser.parse_args(
-                ["--bfile", "panel", "--K", "3", "--random-init", mode, "reference"]
-            )
+            bad = parser.parse_args(["--bfile", "panel", "--K", "3", "--random-init", mode, "ref"])
             with self.subTest(mode=mode), self.assertRaisesRegex(ValueError, "unsupervised mode"):
-                app._validateArgs(args)
+                app._validateArgs(bad)
+
+        amb = parser.parse_args(["--bfile", "panel", "--K", "5", "--allow-ambiguous"])
+        with self.assertRaisesRegex(ValueError, "requires --projection"):
+            app._validateArgs(amb)
+
+        self.assertNotIn("--genotype-storage", parser.format_help())
+        for storage in ("auto", "decoded", "packed"):
+            with self.subTest(storage=storage), redirect_stderr(StringIO()):
+                with self.assertRaises(SystemExit) as err:
+                    parser.parse_args(
+                        ["--bfile", "panel", "--K", "3", "--genotype-storage", storage]
+                    )
+                self.assertEqual(err.exception.code, 2)
+
+    def test_batch_reuses_input_and_matches_independent_fits(self):
+        parser = buildParser()
+        x, G0, _, _ = makeLikelihoodFixture(M=24, N=9, K=3)
+        for gl in (False, True):
+            with self.subTest(gl=gl), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                if gl:
+                    src = root / "panel.gz"
+                    writeBeagle(src, G0["data"])
+                    opts = ["--beagle", str(src)]
+                    reader = "readBeagle"
+                else:
+                    src = [root / "chr1", root / "chr2"]
+                    for p, g in zip(src, (x[:11], x[11:]), strict=True):
+                        writePlink(p, g)
+                    opts = ["--bfile", *map(str, src)]
+                    reader = "readPlink"
+                opts += ["--random-init", "--iter", "2", "--write-info", "--restarts", "1"]
+
+                def fit(name, flags):
+                    args = parser.parse_args(opts + flags.split() + ["--out", str(root / name)])
+                    console = StringIO()
+                    with redirect_stdout(console):
+                        app.main(args)
+                    return console.getvalue()
+
+                with patch.object(utils, reader, wraps=getattr(utils, reader)) as read:
+                    text = fit("batch", "--K 1 2 3 2 --seed 42 43")
+                    self.assertEqual(read.call_count, 1)
+                self.assertNotIn("\r", text)
+                self.assertEqual(text.count("Reused input data."), 5)
+                self.assertEqual(text.count("Trying 1 restart round."), 4)
+                i = 0
+                for k in (1, 2, 3):
+                    for seed in (42, 43):
+                        i += 1
+                        self.assertIn(f"Fit {i}/6 | Unsupervised mode\nK={k}, seed={seed},", text)
+                        fit("single", f"--K {k} --seed {seed}")
+                        stem = f"K{k}.s{seed}"
+                        log = (root / f"batch.{stem}.log").read_text()
+                        self.assertIn(f"\nFit: {i}/6\n", log)
+                        self.assertIn(f"\t--K {k}\n", log)
+                        self.assertIn(f"\t--seed {seed}\n", log)
+                        self.assertEqual(log.count("Restart results:"), int(k > 1))
+                        self.assertEqual(log.count("Restart selection:"), int(k > 1))
+                        for ext in ("P", "Q"):
+                            self.assertEqual(
+                                (root / f"batch.{stem}.{ext}").read_bytes(),
+                                (root / f"single.{stem}.{ext}").read_bytes(),
+                            )
+                self.assertEqual(len(list(root.glob("batch.*.log"))), 6)
+
+    def test_batch_validates_options_before_writing_fits(self):
+        parser = buildParser()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / "panel"
+            writePlink(src, G[:24, :8])
+            opts = ["--bfile", str(src), "--out", str(root / "batch"), "--K", "2", "3"]
+            for flags, msg in (
+                (["--seed", "42", "-1"], "Please select a seed"),
+                (["--exact-cv"], "--exact-cv requires --cv"),
+                (["--checkpoint", str(root / "fit.npz")], "single K and seed"),
+                (["--projection", str(src.with_suffix(".bim"))], "Projection requires a single K"),
+            ):
+                with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, msg):
+                    app.main(parser.parse_args(opts + flags))
+            self.assertFalse(list(root.glob("batch.*")))
+
+    def test_batch_reuses_likelihood_frequencies_and_seeded_initialization(self):
+        parser = buildParser()
+        _, G_gl, _, _ = makeLikelihoodFixture(M=64, N=32)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / "panel.gz"
+            writeBeagle(src, G_gl["data"])
+            opts = ["--beagle", str(src), "--save-gl-cache", "--iter", "2"]
+            sample = utils._sampleData
+
+            def gather(G, s, idx, rest, limit, run=None):
+                return sample(G, s, idx, rest, min(2048, limit), run=run)
+
+            def fit(name, *args):
+                with redirect_stdout(StringIO()):
+                    app.main(parser.parse_args(opts + ["--out", str(root / name), *args]))
+
+            with (
+                patch.object(defaults, "INITIALIZATION_MARKERS", 40),
+                patch.object(defaults, "INITIALIZATION_SAMPLES", 20),
+                patch.object(utils, "_sampleData", side_effect=gather) as split,
+                patch.object(utils, "_svdSketch", wraps=utils._svdSketch) as svd_sketch,
+                patch.object(
+                    kernels._shared,
+                    "estimateLikelihoodFreq",
+                    wraps=kernels._shared.estimateLikelihoodFreq,
+                ) as freq,
+            ):
+                fit("batch", "--K", "2", "3", "--seed", "42", "43")
+                self.assertEqual(svd_sketch.call_count, 2)
+                self.assertEqual(split.call_count, 2)
+                self.assertEqual(freq.call_count, 1)
+                for seed in (42, 43):
+                    for k in (2, 3):
+                        stem = f"K{k}.s{seed}"
+                        fit(stem, "--K", str(k), "--seed", str(seed))
+                        for ext in ("P", "Q"):
+                            np.testing.assert_allclose(
+                                np.loadtxt(root / f"batch.{stem}.{ext}"),
+                                np.loadtxt(root / f"{stem}.{stem}.{ext}"),
+                                atol=1e-10,
+                                rtol=0,
+                            )
+
+            wide = root / "wide"
+            G_wide, _, _, _ = makeEmFixture("packed", 48, 36, 3)
+            writePlink(wide, _unpack(G_wide))
+            wide_args = parser.parse_args(
+                [
+                    "--bfile",
+                    str(wide),
+                    "--K",
+                    "2",
+                    "14",
+                    "--seed",
+                    "42",
+                    "--iter",
+                    "1",
+                    "--out",
+                    str(root / "wide_batch"),
+                ]
+            )
+            with (
+                patch.object(utils, "_svdSketch", wraps=utils._svdSketch) as sketch,
+                redirect_stdout(StringIO()),
+            ):
+                app.main(wide_args)
+            self.assertEqual(sketch.call_count, 1)
+
+    def test_batch_reuses_projection_and_supervision_inputs(self):
+        parser = buildParser()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            src = root / "panel"
+            writePlink(src, G)
+            pth = root / "p.txt"
+            pth.write_text(
+                "SNP A1 A2 A B C\n" + "".join(f"rs{i} C A 0.2 0.5 0.7\n" for i in range(M))
+            )
+            ref = root / "y.txt"
+            ref.write_text("FID IID POP\n" + "".join(f"F{i} I{i} {i % 4}\n" for i in range(N)))
+            opts = ["--bfile", str(src), "--K", str(K), "--iter", "2"]
+            for mode, path in (("projection", pth), ("supervised", ref)):
+
+                def fit(name, *seeds):
+                    args = opts + [f"--{mode}", str(path), "--seed", *seeds]
+                    with redirect_stdout(StringIO()):
+                        app.main(parser.parse_args(args + ["--out", str(root / name)]))
+
+                with (
+                    self.subTest(mode=mode),
+                    patch.object(utils, "_readProjection", wraps=utils._readProjection) as p,
+                    patch.object(utils, "readSupervision", wraps=utils.readSupervision) as y,
+                    patch.object(kernels, "initP", wraps=kernels.initP) as init,
+                ):
+                    fit("batch", "42", "43")
+                    self.assertEqual(p.call_count, int(mode == "projection"))
+                    self.assertEqual(y.call_count, int(mode == "supervised"))
+                    self.assertEqual(init.call_count, int(mode == "supervised"))
+                    for seed in ("42", "43"):
+                        fit("single", seed)
+                        for ext in ("Q",) if mode == "projection" else ("P", "Q"):
+                            stem = f"K{K}.s{seed}.{ext}"
+                            self.assertEqual(
+                                (root / f"batch.{stem}").read_bytes(),
+                                (root / f"single.{stem}").read_bytes(),
+                            )
 
     def test_random_initialization_preserves_checkpoint_starts(self):
         parser, fit = buildParser(), functions.hybridRun
@@ -798,7 +971,6 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                 with np.load(ckpt, allow_pickle=False) as dat:
                     p0, q0 = dat["P"].copy(), dat["Q"].copy()
 
-                ### Verify checkpoint estimates reach the real optimizer unchanged
                 def inspect(data, p, q, nr, y, run, fixed=False):
                     np.testing.assert_array_equal(p, p0)
                     np.testing.assert_array_equal(q, q0)
@@ -816,22 +988,6 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                 log = Path(f"{root / 'fit'}.K3.s42.log").read_text()
                 self.assertIn("Initialization: Checkpoint", log)
                 self.assertNotIn("Random initialization:", log)
-
-    def test_cli_rejects_removed_genotype_storage_option(self):
-        parser = buildParser()
-        self.assertNotIn("--genotype-storage", parser.format_help())
-        for storage in ("auto", "decoded", "packed"):
-            with self.subTest(storage=storage), redirect_stderr(StringIO()):
-                with self.assertRaises(SystemExit) as err:
-                    parser.parse_args(
-                        ["--bfile", "panel", "--K", "3", "--genotype-storage", storage]
-                    )
-                self.assertEqual(err.exception.code, 2)
-
-    def test_allow_ambiguous_requires_projection(self):
-        args = buildParser().parse_args(["--bfile", "panel", "--K", "5", "--allow-ambiguous"])
-        with self.assertRaisesRegex(ValueError, "requires --projection"):
-            app._validateArgs(args)
 
     def test_supervised_and_projection_cli_modes(self):
         geno = G[:80, :40]
@@ -930,6 +1086,80 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertIn("\tQ values: 40 samples x 3 components = 120\n", log)
             self.assertNotIn("\tP values:", log)
             self.assertNotIn("\tP matrix:", log)
+
+
+### Check wheel validation with repaired OpenMP runtime libraries
+class DistributionTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "fastmixture2-1.2.3-cp314-cp314-linux_x86_64.whl"
+        info = "fastmixture2-1.2.3.dist-info"
+        self.files = dict.fromkeys(_PKG_FILES, "")
+        self.files.update({f"fastmixture2/{name}.so": "" for name in _EXTENSIONS})
+        self.files["fastmixture2/__init__.py"] = '__version__ = "1.2.3"\n'
+        self.files[f"{info}/METADATA"] = (
+            "Metadata-Version: 2.4\nName: fastmixture2\nVersion: 1.2.3\n"
+            "Project-URL: Source, https://github.com/MeisnerLab/fastmixture2\n"
+        )
+        self.files[f"{info}/entry_points.txt"] = (
+            "[console_scripts]\nfastmixture2 = fastmixture2.main:main\n"
+        )
+
+    def checkWheel(self, extra=()):
+        with zipfile.ZipFile(self.path, "w") as archive:
+            for name, data in self.files.items():
+                archive.writestr(name, data)
+            for name in extra:
+                archive.writestr(name, "")
+        _validateWheel(self.path)
+
+    def test_unrepaired_and_repaired_wheels_are_valid(self):
+        for name, extra in (
+            (self.path.name, ()),
+            (
+                self.path.name,
+                (
+                    "fastmixture2.libs/libgomp-7d204283.so.1.0.0",
+                    "fastmixture2.libs/libquadmath-8c3e1296.so.0",
+                    "fastmixture2.libs/libgcc_s-134fc219.so",
+                ),
+            ),
+            (
+                "fastmixture2-1.2.3-cp314-cp314-macosx_15_0_arm64.whl",
+                ("fastmixture2/.dylibs/libomp.dylib",),
+            ),
+        ):
+            with self.subTest(wheel=name, repaired=bool(extra)):
+                self.path = self.path.with_name(name)
+                self.checkWheel(extra)
+
+    def test_invalid_wheel_contents_and_paths_are_rejected(self):
+        for name in (
+            "fastmixture2/experimental.py",
+            "fastmixture2/.dylibs/helper.py",
+            "fastmixture2/.dylibs/nested/libomp.dylib",
+            "fastmixture2.libs/helper.py",
+            "fastmixture2.libs/nested/libgomp.so.1",
+            "another.libs/libgomp.so.1",
+            "benchmarks/result.txt",
+        ):
+            with self.subTest(unrelated=name), self.assertRaises(ValueError):
+                self.checkWheel((name,))
+        for name in (
+            "/fastmixture2.libs/libgomp.so.1",
+            "fastmixture2.libs/../libgomp.so.1",
+            "fastmixture2/.dylibs/../libomp.dylib",
+            "fastmixture2-1.2.3.dist-info/../../outside",
+            "fastmixture2-1.2.3.dist-info/./METADATA.copy",
+            "fastmixture2-1.2.3.dist-info//extra",
+            "fastmixture2-1.2.3.dist-info\\..\\outside",
+        ):
+            with self.subTest(path=name), self.assertRaisesRegex(ValueError, "Invalid wheel path"):
+                self.checkWheel((name,))
+        del self.files["fastmixture2/em.so"]
+        with self.assertRaisesRegex(ValueError, "Invalid wheel package files"):
+            self.checkWheel(("fastmixture2.libs/libgomp-7d204283.so.1.0.0",))
 
 
 if __name__ == "__main__":

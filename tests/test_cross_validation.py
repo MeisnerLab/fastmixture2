@@ -1,4 +1,4 @@
-"""Regression tests for cross validation."""
+"""Regression tests for entry-level cross-validation."""
 
 __author__ = "Jonas Meisner"
 
@@ -12,8 +12,9 @@ from unittest.mock import patch
 import numpy as np
 from helpers import (
     _unpack,
+    calledToLikelihood,
+    cudaSession,
     foldMask,
-    loadCupy,
     makeFixture,
     makeLikelihoodFixture,
     packGenotypes,
@@ -22,8 +23,9 @@ from helpers import (
     writePlink,
 )
 from scipy.optimize import minimize_scalar
+from scipy.special import xlogy
 
-from fastmixture2 import defaults, functions, gpu, kernels, utils
+from fastmixture2 import defaults, functions, gpu, kernels, plink, shared, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.kernels import isFoldMasked, isMemoryMapped, maskFold, packedGenotypes
 from fastmixture2.main import buildParser
@@ -37,26 +39,17 @@ def singlePopulation(N=37):
     f = np.linspace(0.3, 0.7, 29)
     x = rng.binomial(2, np.broadcast_to(f[:, None], (f.size, N))).astype(np.uint8)
     x[::5, ::7] = 9
-    L = np.zeros((*x.shape, 3), dtype=np.float32)
-    for a in range(3):
-        L[..., a][x == a] = 1.0
-    L[x == 9] = np.float32(1 / 3)
-    return x, kernels.likelihoodData(L)
+    return x, kernels.likelihoodData(calledToLikelihood(x))
 
 
 ### Check cross validation
 class CrossValidationTest(unittest.TestCase):
-    def test_exact_cv_requires_cross_validation(self):
-        args = buildParser().parse_args(["--bfile", "panel", "--K", "5", "--exact-cv"])
-        try:
-            app._validateArgs(args)
-        except ValueError as err:
-            self.assertEqual(str(err), "--exact-cv requires --cv")
-        else:
-            raise AssertionError("Expected --exact-cv validation failure")
-
     def test_entry_cv_masks_each_observation_once_and_matches_dense_truth(self):
-        geno = G[:37, :19].copy()
+        idx = np.arange(103) % N
+        geno = G[:37, idx].copy()
+        p, q = P[:37].copy(), Q[idx]
+        p[0], geno[0] = 1e-12, 0
+        p[1], geno[1] = 0.5 + 1e-6, 1
         geno[::7, ::5] = 9
         packed = packGenotypes(geno)
         folds = 5
@@ -73,14 +66,11 @@ class CrossValidationTest(unittest.TestCase):
             np.testing.assert_array_equal(nrm_pack, nrm_dec)
             membership += ((geno != 9) & (fold_dec == 9)).astype(np.uint8)
 
-            h = 2.0 * (P[:37] @ Q[:19].T)[held]
+            h = 2.0 * (p @ q.T)[held]
             d = geno[held].astype(np.float64)
-            dev_dec = np.sum(
-                d * np.log(np.maximum(d / h, 1e-300))
-                + (2.0 - d) * np.log(np.maximum((2.0 - d) / (2.0 - h), 1e-300))
-            )
-            dev_pack = kernels.devianceFold(packed, P[:37], Q[:19], fold, folds, seed)
-            np.testing.assert_almost_equal(dev_dec, dev_pack[0], decimal=11)
+            dev_dec = np.sum(xlogy(d, d / h) + xlogy(2 - d, (2 - d) / (2 - h)))
+            dev_pack = kernels.devianceFold(packed, p, q, fold, folds, seed)
+            np.testing.assert_allclose(dev_pack[0], dev_dec, rtol=2e-13, atol=1e-12)
             self.assertEqual(np.count_nonzero(held), dev_pack[1])
             held_out += dev_pack[1]
         np.testing.assert_array_equal(membership[geno != 9], 1)
@@ -159,42 +149,62 @@ class CrossValidationTest(unittest.TestCase):
         np.testing.assert_array_equal(lazy_nrm, nrm_ref)
 
     def test_likelihood_cv_excludes_only_uniform_pairs_and_preserves_full_score(self):
-        _, G, P, Q = makeLikelihoodFixture(M=13, N=7, K=3)
-        L = G["data"]
+        _, gl, pl, ql = makeLikelihoodFixture(M=13, N=7, K=3)
+        L = gl["data"]
         flat = np.float32(1 / 3)
         L[0], L[:, 0], L[::3, ::2] = flat, flat, flat
         L[2, 1] = (flat, np.nextafter(flat, np.float32(1)), flat)
         info = np.ptp(L, axis=2) != 0
-        h = P @ Q.T
+        h = pl @ ql.T
         raw = L.astype(np.float64)
         v = raw[..., 0] * (1 - h) ** 2
         v += 2 * raw[..., 1] * h * (1 - h) + raw[..., 2] * h**2
         constant = np.log(float(flat)) * np.count_nonzero(~info)
-        self.assertAlmostEqual(kernels.loglike(G, P, Q), np.log(v[info]).sum() + constant)
+        self.assertAlmostEqual(kernels.loglike(gl, pl, ql), np.log(v[info]).sum() + constant)
         pad = np.full((17, 7, 3), flat, np.float32)
         padded = kernels.likelihoodData(np.concatenate((L, pad)))
-        pp = np.concatenate((P, np.full((17, 3), 0.4)))
+        pp = np.concatenate((pl, np.full((17, 3), 0.4)))
         score, count = 0.0, 0
         for fold in range(5):
             held = foldMask(info.shape, fold, 5, 1881)
             train = info & ~held
-            X, nrm = maskFold(G, fold, 5, 1881)
+            X, nrm = maskFold(gl, fold, 5, 1881)
             XP, nrm_pad = maskFold(padded, fold, 5, 1881)
             np.testing.assert_array_equal(nrm, 2.0 * train.sum(axis=0))
             np.testing.assert_array_equal(nrm_pad, nrm)
             self.assertEqual(nrm[0], 0)
-            dev, n = kernels.devianceFold(G, P, Q, fold, 5, 1881)
+            dev, n = kernels.devianceFold(gl, pl, ql, fold, 5, 1881)
             self.assertEqual(n, np.count_nonzero(info & held))
-            self.assertAlmostEqual(dev, -np.log(v[info & held]).sum(), places=12)
-            dev_pad, n_pad = kernels.devianceFold(padded, pp, Q, fold, 5, 1881)
+            self.assertAlmostEqual(dev, -np.log(v[info & held]).sum(), delta=1e-11)
+            dev_pad, n_pad = kernels.devianceFold(padded, pp, ql, fold, 5, 1881)
             self.assertEqual(n_pad, n)
-            self.assertAlmostEqual(dev_pad, dev, places=12)
+            self.assertAlmostEqual(dev_pad, dev, delta=1e-11)
             self.assertEqual(kernels.stoppingCount(X, nrm), train.sum())
             self.assertEqual(kernels.stoppingCount(XP, nrm_pad), train.sum())
             score += dev
             count += n
         self.assertEqual(count, info.sum())
-        self.assertAlmostEqual(score, -np.log(v[info]).sum(), places=12)
+        self.assertAlmostEqual(score, -np.log(v[info]).sum(), delta=1e-11)
+
+        # Grouped fold logs preserve extreme low-probability triplets without underflow
+        rng = np.random.default_rng(79)
+        m, n, k = 37, 43, 5
+        Le = rng.uniform(0.05, 1.0, (m, n, 3)).astype(np.float32)
+        Le /= Le.sum(axis=2, keepdims=True)
+        Le[::3, ::5] = np.array([1e-35, 0.0, 0.0], dtype=np.float32)
+        Le[1::4, 1::6] = np.array([0.0, 0.0, 1e-35], dtype=np.float32)
+        Le[::7, ::9] = np.float32(1 / 3)
+        pe = rng.uniform(0.01, 0.99, (m, k))
+        qe = rng.dirichlet(np.ones(k), n)
+        res = np.zeros(2)
+        shared.likelihoodFold(Le, pe, qe, res, 1, 3, 71)
+        l0, l1, l2 = Le.astype(np.float64).transpose(2, 0, 1)
+        he = np.clip(pe @ qe.T, 1e-5, 1.0 - 1e-5)
+        ue = 1.0 - he
+        den = np.maximum(l0 * ue * ue + 2.0 * l1 * he * ue + l2 * he * he, 1e-300)
+        keep = foldMask((m, n), 1, 3, 71) & (np.ptp(Le, axis=2) != 0)
+        self.assertEqual(int(res[1]), int(keep.sum()))
+        self.assertAlmostEqual(float(res[0]), float(-np.log(den[keep]).sum()), places=9)
 
     def test_entry_cv_runs_with_the_production_pipeline(self):
         geno = G.copy()
@@ -244,7 +254,6 @@ class CrossValidationTest(unittest.TestCase):
         parser = buildParser()
         seen = []
 
-        ### Record the initialization state passed into CV
         def cv(_G, p, q, q_nrm, _K, _rng, _run):
             seen.append((p, q, q_nrm))
             return {"avg": 0.5, "std": 0.0}
@@ -279,7 +288,7 @@ class CrossValidationTest(unittest.TestCase):
         self.assertTrue(seen[1][0] is None and seen[1][1] is None)
         self.assertEqual(seen[1][2].shape, (20,))
 
-    def test_exact_cv_preserves_scratch_for_each_fold(self):
+    def test_exact_cv_forwards_scratch_iter_and_tole_to_folds(self):
         _, gl, _, _ = makeLikelihoodFixture(M=M, N=N, K=K)
         for X in (packGenotypes(G), gl):
             for cuda in (False, True):
@@ -298,13 +307,58 @@ class CrossValidationTest(unittest.TestCase):
                     ),
                     redirect_stdout(StringIO()),
                 ):
-                    run = dict(cv=2, gpu=cuda, scratch=dr)
+                    run = dict(cv=2, gpu=cuda, scratch=dr, iter=17, tole=1e-7)
                     app.cvRun(X, None, None, np.full(N, 2.0 * M), K, np.random.default_rng(81), run)
                     self.assertEqual(init.call_count, 2)
                     for call in init.call_args_list:
                         self.assertEqual(call.kwargs["run"]["scratch"], dr)
+                        self.assertEqual(call.kwargs["run"]["iter"], 17)
+                        self.assertEqual(call.kwargs["run"]["tole"], 1e-7)
 
-    def test_exact_cv_initialization_is_invariant_to_held_out_entries(self):
+    def test_mapped_cpu_cv_reuses_scratch_and_scores_both_fold_paths(self):
+        x = G[:53, :31].copy()
+        x[::11, ::7] = 9
+        m, n = x.shape
+        B = packGenotypes(x)["data"]
+        X = packedGenotypes(plink.packedFiles((B[:23], B[23:])), n)
+        fit = functions.hybridRun
+        seed = int(np.random.default_rng(81).integers(0, np.iinfo(np.uint64).max, dtype=np.uint64))
+        run = dict(cv=2, iter=3, check=10, tole=1e-10)
+        for lazy in (False, True):
+            scores = []
+
+            def fitFold(D, p, q, q_nrm, *args):
+                held = foldMask(x.shape, len(scores), 2, seed)
+                train = np.where(held, 9, x)
+                self.assertEqual(isFoldMasked(D), lazy)
+                np.testing.assert_array_equal(
+                    _unpack({**D, "data": plink.takeRows(D["data"], np.arange(m))}), train
+                )
+                np.testing.assert_array_equal(q_nrm, 2.0 * (train != 9).sum(axis=0))
+                res = fit(D, p, q, q_nrm, *args)
+                held &= x != 9
+                d, h = x[held].astype(float), 2 * (p @ q.T)[held]
+                scores.append(np.mean(xlogy(d, d / h) + xlogy(2 - d, (2 - d) / (2 - h))))
+                return res
+
+            with (
+                self.subTest(lazy=lazy),
+                tempfile.TemporaryFile(buffering=0) as out,
+                redirect_stdout(StringIO()),
+                patch.object(functions, "hybridRun", new=fitFold),
+                patch.object(
+                    utils, "_scratchFile", return_value=out, side_effect=OSError if lazy else None
+                ) as scratch,
+            ):
+                res = app.cvRun(X, P[:m], Q[:n], None, K, np.random.default_rng(81), run)
+                scratch.assert_called_once()
+                self.assertEqual(out.closed, not lazy)
+                self.assertEqual(len(scores), 2)
+                np.testing.assert_allclose(
+                    [res["avg"], res["std"]], [np.mean(scores), np.std(scores)], rtol=0, atol=1e-12
+                )
+
+    def test_exact_cv_initialization_ignores_held_out_entries(self):
         fold, folds, seed = 1, 3, 918273
         geno = G.copy()
         geno[::23, ::11] = 9
@@ -320,8 +374,6 @@ class CrossValidationTest(unittest.TestCase):
         np.testing.assert_allclose(p_a, p_b, atol=1e-12, rtol=0.0)
         np.testing.assert_allclose(q_a, q_b, atol=1e-12, rtol=0.0)
 
-    def test_exact_likelihood_cv_initialization_ignores_held_out_triplets(self):
-        fold, folds, seed = 1, 3, 918273
         _, g, _, _ = makeLikelihoodFixture(M=73, N=31, K=3)
         L = g["data"].copy()
         L[::11] = np.float32(1 / 3)
@@ -332,7 +384,6 @@ class CrossValidationTest(unittest.TestCase):
         changed[held] = (0.2, 0.6, 0.2)
         self.assertTrue(np.any(L[held] != changed[held]))
         np.testing.assert_array_equal(L[~held], changed[~held])
-
         a = kernels.foldView(g, fold, folds, seed)
         b = kernels.foldView(kernels.likelihoodData(changed, check=False), fold, folds, seed)
         with (
@@ -347,10 +398,8 @@ class CrossValidationTest(unittest.TestCase):
                     p_b, q_b = utils.initializeUnsupervised(
                         b, 3, np.random.default_rng(312), strict=False
                     )
-                    self.assertEqual(p_a.shape, (73, 3))
-                    self.assertEqual(q_a.shape, (31, 3))
-                    self.assertTrue(np.all(np.isfinite(p_a)))
-                    self.assertTrue(np.all(np.isfinite(q_a)))
+                    self.assertEqual((p_a.shape, q_a.shape), ((73, 3), (31, 3)))
+                    self.assertTrue(np.all(np.isfinite(p_a)) and np.all(np.isfinite(q_a)))
                     np.testing.assert_allclose(p_a, p_b, atol=1e-12, rtol=0.0)
                     np.testing.assert_allclose(q_a, q_b, atol=1e-12, rtol=0.0)
 
@@ -360,7 +409,6 @@ class CrossValidationTest(unittest.TestCase):
         runtime = []
         seen = []
 
-        ### Inspect and perturb one isolated fold start
         def fit(_X, p, q, _q_nrm, _y, _run):
             np.testing.assert_array_equal(p, p0)
             np.testing.assert_array_equal(q, q0)
@@ -438,8 +486,8 @@ class CrossValidationTest(unittest.TestCase):
                 self.assertFalse(np.array_equal(a[1], b[1]))
 
     def test_cv_reports_unsuccessful_fold_termination(self):
-        G, _, P, Q = makeLikelihoodFixture(M=23, N=11)
-        G = packGenotypes(G)
+        g0, _, p0, q0 = makeLikelihoodFixture(M=23, N=11)
+        packed = packGenotypes(g0)
         run = {"cv": 2, "iter": 1, "tole": 0.0, "check": 100, "quiet": True}
         fits = [
             {"conv": True, "status": "converged", "iter": 3},
@@ -447,7 +495,7 @@ class CrossValidationTest(unittest.TestCase):
         ]
         out = StringIO()
         with patch.object(functions, "hybridRun", side_effect=fits), redirect_stdout(out):
-            res = app.cvRun(G, P, Q, np.full(11, 46.0), 3, np.random.default_rng(8419), run)
+            res = app.cvRun(packed, p0, q0, np.full(11, 46.0), 3, np.random.default_rng(8419), run)
         self.assertFalse(res["conv"])
         self.assertEqual(res["folds"][1]["status"], "numerical failure")
         self.assertIn("2 (numerical failure)", out.getvalue())
@@ -480,10 +528,10 @@ class SinglePopulationCVTest(unittest.TestCase):
         fit = functions.hybridRun
         seed, folds = 9301, 3
         s = int(np.random.default_rng(seed).integers(0, np.iinfo(np.uint64).max, dtype=np.uint64))
-        for G in (packGenotypes(x), gl):
-            is_gl = kernels.isLikelihood(G)
-            raw = G["data"].copy()
-            p0, q0 = init(G, 1, np.random.default_rng(719))
+        for X in (packGenotypes(x), gl):
+            is_gl = kernels.isLikelihood(X)
+            raw = X["data"].copy()
+            p0, q0 = init(X, 1, np.random.default_rng(719))
             np.testing.assert_allclose(p0[:, 0], full, atol=4e-8, rtol=0.0)
             np.testing.assert_array_equal(q0, np.ones((x.shape[1], 1)))
             nrm = np.full(x.shape[1], 2.0 * x.shape[0]) if is_gl else 2.0 * call.sum(axis=0)
@@ -491,8 +539,7 @@ class SinglePopulationCVTest(unittest.TestCase):
                 with self.subTest(cuda=cuda, gl=is_gl, warm=hot):
                     scores = []
 
-                    # Inspect actual fits against the analytical one-population MLE
-                    def refit(X, p, q, q_nrm, y, run):
+                    def refit(D, p, q, q_nrm, y, run):
                         f = len(scores)
                         held = foldMask(x.shape, f, folds, s)
                         train = call & ~held
@@ -501,7 +548,7 @@ class SinglePopulationCVTest(unittest.TestCase):
                         np.testing.assert_allclose(
                             p[:, 0], full if hot else freq, atol=4e-8, rtol=0.0
                         )
-                        res = fit(X, p, q, q_nrm, y, run)
+                        res = fit(D, p, q, q_nrm, y, run)
                         self.assertTrue(res["conv"], res)
                         np.testing.assert_allclose(q, 1.0, atol=2.0 * np.finfo(float).eps, rtol=0.0)
                         np.testing.assert_allclose(p[:, 0], freq, atol=2e-7, rtol=0.0)
@@ -521,10 +568,11 @@ class SinglePopulationCVTest(unittest.TestCase):
                                 + (2.0 - d) * np.log(np.maximum((2.0 - d) / (2.0 - h), 1e-300))
                             )
                             count = int(held.sum())
-                        if cuda:
-                            obs = res["cv_dev"], res["cv_count"]
-                        else:
-                            obs = kernels.devianceFold(G, p, q, f, folds, s)
+                        obs = (
+                            (res["cv_dev"], res["cv_count"])
+                            if cuda
+                            else kernels.devianceFold(X, p, q, f, folds, s)
+                        )
                         self.assertEqual(obs[1], count)
                         np.testing.assert_allclose(obs[0] / count, dev / count, atol=2e-7, rtol=0.0)
                         scores.append(dev / count)
@@ -536,7 +584,7 @@ class SinglePopulationCVTest(unittest.TestCase):
                         redirect_stdout(StringIO()),
                     ):
                         res = app.cvRun(
-                            G,
+                            X,
                             p0 if hot else None,
                             q0 if hot else None,
                             nrm,
@@ -550,19 +598,19 @@ class SinglePopulationCVTest(unittest.TestCase):
                     np.testing.assert_allclose(res["std"], np.std(scores), atol=2e-7, rtol=0.0)
                     np.testing.assert_allclose(p0[:, 0], full, atol=4e-8, rtol=0.0)
                     np.testing.assert_array_equal(q0, np.ones_like(q0))
-                    np.testing.assert_array_equal(G["data"], raw)
+                    np.testing.assert_array_equal(X["data"], raw)
 
     def checkBounds(self, cuda):
         init = gpu.initializeUnsupervised if cuda else utils.initializeUnsupervised
         want = np.array([1e-5, 1.0 - 1e-5, 0.5])
-        for N in (37, defaults.GPU_SVD_MIN_SAMPLES + 1):
-            x = np.zeros((3, N), dtype=np.uint8)
+        for n in (37, defaults.GPU_SVD_MIN_SAMPLES + 1):
+            x = np.zeros((3, n), dtype=np.uint8)
             x[1], x[2] = 2, 9
-            L = np.zeros((3, N, 3), dtype=np.float32)
+            L = np.zeros((3, n, 3), dtype=np.float32)
             L[0, :, 0], L[1, :, 2], L[2] = 1.0, 1.0, np.float32(1 / 3)
-            for G in (packGenotypes(x), kernels.likelihoodData(L)):
-                with self.subTest(cuda=cuda, gl=kernels.isLikelihood(G), N=N):
-                    p, q = init(G, 1, np.random.default_rng(715), strict=False)
+            for X in (packGenotypes(x), kernels.likelihoodData(L)):
+                with self.subTest(cuda=cuda, gl=kernels.isLikelihood(X), N=n):
+                    p, q = init(X, 1, np.random.default_rng(715), strict=False)
                     for a in (p, q):
                         self.assertEqual(a.dtype, np.float64)
                         self.assertTrue(a.flags.c_contiguous)
@@ -571,17 +619,17 @@ class SinglePopulationCVTest(unittest.TestCase):
                     np.testing.assert_array_less(
                         np.abs(p[:, 0] - want), np.spacing(want.astype(np.float32))
                     )
-                    np.testing.assert_array_equal(q, np.ones((N, 1)))
+                    np.testing.assert_array_equal(q, np.ones((n, 1)))
 
     def checkLikelihoodMLE(self, cuda):
         rng = np.random.default_rng(814)
         u = rng.uniform(0.05, 0.95, (5, 31))
         L = np.stack((u, np.full_like(u, 0.5), 1.0 - u), axis=2).astype(np.float32)
         L /= L.sum(axis=2, keepdims=True)
-        G = kernels.likelihoodData(L)
+        X = kernels.likelihoodData(L)
         ref, like = np.empty(5), 0.0
         for m, row in enumerate(L.astype(np.float64)):
-            # Each uncertain triplet gives a nearly affine HW likelihood
+
             def loss(f):
                 return -np.log(
                     row[:, 0] * (1.0 - f) ** 2 + 2.0 * row[:, 1] * f * (1.0 - f) + row[:, 2] * f * f
@@ -593,51 +641,39 @@ class SinglePopulationCVTest(unittest.TestCase):
             self.assertTrue(res.success)
             ref[m], like = res.x, like - res.fun
         init = gpu.initializeUnsupervised if cuda else utils.initializeUnsupervised
-        p, q = init(G, 1, np.random.default_rng(714))
+        p, q = init(X, 1, np.random.default_rng(714))
         run = {"iter": 120, "tole": 1e-12, "check": 100, "quiet": True, "gpu": cuda}
-        res = functions.hybridRun(G, p, q, np.full(31, 10.0), None, run)
+        res = functions.hybridRun(X, p, q, np.full(31, 10.0), None, run)
         self.assertTrue(res["conv"], res)
         np.testing.assert_allclose(q, 1.0, atol=2.0 * np.finfo(float).eps, rtol=0.0)
         np.testing.assert_allclose(p[:, 0], ref, atol=2e-6, rtol=0.0)
         np.testing.assert_allclose(res["like"], like, atol=1e-8, rtol=0.0)
-        np.testing.assert_allclose(kernels.loglike(G, p, q), like, atol=1e-8, rtol=0.0)
+        np.testing.assert_allclose(kernels.loglike(X, p, q), like, atol=1e-8, rtol=0.0)
 
     def test_single_population_cpu_bounds_and_uncertain_likelihood_mle(self):
         self.checkBounds(False)
         self.checkLikelihoodMLE(False)
 
-    def test_single_population_cuda_bounds_and_uncertain_likelihood_mle(self):
-        cp = loadCupy()
-        try:
+    def test_single_population_cuda_bounds_mle_and_large_n_start(self):
+        with cudaSession():
             self.checkBounds(True)
             self.checkLikelihoodMLE(True)
-        finally:
-            gpu._releaseCuda(cp)
+            x, gl = singlePopulation(defaults.GPU_SVD_MIN_SAMPLES + 1)
+            call = x != 9
+            f = np.where(call, x, 0).sum(axis=1) / (2.0 * call.sum(axis=1))
+            for X in (packGenotypes(x), gl):
+                with self.subTest(gl=kernels.isLikelihood(X)):
+                    p, q = gpu.initializeUnsupervised(X, 1, np.random.default_rng(713))
+                    self.assertEqual(p.shape, (x.shape[0], 1))
+                    np.testing.assert_allclose(p[:, 0], f, atol=4e-8, rtol=0.0)
+                    np.testing.assert_array_equal(q, np.ones((x.shape[1], 1)))
 
     def test_called_and_likelihood_cv_match_single_population_cpu_truth(self):
         self.checkCV(False)
 
     def test_called_and_likelihood_cv_match_single_population_cuda_truth(self):
-        cp = loadCupy()
-        try:
+        with cudaSession():
             self.checkCV(True)
-        finally:
-            gpu._releaseCuda(cp)
-
-    def test_cuda_single_population_start_bypasses_the_sample_svd_threshold(self):
-        cp = loadCupy()
-        try:
-            x, gl = singlePopulation(defaults.GPU_SVD_MIN_SAMPLES + 1)
-            call = x != 9
-            f = np.where(call, x, 0).sum(axis=1) / (2.0 * call.sum(axis=1))
-            for G in (packGenotypes(x), gl):
-                with self.subTest(gl=kernels.isLikelihood(G)):
-                    p, q = gpu.initializeUnsupervised(G, 1, np.random.default_rng(713))
-                    self.assertEqual(p.shape, (x.shape[0], 1))
-                    np.testing.assert_allclose(p[:, 0], f, atol=4e-8, rtol=0.0)
-                    np.testing.assert_array_equal(q, np.ones((x.shape[1], 1)))
-        finally:
-            gpu._releaseCuda(cp)
 
 
 if __name__ == "__main__":

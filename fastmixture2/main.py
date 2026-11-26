@@ -14,6 +14,9 @@ THREAD_ENV = (
     "MKL_NUM_THREADS",
     "OPENBLAS_NUM_THREADS",
     "BLIS_NUM_THREADS",
+    "FLEXIBLAS_NUM_THREADS",
+    "AOCL_NUM_THREADS",
+    "NVPL_BLAS_NUM_THREADS",
     "GOTO_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
     "NUMEXPR_NUM_THREADS",
@@ -42,17 +45,28 @@ def setThreads(n):
         "fastmixture2.sqp",
     )
     if any(key in sys.modules for key in loaded):
-        from threadpoolctl import threadpool_limits
+        from threadpoolctl import ThreadpoolController, threadpool_limits
 
         from fastmixture2 import shared
 
         threadpool_limits(limits=n)
         shared.setThreads(n)
+        
+        # Apply non-dynamic single-level limits to every distinct OpenMP runtime
+        for lib in ThreadpoolController().lib_controllers:
+            if lib.user_api == "openmp":
+                for name, arg in (("omp_set_dynamic", 0), ("omp_set_max_active_levels", 1)):
+                    fn = getattr(lib.dynlib, name, None)
+                    if fn is not None:
+                        try:
+                            fn(arg)
+                        except OSError:
+                            pass
 
 
 ### Build the fastmixture2 command-line parser
 def buildParser():
-    parser = argparse.ArgumentParser(prog="fastmixture2")
+    parser = argparse.ArgumentParser(prog="fastmixture2", allow_abbrev=False)
     parser.add_argument("--version", action="version", version=f"fastmixture2 v{__version__}")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument(
@@ -77,14 +91,15 @@ def buildParser():
         "--K",
         metavar="INT",
         type=int,
+        nargs="+",
         required=True,
-        help=f"Number of ancestral components (1..{defaults.K_MAX})",
+        help=f"One or more numbers of ancestral components (1..{defaults.K_MAX})",
     )
     parser.add_argument(
         "-t", "--threads", metavar="INT", type=int, default=1, help="Number of threads (1)"
     )
     parser.add_argument(
-        "-s", "--seed", metavar="INT", type=int, default=42, help="Set random seed (42)"
+        "-s", "--seed", metavar="INT", type=int, nargs="+", default=42, help="Random seeds (42)"
     )
     parser.add_argument(
         "--random-init", action="store_true", help="Initialize unsupervised Q/P randomly"
@@ -94,7 +109,7 @@ def buildParser():
         metavar="INT",
         type=int,
         default=0,
-        help="Restart rounds with Q permutation and merge/split proposals (0)",
+        help="Restart rounds per unsupervised fit (0)",
     )
     parser.add_argument(
         "-o",
@@ -115,7 +130,7 @@ def buildParser():
         metavar="FLOAT",
         type=float,
         default=defaults.OPTIMIZER_TOLERANCE,
-        help="Tolerance in scaled log-likelihood units (1e-10)",
+        help=f"Mean log-likelihood gain per informative entry ({defaults.OPTIMIZER_TOLERANCE:g})",
     )
     parser.add_argument(
         "--gpu", action="store_true", help="Use NVIDIA CUDA for ancestry estimation"

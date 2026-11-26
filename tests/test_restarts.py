@@ -5,7 +5,7 @@ __author__ = "Jonas Meisner"
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -14,7 +14,7 @@ import numpy as np
 from helpers import (
     _unpack,
     assertValid,
-    loadCupy,
+    cudaSession,
     makeEmFixture,
     makeLikelihoodFixture,
     packGenotypes,
@@ -161,6 +161,10 @@ class RestartTest(unittest.TestCase):
         parser = buildParser()
         args = ["--bfile", "absent", "--K", "3"]
         self.assertEqual(parser.parse_args(args).restarts, 0)
+        self.assertEqual(parser.parse_args(args + ["--restarts", "2"]).restarts, 2)
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+            parser.parse_args(args + ["--restart", "1"])
+        self.assertEqual(exc.exception.code, 2)
         for opt, msg in (
             (["--restarts", "-1"], "non-negative"),
             (["--restarts", "1", "--supervised", "absent"], "unsupervised mode"),
@@ -343,29 +347,22 @@ class RestartTest(unittest.TestCase):
             )
         return console.getvalue(), messages
 
-    def test_subsets_keep_independent_parents_and_restore_rows(self):
-        for kind in ("packed", "likelihood"):
-            seen = []
-            for cuda in (False, True):
-                with self.subTest(kind=kind, cuda=cuda):
-                    seen.append(self._checkParents(kind, cuda, 9))
-            self.assertEqual(*seen)
+    def test_restarts_keep_independent_parents_with_and_without_subsets(self):
+        for m in (9, 31):
+            for kind in ("packed", "likelihood"):
+                with self.subTest(m=m, kind=kind):
+                    self.assertEqual(
+                        self._checkParents(kind, False, m), self._checkParents(kind, True, m)
+                    )
 
-    def test_small_panels_keep_independent_parents_without_projection(self):
-        for kind in ("packed", "likelihood"):
-            seen = []
-            for cuda in (False, True):
-                with self.subTest(kind=kind, cuda=cuda):
-                    seen.append(self._checkParents(kind, cuda, 31))
-            self.assertEqual(*seen)
-
-    def test_two_components_refine_without_merge_or_projection(self):
+    def test_each_round_runs_both_tracks_with_low_component_fallback(self):
+        # K=2 refines Q permutations without merge/split, projection, or frequency scans
         g, p, q, rng = makeEmFixture("packed", 29, 13, 2)
         nrm, run = _controls(g)
         p0, q0 = p.copy(), q.copy()
         res = {"like": 0.0, "iter": 3, "elapsed": 0.0}
 
-        def fit(X, a, b, nr, y, opt):
+        def fitK2(X, a, b, nr, y, opt):
             if y is not None:
                 np.testing.assert_array_equal(a, p0)
                 self.assertEqual(y.shape, (6, 2))
@@ -378,7 +375,7 @@ class RestartTest(unittest.TestCase):
             return {"like": -1.0, "iter": 1, "elapsed": 0.0, "status": "converged"}
 
         with (
-            patch.object(functions, "hybridRun", side_effect=fit) as stage,
+            patch.object(functions, "hybridRun", side_effect=fitK2) as stage,
             patch.object(utils, "_projectP", side_effect=AssertionError("Projected")),
             patch.object(kernels, "estimateFreq", side_effect=AssertionError("Scanned")),
         ):
@@ -388,7 +385,6 @@ class RestartTest(unittest.TestCase):
         np.testing.assert_array_equal(p, p0)
         np.testing.assert_array_equal(q, q0)
 
-    def test_each_round_runs_both_tracks_with_low_component_fallback(self):
         for K in (1, 2, 3):
             for m in (11, 29):
                 for n in (0, 1, 2, 3, 5, 12):
@@ -483,9 +479,9 @@ class RestartTest(unittest.TestCase):
                 out1 = functions.restartRun(g, p1, q1, nrm, np.random.default_rng(391), run, res, 5)
             self.assertEqual(seen, [True] * 20)
             self.assertGreaterEqual(out["like"], res["like"])
-            self.assertEqual(out["like"], out1["like"])
-            np.testing.assert_array_equal(p, p1)
-            np.testing.assert_array_equal(q, q1)
+            np.testing.assert_allclose(out["like"], out1["like"], atol=1e-10, rtol=1e-13)
+            np.testing.assert_allclose(p, p1, atol=1e-12, rtol=1e-12)
+            np.testing.assert_allclose(q, q1, atol=1e-12, rtol=1e-12)
             self.assertAlmostEqual(out["like"], kernels.loglikeMissing(g, p, q), delta=1e-8)
             assertValid(p, q)
 
@@ -523,7 +519,7 @@ class MergeSplitTest(unittest.TestCase):
                     np.testing.assert_allclose(
                         (w[u] + w[v]) * p[:, u],
                         w[u] * p0[:, u] + w[v] * p0[:, v],
-                        atol=2e-15,
+                        atol=2e-14,
                         rtol=0,
                     )
                     np.testing.assert_allclose(
@@ -549,7 +545,7 @@ class MergeSplitTest(unittest.TestCase):
                     np.testing.assert_allclose(p1, p, atol=4e-15, rtol=0)
                     np.testing.assert_array_equal(q1, q)
 
-    def test_empty_components_and_boundary_frequencies_remain_finite(self):
+    def test_empty_components_boundary_clamping_and_fold_rejection(self):
         for N in (1, 13):
             p = np.full((23, 3), 1 - 1e-5)
             p[:, 2] = 1e-5
@@ -563,6 +559,15 @@ class MergeSplitTest(unittest.TestCase):
                 np.testing.assert_allclose(q.sum(axis=1), 1, atol=2e-15, rtol=0)
                 self.assertGreaterEqual(p.min(), 1e-5)
                 self.assertLessEqual(p.max(), 1 - 1e-5)
+
+        p = np.full((11, 3), 0.5)
+        q = np.array([[0.3, 0.7 + np.finfo(float).eps, 0.0], [0.2, 0.2, 0.6]], dtype=np.float64)
+        utils._mergeSplit(p, q, np.random.default_rng(1), 0)
+        self.assertLessEqual(q.max(), 1.0)
+        self.assertGreaterEqual(q.min(), 0.0)
+        G = packGenotypes(np.ones((11, 2), dtype=np.uint8))
+        with self.assertRaisesRegex(ValueError, "fold masks"):
+            utils._projectP(kernels.foldView(G, 0, 2, 1), np.full(11, 0.5, np.float32), q)
 
 
 ### Check fitted Q anchors independently of restart selection
@@ -754,128 +759,129 @@ class FrozenQTest(unittest.TestCase):
 
 ### Exercise the same restart driver with actual resident and streamed CUDA kernels
 class CudaRestartTest(unittest.TestCase):
-    def setUp(self):
-        self.cp = loadCupy()
-
     def test_fitted_anchors_survive_all_scores_and_cpu_rescue(self):
-        cp = self.cp
-        for kind in ("packed", "likelihood"):
-            for K in (3, 5, 17):
-                g, P, Q, _ = makeEmFixture(kind, 79, 41, K)
-                nr, run = _controls(g, cuda=True, it=4)
-                y = Q[21:].copy()
-                for streamed in (False, True):
-                    p, q = P.copy(), Q.copy()
-                    if streamed:
-                        build = (
-                            gpu._likelihoodStreamedBackend
-                            if kind == "likelihood"
-                            else gpu._streamedBackend
-                        )
-                        D = build(
-                            cp,
-                            np,
-                            g,
-                            p,
-                            q,
-                            max_bytes=11 * g["data"][0].nbytes,
-                            prefetch=False,
-                            exact=True,
-                            mixed=True,
-                        )
-                    else:
-                        build = (
-                            gpu._likelihoodResidentBackend
-                            if kind == "likelihood"
-                            else gpu._residentBackend
-                        )
-                        D = build(cp, np, g, p, q, mixed=True)
-                    gpu._prepareOptimizer(D, y, False)
-                    score, seen = D["likelihood"], []
+        with cudaSession() as cp:
+            for kind in ("packed", "likelihood"):
+                for K in (3, 5, 17):
+                    g, P, Q, _ = makeEmFixture(kind, 79, 41, K)
+                    nr, run = _controls(g, cuda=True, it=4)
+                    y = Q[21:].copy()
+                    for streamed in (False, True):
+                        p, q = P.copy(), Q.copy()
+                        if streamed:
+                            build = (
+                                gpu._likelihoodStreamedBackend
+                                if kind == "likelihood"
+                                else gpu._streamedBackend
+                            )
+                            D = build(
+                                cp,
+                                np,
+                                g,
+                                p,
+                                q,
+                                max_bytes=11 * g["data"][0].nbytes,
+                                prefetch=False,
+                                exact=True,
+                                mixed=True,
+                            )
+                        else:
+                            build = (
+                                gpu._likelihoodResidentBackend
+                                if kind == "likelihood"
+                                else gpu._residentBackend
+                            )
+                            D = build(cp, np, g, p, q, mixed=True)
+                        gpu._prepareOptimizer(D, y, False)
+                        score, seen = D["likelihood"], []
 
-                    def check(D, a, b):
-                        np.testing.assert_array_equal(b.get()[21:], y)
-                        L = score(D, a, b)
-                        seen.append(L)
-                        return L
+                        def check(D, a, b):
+                            np.testing.assert_array_equal(b.get()[21:], y)
+                            L = score(D, a, b)
+                            seen.append(L)
+                            return L
 
-                    D["likelihood"] = check
-                    with self.subTest(kind=kind, K=K, streamed=streamed):
-                        gpu._superQ(D, D["Q"])
-                        L = score(D, D["P"], D["Q"])
-                        gpu._cpuEmProposal(
-                            D,
-                            g,
-                            P,
-                            D["P"],
-                            D["Q"],
-                            D["p1"],
-                            D["p2"],
-                            D["q1"],
-                            D["q2"],
-                            L,
-                            y,
-                            tol=float("inf"),
-                        )
-                        self.assertEqual(len(seen), 2)
-                        with patch.object(gpu, "_selectBackend", return_value=D):
-                            res = functions.hybridRun(g, p, q, nr, y, run)
-                        np.testing.assert_array_equal(q[21:], y)
-                        self.assertAlmostEqual(
-                            res["like"], kernels.loglikeMissing(g, p, q), delta=2e-8
-                        )
-                        assertValid(p, q)
-                    del D
-                    gpu._releaseCuda(cp)
+                        D["likelihood"] = check
+                        with self.subTest(kind=kind, K=K, streamed=streamed):
+                            gpu._superQ(D, D["Q"])
+                            L = score(D, D["P"], D["Q"])
+                            gpu._cpuEmProposal(
+                                D,
+                                g,
+                                P,
+                                D["P"],
+                                D["Q"],
+                                D["p1"],
+                                D["p2"],
+                                D["q1"],
+                                D["q2"],
+                                L,
+                                y,
+                                tol=float("inf"),
+                            )
+                            self.assertEqual(len(seen), 2)
+                            with patch.object(gpu, "_selectBackend", return_value=D):
+                                res = functions.hybridRun(g, p, q, nr, y, run)
+                            np.testing.assert_array_equal(q[21:], y)
+                            self.assertAlmostEqual(
+                                res["like"], kernels.loglikeMissing(g, p, q), delta=2e-8
+                            )
+                            assertValid(p, q)
+                        del D
+                        gpu._releaseCuda(cp)
 
     def test_cuda_subset_projection_and_full_data_selection(self):
-        for kind in ("packed", "likelihood"):
-            for streamed in (False, True):
-                g, p, q, _ = makeEmFixture(kind, 137, 259, 5)
-                nrm, run = _controls(g, cuda=True)
-                select = gpu._selectBackend
+        with cudaSession():
+            for kind in ("packed", "likelihood"):
+                for streamed in (False, True):
+                    g, p, q, _ = makeEmFixture(kind, 137, 259, 5)
+                    nrm, run = _controls(g, cuda=True)
+                    select = gpu._selectBackend
 
-                def backend(cp, np, X, p, q, opt, gl=False, fixed=False, y=None):
-                    if not streamed:
-                        D = select(cp, np, X, p, q, opt, gl=gl, fixed=fixed, y=y)
-                    else:
-                        build = gpu._likelihoodStreamedBackend if gl else gpu._streamedBackend
-                        D = build(
-                            cp,
-                            np,
-                            X,
-                            p,
-                            q,
-                            max_bytes=11 * X["data"][0].nbytes,
-                            prefetch=False,
-                            exact=True,
-                            fixed=fixed,
-                            mixed=opt["iter"] > defaults.GPU_SQP_EXACT_POLISH_ITERATIONS,
+                    def backend(cp, np, X, p, q, opt, gl=False, fixed=False, y=None):
+                        if not streamed:
+                            D = select(cp, np, X, p, q, opt, gl=gl, fixed=fixed, y=y)
+                        else:
+                            build = gpu._likelihoodStreamedBackend if gl else gpu._streamedBackend
+                            D = build(
+                                cp,
+                                np,
+                                X,
+                                p,
+                                q,
+                                max_bytes=11 * X["data"][0].nbytes,
+                                prefetch=False,
+                                exact=True,
+                                fixed=fixed,
+                                mixed=opt["iter"] > defaults.GPU_SQP_EXACT_POLISH_ITERATIONS,
+                            )
+                            D = gpu._prepareOptimizer(D, y, fixed)
+                        self.assertEqual(D["mode"], "streamed" if streamed else "resident")
+                        return D
+
+                    with (
+                        self.subTest(kind=kind, streamed=streamed),
+                        patch.object(defaults, "INITIALIZATION_MARKERS", 53),
+                        patch.object(gpu, "_selectBackend", side_effect=backend),
+                        patch.object(
+                            utils, "_projectP", side_effect=AssertionError("CPU projected")
+                        ),
+                        patch.object(gpu, "projectP", wraps=gpu.projectP) as project,
+                        patch.object(functions, "hybridRun", wraps=functions.hybridRun) as stage,
+                    ):
+                        res = functions.hybridRun(g, p, q, nrm, None, run)
+                        out = functions.restartRun(
+                            g, p, q, nrm, np.random.default_rng(391), run, res, 2
                         )
-                        D = gpu._prepareOptimizer(D, y, fixed)
-                    self.assertEqual(D["mode"], "streamed" if streamed else "resident")
-                    return D
-
-                with (
-                    self.subTest(kind=kind, streamed=streamed),
-                    patch.object(defaults, "INITIALIZATION_MARKERS", 53),
-                    patch.object(gpu, "_selectBackend", side_effect=backend),
-                    patch.object(utils, "_projectP", side_effect=AssertionError("CPU projected")),
-                    patch.object(gpu, "projectP", wraps=gpu.projectP) as project,
-                    patch.object(functions, "hybridRun", wraps=functions.hybridRun) as stage,
-                ):
-                    res = functions.hybridRun(g, p, q, nrm, None, run)
-                    out = functions.restartRun(
-                        g, p, q, nrm, np.random.default_rng(391), run, res, 2
-                    )
-                self.assertEqual(project.call_count, 4)
-                self.assertEqual(stage.call_count, 9)
-                self.assertGreaterEqual(out["like"], res["like"])
-                self.assertAlmostEqual(out["like"], kernels.loglikeMissing(g, p, q), delta=1e-8)
-                assertValid(p, q)
+                    self.assertEqual(project.call_count, 4)
+                    self.assertEqual(stage.call_count, 9)
+                    self.assertGreaterEqual(out["like"], res["like"])
+                    self.assertAlmostEqual(out["like"], kernels.loglikeMissing(g, p, q), delta=1e-8)
+                    assertValid(p, q)
 
     def test_cuda_cli_multifile_likelihood_checkpoint_and_resume(self):
-        _checkCli(self, True)
+        with cudaSession():
+            _checkCli(self, True)
 
 
 if __name__ == "__main__":

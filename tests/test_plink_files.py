@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-from helpers import assertValid, loadCupy, writePlink
+from helpers import assertValid, cudaSession, writePlink
 
 from fastmixture2 import defaults, functions, gpu, kernels, plink, utils
 from fastmixture2 import fastmixture2 as app
@@ -56,7 +56,10 @@ class PlinkFilesTest(unittest.TestCase):
         row[-1] = "1"
         rows[-1] = " ".join(row)
         fam.write_text("\n".join(rows) + "\n")
-        b, bn, _, _ = utils.readPlink(self.paths)
+        ref = self.paths[0].with_suffix(".fam")
+        with patch("builtins.open", wraps=open) as opened:
+            b, bn, _, _ = utils.readPlink(self.paths)
+        self.assertEqual(sum(Path(c.args[0]) == ref for c in opened.call_args_list), 1)
         np.testing.assert_array_equal(an, bn)
         np.testing.assert_array_equal(a["freq"], b["freq"])
 
@@ -116,10 +119,10 @@ class PlinkFilesTest(unittest.TestCase):
             plink.mappedAdvice(G["data"], np, "MADV_NORMAL")
         self.assertEqual(seen, [(i, value) for value in (1, 0) for i in range(3)])
 
-    def test_access_never_gathers_outside_the_requested_window(self):
-        G, _, _, _ = utils.readPlink(self.paths)
-        X = G["data"]
+    def test_windowed_copies_blocks_and_bounds_never_gather_full_panel(self):
+        X = utils.readPlink(self.paths)[0]["data"]
         merged = utils.readPlink(self.merged)[0]["data"]
+        before = tuple(x.tobytes() for x in X["parts"])
         idx = np.array([0, 1, 69, 138], np.uint32)
         expected = plink.takeRows(X, idx)
         allocate = np.empty
@@ -138,20 +141,7 @@ class PlinkFilesTest(unittest.TestCase):
                 np.testing.assert_array_equal(plink.copyRows(X, out, b), merged[b:e])
             np.testing.assert_array_equal(plink.takeRows(X, idx), expected)
         self.assertTrue(sizes)
-        with self.assertRaises(IndexError):
-            plink.takeRows(X, np.array([139], np.uint32))
-        with self.assertRaises(IndexError):
-            plink.takeRows(X, np.array([np.iinfo(np.uint64).max], np.uint64))
-        with self.assertRaises(IndexError):
-            plink.takeRows(X, np.array([1.5]))
-        for parts in ((), (np.empty((0, 2), np.uint8),), (np.empty((2, 2)),)):
-            with self.assertRaises(ValueError):
-                plink.packedFiles(parts)
 
-    def test_direct_copies_preserve_windows_without_gathering(self):
-        X = utils.readPlink(self.paths)[0]["data"]
-        merged = utils.readPlink(self.merged)[0]["data"]
-        before = tuple(x.tobytes() for x in X["parts"])
         for b, e in ((0, 139), (0, 1), (1, 69), (68, 73), (69, 139), (138, 139), (139, 139)):
             H = np.full((e - b + 2, X["shape"][1]), 157, np.uint8)
             out = H[1:-1]
@@ -164,17 +154,7 @@ class PlinkFilesTest(unittest.TestCase):
             self.assertIs(result, out)
             np.testing.assert_array_equal(out, merged[b:e])
             np.testing.assert_array_equal(H[[0, -1]], 157)
-        self.assertEqual(tuple(x.tobytes() for x in X["parts"]), before)
-        for out in (np.empty((2, X["shape"][1] + 1), np.uint8), np.empty((2, X["shape"][1]))):
-            with self.assertRaises(ValueError):
-                plink.copyRows(X, out)
-        for b in (-1, 139):
-            with self.assertRaises(IndexError):
-                plink.copyRows(X, np.empty((1, X["shape"][1]), np.uint8), b)
 
-    def test_blocks_expose_only_requested_chromosome_views(self):
-        X = utils.readPlink(self.paths)[0]["data"]
-        merged = utils.readPlink(self.merged)[0]["data"]
         for b, e in ((0, 139), (1, 69), (65, 73), (138, 139), (139, 139)):
             with patch.object(plink, "takeRows", side_effect=AssertionError("gather")):
                 blocks = list(plink.blocks(X, b, e))
@@ -186,6 +166,24 @@ class PlinkFilesTest(unittest.TestCase):
                 np.testing.assert_array_equal(part, merged[b + j : b + j + len(part)])
                 j += len(part)
             self.assertEqual(j, e - b)
+        self.assertEqual(tuple(x.tobytes() for x in X["parts"]), before)
+
+        for bad_idx in (
+            np.array([139], np.uint32),
+            np.array([np.iinfo(np.uint64).max], np.uint64),
+            np.array([1.5]),
+        ):
+            with self.assertRaises(IndexError):
+                plink.takeRows(X, bad_idx)
+        for parts in ((), (np.empty((0, 2), np.uint8),), (np.empty((2, 2)),)):
+            with self.assertRaises(ValueError):
+                plink.packedFiles(parts)
+        for out in (np.empty((2, X["shape"][1] + 1), np.uint8), np.empty((2, X["shape"][1]))):
+            with self.assertRaises(ValueError):
+                plink.copyRows(X, out)
+        for b in (-1, 139):
+            with self.assertRaises(IndexError):
+                plink.copyRows(X, np.empty((1, X["shape"][1]), np.uint8), b)
         for b, e in ((-1, 1), (0, 140), (3, 2)):
             with self.assertRaises(IndexError):
                 list(plink.blocks(X, b, e))
@@ -205,7 +203,7 @@ class PlinkFilesTest(unittest.TestCase):
                             patch.object(plink, "takeRows", side_effect=AssertionError("gather")),
                             patch.object(np, "empty", side_effect=AssertionError("allocation")),
                         ):
-                            for job in gpu._copyRows(np, H[1:-1], src, b, workers, 2):
+                            for job in gpu._copyRows(H[1:-1], src, b, workers, 2):
                                 job.result()
                         np.testing.assert_array_equal(H[1:-1], merged[b:e])
                         np.testing.assert_array_equal(H[[0, -1]], 157)
@@ -397,6 +395,30 @@ class PlinkFilesTest(unittest.TestCase):
         for cur in out[1:]:
             np.testing.assert_allclose(out[0], cur, atol=2e-11, rtol=0)
 
+        p_cv, q_cv = utils.initializeRandom(A, 3, np.random.default_rng(2907))
+        with (
+            patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+            patch.object(defaults, "ALS_MAX_ITERATIONS", 3),
+            redirect_stdout(StringIO()),
+        ):
+            for hot in (False, True):
+                cv_out = [
+                    app.cvRun(
+                        x,
+                        p_cv if hot else None,
+                        q_cv if hot else None,
+                        nrm,
+                        3,
+                        np.random.default_rng(2908),
+                        {"cv": 3, "iter": 2, "tole": 0, "check": 1, "quiet": True},
+                    )
+                    for x, nrm in data
+                ]
+                for cur in cv_out[1:]:
+                    for key in ("avg", "std"):
+                        np.testing.assert_allclose(cv_out[0][key], cur[key], atol=2e-12, rtol=0)
+                    self.assertEqual(cv_out[0]["folds"], cur["folds"])
+
     def test_cli_writes_global_metadata_and_binds_all_checkpoint_inputs(self):
         out = self.root / "fit"
         args = buildParser().parse_args(
@@ -436,35 +458,6 @@ class PlinkFilesTest(unittest.TestCase):
         with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "input"):
             app.main(args)
 
-    def test_cv_matches_with_warm_and_independent_svd_starts(self):
-        A, an, _, _ = utils.readPlink(self.merged)
-        B, bn, _, _ = utils.readPlink(self.paths)
-        with patch.object(utils, "_bucketPath", return_value=True):
-            C, cn, _, _ = utils.readPlink(self.paths, run={"scratch": self.root})
-        p, q = utils.initializeRandom(A, 3, np.random.default_rng(2907))
-        with (
-            patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
-            patch.object(defaults, "ALS_MAX_ITERATIONS", 3),
-            redirect_stdout(StringIO()),
-        ):
-            for hot in (False, True):
-                out = [
-                    app.cvRun(
-                        x,
-                        p if hot else None,
-                        q if hot else None,
-                        nrm,
-                        3,
-                        np.random.default_rng(2908),
-                        {"cv": 3, "iter": 2, "tole": 0, "check": 1, "quiet": True},
-                    )
-                    for x, nrm in ((A, an), (B, bn), (C, cn))
-                ]
-                for cur in out[1:]:
-                    for key in ("avg", "std"):
-                        np.testing.assert_allclose(out[0][key], cur[key], atol=2e-12, rtol=0)
-                    self.assertEqual(out[0]["folds"], cur["folds"])
-
     def test_tiled_em_covers_sample_shards_and_fixed_q_updates(self):
         merged, paths, _ = panel(self.root, M=13, N=4103)
         A, _, _, _ = utils.readPlink(merged)
@@ -487,199 +480,173 @@ class PlinkFilesTest(unittest.TestCase):
 ### Exercise real resident and streamed CUDA kernels on identical input rows
 class PlinkFilesCudaTest(unittest.TestCase):
     def test_resident_single_buffer_and_svd_transfers_use_source_views(self):
-        cp = loadCupy()
-        try:
-            with tempfile.TemporaryDirectory() as dr:
-                merged, paths, _ = panel(Path(dr), N=269)
-                A = utils.readPlink(merged)[0]["data"]
-                G = utils.readPlink(paths)[0]
-                L = np.random.default_rng(2908).random((31, 17, 3), dtype=np.float32)
-                for src in (A, G["data"], L):
-                    with (
-                        self.subTest(layout=type(src).__name__),
-                        patch.object(cp, "asarray", side_effect=AssertionError("staged input")),
-                        patch.object(plink, "takeRows", side_effect=AssertionError("gather")),
-                    ):
-                        B = gpu._deviceData(cp, src)
-                    np.testing.assert_array_equal(B.get(), A if src is G["data"] else src)
-                    del B
-                B = cp.empty((17, A.shape[1]), cp.uint8)
-                T = gpu._svdTiles(cp, np, G, G["freq"], 5, 17 * 4 * 269)
-                ref = np.empty((139, 269), np.float32)
-                utils._centeredChunk(G, ref, G["freq"], 0)
-                with patch.object(plink, "takeRows", side_effect=AssertionError("gather")):
-                    for _ in range(3):
-                        for b, e, _, tile in gpu._deviceTiles(B, G["data"], 17):
-                            np.testing.assert_array_equal(tile.get(), A[b:e])
-                    for b, e, tile in gpu._svdRows(T):
-                        np.testing.assert_allclose(tile.get(), ref[b:e], atol=3e-7, rtol=0)
-                    for b, e in ((68, 85), (138, 139), (139, 139)):
-                        gpu._setDevice(B[: e - b], G["data"], b)
-                        np.testing.assert_array_equal(B[: e - b].get(), A[b:e])
-                del B, T
-        finally:
-            gpu._releaseCuda(cp)
+        with cudaSession() as cp, tempfile.TemporaryDirectory() as dr:
+            merged, paths, _ = panel(Path(dr), N=269)
+            A = utils.readPlink(merged)[0]["data"]
+            G = utils.readPlink(paths)[0]
+            L = np.random.default_rng(2908).random((31, 17, 3), dtype=np.float32)
+            for src in (A, G["data"], L):
+                with (
+                    self.subTest(layout=type(src).__name__),
+                    patch.object(cp, "asarray", side_effect=AssertionError("staged input")),
+                    patch.object(plink, "takeRows", side_effect=AssertionError("gather")),
+                ):
+                    B = gpu._deviceData(cp, src)
+                np.testing.assert_array_equal(B.get(), A if src is G["data"] else src)
+                del B
+            B = cp.empty((17, A.shape[1]), cp.uint8)
+            T = gpu._svdTiles(cp, np, G, G["freq"], 5, 17 * 4 * 269)
+            ref = np.empty((139, 269), np.float32)
+            utils._centeredChunk(G, ref, G["freq"], 0)
+            with patch.object(plink, "takeRows", side_effect=AssertionError("gather")):
+                for _ in range(3):
+                    for b, e, _, tile in gpu._deviceTiles(B, G["data"], 17):
+                        np.testing.assert_array_equal(tile.get(), A[b:e])
+                for b, e, tile in gpu._svdRows(T):
+                    np.testing.assert_allclose(tile.get(), ref[b:e], atol=3e-7, rtol=0)
+                for b, e in ((68, 85), (138, 139), (139, 139)):
+                    gpu._setDevice(B[: e - b], G["data"], b)
+                    np.testing.assert_array_equal(B[: e - b].get(), A[b:e])
+            del B, T
 
     def test_partitioned_async_tiles_copy_directly_across_rotations_and_tails(self):
-        cp = loadCupy()
-        try:
-            with tempfile.TemporaryDirectory() as dr:
-                merged, paths, _ = panel(Path(dr), N=269)
-                A = utils.readPlink(merged)[0]["data"]
-                G = utils.readPlink(paths)[0]
-                before = tuple(x.tobytes() for x in G["data"]["parts"])
-                P, Q = utils.initializeRandom(G, 5, np.random.default_rng(2907))
-                D = gpu._streamedBackend(
-                    cp,
-                    np,
-                    G,
-                    P,
-                    Q,
-                    max_bytes=17 * A.shape[1],
-                    exact=True,
-                    prefetch=True,
-                    mixed=True,
-                )
-                self.assertTrue(D["async_tiles"])
-                gc.collect()
-                used = cp.get_default_memory_pool().used_bytes()
-                with ThreadPoolExecutor(max_workers=2) as pool:
-                    D["copy_pool"] = pool
-                    for n in (1, 3):
-                        for start in (0, 17, 68, 136, 139, 0):
-                            with (
-                                self.subTest(threads=n, start=start),
-                                patch.dict("os.environ", {"OMP_NUM_THREADS": str(n)}),
-                                patch.object(
-                                    plink, "takeRows", side_effect=AssertionError("gather")
-                                ),
-                            ):
-                                seen = []
-                                for b, e, m, B in gpu._asyncDeviceTiles(D, start):
-                                    np.testing.assert_array_equal(B.get(), A[b:e])
-                                    self.assertEqual(m, e - b)
-                                    seen.append(b)
-                                self.assertEqual(seen, list(range(start, len(A), 17)))
-                    self.assertEqual(cp.get_default_memory_pool().used_bytes(), used)
-                self.assertEqual(tuple(x.tobytes() for x in G["data"]["parts"]), before)
-                del D
-        finally:
-            gpu._releaseCuda(cp)
+        with cudaSession() as cp, tempfile.TemporaryDirectory() as dr:
+            merged, paths, _ = panel(Path(dr), N=269)
+            A = utils.readPlink(merged)[0]["data"]
+            G = utils.readPlink(paths)[0]
+            before = tuple(x.tobytes() for x in G["data"]["parts"])
+            P, Q = utils.initializeRandom(G, 5, np.random.default_rng(2907))
+            D = gpu._streamedBackend(
+                cp, np, G, P, Q, max_bytes=17 * A.shape[1], exact=True, prefetch=True, mixed=True
+            )
+            self.assertTrue(D["async_tiles"])
+            gc.collect()
+            used = cp.get_default_memory_pool().used_bytes()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                D["copy_pool"] = pool
+                for n in (1, 3):
+                    for start in (0, 17, 68, 136, 139, 0):
+                        with (
+                            self.subTest(threads=n, start=start),
+                            patch.dict("os.environ", {"OMP_NUM_THREADS": str(n)}),
+                            patch.object(plink, "takeRows", side_effect=AssertionError("gather")),
+                        ):
+                            seen = []
+                            for b, e, m, B in gpu._asyncDeviceTiles(D, start):
+                                np.testing.assert_array_equal(B.get(), A[b:e])
+                                self.assertEqual(m, e - b)
+                                seen.append(b)
+                            self.assertEqual(seen, list(range(start, len(A), 17)))
+                self.assertEqual(cp.get_default_memory_pool().used_bytes(), used)
+            self.assertEqual(tuple(x.tobytes() for x in G["data"]["parts"]), before)
+            del D
 
     def test_resident_streamed_and_bootstrap_paths_match_merged(self):
-        cp = loadCupy()
-        try:
-            with tempfile.TemporaryDirectory() as dr:
-                merged, paths, _ = panel(Path(dr), N=269)
-                A, an, _, N = utils.readPlink(merged)
-                B, bn, _, _ = utils.readPlink(paths)
-                with patch.object(utils, "_bucketPath", return_value=True):
-                    C, cn, _, _ = utils.readPlink(paths, run={"scratch": dr})
-                data = ((A, an), (B, bn), (C, cn))
-                select = gpu._selectBackend
-                for k in (3, 5, 17):
-                    p, q = utils.initializeRandom(A, k, np.random.default_rng(2905))
-                    for streamed in (False, True):
+        with cudaSession(), tempfile.TemporaryDirectory() as dr:
+            merged, paths, _ = panel(Path(dr), N=269)
+            A, an, _, N = utils.readPlink(merged)
+            B, bn, _, _ = utils.readPlink(paths)
+            with patch.object(utils, "_bucketPath", return_value=True):
+                C, cn, _, _ = utils.readPlink(paths, run={"scratch": dr})
+            data = ((A, an), (B, bn), (C, cn))
+            select = gpu._selectBackend
+            for k in (3, 5, 17):
+                p, q = utils.initializeRandom(A, k, np.random.default_rng(2905))
+                for streamed in (False, True):
 
-                        def backend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
-                            if not streamed:
-                                return select(cp, np, G, P, Q, run, gl=gl, fixed=fixed, y=y)
-                            D = gpu._streamedBackend(
-                                cp,
-                                np,
-                                G,
-                                P,
-                                Q,
-                                max_bytes=17 * plink.layout(G["data"])[0][1],
-                                exact=True,
-                                prefetch=True,
-                                fixed=fixed,
-                                mixed=True,
-                            )
-                            return gpu._prepareOptimizer(D, y, fixed)
+                    def backend(cp, np, G, P, Q, run, gl=False, fixed=False, y=None):
+                        if not streamed:
+                            return select(cp, np, G, P, Q, run, gl=gl, fixed=fixed, y=y)
+                        D = gpu._streamedBackend(
+                            cp,
+                            np,
+                            G,
+                            P,
+                            Q,
+                            max_bytes=17 * plink.layout(G["data"])[0][1],
+                            exact=True,
+                            prefetch=True,
+                            fixed=fixed,
+                            mixed=True,
+                        )
+                        return gpu._prepareOptimizer(D, y, fixed)
 
-                        for mode in ("joint", "supervised", "projection"):
-                            out = []
-                            y = np.zeros(N, np.uint8) if mode == "supervised" else None
+                    for mode in ("joint", "supervised", "projection"):
+                        out = []
+                        y = np.zeros(N, np.uint8) if mode == "supervised" else None
+                        if y is not None:
+                            y[:k] = np.arange(1, k + 1)
+                        for x, nrm in data:
+                            pp, qq = p.copy(), q.copy()
+                            if mode == "projection":
+                                pp.flags.writeable = False
                             if y is not None:
-                                y[:k] = np.arange(1, k + 1)
-                            for x, nrm in data:
-                                pp, qq = p.copy(), q.copy()
-                                if mode == "projection":
-                                    pp.flags.writeable = False
-                                if y is not None:
-                                    kernels.superQ(qq, y)
-                                with patch.object(gpu, "_selectBackend", side_effect=backend):
-                                    gpu.sqpRun(
-                                        x,
-                                        pp,
-                                        qq,
-                                        nrm,
-                                        y,
-                                        {"iter": 4, "tole": 0, "quiet": True, "check": 1},
-                                        fixed=mode == "projection",
-                                    )
-                                if mode == "projection":
-                                    np.testing.assert_array_equal(pp, p)
-                                out.append((pp, qq))
-                            for cur in out[1:]:
-                                for x, z in zip(out[0], cur, strict=True):
-                                    np.testing.assert_allclose(x, z, atol=3e-10, rtol=0)
-                    for cap in ({}, {"boot_bytes": 17 * A["data"].shape[1]}):
-                        out = [
-                            functions.bootRun(
-                                x,
-                                p,
-                                q,
-                                None,
-                                np.random.default_rng(2906),
-                                {"gpu": True, "boot": 2, "block": 7, "boot_iter": 1, **cap},
-                            )
-                            for x, _ in data
-                        ]
-                        for cur in out[1:]:
-                            np.testing.assert_allclose(out[0], cur, atol=3e-10, rtol=0)
-        finally:
-            gpu._releaseCuda(cp)
-
-    def test_device_initialization_and_cv_restore_all_mapped_parts(self):
-        cp = loadCupy()
-        try:
-            with tempfile.TemporaryDirectory() as dr:
-                merged, paths, _ = panel(Path(dr), N=269)
-                A, an, _, _ = utils.readPlink(merged)
-                B, bn, _, _ = utils.readPlink(paths)
-                with (
-                    patch.object(defaults, "INITIALIZATION_MARKERS", 50),
-                    patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
-                    patch.object(defaults, "ALS_MAX_ITERATIONS", 3),
-                    redirect_stdout(StringIO()),
-                ):
-                    for cap in (0, defaults.GPU_SVD_WORKSPACE_BYTES):
-                        with patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", cap):
-                            out = [
-                                gpu.initializeUnsupervised(
-                                    x, 3, np.random.default_rng(2910), run={"iter": 2, "tole": 0}
+                                kernels.superQ(qq, y)
+                            with patch.object(gpu, "_selectBackend", side_effect=backend):
+                                gpu.sqpRun(
+                                    x,
+                                    pp,
+                                    qq,
+                                    nrm,
+                                    y,
+                                    {"iter": 4, "tole": 0, "quiet": True, "check": 1},
+                                    fixed=mode == "projection",
                                 )
-                                for x in (A, B)
-                            ]
-                        for a, b in zip(*out, strict=True):
-                            np.testing.assert_allclose(a, b, atol=3e-6, rtol=0)
-                    p, q = out[0]
+                            if mode == "projection":
+                                np.testing.assert_array_equal(pp, p)
+                            out.append((pp, qq))
+                        for cur in out[1:]:
+                            for x, z in zip(out[0], cur, strict=True):
+                                np.testing.assert_allclose(x, z, atol=3e-10, rtol=0)
+                for cap in ({}, {"boot_bytes": 17 * A["data"].shape[1]}):
                     out = [
-                        app.cvRun(
+                        functions.bootRun(
                             x,
                             p,
                             q,
-                            nrm,
-                            3,
-                            np.random.default_rng(2911),
-                            {"cv": 3, "gpu": True, "iter": 4, "tole": 0, "check": 1},
+                            None,
+                            np.random.default_rng(2906),
+                            {"gpu": True, "boot": 2, "block": 7, "boot_iter": 1, **cap},
                         )
-                        for x, nrm in ((A, an), (B, bn))
+                        for x, _ in data
                     ]
-                    for key in ("avg", "std"):
-                        np.testing.assert_allclose(out[0][key], out[1][key], atol=2e-12, rtol=0)
-                    self.assertEqual(out[0]["folds"], out[1]["folds"])
-        finally:
-            gpu._releaseCuda(cp)
+                    for cur in out[1:]:
+                        np.testing.assert_allclose(out[0], cur, atol=3e-10, rtol=0)
+
+    def test_device_initialization_and_cv_restore_all_mapped_parts(self):
+        with cudaSession(), tempfile.TemporaryDirectory() as dr:
+            merged, paths, _ = panel(Path(dr), N=269)
+            A, an, _, _ = utils.readPlink(merged)
+            B, bn, _, _ = utils.readPlink(paths)
+            with (
+                patch.object(defaults, "INITIALIZATION_MARKERS", 50),
+                patch.object(defaults, "SVD_POWER_ITERATIONS", 1),
+                patch.object(defaults, "ALS_MAX_ITERATIONS", 3),
+                redirect_stdout(StringIO()),
+            ):
+                for cap in (0, defaults.GPU_SVD_WORKSPACE_BYTES):
+                    with patch.object(defaults, "GPU_SVD_WORKSPACE_BYTES", cap):
+                        out = [
+                            gpu.initializeUnsupervised(
+                                x, 3, np.random.default_rng(2910), run={"iter": 2, "tole": 0}
+                            )
+                            for x in (A, B)
+                        ]
+                    for a, b in zip(*out, strict=True):
+                        np.testing.assert_allclose(a, b, atol=3e-6, rtol=0)
+                p, q = out[0]
+                out = [
+                    app.cvRun(
+                        x,
+                        p,
+                        q,
+                        nrm,
+                        3,
+                        np.random.default_rng(2911),
+                        {"cv": 3, "gpu": True, "iter": 4, "tole": 0, "check": 1},
+                    )
+                    for x, nrm in ((A, an), (B, bn))
+                ]
+                for key in ("avg", "std"):
+                    np.testing.assert_allclose(out[0][key], out[1][key], atol=2e-12, rtol=0)
+                self.assertEqual(out[0]["folds"], out[1]["folds"])

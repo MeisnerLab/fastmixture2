@@ -2,11 +2,16 @@
 
 __author__ = "Jonas Meisner"
 
+import threading
+from contextlib import contextmanager, nullcontext
+
 import numpy as np
 
 from fastmixture2 import defaults, plink
 from fastmixture2 import em as _em
 from fastmixture2 import shared as _shared
+
+_BLAS_SERIAL = threading.local()
 
 
 ### Wrap one marker-major PLINK two-bit matrix
@@ -14,9 +19,15 @@ def packedGenotypes(B, N, mapped=False):
     if isinstance(B, dict):
         mapped = True
     else:
-        B = np.asarray(B, dtype=np.uint8)
-        if B.ndim != 2 or not B.flags.c_contiguous:
+        raw = B
+        if not isinstance(raw, np.ndarray) or raw.dtype != np.uint8:
+            mapped = False
+        B = np.asarray(raw, dtype=np.uint8)
+        if B.ndim != 2:
+            raise ValueError("Packed genotype matrix must be two-dimensional")
+        if not B.flags.c_contiguous:
             B = np.ascontiguousarray(B)
+            mapped = False
     shape, _, _ = plink.layout(B)
     N = int(N)
     if shape[0] == 0 or N <= 0:
@@ -159,6 +170,20 @@ def validateStorage(G, likelihood=None, label="Optimizer"):
     return M, N, gl
 
 
+### Validate P box bounds and Q simplex rows
+def _validateFactors(P, Q, label="Optimizer"):
+    if P is not None:
+        lo, hi = float(np.min(P)), float(np.max(P))
+        if not np.isfinite(lo) or not np.isfinite(hi) or lo < 1e-5 or hi > 1.0 - 1e-5:
+            raise ValueError(f"{label} P estimates are outside their bounds")
+    lo, hi = float(np.min(Q)), float(np.max(Q))
+    rows = np.sum(Q, axis=1)
+    np.subtract(rows, 1.0, out=rows)
+    np.abs(rows, out=rows)
+    if not np.isfinite(lo) or not np.isfinite(hi) or lo < 0.0 or hi > 1.0 or np.max(rows) > 1e-10:
+        raise ValueError(f"{label} Q estimates are outside the simplex")
+
+
 ### Validate optimizer arrays and labels
 def validateOptimizerState(
     G, P, Q, q_nrm, y, fixed=False, likelihood=False, label="Optimizer", write=True
@@ -179,25 +204,21 @@ def validateOptimizerState(
         raise ValueError(f"{label} output arrays must be writable")
     if np.shares_memory(P, Q):
         raise ValueError(f"{label} P and Q arrays must not overlap")
-    lo, hi = float(np.min(P)), float(np.max(P))
-    if not np.isfinite(lo) or not np.isfinite(hi) or lo < 1e-5 or hi > 1.0 - 1e-5:
-        raise ValueError(f"{label} P estimates are outside their bounds")
-    lo, hi = float(np.min(Q)), float(np.max(Q))
-    rows = np.sum(Q, axis=1)
-    np.subtract(rows, 1.0, out=rows)
-    np.abs(rows, out=rows)
-    if not np.isfinite(lo) or not np.isfinite(hi) or lo < 0.0 or hi > 1.0 or np.max(rows) > 1e-10:
-        raise ValueError(f"{label} Q estimates are outside the simplex")
-    if (
-        not isinstance(q_nrm, np.ndarray)
-        or q_nrm.dtype != np.float64
-        or q_nrm.shape != (N,)
-        or not q_nrm.flags.c_contiguous
-    ):
-        raise ValueError(f"{label} genotype counts must be finite float64 values within (0, 2M]")
-    lo, hi = float(np.min(q_nrm)), float(np.max(q_nrm))
-    if not np.isfinite(lo) or not np.isfinite(hi) or lo <= 0.0 or hi > 2.0 * M:
-        raise ValueError(f"{label} genotype counts must be finite float64 values within (0, 2M]")
+    _validateFactors(P, Q, label)
+    msg = f"{label} genotype counts must be finite float64 values within (0, 2M]"
+    if write and q_nrm is None:
+        raise ValueError(msg)
+    if q_nrm is not None:
+        if (
+            not isinstance(q_nrm, np.ndarray)
+            or q_nrm.dtype != np.float64
+            or q_nrm.shape != (N,)
+            or not q_nrm.flags.c_contiguous
+        ):
+            raise ValueError(msg)
+        lo, hi = float(np.min(q_nrm)), float(np.max(q_nrm))
+        if not np.isfinite(lo) or not np.isfinite(hi) or lo <= 0.0 or hi > 2.0 * M:
+            raise ValueError(msg)
     if y is not None:
         if isinstance(y, np.ndarray) and y.ndim == 2 and y.dtype == np.float64:
             if (
@@ -225,26 +246,90 @@ def validateOptimizerState(
     return M, N, K
 
 
-### Count informative entries separately from EM denominators
-def stoppingCount(G, q_nrm):
-    if isLikelihood(G):
-        return float(_shared.informativeLikelihoodCount(G["data"], *_mask(G)))
+### Count informative entries unless the supplied counts are exact
+def stoppingCount(G, q_nrm, host_fold_nrm=False):
+    if isLikelihood(G) and not host_fold_nrm:
+        cacheable = not isFoldMasked(G) and not G["data"].flags.writeable
+        if cacheable and "informative" in G:
+            return G["informative"]
+        release = isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
+        mask = _mask(G)
+        with _stream(G):
+            if release:
+                total = 0
+                for b, _, _, L, _ in _mappedSlabs(G, G["data"].shape[0]):
+                    total += _shared.informativeLikelihoodCount(L, *mask, m0=b)
+                val = float(total)
+            else:
+                val = float(_shared.informativeLikelihoodCount(G["data"], *mask))
+        if cacheable:
+            G["informative"] = val
+        return val
     return float(np.sum(q_nrm) / 2.0)
+
+
+### Precompute per-marker informative observation counts once for bootstrap loops
+def informativeCounts(G):
+    gl = isLikelihood(G)
+    M, N = genotypeShape(G)
+    counts = np.empty(M, dtype=np.uint32)
+    release = isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
+    with _stream(G):
+        if release:
+            for b, e, B, L, rows in _mappedSlabs(G, M):
+                _shared.informativeMarkerCounts(B, L, counts[b:e], N, rows=rows)
+        else:
+            _shared.informativeMarkerCounts(
+                None if gl else nativeData(G),
+                G["data"] if gl else None,
+                counts,
+                N,
+                rows=packedRows(G),
+            )
+    return counts
+
+
+### Reduce one weighted bootstrap scan over in-memory or streamed marker slabs
+def _reduceWeighted(G, markers, weights, fn, total=0.0):
+    gl = isLikelihood(G)
+    B = None if gl else nativeData(G)
+    L = G["data"] if gl else None
+    rows = packedRows(G)
+    mask = _mask(G)
+    M = genotypeShape(G)[0]
+    release = (
+        isMemoryMapped(G)
+        and len(markers) > 0
+        and plink.mappedExceedsRam(G["data"], np=np)
+        and bool(np.all(markers[:-1] <= markers[1:]))
+        and int(markers[0]) >= 0
+        and int(markers[-1]) < M
+    )
+    with _stream(G):
+        if release:
+            step = plink.mappedSlabRows(G["data"], max_rows=max(defaults.SQP_MARKER_CHUNK, 65_536))
+            for b in range(0, M, step):
+                e = min(b + step, M)
+                lo, hi = np.searchsorted(markers, (b, e))
+                if lo < hi:
+                    total += fn(B, L, markers[lo:hi], weights[lo:hi], mask, rows)
+                plink.mappedRelease(G["data"], b, e, np, checked=True)
+            return total
+        return fn(B, L, markers, weights, mask, rows)
 
 
 ### Count informative bootstrap pairs with their marker multiplicities
 def stoppingCountWeighted(G, markers, weights):
-    gl = isLikelihood(G)
-    B = None if gl else nativeData(G)
+    N = G["samples"]
     return float(
-        _shared.informativeWeightedCount(
-            B,
-            G["data"] if gl else None,
+        _reduceWeighted(
+            G,
             markers,
             weights,
-            G["samples"],
-            *_mask(G),
-            rows=packedRows(G),
+            lambda B, L, u, w, mask, rows: _shared.informativeWeightedCount(
+                B, L, u, w, N, *mask, rows=rows
+            ),
+            0,
         )
     )
 
@@ -259,26 +344,77 @@ def scoreImproves(L1, L):
     return L1 - L > tol
 
 
-### Mask one reproducible fold of observed entries
-def maskFold(G, f, n, s, lazy=False):
+### Write one mapped fold in bounded marker blocks
+def _maskFoldFile(G, f, n, s, out):
+    from fastmixture2.utils import _fadviseDrop
+
+    (M, L), dt, size = plink.layout(G["data"])
+    N = G["samples"]
+    c = min(M, max(1, (16 << 20) // L))
+    X, rows = nativeData(G), packedRows(G)
+    B = np.empty((c, L), dtype=dt)
+    q_nrm, t = np.zeros(N), np.empty(N)
+    release = isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
+    ram = plink._hostRamBytes()
+    drop = ram > 0 and size > ram // 2
+    out.seek(0)
+    with _stream(G):
+        for b in range(0, M, c):
+            e = min(b + c, M)
+            x = B[: e - b]
+            _shared.maskFoldPacked(X, x, N, f, n, s, b, rows=rows)
+            _shared.countPackedRows(x, t, N)
+            q_nrm += t
+            x.tofile(out)
+            if release:
+                plink.mappedRelease(G["data"], b, e, np, checked=True)
+            if drop:
+                _fadviseDrop(out.fileno(), e * L)
+    B = np.memmap(out, dtype=dt, mode="r", shape=(M, L))
+    return packedGenotypes(B, N, mapped=True), q_nrm
+
+
+### Validate fold indices shared by copied and lazy CV views
+def _checkFold(f, n):
     f, n = int(f), int(n)
     if n < 2:
         raise ValueError("Entry-masked CV requires at least two folds")
     if f < 0 or f >= n:
         raise ValueError("CV fold index is outside [0, folds)")
+    return f, n
+
+
+### Mask one reproducible fold of observed entries
+def maskFold(G, f, n, s, lazy=False, out=None):
+    f, n = _checkFold(f, n)
+    if out is not None:
+        return _maskFoldFile(G, f, n, s, out)
 
     N = genotypeShape(G)[1]
     q_nrm = np.empty(N)
     if isLikelihood(G) or isMemoryMapped(G) or lazy:
-        # Likelihood and mapped BED folds remain zero-copy inside native kernels
+        # Apply the mask inside native kernels when no training copy is available
         X = foldView(G, f, n, s)
-        if isLikelihood(G):
-            _shared.countLikelihoodFold(G["data"], q_nrm, f, n, s)
-        else:
-            _shared.countPackedRowsFold(nativeData(X), q_nrm, N, f, n, s, rows=packedRows(X))
+        gl = isLikelihood(G)
+        release = isMemoryMapped(X) and plink.mappedExceedsRam(X["data"], np=np)
+        with _stream(X):
+            if release:
+                q_nrm.fill(0.0)
+                tmp = np.empty(N)
+                for b, _, B, L, rows in _mappedSlabs(X, genotypeShape(X)[0]):
+                    if gl:
+                        _shared.countLikelihoodFold(L, tmp, f, n, s, m0=b)
+                    else:
+                        _shared.countPackedRowsFold(B, tmp, N, f, n, s, rows=rows, m0=b)
+                    q_nrm += tmp
+            elif gl:
+                _shared.countLikelihoodFold(G["data"], q_nrm, f, n, s)
+            else:
+                _shared.countPackedRowsFold(nativeData(X), q_nrm, N, f, n, s, rows=packedRows(X))
         return X, q_nrm
-    B = G["data"].copy()
-    _shared.maskFoldPacked(B, N, f, n, s)
+    X = G["data"]
+    B = np.empty_like(X)
+    _shared.maskFoldPacked(X, B, N, f, n, s)
     _shared.countPackedRows(B, q_nrm, N)
     return packedGenotypes(B, N), q_nrm
 
@@ -287,10 +423,7 @@ def maskFold(G, f, n, s, lazy=False):
 def foldView(G, f, n, s):
     if not (isPacked(G) or isLikelihood(G)):
         raise ValueError("Lazy CV folds require packed genotypes or likelihoods")
-    if n < 2:
-        raise ValueError("Entry-masked CV requires at least two folds")
-    if f < 0 or f >= n:
-        raise ValueError("CV fold index is outside [0, folds)")
+    f, n = _checkFold(f, n)
     if isLikelihood(G):
         X = likelihoodData(G["data"], mapped=isMemoryMapped(G), check=False)
     else:
@@ -304,29 +437,78 @@ def _mask(G):
     return (G["fold"], G["folds"], G["fold_seed"]) if isFoldMasked(G) else (-1, 1, 0)
 
 
-### Dispatch EM with bounded sample tiles
-def _tiledEM(G, P, P1, Q, T, s=None, w=None):
-    if isLikelihood(G):
-        return _em.tiledLikelihood(G["data"], P, P1, Q, T, s, w, *_mask(G))
-    return _em.tiledPacked(
-        nativeData(G), P, P1, Q, T, G["samples"], s, w, *_mask(G), rows=packedRows(G)
-    )
+### Hint sequential streaming when input rows are memory-mapped
+def _stream(G):
+    return plink.mappedStream(G["data"], np) if isMemoryMapped(G) else nullcontext()
+
+
+### Yield bounded marker slices and release pages when a mapping exceeds RAM
+def _mappedSlabs(G, M):
+    gl = isLikelihood(G)
+    B = None if gl else nativeData(G)
+    L = G["data"] if gl else None
+    rows = None if gl else packedRows(G)
+    step = plink.mappedSlabRows(G["data"], max_rows=max(defaults.SQP_MARKER_CHUNK, 65_536))
+    for b in range(0, M, step):
+        e = min(b + step, M)
+        yield (
+            b,
+            e,
+            None if B is None else (B if rows is not None else B[b:e]),
+            None if L is None else L[b:e],
+            None if rows is None else rows[b:e],
+        )
+        plink.mappedRelease(G["data"], b, e, np, checked=True)
+
+
+### Limit BLAS threads to one once across nested OpenMP calls
+@contextmanager
+def serialBlas(pool):
+    if pool is None:
+        yield
+        return
+    depth = getattr(_BLAS_SERIAL, "depth", 0)
+    if depth > 0:
+        _BLAS_SERIAL.depth = depth + 1
+        try:
+            yield
+        finally:
+            _BLAS_SERIAL.depth = depth
+        return
+    with pool.limit(limits=1, user_api="blas"):
+        _BLAS_SERIAL.depth = 1
+        try:
+            yield
+        finally:
+            _BLAS_SERIAL.depth = 0
 
 
 ### Use narrow FP64 products when they beat the small-K SIMD map
-def _blasEM(G, P, P1, Q, T, s=None, w=None):
+def _blasEM(G, P, P1, Q, T, s=None, w=None, em=None):
     M = P.shape[0] if s is None else len(s)
     N, K = Q.shape
     if K < (8 if P1 is None else 5) or min(M, N) < 64 or M * N < 1 << 20:
         return False
     from fastmixture2 import sqp
 
-    state = sqp.emWorkspace(K, M, N, P1 is None, defaults.SQP_BLAS_WORKSPACE_BYTES)
+    fixed = P1 is None
+    limit = defaults.SQP_BLAS_WORKSPACE_BYTES
+    if em is None:
+        state = sqp.emWorkspace(K, M, N, fixed, limit)
+    else:
+        nt = min(_shared.getThreads(), N)
+        key = (K, N, fixed, nt, M >= 128 * nt, limit)
+        if em.get("key") != key:
+            em.pop("state", None)
+            em.pop("key", None)
+            em["state"] = sqp.emWorkspace(K, M, N, fixed, limit)
+            em["key"] = key
+        state = em["state"]
     if state is None:
         return False
     pool, work, sums, qc = state
     gl = isLikelihood(G)
-    with pool.limit(limits=1, user_api="blas"):
+    with serialBlas(pool):
         sqp.updateEm(
             None if gl else nativeData(G),
             G["data"] if gl else None,
@@ -345,48 +527,107 @@ def _blasEM(G, P, P1, Q, T, s=None, w=None):
     return True
 
 
+### Dispatch one EM map across BLAS, tiled, and marker-owned kernels
+def _dispatchEM(G, P, P1, Q, T, s=None, w=None, em=None):
+    mapped_over = isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
+    masked = isFoldMasked(G)
+    release = mapped_over and not masked and s is None
+    release_w = mapped_over and (
+        (masked and s is None)
+        or (
+            s is not None
+            and len(s) > 0
+            and bool(np.all(s[:-1] <= s[1:]))
+            and int(s[0]) >= 0
+            and int(s[-1]) < P.shape[0]
+        )
+    )
+    with _stream(G):
+        if release:
+            gl = isLikelihood(G)
+            tiled = G["samples"] >= defaults.EM_TILED_MIN_SAMPLES
+            if em is None:
+                em = {}
+            T.fill(0.0)
+            for b, e, B, L, rows in _mappedSlabs(G, P.shape[0]):
+                slab_g = (
+                    likelihoodData(L, check=False)
+                    if gl
+                    else {
+                        "data": B if rows is None else {"rows": rows},
+                        "samples": G["samples"],
+                        "mapped": False,
+                    }
+                )
+                p1 = None if P1 is None else P1[b:e]
+                if not _blasEM(slab_g, P[b:e], p1, Q, T, em=em):
+                    if gl:
+                        fn = _em.tiledLikelihood if tiled else _em.accelLikelihood
+                        fn(L, P[b:e], p1, Q, T, None, None, -1, 1, 0)
+                    else:
+                        fn = _em.tiledPacked if tiled else _em.accelPacked
+                        fn(B, P[b:e], p1, Q, T, G["samples"], None, None, -1, 1, 0, rows=rows)
+            return
+        if release_w:
+            gl = isLikelihood(G)
+            tiled = G["samples"] >= defaults.EM_TILED_MIN_SAMPLES
+            if em is None:
+                em = {}
+            T.fill(0.0)
+            M = P.shape[0]
+            step = plink.mappedSlabRows(G["data"], max_rows=max(defaults.SQP_MARKER_CHUNK, 65_536))
+            raw = None if gl else nativeData(G)
+            rows = None if gl else packedRows(G)
+            mask = _mask(G)
+            for b in range(0, M, step):
+                e = min(b + step, M)
+                if s is None:
+                    u = np.arange(b, e, dtype=np.uint32)
+                    wt = None
+                else:
+                    lo, hi = np.searchsorted(s, (b, e))
+                    if lo == hi:
+                        plink.mappedRelease(G["data"], b, e, np, checked=True)
+                        continue
+                    u = s[lo:hi]
+                    wt = None if w is None else w[lo:hi]
+                if not _blasEM(G, P, P1, Q, T, u, wt, em=em):
+                    if gl:
+                        fn = _em.tiledLikelihood if tiled else _em.accelLikelihood
+                        fn(G["data"], P, P1, Q, T, u, wt, *mask)
+                    else:
+                        fn = _em.tiledPacked if tiled else _em.accelPacked
+                        fn(raw, P, P1, Q, T, G["samples"], u, wt, *mask, rows=rows)
+                plink.mappedRelease(G["data"], b, e, np, checked=True)
+            return
+        if _blasEM(G, P, P1, Q, T, s, w, em=em):
+            return
+        tiled = G["samples"] >= defaults.EM_TILED_MIN_SAMPLES
+        if isLikelihood(G):
+            fn = _em.tiledLikelihood if tiled else _em.accelLikelihood
+            return fn(G["data"], P, P1, Q, T, s, w, *_mask(G))
+        fn = _em.tiledPacked if tiled else _em.accelPacked
+        return fn(nativeData(G), P, P1, Q, T, G["samples"], s, w, *_mask(G), rows=packedRows(G))
+
+
 ### Dispatch one full-data EM P update
-def accelP(G, *a):
-    if _blasEM(G, *a):
-        return
-    if G["samples"] >= defaults.EM_TILED_MIN_SAMPLES:
-        return _tiledEM(G, *a)
-    if isLikelihood(G):
-        return _em.accelLikelihood(G["data"], *a, *_mask(G))
-    return _em.accelPacked(nativeData(G), *a, G["samples"], *_mask(G), rows=packedRows(G))
+def accelP(G, P, P1, Q, T, em=None):
+    return _dispatchEM(G, P, P1, Q, T, em=em)
 
 
 ### Dispatch a weighted marker-bootstrap EM update
-def batchW(G, *a):
-    if _blasEM(G, *a):
-        return
-    if G["samples"] >= defaults.EM_TILED_MIN_SAMPLES:
-        return _tiledEM(G, *a)
-    if isLikelihood(G):
-        return _em.batchLikelihoodW(G["data"], *a, *_mask(G))
-    return _em.batchPackedW(nativeData(G), *a, G["samples"], *_mask(G), rows=packedRows(G))
+def batchW(G, P, P1, Q, T, s, w, em=None):
+    return _dispatchEM(G, P, P1, Q, T, s, w, em=em)
 
 
 ### Dispatch one full-data fixed-P Q scan
-def stepQ(G, *a):
-    if _blasEM(G, a[0], None, *a[1:]):
-        return
-    if G["samples"] >= defaults.EM_TILED_MIN_SAMPLES:
-        return _tiledEM(G, a[0], None, *a[1:])
-    if isLikelihood(G):
-        return _em.stepQLikelihood(G["data"], *a, *_mask(G))
-    return _em.stepQPacked(nativeData(G), *a, G["samples"], *_mask(G), rows=packedRows(G))
+def stepQ(G, P, Q, T, em=None):
+    return _dispatchEM(G, P, None, Q, T, em=em)
 
 
 ### Dispatch a weighted fixed-P bootstrap Q scan
-def stepBatchW(G, *a):
-    if _blasEM(G, a[0], None, *a[1:]):
-        return
-    if G["samples"] >= defaults.EM_TILED_MIN_SAMPLES:
-        return _tiledEM(G, a[0], None, *a[1:])
-    if isLikelihood(G):
-        return _em.stepBatchQLikelihoodW(G["data"], *a, *_mask(G))
-    return _em.stepBatchQPackedW(nativeData(G), *a, G["samples"], *_mask(G), rows=packedRows(G))
+def stepBatchW(G, P, Q, T, s, w, em=None):
+    return _dispatchEM(G, P, None, Q, T, s, w, em=em)
 
 
 ### Estimate marker frequencies with a fallback for empty markers
@@ -396,56 +637,114 @@ def estimateFreq(G, f, empty=0.5):
         if empty != -1.0:
             np.copyto(f, empty, where=f == -1.0)
         return
-    if isLikelihood(G):
-        return _shared.estimateLikelihoodFreq(G["data"], f, *_mask(G), empty)
-    return _shared.estimateFreqPacked(
-        nativeData(G), f, G["samples"], *_mask(G), empty, rows=packedRows(G)
-    )
+    gl = isLikelihood(G)
+    release = isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
+    mask = _mask(G)
+    with _stream(G):
+        if release:
+            total = 0
+            for b, e, B, L, rows in _mappedSlabs(G, f.shape[0]):
+                if gl:
+                    total += _shared.estimateLikelihoodFreq(L, f[b:e], *mask, empty, m0=b)
+                else:
+                    _shared.estimateFreqPacked(
+                        B, f[b:e], G["samples"], *mask, empty, rows=rows, m0=b
+                    )
+            if gl and not isFoldMasked(G) and not G["data"].flags.writeable:
+                G["informative"] = float(total)
+            return
+        if gl:
+            count = _shared.estimateLikelihoodFreq(G["data"], f, *mask, empty)
+            if not isFoldMasked(G) and not G["data"].flags.writeable:
+                G["informative"] = float(count)
+            return
+        _shared.estimateFreqPacked(nativeData(G), f, G["samples"], *mask, empty, rows=packedRows(G))
 
 
 ### Initialize supervised P from fixed labels
 def initP(G, P, y):
-    if isLikelihood(G):
-        return _shared.initLikelihoodP(G["data"], P, y)
-    return _shared.initPPacked(nativeData(G), P, y, G["samples"], rows=packedRows(G))
+    gl = isLikelihood(G)
+    release = isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
+    with _stream(G):
+        if release:
+            for b, e, B, L, rows in _mappedSlabs(G, P.shape[0]):
+                if gl:
+                    _shared.initLikelihoodP(L, P[b:e], y)
+                else:
+                    _shared.initPPacked(B, P[b:e], y, G["samples"], rows=rows)
+            return 0
+        if gl:
+            return _shared.initLikelihoodP(G["data"], P, y)
+        return _shared.initPPacked(nativeData(G), P, y, G["samples"], rows=packedRows(G))
 
 
 ### Score distinct bootstrap markers with their multiplicities
 def loglikeWeighted(G, P, Q, markers, weights):
-    gl = isLikelihood(G)
-    B = None if gl else nativeData(G)
-    return _shared.loglikeWeighted(
-        B, G["data"] if gl else None, P, Q, markers, weights, *_mask(G), rows=packedRows(G)
+    return _reduceWeighted(
+        G,
+        markers,
+        weights,
+        lambda B, L, u, w, mask, rows: _shared.loglikeWeighted(B, L, P, Q, u, w, *mask, rows=rows),
     )
 
 
 ### Evaluate the matching full-data likelihood
 def loglike(G, P, Q):
-    if isLikelihood(G):
-        return _shared.loglikeLikelihood(G["data"], P, Q, *_mask(G))
-    return _shared.loglikePacked(
-        nativeData(G), P, Q, G["samples"], False, *_mask(G), rows=packedRows(G)
-    )
+    return _loglikeCore(G, P, Q, False)
 
 
 ### Evaluate likelihood while skipping missing genotypes
 def loglikeMissing(G, P, Q):
-    if isLikelihood(G):
-        return _shared.loglikeLikelihood(G["data"], P, Q, *_mask(G))
-    return _shared.loglikePacked(
-        nativeData(G), P, Q, G["samples"], True, *_mask(G), rows=packedRows(G)
-    )
+    return _loglikeCore(G, P, Q, True)
+
+
+### Dispatch packed or likelihood scoring under optional mapping hints
+def _loglikeCore(G, P, Q, missing):
+    gl = isLikelihood(G)
+    release = isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
+    mask = _mask(G)
+    with _stream(G):
+        if release:
+            total = 0.0
+            for b, e, B, L, rows in _mappedSlabs(G, P.shape[0]):
+                if gl:
+                    total += _shared.loglikeLikelihood(L, P[b:e], Q, *mask, m0=b)
+                else:
+                    total += _shared.loglikePacked(
+                        B, P[b:e], Q, G["samples"], missing, *mask, rows=rows, m0=b
+                    )
+            return total
+        if gl:
+            return _shared.loglikeLikelihood(G["data"], P, Q, *mask)
+        return _shared.loglikePacked(
+            nativeData(G), P, Q, G["samples"], missing, *mask, rows=packedRows(G)
+        )
 
 
 ### Return held-out CV deviance and observation count
 def devianceFold(G, P, Q, f, n, s):
     r = np.empty(2)
-    if isLikelihood(G):
-        _shared.likelihoodFold(G["data"], P, Q, r, f, n, s)
-    else:
-        _shared.devianceFoldPacked(
-            nativeData(G), P, Q, r, G["samples"], f, n, s, rows=packedRows(G)
-        )
+    gl = isLikelihood(G)
+    release = isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
+    with _stream(G):
+        if release:
+            dev, count = 0.0, 0
+            for b, e, B, L, rows in _mappedSlabs(G, P.shape[0]):
+                if gl:
+                    _shared.likelihoodFold(L, P[b:e], Q, r, f, n, s, m0=b)
+                else:
+                    _shared.devianceFoldPacked(
+                        B, P[b:e], Q, r, G["samples"], f, n, s, rows=rows, m0=b
+                    )
+                dev += r[0]
+                count += int(r[1])
+            return dev, count
+        if gl:
+            _shared.likelihoodFold(G["data"], P, Q, r, f, n, s)
+        else:
+            _shared.devianceFoldPacked(
+                nativeData(G), P, Q, r, G["samples"], f, n, s, rows=packedRows(G)
+            )
     return r[0], int(r[1])
 
 

@@ -3,20 +3,31 @@
 __author__ = "Jonas Meisner"
 
 import gzip
+import os
 import sys
 import unittest
+from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 
-from fastmixture2 import functions, gpu, kernels, sqp, utils
+from fastmixture2 import defaults, functions, gpu, kernels, sqp, utils
 from fastmixture2.kernels import isFoldMasked, packedGenotypes
+from fastmixture2.main import setThreads
 
 
 ### CPU-backed device buffers for planner tests
 class _CudaArray(np.ndarray):
-    def set(self, x):
+    def set(self, x, stream=None):
         np.copyto(self, x)
+
+    def get(self, *, out=None):
+        if out is not None:
+            np.copyto(out, self)
+            return out
+        return np.array(self, copy=True)
 
 
 ### Allocate one planner test buffer
@@ -24,24 +35,231 @@ def cudaEmpty(*args, **kwargs):
     return np.empty(*args, **kwargs).view(_CudaArray)
 
 
-### Track planner allocations without reserving device memory
-def cudaMemory(free, total):
-    def empty(shape, dtype):
-        size = int(np.prod(shape)) * np.dtype(dtype).itemsize
-        free[0] -= size
-        return SimpleNamespace(shape=shape, nbytes=size)
+### Allocate one zero-filled planner test buffer
+def cudaZeros(*args, **kwargs):
+    return np.zeros(*args, **kwargs).view(_CudaArray)
 
+
+### Record host-side CUDA event synchronization in planner tests
+class FakeEvent:
+    def __init__(self, disable_timing=True):
+        self.recorded = 0
+        self.synced = 0
+
+    def record(self, stream=None):
+        self.recorded += 1
+
+    def synchronize(self):
+        self.synced += 1
+
+
+### Record host-side CUDA stream synchronization in planner tests
+class FakeStream:
+    def __init__(self, non_blocking=True):
+        self.waits = 0
+        self.synced = 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def wait_event(self, event):
+        self.waits += 1
+
+    def synchronize(self):
+        self.synced += 1
+
+
+### Track planner allocations without reserving device memory
+def cudaMemory(free, total, *, device_attrs=None):
+    def empty(shape, dtype=np.float64):
+        dims = (int(shape),) if isinstance(shape, (int, np.integer)) else tuple(shape)
+        dt = np.dtype(dtype)
+        size = int(np.prod(dims)) * dt.itemsize
+        free[0] -= size
+        return SimpleNamespace(shape=dims, dtype=dt, size=int(np.prod(dims)), nbytes=size)
+
+    def emptyLike(arr, dtype=None):
+        return empty(arr.shape, arr.dtype if dtype is None else dtype)
+
+    pool = SimpleNamespace(free_all_blocks=MagicMock())
+    pinned = SimpleNamespace(free_all_blocks=MagicMock())
+    attrs = {} if device_attrs is None else dict(device_attrs)
+    runtime = SimpleNamespace(
+        memGetInfo=lambda: (free[0], total),
+        deviceSynchronize=lambda: None,
+        getDeviceProperties=lambda _dev=0: {"name": b"Fake CUDA"},
+    )
+    cuda = SimpleNamespace(
+        runtime=runtime,
+        memory=SimpleNamespace(OutOfMemoryError=MemoryError),
+        Device=lambda _i=0: SimpleNamespace(id=0, attributes=attrs),
+    )
     return SimpleNamespace(
         empty=empty,
+        empty_like=emptyLike,
+        zeros=empty,
+        zeros_like=emptyLike,
+        asarray=np.asarray,
+        uint8=np.uint8,
+        uint32=np.uint32,
+        int32=np.int32,
+        int64=np.int64,
+        uint64=np.uint64,
         float32=np.float32,
         float64=np.float64,
-        cuda=SimpleNamespace(runtime=SimpleNamespace(memGetInfo=lambda: (free[0], total))),
+        cuda=cuda,
+        get_default_memory_pool=lambda: pool,
+        get_default_pinned_memory_pool=lambda: pinned,
     )
+
+
+### Build a mock CuPy namespace with memory pools and runtime stubs
+def fakeCupy(free=16 << 30, total=16 << 30, *, array_empty=False, device_attrs=None, **overrides):
+    pool = MagicMock()
+    pinned = MagicMock()
+    attrs = {} if device_attrs is None else dict(device_attrs)
+    runtime = SimpleNamespace(
+        memGetInfo=lambda: (free, total),
+        deviceSynchronize=lambda: None,
+        getDeviceProperties=lambda _dev=0: {"name": b"Fake CUDA"},
+    )
+    cuda = SimpleNamespace(
+        runtime=runtime,
+        memory=SimpleNamespace(OutOfMemoryError=MemoryError),
+        Device=lambda _i=0: SimpleNamespace(id=0, attributes=attrs),
+        Stream=FakeStream,
+        Event=FakeEvent,
+        alloc_pinned_memory=lambda n: bytearray(n),
+    )
+    ns = SimpleNamespace(
+        cuda=cuda,
+        empty=cudaEmpty if array_empty else np.empty,
+        empty_like=(lambda x, dtype=None: cudaEmpty(x.shape, x.dtype if dtype is None else dtype))
+        if array_empty
+        else np.empty_like,
+        zeros=cudaZeros if array_empty else np.zeros,
+        zeros_like=np.zeros_like,
+        asarray=(lambda x, dtype=None: np.asarray(x, dtype=dtype).view(_CudaArray))
+        if array_empty
+        else np.asarray,
+        ascontiguousarray=np.ascontiguousarray,
+        asnumpy=np.asarray,
+        copyto=np.copyto,
+        arange=np.arange,
+        uint8=np.uint8,
+        uint32=np.uint32,
+        int32=np.int32,
+        int64=np.int64,
+        uint64=np.uint64,
+        float32=np.float32,
+        float64=np.float64,
+        get_default_memory_pool=lambda: pool,
+        get_default_pinned_memory_pool=lambda: pinned,
+        RawModule=lambda **kw: SimpleNamespace(get_function=lambda name: MagicMock(name=name)),
+    )
+    for k, v in overrides.items():
+        setattr(ns, k, v)
+    return ns, pool, pinned
+
+
+### Load CuPy for a CUDA test and always release device pools on exit
+@contextmanager
+def cudaSession():
+    cp = loadCupy()
+    try:
+        yield cp
+    finally:
+        gpu._releaseCuda(cp)
+
+
+### Temporarily change native thread count and restore it on exit
+@contextmanager
+def threadLimit(n):
+    prev = int(os.environ.get("OMP_NUM_THREADS", "1"))
+    setThreads(int(n))
+    try:
+        yield
+    finally:
+        setThreads(prev)
+
+
+### Convert called dosages (0, 1, 2, 9) into one-hot or softened likelihood triplets
+def calledToLikelihood(G, eps=0.0):
+    M, N = G.shape
+    L = np.full((M, N, 3), np.float32(1 / 3), dtype=np.float32)
+    obs = G != 9
+    if eps == 0.0:
+        L[obs] = 0.0
+        rows, cols = np.nonzero(obs)
+        L[rows, cols, G[rows, cols]] = 1.0
+    else:
+        L[obs] = np.float32(eps)
+        rows, cols = np.nonzero(obs)
+        L[rows, cols, G[rows, cols]] = np.float32(1.0 - 2.0 * eps)
+    return np.ascontiguousarray(L)
+
+
+### Save one array as a read-only NumPy memory map
+def readonlyMemmap(arr, directory, name="data.npy"):
+    path = Path(directory) / name
+    np.save(path, arr)
+    return np.load(path, mmap_mode="r")
+
+
+### Restore supervised labels with the actual CUDA normalization
+def supervisedQ(cp, Q, y):
+    D = {"cp": cp, "np": np, "K": Q.shape[1]}
+    gpu._prepareSupervision(D, y)
+    q = cp.asarray(Q)
+    gpu._superQ(D, q)
+    return q.get()
+
+
+### Compute dense float64 SQP score, curvature, gradient, and packed Hessian
+def referenceSqpStats(X, P, Q, q_side, gl=False, fold=None, clip=None):
+    P64 = np.asarray(P, dtype=np.float64)
+    Q64 = np.asarray(Q, dtype=np.float64)
+    h = P64 @ Q64.T
+    if gl:
+        h = np.clip(h, 1e-5 if clip is None else clip, 1.0 - (1e-5 if clip is None else clip))
+        l0, l1, l2 = np.asarray(X, dtype=np.float64).transpose(2, 0, 1)
+        u = 1.0 - h
+        a = l0 - 2.0 * l1 + l2
+        den = np.maximum(l0 * u * u + 2.0 * l1 * h * u + l2 * h * h, 1e-300)
+        c = 2.0 / den
+        s = ((l1 - l0) + a * h) * c
+        w = s * s - a * c
+        flat = (l0 == l1) & (l1 == l2)
+        s = np.where(flat, 0.0, s)
+        w = np.where(flat, 0.0, w)
+    else:
+        lim = 1e-10 if clip is None else clip
+        h = np.clip(h, lim, 1.0 - lim)
+        g = np.asarray(X, dtype=np.float64)
+        s = g / h - (2.0 - g) / (1.0 - h)
+        w = g / (h * h) + (2.0 - g) / ((1.0 - h) ** 2)
+        miss = X == 9
+        s = np.where(miss, 0.0, s)
+        w = np.where(miss, 0.0, w)
+    if fold is not None:
+        m = foldMask(h.shape, *fold)
+        s = np.where(m, 0.0, s)
+        w = np.where(m, 0.0, w)
+    x = P64 if q_side else Q64
+    i, j = np.triu_indices(x.shape[1])
+    grad = (s.T if q_side else s) @ x
+    hess = (w.T if q_side else w) @ (x[:, i] * x[:, j])
+    return grad, hess
 
 
 ### Apply production CPU statistics with explicit shard metadata
 def cpuSqp(X, P, Q, out, hess, grad, q_side, gl=False, B=None, **kw):
-    pool, work = sqp.blasWorkspace(Q.shape[1], P.shape[0], Q.shape[0], fixed=q_side)
+    pool, work = sqp.blasWorkspace(
+        Q.shape[1], P.shape[0], Q.shape[0], fixed=q_side, score=kw.get("score", False)
+    )
     B = functions.simplexBasis(Q.shape[1]) if B is None else B
     N = kw.pop("samples", 0) or (X.shape[1] if gl else Q.shape[0])
     with pool.limit(limits=1, user_api="blas"):
@@ -280,9 +498,47 @@ def makeLikelihoodFixture(M=120, N=30, K=3):
     P = rng.uniform(0.1, 0.9, (M, K))
     Q = rng.dirichlet(np.ones(K), N)
     G = rng.binomial(2, P @ Q.T).astype(np.uint8)
-    L = np.full((M, N, 3), 0.01, dtype=np.float32)
-    np.put_along_axis(L, G[..., None], 0.98, axis=2)
-    return G, kernels.likelihoodData(np.ascontiguousarray(L)), P, Q
+    return G, kernels.likelihoodData(calledToLikelihood(G, 0.01)), P, Q
+
+
+### Build complete genotypes and independent fixed-Q projection targets
+def makeProjectionFixture(K=5, singular=False):
+    rng = np.random.default_rng(781)
+    g = rng.integers(0, 3, (139, 53), dtype=np.uint8)
+    q = rng.dirichlet(np.full(K, 0.7), g.shape[1])
+    if singular:
+        q[:, -1] = q[:, -2]
+        q /= q.sum(axis=1, keepdims=True)
+    f = (g.mean(axis=1) * 0.5).astype(np.float32)
+    c = g.astype(float) - 2.0 * f[:, None]
+    p = f[:, None] + 0.5 * c @ np.linalg.pinv(q, rcond=defaults.ALS_RCOND).T
+    return g, q, f, np.clip(p, 1e-5, 1.0 - 1e-5)
+
+
+### Build an informative likelihood panel with neutral entries
+def makeGlFixture(K=3, M=137, N=53):
+    rng = np.random.default_rng(952)
+    p = rng.uniform(0.1, 0.9, (M, K))
+    q = rng.dirichlet(np.ones(K), N)
+    x = rng.binomial(2, p @ q.T).astype(np.uint8)
+    x[::13, ::11] = 9
+    L = calledToLikelihood(x, 0.01)
+    return kernels.likelihoodData(L), rng.uniform(0.2, 0.8, p.shape), rng.dirichlet(np.ones(K), N)
+
+
+### Build full-rank high-K statistics with missing and ambiguous entries
+def makeLargeFixture(K, gl=False, M=151, N=157):
+    rng = np.random.default_rng(72)
+    P = rng.uniform(0.1, 0.9, (M, K))
+    Q = rng.dirichlet(np.ones(K), N)
+    g = rng.binomial(2, P @ Q.T).astype(np.uint8)
+    g[::19, ::23] = 9
+    G = packGenotypes(g)
+    if gl:
+        L = calledToLikelihood(g, 0.01)
+        L[3, 5] = np.array([1, 0.05, 1]) / 2.05
+        G = kernels.likelihoodData(L)
+    return G, P, Q
 
 
 ### Write one small gzipped ANGSD Beagle file

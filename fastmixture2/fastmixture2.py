@@ -11,9 +11,12 @@ import stat
 import sys
 import uuid
 import zipfile
+import zlib
 from contextlib import ExitStack, suppress
 from datetime import datetime
+from itertools import product
 from time import perf_counter as time
+from types import SimpleNamespace
 
 from fastmixture2 import __version__, defaults, plink
 
@@ -28,11 +31,17 @@ def _inputPaths(args):
     return paths
 
 
-### Bind checkpoints to the selected input and auxiliary files
-def inputKey(args):
+### Capture input identities for validation and checkpoints
+def _inputFiles(args):
     from fastmixture2 import utils
 
-    key = [utils.fileKey(pth) for pth in _inputPaths(args)]
+    paths = _inputPaths(args)
+    return list(zip(paths, utils.fileKeys(paths), strict=True))
+
+
+### Bind checkpoints to the selected input and auxiliary files
+def inputKey(args, files=None):
+    key = [key for _, key in (_inputFiles(args) if files is None else files)]
     return json.dumps(key, sort_keys=True, separators=(",", ":"))
 
 
@@ -55,20 +64,32 @@ def _checkSource(saved, source):
         utils.checkKey({k: a.get(k) for k in b}, b, message, b.get("path", "input"))
 
 
-### Compare resolved paths and file identities
-def _samePath(a, b):
-    a = os.path.realpath(os.path.abspath(a))
-    b = os.path.realpath(os.path.abspath(b))
-    if a == b:
-        return True
-    try:
-        return os.path.samefile(a, b)
-    except OSError:
-        return False
+### Cache filesystem device/inode identities for non-bucket paths
+def _pathIdentity(pth, mounts, cache):
+    if pth not in cache:
+        key = None
+        if not mounts or not _isBucketResolved(pth, mounts):
+            try:
+                st = os.stat(pth)
+                if st.st_ino != 0:
+                    key = st.st_dev, st.st_ino
+            except OSError:
+                pass
+        cache[pth] = key
+    return cache[pth]
+
+
+### Check whether a resolved path resides on a bucket FUSE mount
+def _isBucketResolved(pth, mounts):
+    from fastmixture2.utils import _isBucketKind, _scratchKind
+
+    return _isBucketKind(_scratchKind(pth, mounts))
 
 
 ### Check input and output paths for aliases
 def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
+    from fastmixture2.utils import _mountTable
+
     inputs = (
         [
             (f"{ext.upper()} input", f"{pfx}.{ext}")
@@ -87,7 +108,7 @@ def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
         )
         if pth is not None
     ]
-    ckpt = args.checkpoint or args.resume
+    ckpt = args.checkpoint if args.checkpoint is not None else args.resume
 
     # Include optional outputs so stale files can be removed
     writes = [
@@ -100,6 +121,7 @@ def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
         writes += [
             ("Likelihood cache", cache),
             ("Likelihood cache metadata", f"{cache}.json"),
+            ("Likelihood variant metadata", f"{cache}.meta"),
             ("Likelihood frequency cache", f"{cache}.freq.npy"),
         ]
     if ckpt is not None:
@@ -107,20 +129,38 @@ def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
     txn = _transactionPath(q_path)
     writes.append(("Output transaction", txn))
 
-    for i, (name, pth) in enumerate(writes):
+    mounts = _mountTable()
+    stats = {}
+    resolved_in = [(source, os.path.realpath(os.path.abspath(src))) for source, src in inputs]
+    in_paths = {}
+    in_ids = {}
+    for source, src in resolved_in:
+        in_paths.setdefault(src, []).append(source)
+        ident = _pathIdentity(src, mounts, stats)
+        if ident is not None:
+            in_ids.setdefault(ident, []).append(source)
+
+    out_paths = {}
+    out_ids = {}
+    for name, pth in writes:
+        if not pth:
+            raise ValueError(f"{name} path must not be empty")
         if os.path.isdir(pth):
             raise ValueError(f"{name} path is a directory: {pth}")
-        for other, dst in writes[:i]:
-            if _samePath(pth, dst):
-                raise ValueError(f"{name} path aliases {other}: {pth}")
-        for source, src in inputs:
-            same = _samePath(pth, src)
-
+        dst = os.path.realpath(os.path.abspath(pth))
+        ident = _pathIdentity(dst, mounts, stats)
+        other = out_paths.get(dst) or (None if ident is None else out_ids.get(ident))
+        if other is not None:
+            raise ValueError(f"{name} path aliases {other}: {pth}")
+        out_paths[dst] = name
+        if ident is not None:
+            out_ids[ident] = name
+        matches = (*in_paths.get(dst, ()), *(() if ident is None else in_ids.get(ident, ())))
+        for source in matches:
             # Continue saving to the resumed checkpoint by default
-            if name == "Checkpoint" and source == "Resume input" and same:
+            if name == "Checkpoint" and source == "Resume input":
                 continue
-            if same:
-                raise ValueError(f"{name} path aliases {source}: {pth}")
+            raise ValueError(f"{name} path aliases {source}: {pth}")
 
 
 ### Remove a temporary file if present
@@ -143,12 +183,15 @@ def _stagePath(stack, pth, scratch=None):
 
 ### Transfer finished files before publishing any output names
 def _uploadOutputs(stack, pairs):
+    from fastmixture2.utils import _copyTemp
+
     files = []
     for src, pth in pairs:
         tmp = None
         if src is not None:
-            tmp = _stagePath(stack, pth)
-            shutil.copyfile(src, tmp)
+            with open(src, "rb") as inp:
+                tmp = _copyTemp(inp, pth, ".stage")
+                stack.callback(_removeFile, tmp)
         files.append((tmp, pth))
     return files
 
@@ -160,19 +203,35 @@ def _transactionPath(q_path):
 
 ### Flush one directory after atomic metadata changes
 def _syncDir(dr):
-    fd = os.open(dr, os.O_RDONLY)
+    from fastmixture2.utils import _fsyncFd
+
+    if os.name == "nt":
+        return
     try:
-        os.fsync(fd)
+        fd = os.open(dr, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     except OSError as err:
-        # Some network and non-POSIX filesystems do not fsync directories
-        if err.errno not in {errno.EINVAL, errno.ENOTSUP}:
-            raise
+        if err.errno in (
+            errno.EACCES,
+            errno.EPERM,
+            errno.EISDIR,
+            errno.EINVAL,
+            errno.ENOTSUP,
+            errno.ENOSYS,
+            errno.EOPNOTSUPP,
+            errno.EROFS,
+        ):
+            return
+        raise
+    try:
+        _fsyncFd(fd, readonly=True)
     finally:
         os.close(fd)
 
 
 ### Flush a staged output before publication
 def _syncFile(pth):
+    from fastmixture2.utils import _fsyncFd
+
     try:
         fd = os.open(pth, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except OSError as err:
@@ -180,13 +239,15 @@ def _syncFile(pth):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f"Staged output is not a regular file: {pth}")
-        os.fsync(fd)
+        _fsyncFd(fd, readonly=True)
     finally:
         os.close(fd)
 
 
 ### Clone an output while keeping the visible file
 def _cloneOutput(src, dst):
+    from fastmixture2.utils import _fsyncFd
+
     try:
         os.link(src, dst, follow_symlinks=False)
         return
@@ -202,8 +263,9 @@ def _cloneOutput(src, dst):
                 made = True
                 shutil.copyfileobj(inp, out, 8 * 1024 * 1024)
                 out.flush()
-                os.fsync(out.fileno())
-            shutil.copystat(src, dst, follow_symlinks=False)
+                _fsyncFd(out.fileno())
+            with suppress(OSError):
+                shutil.copystat(src, dst, follow_symlinks=False)
     except BaseException:
         if made:
             _removeFile(dst)
@@ -212,7 +274,7 @@ def _cloneOutput(src, dst):
 
 ### Save transaction state atomically
 def _writeTransaction(txn, dat):
-    from fastmixture2.utils import _tempFile
+    from fastmixture2.utils import _fsyncFd, _tempFile
 
     dr = os.path.dirname(txn)
     fd, tmp = _tempFile(txn)
@@ -221,7 +283,7 @@ def _writeTransaction(txn, dat):
             json.dump(dat, out, sort_keys=True, separators=(",", ":"))
             out.write("\n")
             out.flush()
-            os.fsync(out.fileno())
+            _fsyncFd(out.fileno())
         os.replace(tmp, txn)
         _syncDir(dr)
     except BaseException:
@@ -322,6 +384,12 @@ def _finishTransaction(txn, dat, strict):
         print(f"Warning: {msg}", file=sys.stderr)
 
 
+### Flush directory metadata for all affected transaction targets
+def _syncDirs(rows):
+    for dr in {os.path.dirname(row["target"]) for row in rows}:
+        _syncDir(dr)
+
+
 ### Recover an interrupted output transaction
 def _recoverOutputs(txn, allowed):
     if not os.path.lexists(txn):
@@ -341,8 +409,7 @@ def _recoverOutputs(txn, allowed):
         if failed:
             paths = ", ".join(reversed(failed))
             raise OSError(f"Output rollback incomplete. Recovery files: {paths}")
-        for dr in {os.path.dirname(row["target"]) for row in dat["files"]}:
-            _syncDir(dr)
+        _syncDirs(dat["files"])
         dat["state"] = "recovered"
         _writeTransaction(txn, dat)
     _finishTransaction(txn, dat, strict=True)
@@ -378,8 +445,7 @@ def _publishOutputs(pairs, recovery=None):
         for row in rows:
             if row["backup"] is not None:
                 _cloneOutput(row["target"], row["backup"])
-        for dr in {os.path.dirname(row["target"]) for row in rows}:
-            _syncDir(dr)
+        _syncDirs(rows)
         dat["state"] = "publishing"
         _writeTransaction(txn, dat)
         for tmp, pth in pairs:
@@ -387,8 +453,7 @@ def _publishOutputs(pairs, recovery=None):
                 _removeFile(pth)
             else:
                 os.replace(tmp, pth)
-        for dr in {os.path.dirname(row["target"]) for row in rows}:
-            _syncDir(dr)
+        _syncDirs(rows)
         dat["state"] = "committed"
         _writeTransaction(txn, dat)
     except BaseException as err:
@@ -423,13 +488,13 @@ def _writeSection(out, name, rows):
 def saveCheckpoint(pth, P, Q, L, it, mode, seed, source=""):
     import numpy as np
 
-    from fastmixture2.utils import _tempFile
+    from fastmixture2.utils import _bucketPath, _fsyncFd, _tempFile
 
     pth = os.path.abspath(pth)
     dr = os.path.dirname(pth)
     fd, tmp = _tempFile(pth)
     try:
-        with os.fdopen(fd, "wb") as out:
+        with os.fdopen(fd, "wb", buffering=8 << 20) as out:
             dat = {
                 "version": np.int64(CHECKPOINT_VERSION),
                 "Q": np.ascontiguousarray(Q),
@@ -443,9 +508,14 @@ def saveCheckpoint(pth, P, Q, L, it, mode, seed, source=""):
             # Reload fixed P from the validated projection input on resume
             if mode != "projection":
                 dat["P"] = np.ascontiguousarray(P)
-            np.savez(out, **dat)
+
+            dst = out
+            if _bucketPath(pth):
+                # Omit seek and tell so ZIP writes forward-only
+                dst = SimpleNamespace(read=out.read, write=out.write, flush=out.flush)
+            np.savez(dst, **dat)
             out.flush()
-            os.fsync(out.fileno())
+            _fsyncFd(out.fileno())
         os.replace(tmp, pth)
         _syncDir(dr)
     except BaseException:
@@ -490,7 +560,7 @@ def loadCheckpoint(pth, M, N, K, mode, seed, source=""):
             Q = np.ascontiguousarray(dat["Q"], dtype=np.float64)
             L = scalar["likelihood"]
             it = scalar["iteration"]
-    except (EOFError, TypeError, zipfile.BadZipFile) as err:
+    except (AttributeError, EOFError, TypeError, zipfile.BadZipFile, zlib.error) as err:
         raise ValueError("Invalid checkpoint file") from err
     if P is not None and P.shape != (M, K):
         raise ValueError("Checkpoint P dimensions do not match the analysis")
@@ -501,22 +571,16 @@ def loadCheckpoint(pth, M, N, K, mode, seed, source=""):
     L = float(L)
     if not np.isfinite(L) or it < 0:
         raise ValueError("Checkpoint optimizer metadata is invalid")
-    if P is not None:
-        p_lo, p_hi = float(np.min(P)), float(np.max(P))
-        if not (1e-5 <= p_lo and p_hi <= 1.0 - 1e-5):
-            raise ValueError("Checkpoint P estimates are outside their bounds")
-    q_lo, q_hi = float(np.min(Q)), float(np.max(Q))
-    rows = np.sum(Q, axis=1)
-    np.subtract(rows, 1.0, out=rows)
-    np.abs(rows, out=rows)
-    if not (0.0 <= q_lo and q_hi <= 1.0 and np.max(rows) <= 1e-10):
-        raise ValueError("Checkpoint Q estimates are outside the simplex")
+    from fastmixture2 import kernels
+
+    kernels._validateFactors(P, Q, "Checkpoint")
     return P, Q, L, it
 
 
 ### Describe the selected analysis
 def methodInfo(args, use_gpu, mode):
     gl = args.beagle is not None
+    K = _fitValues(args.K)[0]
     dev = "CUDA" if use_gpu else "CPU"
     inp = "Genotype likelihoods" if gl else "Called genotypes"
     res = [f"Input: {inp}", f"Mode: {mode.capitalize()}", f"Device: {dev}"]
@@ -525,7 +589,7 @@ def methodInfo(args, use_gpu, mode):
     elif mode == "unsupervised":
         if args.random_init:
             res.append("Initialization: random Q/P")
-        elif args.K == 1:
+        elif K == 1:
             res.append("Initialization: pooled frequencies | Q = 1")
         else:
             res.append(
@@ -538,8 +602,8 @@ def methodInfo(args, use_gpu, mode):
             f"Convergence: {defaults.LIKELIHOOD_CONVERGENCE_WINDOW}-iteration window | "
             "independent float64 EM check",
         ]
-    if args.restarts and args.K > 1:
-        n = args.restarts if args.K >= 3 else 0
+    if args.restarts and K > 1:
+        n = args.restarts if K >= 3 else 0
         res.append(
             f"Restarts: {args.restarts} rounds | Q permutations {args.restarts} | merge/split {n}"
         )
@@ -580,65 +644,85 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     print(f"\nCross-validation using {n} folds.")
     print(f"CV initialization: {start}.")
     functions.logInfo(run, f"CV initialization: {start}")
-    gpu_cv = run.get("gpu", False) and q_nrm0 is not None
+    cuda = run.get("gpu", False)
+    gpu_cv = cuda and q_nrm0 is not None
     P = np.empty_like(P0) if hot else None
     Q = np.empty_like(Q0) if hot else None
-    for f in range(n):
-        lap = time()
-        print(f"Fold {f + 1}/{n}", end="", flush=True)
-        if gpu_cv:
-            X = kernels.foldView(G, f, n, seed)
-            q_nrm = q_nrm0
-        else:
-            X, q_nrm = kernels.maskFold(G, f, n, seed, lazy=run.get("gpu", False))
-        if np.min(q_nrm) == 0.0:
-            raise ValueError("A CV fold leaves a sample without training entries. Reduce --cv")
-        if hot:
-            np.copyto(P, P0)
-            np.copyto(Q, Q0)
-        else:
-            # Initialize from training entries even when fitting on CUDA
-            if run.get("random_init", False):
-                P, Q = utils.initializeRandom(X, K, rng)
+    with ExitStack() as stack:
+        out = None
+        if not cuda and not gl and kernels.isMemoryMapped(G):
+            with suppress(OSError):
+                out = stack.enter_context(
+                    utils._scratchFile(
+                        plink.layout(G["data"])[2], run, prefix=".fastmixture2-cv-", buffering=0
+                    )
+                )
+        for f in range(n):
+            lap = time()
+            functions.printPending(f"Fold {f + 1}/{n}")
+            if gpu_cv:
+                X = kernels.foldView(G, f, n, seed)
+                q_nrm = q_nrm0
             else:
+                try:
+                    X, q_nrm = kernels.maskFold(G, f, n, seed, lazy=cuda, out=out)
+                except OSError:
+                    if out is None:
+                        raise
+                    stack.close()
+                    out = None
+                    X, q_nrm = kernels.maskFold(G, f, n, seed)
+            if np.min(q_nrm) == 0.0:
+                raise ValueError("A CV fold leaves a sample without training entries. Reduce --cv")
+            if hot:
+                np.copyto(P, P0)
+                np.copyto(Q, Q0)
+            else:
+                # Initialize from training entries even when fitting on CUDA
+                if run.get("random_init", False):
+                    P, Q = utils.initializeRandom(X, K, rng)
+                else:
+                    ### Prefix fold initialization details in the main log
+                    def log(val):
+                        functions.logInfo(run, f"CV fold {f + 1}: {val}")
 
-                def log(val):
-                    functions.logInfo(run, f"CV fold {f + 1}: {val}")
+                    opt = {"log": log, "scratch": run.get("scratch"), "subset_init": False}
+                    for key in ("iter", "tole"):
+                        if key in run:
+                            opt[key] = run[key]
+                    P, Q = utils.initializeUnsupervised(X, K, rng, strict=False, run=opt)
+            f_run = dict(run)
+            f_run.pop("log", None)
+            f_run["quiet"] = True
+            f_run["host_fold_nrm"] = not gpu_cv
+            fit = functions.hybridRun(X, P, Q, q_nrm, None, f_run)
+            res.append(
+                {
+                    "fold": f + 1,
+                    "status": fit.get("status", "unknown"),
+                    "conv": fit.get("conv", False),
+                    "iter": fit.get("iter", 0),
+                }
+            )
+            if "cv_dev" in fit:
+                dev, count = fit["cv_dev"], fit["cv_count"]
+            else:
+                dev, count = kernels.devianceFold(G, P, Q, f, n, seed)
+            if count == 0:
+                raise ValueError("A CV fold contains no held-out entries")
+            scores[f] = dev / count
+            sec = time() - lap
+            functions.printTiming(f"Fold {f + 1}/{n}", sec, replace=True)
+            functions.logInfo(
+                run,
+                f"CV fold {f + 1}: {metric.capitalize()} {scores[f]:.5f} | {sec:.1f} s | "
+                f"Iterations: {res[-1]['iter']} | Status: {res[-1]['status']}",
+            )
 
-                opt = {"log": log, "scratch": run.get("scratch")}
-                P, Q = utils.initializeUnsupervised(X, K, rng, strict=False, run=opt)
-        f_run = dict(run)
-        f_run.pop("log", None)
-        f_run["quiet"] = True
-        f_run["host_fold_nrm"] = not gpu_cv
-        fit = functions.hybridRun(X, P, Q, q_nrm, None, f_run)
-        res.append(
-            {
-                "fold": f + 1,
-                "status": fit.get("status", "unknown"),
-                "conv": fit.get("conv", False),
-                "iter": fit.get("iter", 0),
-            }
-        )
-        if "cv_dev" in fit:
-            dev, count = fit["cv_dev"], fit["cv_count"]
-        else:
-            dev, count = kernels.devianceFold(G, P, Q, f, n, seed)
-        if count == 0:
-            raise ValueError("A CV fold contains no held-out entries")
-        scores[f] = dev / count
-        sec = time() - lap
-        functions.printTiming(f"Fold {f + 1}/{n}", sec, replace=True)
-        functions.logInfo(
-            run,
-            f"CV fold {f + 1}: {metric.capitalize()} {scores[f]:.5f} | {sec:.1f} s | "
-            f"Iterations: {res[-1]['iter']} | Status: {res[-1]['status']}",
-        )
-
-        # Release fold arrays before the next mask
-        del fit, X, q_nrm
-        if not hot:
-            del P, Q
+            # Release fold arrays before the next mask
+            del fit, X, q_nrm
+            if not hot:
+                del P, Q
 
     avg, std = np.mean(scores), np.std(scores)
     sec = time() - ts
@@ -653,12 +737,18 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
     return {"avg": avg, "std": std, "metric": metric, "folds": res, "conv": not failed}
 
 
+### Accept scalar options from Python callers as well as command-line lists
+def _fitValues(x):
+    return x if isinstance(x, (list, tuple)) else (x,)
+
+
 ### Validate command-line arguments before setup
 def _validateArgs(args):
-    defaults.validateK(args.K)
+    for K in _fitValues(args.K):
+        defaults.validateK(K)
     if args.threads <= 0:
         raise ValueError("Please select at least one thread")
-    if args.seed < 0 or args.seed > (1 << 63) - 1:
+    if any(not 0 <= seed < 1 << 63 for seed in _fitValues(args.seed)):
         raise ValueError("Please select a seed from 0 through 9223372036854775807")
     if args.iter <= 0:
         raise ValueError("Please select at least one optimizer iteration")
@@ -714,29 +804,96 @@ def _validateArgs(args):
         raise FileNotFoundError(args.beagle)
 
 
-### Release temporary resources after the analysis
+### Run each K and seed with its own optimizer state
 def main(args):
-    with ExitStack() as stack:
-        return _run(args, stack)
-
-
-### Validate arguments and run one ancestry analysis
-def _run(args, stack):
-    # Set native thread limits before importing numerical modules
     from fastmixture2.main import setThreads
 
     setThreads(args.threads)
+    _validateArgs(args)
+    ks, seeds = (tuple(dict.fromkeys(_fitValues(x))) for x in (args.K, args.seed))
+    n = len(ks) * len(seeds)
+    if n > 1 and (args.checkpoint is not None or args.resume is not None):
+        raise ValueError("Checkpoint and resume require a single K and seed")
+    if len(ks) > 1 and args.projection is not None:
+        raise ValueError("Projection requires a single K matching the frequency file")
+    opt = vars(args).copy()
+    with ExitStack() as stack:
+        if n == 1:
+            return _run(SimpleNamespace(**(opt | {"K": ks[0], "seed": seeds[0]})), stack)
+
+        batch = {"stack": stack, "n": n, "K": max(ks), "K_min": min(ks)}
+        if args.gpu:
+            from fastmixture2 import gpu
+
+            batch["cuda"] = stack.enter_context(ExitStack())
+            gpu._cudaScope(gpu._loadCupy(), batch["cuda"], args.threads, max_k=max(ks))
+        reuse = (
+            sum(K > 1 for K in ks) > 1
+            and not args.random_init
+            and args.supervised is None
+            and args.projection is None
+        )
+        last_k = next((K for K in reversed(ks) if K > 1), ks[-1])
+        pairs = ((K, seed) for seed, K in product(seeds, ks)) if reuse else product(ks, seeds)
+        for i, (K, seed) in enumerate(pairs, 1):
+            opt.update(K=K, seed=seed)
+            batch.update(i=i, last=i == n)
+            if reuse:
+                if K == ks[0]:
+                    batch["init_cache"] = {"keep_panel": not args.restarts, "svd_rank": max(ks) - 1}
+                batch["init_last"] = K == last_k
+            with ExitStack() as fit:
+                _run(SimpleNamespace(**opt), fit, batch)
+
+
+### Load one input snapshot and keep Beagle metadata with it
+def _readData(args, stack, run, files, cache, need_v):
+    from fastmixture2 import utils
+
+    if args.beagle is None:
+        G, q_nrm, M, N = utils.readPlink(args.bfile, run=run)
+        cached = False
+        v_meta = labels = None
+    else:
+        v_meta = (
+            stack.enter_context(
+                utils._scratchFile(None, run, mode="w+b", buffering=8 * 1024 * 1024)
+            )
+            if need_v
+            else None
+        )
+        labels = [] if args.write_info or args.supervised is not None else None
+        G, q_nrm, M, N, cached = utils.readBeagle(
+            args.beagle, cache, v_meta, run=run, samples=labels
+        )
+    if "cache_key" in G:
+        files.append((cache, G.pop("cache_key")))
+    utils.checkFiles(files, "Analysis inputs changed while reading")
+    staged = G.pop("staged", ())
+    files = [(pth, key) for pth, key in files if key["path"] not in staged]
+    return G, q_nrm, M, N, cached, v_meta, labels, files
+
+
+### Run one ancestry analysis
+def _run(args, stack, batch=None):
     use_gpu = args.gpu
     gl = args.beagle is not None
-    _validateArgs(args)
+    cuda = None
     if use_gpu:
         # Check CUDA before reading inputs
         from fastmixture2 import gpu
 
-        gpu._cudaScope(gpu._loadCupy(), stack, args.threads)
+        if batch is None:
+            cuda = stack.enter_context(ExitStack())
+            gpu._cudaScope(gpu._loadCupy(), cuda, args.threads)
+        else:
+            cuda = batch["cuda"]
     from fastmixture2 import utils
 
-    src_key = inputKey(args)
+    data = None if batch is None else batch.pop("data", None)
+    files = _inputFiles(args) if data is None else data[-1]
+    ckpt = args.checkpoint if args.checkpoint is not None else args.resume
+    src_key = inputKey(args, files) if ckpt is not None else None
     mode = (
         "supervised"
         if args.supervised is not None
@@ -750,9 +907,10 @@ def _run(args, stack):
     q_path, p_path = f"{stem}.Q", f"{stem}.P"
     se_path, log_path = f"{stem}.Q_se", f"{stem}.log"
     save_p = not args.no_freqs and args.projection is None
+    n_rs = args.restarts if args.K > 1 else 0
     cache = f"{args.out}.gl.npy" if args.save_gl_cache else args.gl_cache
     _validatePaths(args, q_path, p_path, se_path, log_path, cache)
-    out_dir = os.path.dirname(os.path.abspath(args.out))
+    out_dir = os.path.dirname(os.path.abspath(q_path))
     os.makedirs(out_dir, exist_ok=True)
     txn = _transactionPath(q_path)
 
@@ -761,11 +919,15 @@ def _run(args, stack):
     ts0 = time()
     scratch = stack.enter_context(utils._scratchDir()) if utils._bucketPath(out_dir) else None
     log_tmp = _stagePath(stack, log_path, scratch)
+    fit = f"{batch['i']}/{batch['n']}" if batch is not None else None
+    if batch is not None and batch["i"] > 1:
+        print()
     print("------------------------------------------------------")
     print(f"fastmixture2 v{__version__}")
-    print(f"{mode.capitalize()} mode")
+    title = f"{mode.capitalize()} mode"
+    print(f"Fit {fit} | {title}" if fit else title)
     print(f"K={args.K}, seed={args.seed}, threads={args.threads}, device={dev}")
-    print("------------------------------------------------------\n")
+    print("------------------------------------------------------\n", flush=True)
     runtime = [] if scratch is None else [f"Output scratch: {os.path.dirname(scratch)}"]
 
     # Record user options and production settings
@@ -773,6 +935,8 @@ def _run(args, stack):
         log.write(f"fastmixture2 v{__version__}\n")
         log.write(f"Time: {datetime.now().strftime('%d/%m/%Y %H:%M:%S')}\n")
         log.write(f"Directory: {os.getcwd()}\n")
+        if fit:
+            log.write(f"Fit: {fit}\n")
         rows = []
         for key, val in vars(args).items():
             opt = key.replace("_", "-")
@@ -789,6 +953,7 @@ def _run(args, stack):
 
     from fastmixture2 import functions, kernels
 
+    k_max = args.K if batch is None else batch["K"]
     run = {
         "seed": args.seed,
         "iter": args.iter,
@@ -801,49 +966,62 @@ def _run(args, stack):
 
     # Load packed genotypes or likelihoods
     src = args.beagle if gl else plink.label(args.bfile)
-    print("Reading data...", end="", flush=True)
+    if data is None:
+        functions.printPending("Reading data...")
     ts = time()
     rng = np.random.default_rng(args.seed)
-    p_info = args.projection is not None and utils.projectionAnnotated(args.projection)
-    if args.allow_ambiguous and not p_info:
-        raise ValueError("--allow-ambiguous requires an annotated --projection file")
-    need_v = gl and (p_info or (args.write_info and save_p))
-    v_meta = (
-        stack.enter_context(utils._scratchFile(None, run, mode="w+b", buffering=8 * 1024 * 1024))
-        if need_v
-        else None
-    )
-    if gl:
-        G, q_nrm, M, N, cached = utils.readBeagle(args.beagle, cache, v_meta, run=run)
+    p_info = False
+    projection = None if batch is None else batch.get("projection")
+    if args.projection is not None and projection is None:
+        p_src = stack.enter_context(open(args.projection, "r", buffering=1024 * 1024))
+        p_head = utils._readTextHeader(p_src)
+        p_info = utils._isProjectionHeader(p_head[0])
+        if args.allow_ambiguous and not p_info:
+            raise ValueError("--allow-ambiguous requires an annotated --projection file")
+    reused = data is not None
+    if data is None:
+        run["reserve_subset"] = (
+            mode == "unsupervised"
+            and k_max > 1
+            and (args.restarts > 0 or (args.resume is None and not args.random_init))
+        )
+        need_v = p_info or (args.write_info and save_p)
+        data = _readData(
+            args, stack if batch is None else batch["stack"], run, files, cache, need_v
+        )
     else:
-        G, q_nrm, M, N = utils.readPlink(args.bfile, run=run)
-        cached = False
-    files = list(zip(_inputPaths(args), json.loads(src_key), strict=True))
-    if "cache_key" in G:
-        files.append((cache, G.pop("cache_key")))
-    utils.checkFiles(files, "Analysis inputs changed while reading")
-    staged = G.pop("staged", ())
-    if gl and (args.write_info or args.supervised is not None or p_info):
-        # These modes still read metadata from the original Beagle file
-        staged = tuple(p for p in staged if p != os.path.realpath(args.beagle))
-    files = [(pth, key) for pth, key in files if key["path"] not in staged]
-    if not gl:
-        v_src = {"bfile": args.bfile}
-    elif v_meta is not None and not cached:
-        v_src = {"meta": v_meta}
-    else:
-        v_src = {"beagle": args.beagle}
+        utils.checkFiles(files, "Analysis inputs changed between fits")
+    G, q_nrm, M, N, cached, v_meta, labels, files = data
+    if use_gpu and (
+        batch is not None or args.bootstrap is not None or n_rs > 0 or args.cv is not None
+    ):
+        gpu._cudaInput(G)
+    if batch is not None and not batch["last"]:
+        # Keep the input arrays and give each fit its own metadata
+        batch["data"] = data
+        G = G.copy()
+    del data
+    v_src = {"bfile": args.bfile, "meta": v_meta}
+
+    ### Stream physical sample identifiers for metadata validation and output
+    def sampleRows():
+        if labels is not None:
+            return ((x, x) for x in labels)
+        return utils.sampleRows(bfile=args.bfile)
+
     mapped = kernels.isMemoryMapped(G)
     if gl:
         storage = (
             "memory-mapped float32 likelihood cache" if mapped else "in-memory float32 likelihoods"
         )
-        if cached:
-            storage += " (reused)"
     else:
         storage = "memory-mapped packed 2-bit" if mapped else "packed 2-bit"
+    if reused or cached:
+        storage += " (reused)"
     sec = time() - ts
-    loaded = "Loaded Beagle file." if gl else "Loaded PLINK files."
+    loaded = (
+        "Reused input data." if reused else "Loaded Beagle file." if gl else "Loaded PLINK files."
+    )
     functions.printTiming(loaded, sec, replace=True)
     print(f"Data size: {N} samples, {M} SNPs.")
     with open(log_tmp, "a") as log:
@@ -854,14 +1032,19 @@ def _run(args, stack):
         )
     if np.min(q_nrm) == 0.0:
         raise ValueError("At least one sample has no observed genotypes")
-    if args.cv is not None and args.cv > int(np.sum(q_nrm) / 2.0):
+    if args.cv is not None and args.cv > int(G.get("informative", np.sum(q_nrm) / 2.0)):
         raise ValueError("CV folds exceed the number of observed genotypes")
-    if args.supervised is None and args.projection is None and args.K > min(M, N):
+    if mode == "unsupervised" and k_max > min(M, N):
         raise ValueError("K exceeds the data matrix dimensions")
     if args.bootstrap is None:
         boot_h, b_chr = None, None
     else:
-        boot_h, b_chr = utils.bootBlock(args.bfile, M, args.bootstrap_block)
+        boot = None if batch is None else batch.get("boot")
+        if boot is None:
+            boot = utils.bootBlock(args.bfile, M, args.bootstrap_block)
+            if batch is not None:
+                batch["boot"] = boot
+        boot_h, b_chr = boot
 
     print("\nInitialization:")
     resumed = pops = y = None
@@ -873,28 +1056,39 @@ def _run(args, stack):
     # Initialize the requested analysis mode
     if args.supervised is not None:
         ts = time()
-        rows = utils.sampleRows(bfile=args.bfile, beagle=args.beagle)
-        y, info = utils.readSupervision(args.supervised, N, rows)
-        if np.min(y) < 0 or np.max(y) > args.K:
+        labels_ref = None if batch is None else batch.get("supervision")
+        if labels_ref is None:
+            y, info = utils.readSupervision(args.supervised, N, sampleRows())
+        else:
+            y, info = labels_ref
+        k_min = args.K if batch is None else batch["K_min"]
+        if np.min(y) < 0 or np.max(y) > k_min:
             raise ValueError("Supervision labels must be integers from 0 through K")
-        y = y.astype(np.uint8)
-        fixed = int(np.sum(y > 0))
+        y = y.astype(np.uint8, copy=False)
+        if batch is not None and labels_ref is None:
+            batch["supervision"] = y, info
+        fixed = np.count_nonzero(y)
         if fixed == 0:
             raise ValueError("Supervised estimation requires at least one reference sample")
-
-        z = np.unique(y[y > 0])
-        z -= 1
 
         if resumed is None:
             P = rng.random(size=(M, args.K))
             Q = rng.random(size=(N, args.K))
-            P[:, z] = 0.0
-            kernels.initP(G, P, y)
+            ref = None if batch is None else batch.get("reference")
+            if ref is None:
+                cols = np.unique(y[y > 0]) - 1
+                P[:, cols] = 0.5
+                kernels.initP(G, P, y)
+                if batch is not None and M * len(cols) * P.itemsize <= defaults.BATCH_CACHE_BYTES:
+                    batch["reference"] = cols, P[:, cols]
+            else:
+                cols, F = ref
+                np.clip(P, 1e-5, 1.0 - 1e-5, out=P)
+                P[:, cols] = F
             kernels.initQ(Q, y)
         else:
             P, Q = resumed[:2]
             kernels.superQ(Q, y)
-        del z
         sec = time() - ts
         functions.printTiming("Supervised initialization.", sec)
         meta = "FID/IID validated" if info else "sample order assumed"
@@ -904,24 +1098,24 @@ def _run(args, stack):
         )
     elif args.projection is not None:
         ts = time()
-        rows = utils.variantRows(**v_src)
-        P0, flips, n_amb, pops = utils.readProjection(
-            args.projection, M, args.K, rows, args.allow_ambiguous
-        )
-        np.clip(P0, 1e-5, 1.0 - 1e-5, out=P0)
+        if projection is None:
+            rows = utils.variantRows(**v_src) if p_info else None
+            projection = utils._readProjection(p_src, p_head, M, args.K, rows, args.allow_ambiguous)
+            p_src.close()
+            np.clip(projection[0], 1e-5, 1.0 - 1e-5, out=projection[0])
+            if batch is not None:
+                batch["projection"] = projection
+        P, flips, n_amb, pops = projection
 
         if resumed is None:
-            P = P0
             Q = rng.random(size=(N, args.K))
             np.clip(Q, 1e-5, 1.0 - 1e-5, out=Q)
             Q /= np.sum(Q, axis=1, keepdims=True)
         else:
-            P1, Q = resumed[:2]
-            if P1 is not None and not np.allclose(P1, P0, atol=1e-12, rtol=0.0):
+            P0, Q = resumed[:2]
+            if P0 is not None and not np.allclose(P0, P, atol=1e-12, rtol=0.0):
                 raise ValueError("Checkpoint frequencies do not match --projection")
-            del P1
-            P = P0
-        del P0
+            del P0
         sec = time() - ts
         functions.printTiming("Projection initialization.", sec)
         if flips is None:
@@ -945,16 +1139,24 @@ def _run(args, stack):
                 if args.K == 1
                 else "SVD/ALS initialization"
             )
-            print(f"{label}.", end="", flush=True)
+            functions.printPending(f"{label}.")
             ts = time()
+            if batch is not None and "init_cache" in batch:
+                run["init_cache"] = batch["init_cache"]
+            if batch is not None and gl and (not args.random_init or n_rs) and "freq" not in G:
+                if "freq" in batch:
+                    G["freq"] = batch["freq"]
             if args.random_init:
                 P, Q = utils.initializeRandom(G, args.K, rng)
             elif use_gpu:
-                from fastmixture2 import gpu
-
                 P, Q = gpu.initializeUnsupervised(G, args.K, rng, run=run)
             else:
                 P, Q = utils.initializeUnsupervised(G, args.K, rng, run=run)
+            run.pop("init_cache", None)
+            if batch is not None and batch.get("init_last"):
+                batch.pop("init_cache", None)
+            if batch is not None and gl and "freq" in G:
+                batch["freq"] = G["freq"]
             sec = time() - ts
             if "init" in run:
                 label = "SVD/ALS and subset refinement"
@@ -964,7 +1166,7 @@ def _run(args, stack):
             P, Q = resumed[:2]
 
     # Restarts reuse pooled frequencies for full-marker projection
-    if not args.restarts:
+    if not n_rs:
         G.pop("freq", None)
 
     # Reject input changes during parsing or initialization
@@ -982,8 +1184,8 @@ def _run(args, stack):
 
         # CUDA scores resumed estimates after their single host-to-device transfer
         run["off"] = resumed[3]
+        run["resumed"] = True
     del resumed
-    ckpt = args.checkpoint or args.resume
     if ckpt is not None:
         ### Persist the latest accepted optimizer state
         def saveAccepted(P1, Q1, L, it):
@@ -994,15 +1196,21 @@ def _run(args, stack):
 
     # Run fixed-P projection or joint P/Q estimation
     res = functions.hybridRun(G, P, Q, q_nrm, y, run, fixed=args.projection is not None)
-    if args.restarts:
+    rs_log = []
+    if n_rs:
+        if batch is not None and gl and "freq" not in G and "freq" in batch:
+            G["freq"] = batch["freq"]
         rs_rng = np.random.default_rng([args.seed, 0x5253])
-        res = functions.restartRun(G, P, Q, q_nrm, rs_rng, run, res, args.restarts)
+        opt = {**run, "log": rs_log.append, "scratch_log": runtime.append}
+        res = functions.restartRun(G, P, Q, q_nrm, rs_rng, opt, res, n_rs)
+        if batch is not None and gl and "freq" in G:
+            batch["freq"] = G["freq"]
         G.pop("freq", None)
 
     # Refit isolated entry-masked folds from scalable or exact starts
     if args.cv is not None:
         cv_run = dict(run)
-        for key in ("save", "L0", "off"):
+        for key in ("save", "L0", "off", "resumed"):
             cv_run.pop(key, None)
         cv_run["tole"] = args.cv_tole
         cv_run["cv"] = args.cv
@@ -1027,16 +1235,22 @@ def _run(args, stack):
         boot_rng = np.random.default_rng([args.seed, 0x4253])
         Q_se = functions.bootRun(G, P, Q, y, boot_rng, boot_run)
 
+    # Release unshared input and CUDA storage before writing results
+    utils.checkFiles(files, "Analysis inputs changed during optimization")
+    if batch is not None and "informative" in G and "data" in batch:
+        batch["data"][0]["informative"] = G["informative"]
+    del G
+    if cuda is not None and (batch is None or batch["last"]):
+        cuda.close()
+
     # Save estimates in physical input order
     q_tmp = _stagePath(stack, q_path, scratch)
-    q_rows = utils.sampleRows(bfile=args.bfile, beagle=args.beagle) if args.write_info else None
+    q_rows = sampleRows() if args.write_info else None
     utils.saveQ(q_tmp, Q, rows=q_rows, pops=pops)
     se_tmp = None
     if Q_se is not None:
         se_tmp = _stagePath(stack, se_path, scratch)
-        se_rows = (
-            utils.sampleRows(bfile=args.bfile, beagle=args.beagle) if args.write_info else None
-        )
+        se_rows = sampleRows() if args.write_info else None
         utils.saveQ(se_tmp, Q_se, rows=se_rows, pops=pops)
     p_tmp = None
     if save_p:
@@ -1051,6 +1265,8 @@ def _run(args, stack):
     # Append final convergence and output details
     with open(log_tmp, "a") as log:
         _writeSection(log, "Runtime", runtime)
+        if rs_log:
+            _writeSection(log, "Restart results", rs_log)
         rows = [f"Final log-likelihood: {res['like']:.17g}"]
         if args.cv is not None:
             cv_name = cv_res.get("metric", "error")
@@ -1090,7 +1306,7 @@ def _run(args, stack):
             rows.append(f"Identifiers: {info}")
         _writeSection(log, "Output", rows)
 
-    # Reject changes to mapped input during fitting
+    # Recheck inputs after writing any output identifiers
     utils.checkFiles(files, "Analysis inputs changed during optimization")
     pairs = [(q_tmp, q_path), (se_tmp, se_path), (p_tmp, p_path), (log_tmp, log_path)]
     if scratch is not None:
