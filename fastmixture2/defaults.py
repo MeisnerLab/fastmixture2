@@ -75,6 +75,7 @@ BOOT_REPLICATES = 200
 BOOT_ITERATIONS = 3
 BOOT_BLOCK_CM = 10.0
 CHECKPOINT_INTERVAL = 25
+CHECKPOINT_SECONDS = 600.0
 OUTPUT_FORMAT = "%.10f"
 
 
@@ -116,15 +117,26 @@ def sqpSampleChunk(N, K, chunk=None, mapped=False):
     return min(N, chunk, n)
 
 
-### Adapt the CPU pair-statistics budget to available host memory
-def sqpPairWorkspaceBytes(ram=0, data_bytes=0, work_bytes=0, over_ram=False):
+### Adapt the CPU pair-statistics budget to capacity and live headroom
+def sqpPairWorkspaceBytes(ram=0, data_bytes=0, work_bytes=0, over_ram=False, avail_ram=None):
     base = SQP_PAIR_WORKSPACE_BYTES
     cap = SQP_PAIR_MAX_BYTES
-    if base <= 0 or ram <= 0 or cap <= base or base < (1 << 30):
-        return max(0, base)
-    share = ram // 4
-    avail = share - work_bytes if over_ram else min(share, (3 * ram) // 4 - data_bytes - work_bytes)
-    return min(cap, max(base, avail))
+    if base <= 0:
+        return 0
+    if ram > 0 and cap > base and base >= (1 << 30):
+        share = ram // 4
+        avail = (
+            share - work_bytes if over_ram else min(share, (3 * ram) // 4 - data_bytes - work_bytes)
+        )
+        budget = min(cap, max(base, avail))
+    else:
+        budget = base
+    if avail_ram is not None:
+        # Leave headroom for peer allocations and keep cached panels resident
+        free = avail_ram if over_ram else avail_ram - data_bytes
+        live = min(max(0, free) // 2, max(0, free - SQP_MARKER_WORKSPACE_BYTES))
+        budget = min(budget, live)
+    return max(0, budget)
 
 
 ### Bound the CUDA tile size

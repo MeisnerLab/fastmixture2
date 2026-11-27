@@ -3290,6 +3290,105 @@ class InitPlanTest(unittest.TestCase):
         self.assertEqual(len(seen_a), 1)
         self.assertEqual(seen_a[0].dtype, np.float32)
 
+    def test_gpu_pinned_host_headroom_and_time_checkpoint(self):
+        gib = 1 << 30
+        mib = 1 << 20
+        # Tight live host headroom skips pinned allocation before touching device caches
+        cp, _, _ = fakeCupy(free=16 * gib, total=16 * gib)
+        B = np.empty((256, 1024), dtype=np.uint8)
+        D = dict(
+            cp=cp, np=np, B=B, G_host=np.empty_like(B), M=256, N=4096, K=3, fixed=False, B_host=None
+        )
+        with (
+            patch.object(gpu.plink, "availableHostRamBytes", return_value=400 * mib),
+            patch.object(gpu, "_dropInput", side_effect=AssertionError("Unexpected drop")),
+        ):
+            gpu._prepareAsyncTiles(D)
+        self.assertIs(D["B"], B)
+        self.assertIsNone(D["B_host"])
+        self.assertNotIn("async_tiles", D)
+
+        # Sufficient live host headroom enables pinned allocation
+        with patch.object(gpu.plink, "availableHostRamBytes", return_value=4 * gib):
+            gpu._prepareAsyncTiles(D, cache=False)
+        self.assertTrue(D.get("async_tiles", False))
+        self.assertIsNotNone(D["B_host"])
+
+        # Reusing an already-scoped pinned pair succeeds even at zero free host headroom
+        with patch.object(gpu.plink, "availableHostRamBytes", return_value=0):
+            self.assertTrue(gpu._hostPinnedOk(128, {"pin": (256, (None, None))}))
+            self.assertFalse(gpu._hostPinnedOk(512 * mib, {"pin": (64 * mib, (None, None))}))
+
+        # Replacing a smaller scoped pin credits its freed bytes toward live headroom
+        with patch.object(gpu.plink, "availableHostRamBytes", return_value=700 * mib):
+            self.assertTrue(gpu._hostPinnedOk(256 * mib, {"pin": (200 * mib, (None, None))}))
+
+        # GPU _optimizeRun also triggers accepted-state checkpoints by elapsed time
+        class _Arr:
+            def __init__(self, x):
+                self.x = x
+
+            def get(self, out=None):
+                if out is not None:
+                    np.copyto(out, self.x)
+                    return out
+                return self.x.copy()
+
+        p0 = np.full((4, 2), 0.5)
+        q0 = np.full((4, 2), 0.5)
+        D_opt = {
+            "mode": "resident",
+            "mixed": False,
+            "P": _Arr(p0.copy()),
+            "Q": _Arr(q0.copy()),
+            "p1": _Arr(p0.copy()),
+            "p2": _Arr(p0.copy()),
+            "q1": _Arr(q0.copy()),
+            "q2": _Arr(q0.copy()),
+            "Z": {},
+            "K": 2,
+        }
+        step = [0]
+
+        def _prop(*_a, **_kw):
+            step[0] += 1
+            return -10.0 + float(step[0]), True
+
+        saved = []
+        times = iter([0.0, 5.0, 12.0, 12.0, 16.0, 26.0, 26.0, 30.0])
+        run = {
+            "iter": 4,
+            "tole": 0.0,
+            "check": 99,
+            "quiet": True,
+            "save": lambda _p, _q, _l, it: saved.append(it),
+        }
+        with (
+            patch.object(defaults, "CHECKPOINT_INTERVAL", 100),
+            patch.object(defaults, "CHECKPOINT_SECONDS", 10.0),
+            patch.object(gpu, "_selectBackend", return_value=D_opt),
+            patch.object(gpu, "_superQ"),
+            patch.object(gpu, "_cudaInfo"),
+            patch.object(gpu, "_fitStart", return_value=(8.0, -10.0)),
+            patch.object(gpu, "_sqpProposal", side_effect=_prop),
+            patch.object(gpu, "zalRestart"),
+            patch.object(gpu, "perf_counter", side_effect=lambda: next(times, 30.0)),
+        ):
+            gpu._optimizeRun(
+                np,
+                np,
+                {"data": np.zeros((4, 1), np.uint8)},
+                p0.copy(),
+                q0.copy(),
+                np.full(4, 8.0),
+                None,
+                run,
+                None,
+                False,
+                gl=False,
+            )
+        self.assertEqual(saved, [0, 2, 4])
+
 
 if __name__ == "__main__":
     unittest.main()

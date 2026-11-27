@@ -825,7 +825,8 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             for flags, msg in (
                 (["--seed", "42", "-1"], "Please select a seed"),
                 (["--exact-cv"], "--exact-cv requires --cv"),
-                (["--checkpoint", str(root / "fit.npz")], "single K and seed"),
+                (["--checkpoint", str(root)], "Batch checkpoint path is a directory"),
+                (["--checkpoint", str(root / "batch.K2.s42.Q")], "aliases"),
                 (["--projection", str(src.with_suffix(".bim"))], "Projection requires a single K"),
             ):
                 with self.subTest(flags=flags), self.assertRaisesRegex(ValueError, msg):
@@ -1085,6 +1086,136 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             self.assertIn("\tQ values: 40 samples x 3 components = 120\n", log)
             self.assertNotIn("\tP values:", log)
             self.assertNotIn("\tP matrix:", log)
+
+    def test_resumable_batch_skips_completed_resumes_active_and_validates(self):
+        parser = buildParser()
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            src = root / "panel"
+            writePlink(src, G[:48, :16])
+            ref_out = root / "ref"
+            base = [
+                "--bfile",
+                str(src),
+                "--K",
+                "2",
+                "3",
+                "--seed",
+                "42",
+                "43",
+                "--iter",
+                "3",
+                "--tole",
+                "0",
+            ]
+            with redirect_stdout(StringIO()):
+                app.main(parser.parse_args(base + ["--out", str(ref_out)]))
+
+            # Interrupt mid-batch during fit #2 (K=3, seed=42) after its first checkpoint lands
+            out = root / "batch"
+            ckpt = root / "batch.ckpt"
+            fit_ckpt = Path(f"{ckpt}.fit.npz")
+            orig_save = app.saveCheckpoint
+            calls = {"k3_42": 0}
+
+            def _interrupt_second(pth, P, Q, L, it, mode, seed, source=""):
+                orig_save(pth, P, Q, L, it, mode, seed, source)
+                if seed == 42 and Q.shape[1] == 3:
+                    calls["k3_42"] += 1
+                    if calls["k3_42"] == 2:
+                        raise RuntimeError("simulated preemption")
+
+            with (
+                patch.object(defaults, "CHECKPOINT_INTERVAL", 1),
+                patch.object(app, "saveCheckpoint", side_effect=_interrupt_second),
+                redirect_stdout(StringIO()),
+                self.assertRaisesRegex(RuntimeError, "simulated preemption"),
+            ):
+                app.main(parser.parse_args(base + ["--out", str(out), "--checkpoint", str(ckpt)]))
+
+            dat = json.loads(ckpt.read_text(encoding="utf-8"))
+            self.assertEqual(list(dat["completed"]), ["2:42"])
+            self.assertEqual(dat["active"], {"K": 3, "seed": 42})
+            self.assertTrue(fit_ckpt.is_file())
+
+            # Resume into a new manifest path while keeping the old manifest intact
+            ckpt2 = root / "batch2.ckpt"
+            console = StringIO()
+            with (
+                patch.object(utils, "_svdSketch", wraps=utils._svdSketch) as svd,
+                redirect_stdout(console),
+            ):
+                app.main(
+                    parser.parse_args(
+                        base
+                        + ["--out", str(out), "--resume", str(ckpt), "--checkpoint", str(ckpt2)]
+                    )
+                )
+            text = console.getvalue()
+            self.assertNotIn("Fit 1/4", text)
+            self.assertIn("Fit 2/4", text)
+            self.assertIn("Resumed checkpoint at iteration 1.", text)
+            self.assertIn("Fit 3/4", text)
+            self.assertIn("Fit 4/4", text)
+            # Only seed=43 runs SVD initialization (shared across K=2,3); resumed K=3 s=42 skips it
+            self.assertEqual(svd.call_count, 1)
+            self.assertFalse(Path(f"{ckpt2}.fit.npz").exists())
+            self.assertTrue(fit_ckpt.is_file())
+            dat2 = json.loads(ckpt2.read_text(encoding="utf-8"))
+            self.assertEqual(sorted(dat2["completed"]), ["2:42", "2:43", "3:42", "3:43"])
+            self.assertIsNone(dat2["active"])
+            self.assertIn("Initialization: Checkpoint", Path(f"{out}.K3.s42.log").read_text())
+            self.assertNotIn("Initialization: Checkpoint", Path(f"{out}.K2.s43.log").read_text())
+            for k, s in ((2, 42), (2, 43), (3, 43)):
+                for ext in ("P", "Q"):
+                    self.assertEqual(
+                        Path(f"{out}.K{k}.s{s}.{ext}").read_bytes(),
+                        Path(f"{ref_out}.K{k}.s{s}.{ext}").read_bytes(),
+                    )
+
+            # Re-resuming a fully completed batch returns cleanly without reading genotype data
+            done_out = StringIO()
+            with (
+                patch.object(utils, "readPlink", side_effect=AssertionError("Unexpected read")),
+                redirect_stdout(done_out),
+            ):
+                app.main(parser.parse_args(base + ["--out", str(out), "--resume", str(ckpt2)]))
+            self.assertIn("All 4 batch fits are already complete.", done_out.getvalue())
+
+            # Validation rejects mismatched fits, options, single-fit npz, and tampered outputs
+            with self.assertRaisesRegex(ValueError, "fits do not match"):
+                app.main(
+                    parser.parse_args(
+                        [
+                            "--bfile",
+                            str(src),
+                            "--K",
+                            "2",
+                            "4",
+                            "--seed",
+                            "42",
+                            "43",
+                            "--out",
+                            str(out),
+                            "--resume",
+                            str(ckpt2),
+                        ]
+                    )
+                )
+            with self.assertRaisesRegex(ValueError, "options do not match"):
+                app.main(
+                    parser.parse_args(
+                        base + ["--no-freqs", "--out", str(out), "--resume", str(ckpt2)]
+                    )
+                )
+            with self.assertRaisesRegex(ValueError, "Invalid batch checkpoint manifest"):
+                app.main(parser.parse_args(base + ["--out", str(out), "--resume", str(fit_ckpt)]))
+            Path(f"{out}.K2.s42.Q").write_text("corrupted\n")
+            with self.assertRaisesRegex(ValueError, "does not match manifest"):
+                app.main(parser.parse_args(base + ["--out", str(out), "--resume", str(ckpt2)]))
+            Path(f"{out}.K2.s42.Q").unlink()
+            with self.assertRaisesRegex(ValueError, "output is missing"):
+                app.main(parser.parse_args(base + ["--out", str(out), "--resume", str(ckpt2)]))
 
 
 ### Check wheel validation with repaired OpenMP runtime libraries

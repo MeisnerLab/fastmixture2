@@ -212,6 +212,146 @@ def _jobRamBytes():
     return cap
 
 
+### Read one non-negative integer below the unlimited sentinel
+def _readNonNeg(pth):
+    try:
+        with open(pth, encoding="utf-8", errors="surrogateescape") as src:
+            val = int(src.read().strip())
+        return val if 0 <= val < (1 << 60) else None
+    except (OSError, UnicodeError, ValueError):
+        return None
+
+
+### Read selected integer fields from a key-value stat file
+def _readStatValues(pth, keys):
+    out = {}
+    want = set(keys)
+    try:
+        with open(pth, encoding="utf-8", errors="surrogateescape") as src:
+            for row in src:
+                parts = row.split()
+                if len(parts) >= 2 and parts[0] in want:
+                    out[parts[0]] = int(parts[1])
+                    if len(out) == len(want):
+                        break
+    except (OSError, UnicodeError, ValueError):
+        pass
+    return out
+
+
+### Read live available host memory from Linux procfs
+def _procAvailableBytes(pth="/proc/meminfo"):
+    vals = {}
+    want = {"MemAvailable:", "MemFree:", "Buffers:", "Cached:"}
+    try:
+        with open(pth, encoding="utf-8", errors="surrogateescape") as src:
+            for row in src:
+                parts = row.split()
+                if len(parts) >= 2 and parts[0] in want:
+                    vals[parts[0]] = int(parts[1]) * 1024
+                    if "MemAvailable:" in vals:
+                        return vals["MemAvailable:"]
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if {"MemFree:", "Buffers:", "Cached:"}.issubset(vals):
+        return vals["MemFree:"] + vals["Buffers:"] + vals["Cached:"]
+    return None
+
+
+### Read live non-reclaimable resident memory for the active process on Linux
+def _procRssBytes(pth="/proc/self/status"):
+    vals = {}
+    want = {"VmRSS:", "RssAnon:", "RssShmem:"}
+    try:
+        with open(pth, encoding="utf-8", errors="surrogateescape") as src:
+            for row in src:
+                parts = row.split()
+                if len(parts) >= 2 and parts[0] in want:
+                    vals[parts[0]] = int(parts[1]) * 1024
+                    if len(vals) == len(want):
+                        break
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if "RssAnon:" in vals:
+        return vals["RssAnon:"] + vals.get("RssShmem:", 0)
+    return vals.get("VmRSS:")
+
+
+### Query live available memory inside Linux cgroup v2 or v1 limits
+def _cgroupAvailableBytes():
+    if not sys.platform.startswith("linux"):
+        return None
+    try:
+        with open("/proc/self/cgroup", encoding="utf-8", errors="surrogateescape") as src:
+            lines = src.read().splitlines()
+    except (OSError, UnicodeError):
+        return None
+    v2_mounts, v1_mounts = _cgroupMounts()
+    avail = None
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _, ctrl, rel = parts
+        rel = rel.lstrip("/")
+        if ctrl == "":
+            for mount, mroot in v2_mounts:
+                for cur in _cgroupAncestors(mount, _cgroupRelative(rel, mroot)):
+                    lim = 0
+                    for name in ("memory.max", "memory.high"):
+                        lim = _minLimit(lim, _readLimit(os.path.join(cur, name)))
+                    if lim <= 0:
+                        continue
+                    use = _readNonNeg(os.path.join(cur, "memory.current"))
+                    if use is None:
+                        continue
+                    st = _readStatValues(
+                        os.path.join(cur, "memory.stat"), ("inactive_file", "slab_reclaimable")
+                    )
+                    reclaim = min(use, st.get("inactive_file", 0) + st.get("slab_reclaimable", 0))
+                    free = max(0, lim - (use - reclaim))
+                    avail = free if avail is None else min(avail, free)
+        elif "memory" in ctrl.split(","):
+            for mount, mroot in v1_mounts:
+                for cur in _cgroupAncestors(mount, _cgroupRelative(rel, mroot)):
+                    lim = _readLimit(os.path.join(cur, "memory.limit_in_bytes"))
+                    st = _readStatValues(
+                        os.path.join(cur, "memory.stat"),
+                        ("hierarchical_memory_limit", "total_inactive_file", "inactive_file"),
+                    )
+                    if "hierarchical_memory_limit" in st:
+                        lim = _minLimit(lim, st["hierarchical_memory_limit"])
+                    if lim <= 0:
+                        continue
+                    use = _readNonNeg(os.path.join(cur, "memory.usage_in_bytes"))
+                    if use is None:
+                        continue
+                    reclaim = min(use, st.get("total_inactive_file", st.get("inactive_file", 0)))
+                    free = max(0, lim - (use - reclaim))
+                    avail = free if avail is None else min(avail, free)
+    return avail
+
+
+### Query live available host or container memory at allocation boundaries
+def availableHostRamBytes():
+    if not sys.platform.startswith("linux"):
+        return None
+    avail = _procAvailableBytes()
+    cg = _cgroupAvailableBytes()
+    if cg is not None:
+        avail = cg if avail is None else min(avail, cg)
+    job = _jobRamBytes()
+    if job > 0:
+        rss = _procRssBytes()
+        if rss is not None:
+            free = max(0, job - rss)
+            avail = free if avail is None else min(avail, free)
+    cap = _hostRamBytes()
+    if avail is not None and cap > 0:
+        avail = min(avail, cap)
+    return avail
+
+
 ### Query available host or cgroup memory once for out-of-core page release
 def _hostRamBytes():
     global _HOST_RAM

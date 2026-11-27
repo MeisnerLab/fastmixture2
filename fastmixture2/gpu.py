@@ -4608,12 +4608,28 @@ def _deviceTiles(B, G, chunk):
             plink.mappedRelease(G, b, e)
 
 
+### Check live host memory headroom before locking optional pinned buffers
+def _hostPinnedOk(size, scope):
+    pin = None if scope is None else scope.get("pin")
+    if pin is not None and size <= defaults.GPU_TILE_BYTES and pin[0] >= size:
+        return True
+    avail = plink.availableHostRamBytes()
+    if avail is None:
+        return True
+    reclaim = 2 * pin[0] if pin is not None and size <= defaults.GPU_TILE_BYTES else 0
+    free = avail + reclaim
+    return 2 * size <= min(free // 2, max(0, free - defaults.GPU_MEMORY_RESERVE_BYTES))
+
+
 ### Allocate pinned host and device tile pairs
 def _prepareAsyncTiles(D, cache=True):
     cp, np = D["cp"], D["np"]
     B = D["B"]
     state = None if not cache or "fold" in D else _inputScope(cp, D.get("G_host"))
     scope = _CUDA_SCOPE.get()
+    if not _hostPinnedOk(B.nbytes, scope):
+        # Fall back to the direct buffer when host headroom is tight
+        return
     k_res = max(D["K"], 0 if scope is None else scope.get("max_k", 0))
     free, reserve = _deviceReserve(cp)
     work = _optimizerBytes(D["M"], D["N"], k_res, D["fixed"]) if cache else 0
@@ -5913,6 +5929,7 @@ def _optimizeRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed, gl=False):
         ts = perf_counter()
     startRun(run, L, fixed, bool(n_mixed), cuda=True)
     lap = perf_counter()
+    last_save = lap
     if not gl:
         ts = lap
     conv = False
@@ -6029,12 +6046,19 @@ def _optimizeRun(cp, np, G, P, Q, q_nrm, y, run, L0, fixed, gl=False):
                 break
 
         n = off + it
-        if save is not None and n % defaults.CHECKPOINT_INTERVAL == 0:
+        if save is not None and (
+            n % defaults.CHECKPOINT_INTERVAL == 0
+            or (
+                defaults.CHECKPOINT_SECONDS > 0
+                and perf_counter() - last_save >= defaults.CHECKPOINT_SECONDS
+            )
+        ):
             if not fixed:
                 p.get(out=P)
             q.get(out=Q)
             save(P, Q, L, n)
             last = n
+            last_save = perf_counter()
         if not quiet and (it == 1 or it % check == 0):
             now = perf_counter()
             printProgress(n, L, now - lap)

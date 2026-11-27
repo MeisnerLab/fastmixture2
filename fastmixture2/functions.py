@@ -605,7 +605,7 @@ def _updateSlabQ(
 
 
 ### Compute the memory-aware byte budget for sequential slab Q accumulators
-def _pairBudget(G, P, Q, fixed=False):
+def _pairBudget(G, P, Q, fixed=False, credit=0):
     data = G["data"]
     over_ram = plink.mappedExceedsRam(data, np=np)
     work = (
@@ -613,9 +613,23 @@ def _pairBudget(G, P, Q, fixed=False):
         + (0 if fixed else (3 + defaults.ZAL_DEPTH) * P.nbytes)
         + defaults.SQP_MARKER_WORKSPACE_BYTES
     )
+    avail = plink.availableHostRamBytes()
+    if avail is not None and credit > 0:
+        avail += credit
     return defaults.sqpPairWorkspaceBytes(
-        plink._hostRamBytes(), plink.layout(data)[2], work, over_ram
+        plink._hostRamBytes(), plink.layout(data)[2], work, over_ram, avail_ram=avail
     )
+
+
+### Resolve a phase-stable pair-statistics budget without mid-run resizing
+def _statePairLimit(S, G, P, Q, fixed=False):
+    if "pair_limit" in S:
+        lim = S["pair_limit"]
+        base = defaults.SQP_PAIR_WORKSPACE_BYTES
+        return min(lim, base) if base < (1 << 30) else lim
+    pair = S.get("pair")
+    credit = pair[0].nbytes + pair[1].nbytes if isinstance(pair, tuple) else 0
+    return _pairBudget(G, P, Q, fixed, credit=credit)
 
 
 ### Allocate or reuse sequential slab Q accumulators within the pair budget
@@ -675,7 +689,7 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
             and (stop > c or over_ram)
         ):
             pair = _slabAccumulators(
-                S, stop, Q.shape[1], _pairBudget(G, P, Q, S.get("fixed_p", False))
+                S, stop, Q.shape[1], _statePairLimit(S, G, P, Q, S.get("fixed_p", False))
             )
         slab_q = pair is not None and (not score or pair[0].shape[0] == stop)
         if slab_q:
@@ -911,7 +925,7 @@ def _sqpPair(G, P, Q, P1, P2, Q1, Q2, S, y=None):
         return False
     N, K = Q.shape
     stop = N - y.shape[0] if y is not None and y.ndim == 2 else N
-    pair = _slabAccumulators(S, stop, K, _pairBudget(G, P, Q, False))
+    pair = _slabAccumulators(S, stop, K, _statePairLimit(S, G, P, Q, False))
     if pair is None or pair[0].shape[0] != stop:
         return False
     gl, _, g, L, rows, kw = _sqpArgs(G, S, K)
@@ -1162,8 +1176,9 @@ def _optimizeRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False, gl=
     n_chunk = defaults.sqpSampleChunk(Q.shape[0], K, run.get("n_chunk"), mapped=mapped)
     over_ram = mapped and plink.mappedExceedsRam(G["data"], np=np)
     prefer_slab = mapped and (over_ram or Q.shape[0] > n_chunk)
+    pair_limit = _pairBudget(G, P, Q, fixed) if mapped else None
     slab_score = not prefer_slab or (
-        over_ram and K <= 16 and _pairBudget(G, P, Q, fixed) // max(1, 8 * (kp + K)) >= Q.shape[0]
+        over_ram and K <= 16 and pair_limit // max(1, 8 * (kp + K)) >= Q.shape[0]
     )
     S = sqpState(
         E,
@@ -1187,6 +1202,7 @@ def _optimizeRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False, gl=
         S["fixed_p"] = True
     if mapped:
         S["slab_q"] = True
+        S["pair_limit"] = pair_limit
     mixed = _cpuMixed(G, P, Q, n_it, off, subset)
     n_tail = defaults.GPU_SQP_EXACT_POLISH_ITERATIONS
     n_exact = 0 if subset else (n_tail if mixed else (0 if gl else 1))
@@ -1213,6 +1229,7 @@ def _optimizeRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False, gl=
         startRun(run, L, fixed, mixed=mixed)
         ts = time()
         lap = ts
+        last_save = ts
         conv = False
         it = 0
         exact = 0
@@ -1316,9 +1333,16 @@ def _optimizeRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False, gl=
                     break
 
             n = off + it
-            if save is not None and n % defaults.CHECKPOINT_INTERVAL == 0:
+            if save is not None and (
+                n % defaults.CHECKPOINT_INTERVAL == 0
+                or (
+                    defaults.CHECKPOINT_SECONDS > 0
+                    and time() - last_save >= defaults.CHECKPOINT_SECONDS
+                )
+            ):
                 save(P, Q, L, n)
                 last = n
+                last_save = time()
             if not quiet and (it == 1 or it % check == 0):
                 now = time()
                 printProgress(n, L, now - lap)

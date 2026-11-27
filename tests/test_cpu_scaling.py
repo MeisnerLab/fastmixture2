@@ -4,6 +4,7 @@ __author__ = "Jonas Meisner"
 
 import ctypes as ct
 import errno
+import io
 import mmap
 import os
 import re
@@ -3321,6 +3322,164 @@ class BlasTest(unittest.TestCase):
         ):
             self.assertTrue(functions._sqpPair(mapped, p, q, p1, p2, q1, q2, s))
         pair_fn.assert_called_once()
+
+    def test_live_host_headroom_phase_stability_and_time_checkpoint(self):
+        gib = 1 << 30
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # /proc/meminfo parsing prefers MemAvailable and falls back to MemFree+Buffers+Cached
+            mi1 = root / "meminfo1"
+            mi1.write_text("MemTotal: 16777216 kB\nMemFree: 1024 kB\nMemAvailable: 4194304 kB\n")
+            self.assertEqual(plink._procAvailableBytes(str(mi1)), 4 * gib)
+            mi2 = root / "meminfo2"
+            mi2.write_text("MemFree: 1048576 kB\nBuffers: 524288 kB\nCached: 524288 kB\n")
+            self.assertEqual(plink._procAvailableBytes(str(mi2)), 2 * gib)
+            st_p = root / "status"
+            st_p.write_text("Name:\tpython\nVmRSS:\t 2097152 kB\n")
+            self.assertEqual(plink._procRssBytes(str(st_p)), 2 * gib)
+            st_anon = root / "status_anon"
+            st_anon.write_text(
+                "VmRSS:\t 10485760 kB\nRssAnon:\t 1048576 kB\n"
+                "RssFile:\t 8388608 kB\nRssShmem:\t 1048576 kB\n"
+            )
+            self.assertEqual(plink._procRssBytes(str(st_anon)), 2 * gib)
+
+            # cgroup v2 live headroom credits reclaimable file/slab cache and preserves zero
+            cg2 = root / "cg2"
+            sub2 = cg2 / "job"
+            sub2.mkdir(parents=True)
+            (cg2 / "memory.max").write_text("max\n")
+            (sub2 / "memory.max").write_text(f"{16 * gib}\n")
+            (sub2 / "memory.high").write_text(f"{12 * gib}\n")
+            (sub2 / "memory.current").write_text(f"{10 * gib}\n")
+            (sub2 / "memory.stat").write_text(
+                f"anon {6 * gib}\ninactive_file {3 * gib}\nslab_reclaimable {gib}\n"
+            )
+            orig_open = open
+
+            def _open_cg2(pth, *a, **kw):
+                if pth == "/proc/self/cgroup":
+                    return io.StringIO("0::/job\n")
+                return orig_open(pth, *a, **kw)
+
+            with (
+                patch.object(plink.sys, "platform", "linux"),
+                patch("builtins.open", side_effect=_open_cg2),
+                patch.object(plink, "_cgroupMounts", return_value=([(str(cg2), "")], [])),
+            ):
+                self.assertEqual(plink._cgroupAvailableBytes(), 6 * gib)
+                (sub2 / "memory.current").write_text(f"{13 * gib}\n")
+                (sub2 / "memory.stat").write_text("inactive_file 0\n")
+                self.assertEqual(plink._cgroupAvailableBytes(), 0)
+
+            # cgroup v1 live headroom handles hierarchical limits and total_inactive_file
+            cg1 = root / "cg1"
+            sub1 = cg1 / "slice"
+            sub1.mkdir(parents=True)
+            (sub1 / "memory.limit_in_bytes").write_text(f"{10 * gib}\n")
+            (sub1 / "memory.usage_in_bytes").write_text(f"{7 * gib}\n")
+            (sub1 / "memory.stat").write_text(
+                f"hierarchical_memory_limit {8 * gib}\ntotal_inactive_file {2 * gib}\n"
+            )
+
+            def _open_cg1(pth, *a, **kw):
+                if pth == "/proc/self/cgroup":
+                    return io.StringIO("4:memory:/slice\n")
+                return orig_open(pth, *a, **kw)
+
+            with (
+                patch.object(plink.sys, "platform", "linux"),
+                patch("builtins.open", side_effect=_open_cg1),
+                patch.object(plink, "_cgroupMounts", return_value=([], [(str(cg1), "")])),
+            ):
+                self.assertEqual(plink._cgroupAvailableBytes(), 3 * gib)
+
+            # availableHostRamBytes takes the tightest live bound on Linux and None on macOS
+            with (
+                patch.object(plink.sys, "platform", "linux"),
+                patch.object(plink, "_procAvailableBytes", return_value=10 * gib),
+                patch.object(plink, "_cgroupAvailableBytes", return_value=5 * gib),
+                patch.object(plink, "_jobRamBytes", return_value=6 * gib),
+                patch.object(plink, "_procRssBytes", return_value=2 * gib),
+                patch.object(plink, "_hostRamBytes", return_value=16 * gib),
+            ):
+                self.assertEqual(plink.availableHostRamBytes(), 4 * gib)
+            with patch.object(plink.sys, "platform", "darwin"):
+                self.assertIsNone(plink.availableHostRamBytes())
+
+        # sqpPairWorkspaceBytes adapts to live memory pressure and protects cached BEDs
+        self.assertEqual(
+            defaults.sqpPairWorkspaceBytes(128 * gib, 90 * gib, gib // 2, True, avail_ram=8 * gib),
+            4 * gib,
+        )
+        self.assertEqual(
+            defaults.sqpPairWorkspaceBytes(
+                128 * gib, 90 * gib, gib // 2, True, avail_ram=gib + gib // 2
+            ),
+            768 << 20,
+        )
+        self.assertEqual(
+            defaults.sqpPairWorkspaceBytes(
+                128 * gib, 90 * gib, gib // 2, True, avail_ram=400 << 20
+            ),
+            0,
+        )
+        self.assertEqual(
+            defaults.sqpPairWorkspaceBytes(64 * gib, 30 * gib, gib // 2, False, avail_ram=34 * gib),
+            2 * gib,
+        )
+        self.assertEqual(
+            defaults.sqpPairWorkspaceBytes(
+                64 * gib, 30 * gib, gib // 2, False, avail_ram=30 * gib + (256 << 20)
+            ),
+            0,
+        )
+
+        # _optimizeRun fixes pair_limit at phase entry so live fluctuations never resize mid-run
+        m, n, k = 128, 120, 5
+        g, p0, q0, _ = makeEmFixture("packed", m, n, k)
+        q_nrm = 2.0 * np.sum(_unpack(g) != 9, axis=0).astype(np.float64)
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = readonlyMemmap(g["data"], tmp)
+            try:
+                panel = kernels.packedGenotypes(raw, n, mapped=True)
+                budget_calls = []
+
+                def _changing_budget(*a, **kw):
+                    budget_calls.append(len(budget_calls))
+                    return 1 << 30 if len(budget_calls) == 1 else 1
+
+                run = {"iter": 3, "tole": 0.0, "check": 10, "n_chunk": 64, "quiet": True}
+                with (
+                    patch.object(plink, "mappedExceedsRam", return_value=False),
+                    patch.object(functions, "_pairBudget", side_effect=_changing_budget),
+                ):
+                    functions._optimizeRun(panel, p0.copy(), q0.copy(), q_nrm, None, run)
+                self.assertEqual(len(budget_calls), 1)
+            finally:
+                raw._mmap.close()
+
+        # Elapsed-time checkpoints fire at accepted-state boundaries alongside CHECKPOINT_INTERVAL
+        saved_iters = []
+        clock = iter([0.0, 5.0, 12.0, 12.0, 15.0, 25.0, 25.0, 30.0])
+
+        def _fake_time():
+            return next(clock, 30.0)
+
+        run_t = {
+            "iter": 4,
+            "tole": 0.0,
+            "check": 99,
+            "quiet": True,
+            "save": lambda _p, _q, _l, it: saved_iters.append(it),
+        }
+        with (
+            patch.object(defaults, "CHECKPOINT_INTERVAL", 100),
+            patch.object(defaults, "CHECKPOINT_SECONDS", 10.0),
+            patch.object(functions, "time", side_effect=_fake_time),
+        ):
+            functions._optimizeRun(g, p0.copy(), q0.copy(), q_nrm, None, run_t)
+        self.assertEqual(saved_iters, [0, 2, 4])
 
 
 if __name__ == "__main__":
