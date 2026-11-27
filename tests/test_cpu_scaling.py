@@ -2963,6 +2963,365 @@ class BlasTest(unittest.TestCase):
             self.assertEqual(seen_t["tiles"], 1)
             np.testing.assert_array_equal(q_out_bs, q_bs)
 
+    def test_update_slab_q_scored_matches_reference_and_nonfinite(self):
+        m, n, k = 193, 137, 5
+        kp = k * (k + 1) // 2
+        g, p, q, _ = makeEmFixture("packed", m, n, k)
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = readonlyMemmap(g["data"], tmp)
+            part = plink.packedFiles((raw[:97], raw[97:]))
+            panels = (
+                ("single", kernels.packedGenotypes(raw, n, mapped=True), raw, None, raw),
+                (
+                    "part",
+                    kernels.packedGenotypes(part, n, mapped=True),
+                    raw[:0],
+                    part["rows"],
+                    part,
+                ),
+            )
+            basis = functions.simplexBasis(k)
+            for nt in (1, 2):
+                with threadLimit(nt):
+                    for name, panel, g_arg, rows, owner in panels:
+                        for fold in (-1, 1):
+                            folds = 3 if fold >= 0 else 1
+                            view = kernels.foldView(panel, fold, folds, 71) if fold >= 0 else panel
+                            ll_ref = kernels.loglikeMissing(view, p, q)
+                            for mixed, work_score in ((False, True), (True, True), (True, False)):
+                                pool_ref, work_ref = sqp.blasWorkspace(
+                                    k, m, n, fixed=True, score=True
+                                )
+                                pool, work = sqp.blasWorkspace(
+                                    k, m, n, fixed=True, score=work_score
+                                )
+                                q_ref = np.empty_like(q)
+                                q_got = np.empty_like(q)
+                                hq = np.empty((n, kp))
+                                gq = np.empty((n, k))
+                                cache = {}
+                                with kernels.serialBlas(pool_ref):
+                                    ll_blas = sqp.updateBlas(
+                                        g_arg,
+                                        None,
+                                        p,
+                                        q,
+                                        q_ref,
+                                        None,
+                                        None,
+                                        basis,
+                                        work_ref,
+                                        True,
+                                        False,
+                                        n,
+                                        fold=fold,
+                                        folds=folds,
+                                        seed=71 if fold >= 0 else 0,
+                                        score=True,
+                                        rows=rows,
+                                        mixed=mixed,
+                                    )
+                                with kernels.serialBlas(pool):
+                                    ll_slab = sqp.updateSlabQ(
+                                        g_arg,
+                                        None,
+                                        p,
+                                        q,
+                                        q_got,
+                                        hq,
+                                        gq,
+                                        basis,
+                                        work,
+                                        False,
+                                        n,
+                                        fold=fold,
+                                        folds=folds,
+                                        seed=71 if fold >= 0 else 0,
+                                        rows=rows,
+                                        mixed=mixed,
+                                        slab=64,
+                                        release=True,
+                                        owner=owner,
+                                        cache=cache,
+                                        score=True,
+                                    )
+                                with self.subTest(
+                                    nt=nt, panel=name, fold=fold, mixed=mixed, ws=work_score
+                                ):
+                                    if nt == 1 and mixed and not work_score:
+                                        self.assertIn("single", cache)
+                                    np.testing.assert_allclose(
+                                        ll_slab, ll_ref, rtol=1e-12, atol=2e-8
+                                    )
+                                    np.testing.assert_allclose(
+                                        ll_slab, ll_blas, rtol=1e-12, atol=2e-8
+                                    )
+                                    tol = 2e-5 if mixed else 2e-11
+                                    np.testing.assert_allclose(q_got, q_ref, rtol=tol, atol=tol)
+
+            # Empty marker panel returns 0.0, tight limit falls back cleanly, non-finite propagates
+            with threadLimit(1):
+                pool, work = sqp.blasWorkspace(k, m, n, fixed=True, score=False)
+                hq, gq, q_out = np.empty((n, kp)), np.empty((n, k)), np.empty_like(q)
+                with kernels.serialBlas(pool):
+                    ll_lim = sqp.updateSlabQ(
+                        raw,
+                        None,
+                        p,
+                        q,
+                        q_out,
+                        hq,
+                        gq,
+                        basis,
+                        work,
+                        False,
+                        n,
+                        limit=1,
+                        mixed=True,
+                        slab=64,
+                        score=True,
+                    )
+                    np.testing.assert_allclose(
+                        ll_lim, kernels.loglikeMissing(panels[0][1], p, q), rtol=1e-12, atol=2e-8
+                    )
+                    ll_zero = sqp.updateSlabQ(
+                        raw[:0], None, p[:0], q, q_out, hq, gq, basis, work, False, n, score=True
+                    )
+                    self.assertEqual(ll_zero, 0.0)
+                    raw_nf = np.array(raw, copy=True)
+                    raw_nf[0] = 0  # All hom-alt (geno=2) so h=0 produces -inf without 0*log(0)
+                    p_inf = p.copy()
+                    p_inf[0] = 0.0
+                    ll_inf = sqp.updateSlabQ(
+                        raw_nf,
+                        None,
+                        p_inf,
+                        q,
+                        q_out,
+                        hq,
+                        gq,
+                        basis,
+                        work,
+                        False,
+                        n,
+                        slab=64,
+                        score=True,
+                    )
+                    self.assertTrue(np.isneginf(ll_inf))
+                    p_nan = p_inf.copy()
+                    p_nan[100, 0] = np.nan
+                    ll_nan = sqp.updateSlabQ(
+                        raw_nf,
+                        None,
+                        p_nan,
+                        q,
+                        q_out,
+                        hq,
+                        gq,
+                        basis,
+                        work,
+                        False,
+                        n,
+                        slab=64,
+                        score=True,
+                    )
+                    self.assertTrue(np.isnan(ll_nan))
+                    with self.assertRaises(ValueError):
+                        sqp.updateSlabQ(
+                            None,
+                            np.full((4, n, 3), 1 / 3, dtype=np.float32),
+                            p[:4],
+                            q,
+                            q_out,
+                            hq,
+                            gq,
+                            basis,
+                            work,
+                            True,
+                            n,
+                            score=True,
+                        )
+            raw._mmap.close()
+
+    def test_out_of_core_slab_scoring_reuse_and_gating(self):
+        m, n, k = 160, 140, 5
+        g, p0, q0, _ = makeEmFixture("packed", m, n, k)
+        q_nrm = 2.0 * np.sum(_unpack(g) != 9, axis=0).astype(np.float64)
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = readonlyMemmap(g["data"], tmp)
+            try:
+                panel = kernels.packedGenotypes(raw, n, mapped=True)
+                run = {"iter": 5, "tole": 0.0, "check": 10, "n_chunk": 64, "quiet": True}
+
+                # Out-of-core mapped K<=16 uses scored slab Q and matches unscored optimization
+                for fixed in (False, True):
+                    p_ref, q_ref = p0.copy(), q0.copy()
+                    p_got, q_got = p0.copy(), q0.copy()
+                    orig_state = functions.sqpState
+
+                    def _no_score(*a, **kw):
+                        kw["score"] = False
+                        return orig_state(*a, **kw)
+
+                    with (
+                        patch.object(plink, "mappedExceedsRam", return_value=True),
+                        patch.object(functions, "sqpState", side_effect=_no_score),
+                    ):
+                        r_ref = functions._optimizeRun(
+                            panel, p_ref, q_ref, q_nrm, None, run, fixed=fixed
+                        )
+                    scored_calls = []
+                    orig_slab = sqp.updateSlabQ
+
+                    def _track_slab(*a, **kw):
+                        scored_calls.append(bool(kw.get("score", False)))
+                        return orig_slab(*a, **kw)
+
+                    with (
+                        patch.object(plink, "mappedExceedsRam", return_value=True),
+                        patch.object(sqp, "updateSlabQ", side_effect=_track_slab),
+                    ):
+                        r_got = functions._optimizeRun(
+                            panel, p_got, q_got, q_nrm, None, run, fixed=fixed
+                        )
+                    with self.subTest(over_ram=True, fixed=fixed):
+                        self.assertGreater(sum(scored_calls), 0)
+                        np.testing.assert_allclose(
+                            r_got["like"], r_ref["like"], rtol=1e-10, atol=1e-7
+                        )
+                        np.testing.assert_allclose(q_got, q_ref, rtol=1e-8, atol=1e-8)
+                        if not fixed:
+                            np.testing.assert_allclose(p_got, p_ref, rtol=1e-8, atol=1e-8)
+
+                # Page-cached slab runs, K>16, and multi-batch budgets disable slab scoring
+                for tag, over_ram, k_case, pair_cap in (
+                    ("page_cached", False, 5, None),
+                    ("high_k", True, 17, None),
+                    ("multi_batch", True, 5, 8 * 50 * (5 * 6 // 2 + 5)),
+                ):
+                    g_c, p_c, q_c, _ = makeEmFixture("packed", m, n, k_case)
+                    qn_c = 2.0 * np.sum(_unpack(g_c) != 9, axis=0).astype(np.float64)
+                    raw_c = readonlyMemmap(g_c["data"], tmp, name=f"gate_{tag}.npy")
+                    try:
+                        panel_c = kernels.packedGenotypes(raw_c, n, mapped=True)
+                        seen = []
+                        orig_slab = sqp.updateSlabQ
+
+                        def _track(*a, **kw):
+                            seen.append(bool(kw.get("score", False)))
+                            return orig_slab(*a, **kw)
+
+                        with (
+                            patch.object(plink, "mappedExceedsRam", return_value=over_ram),
+                            patch.object(sqp, "updateSlabQ", side_effect=_track),
+                        ):
+                            if pair_cap is not None:
+                                with patch.object(functions, "_pairBudget", return_value=pair_cap):
+                                    functions._optimizeRun(
+                                        panel_c, p_c, q_c, qn_c, None, run, fixed=False
+                                    )
+                            else:
+                                functions._optimizeRun(
+                                    panel_c, p_c, q_c, qn_c, None, run, fixed=False
+                                )
+                        with self.subTest(gate=tag):
+                            self.assertFalse(any(seen))
+                    finally:
+                        raw_c._mmap.close()
+
+                # Direct sqpMap(..., score=True) skips multi-batch slab Q when batch < stop
+                s_mb = functions.sqpState(
+                    p0[:0], q0, fixed=True, mapped=True, score=True, stats=False
+                )
+                s_mb["slab_q"] = True
+                s_mb["fixed_p"] = True
+                q_mb = np.empty_like(q0)
+                half_budget = 8 * (n // 2) * (k * (k + 1) // 2 + k)
+                with (
+                    patch.object(plink, "mappedExceedsRam", return_value=True),
+                    patch.object(functions, "_pairBudget", return_value=half_budget),
+                    patch.object(
+                        sqp,
+                        "updateSlabQ",
+                        side_effect=AssertionError("Unexpected multi-batch score"),
+                    ),
+                ):
+                    ll_mb = functions.sqpMap(panel, p0, q0, None, q_mb, s_mb, score=True)
+                np.testing.assert_allclose(
+                    ll_mb, kernels.loglikeMissing(panel, p0, q0), rtol=1e-12, atol=2e-8
+                )
+            finally:
+                raw._mmap.close()
+
+    def test_adaptive_pair_budget_and_memory_fallback(self):
+        gib = 1 << 30
+        # Baseline fallback on unknown or small RAM
+        self.assertEqual(defaults.sqpPairWorkspaceBytes(0, 10 * gib, gib, True), gib)
+        self.assertEqual(defaults.sqpPairWorkspaceBytes(4 * gib, 3 * gib, gib // 2, True), gib)
+
+        # Out-of-core high RAM scales up to SQP_PAIR_MAX_BYTES
+        self.assertEqual(
+            defaults.sqpPairWorkspaceBytes(128 * gib, 90 * gib, gib // 2, True),
+            defaults.SQP_PAIR_MAX_BYTES,
+        )
+        # Page-cached high RAM grows only within free headroom above BED + work + 25% OS reserve
+        self.assertEqual(
+            defaults.sqpPairWorkspaceBytes(64 * gib, 20 * gib, gib // 2, False),
+            defaults.SQP_PAIR_MAX_BYTES,
+        )
+        # Page-cached tight RAM keeps baseline 1 GiB so the BED stays in page cache
+        self.assertEqual(
+            defaults.sqpPairWorkspaceBytes(16 * gib, 7 * gib + gib // 2, 3 * gib + gib // 2, False),
+            gib,
+        )
+        # Explicit lowered SQP_PAIR_WORKSPACE_BYTES override is never grown upward
+        with patch.object(defaults, "SQP_PAIR_WORKSPACE_BYTES", 64 << 20):
+            self.assertEqual(defaults.sqpPairWorkspaceBytes(128 * gib, gib, 0, True), 64 << 20)
+
+        # _slabAccumulators falls back from adaptive limit to baseline on MemoryError
+        k = 10
+        kp = k * (k + 1) // 2
+        row = 8 * (kp + k)
+        orig_empty = np.empty
+        calls = []
+
+        def _fail_large(shape, *a, **kw):
+            calls.append(shape)
+            if isinstance(shape, tuple) and shape[0] > 40:
+                raise MemoryError("simulated")
+            return orig_empty(shape, *a, **kw)
+
+        s_fb = {}
+        with (
+            patch.object(defaults, "SQP_PAIR_WORKSPACE_BYTES", 40 * row),
+            patch.object(np, "empty", side_effect=_fail_large),
+        ):
+            pair = functions._slabAccumulators(s_fb, 100, k, limit=100 * row)
+        self.assertIsNotNone(pair)
+        self.assertEqual(pair[0].shape, (40, kp))
+        self.assertEqual(calls[0], (100, kp))
+
+        # Double MemoryError returns None cleanly
+        s_none = {}
+        with (
+            patch.object(defaults, "SQP_PAIR_WORKSPACE_BYTES", 40 * row),
+            patch.object(np, "empty", side_effect=MemoryError("simulated")),
+        ):
+            self.assertIsNone(functions._slabAccumulators(s_none, 100, k, limit=100 * row))
+
+        # Adaptive budget enables single-pass _sqpPair when RAM supports more than the 1 GiB floor
+        g, p, q, _ = makeEmFixture("packed", 128, 120, 8)
+        mapped = {**g, "mapped": True}
+        s = functions.sqpState(p, q, 64, 64)
+        p1, p2, q1, q2 = np.empty_like(p), np.empty_like(p), np.empty_like(q), np.empty_like(q)
+        need = 8 * q.shape[0] * (8 * 9 // 2 + 8)
+        with (
+            patch.object(functions, "_pairBudget", return_value=need),
+            patch.object(sqp, "updatePairBlas", wraps=sqp.updatePairBlas) as pair_fn,
+        ):
+            self.assertTrue(functions._sqpPair(mapped, p, q, p1, p2, q1, q2, s))
+        pair_fn.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

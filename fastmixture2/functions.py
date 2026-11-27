@@ -579,8 +579,10 @@ def _reuseScoredQ(G, P, Q, Q_out, S, mask, allow=True):
 
 
 ### Update Q in sequential marker slabs using shared accumulators
-def _updateSlabQ(g, L, P, Q, Q_out, pair, S, gl, N, rows, kw, release=False, n0=0, owner=None):
-    sqp.updateSlabQ(
+def _updateSlabQ(
+    g, L, P, Q, Q_out, pair, S, gl, N, rows, kw, release=False, n0=0, owner=None, score=False
+):
+    return sqp.updateSlabQ(
         g,
         L,
         P,
@@ -597,16 +599,34 @@ def _updateSlabQ(g, L, P, Q, Q_out, pair, S, gl, N, rows, kw, release=False, n0=
         n0=n0,
         owner=owner,
         cache=S.get("cache"),
+        score=score,
         **{**kw, "limit": defaults.SQP_MARKER_WORKSPACE_BYTES},
     )
 
 
+### Compute the memory-aware byte budget for sequential slab Q accumulators
+def _pairBudget(G, P, Q, fixed=False):
+    data = G["data"]
+    over_ram = plink.mappedExceedsRam(data, np=np)
+    work = (
+        (4 + defaults.ZAL_DEPTH) * Q.nbytes
+        + (0 if fixed else (3 + defaults.ZAL_DEPTH) * P.nbytes)
+        + defaults.SQP_MARKER_WORKSPACE_BYTES
+    )
+    return defaults.sqpPairWorkspaceBytes(
+        plink._hostRamBytes(), plink.layout(data)[2], work, over_ram
+    )
+
+
 ### Allocate or reuse sequential slab Q accumulators within the pair budget
-def _slabAccumulators(S, stop, K):
+def _slabAccumulators(S, stop, K, limit=None):
     kp = K * (K + 1) // 2
     if stop <= 0:
         return None
-    batch = min(stop, defaults.SQP_PAIR_WORKSPACE_BYTES // max(1, 8 * (kp + K)))
+    row = max(1, 8 * (kp + K))
+    base = defaults.SQP_PAIR_WORKSPACE_BYTES
+    budget = base if limit is None else limit
+    batch = min(stop, budget // row)
     if batch < 1:
         return None
     pair = S.get("pair", False)
@@ -614,7 +634,14 @@ def _slabAccumulators(S, stop, K):
         try:
             pair = np.empty((batch, kp)), np.empty((batch, K))
         except MemoryError:
-            pair = None
+            fallback = min(stop, base // row)
+            if 1 <= fallback < batch:
+                try:
+                    pair = np.empty((fallback, kp)), np.empty((fallback, K))
+                except MemoryError:
+                    pair = None
+            else:
+                pair = None
         S["pair"] = pair
     return pair
 
@@ -638,16 +665,19 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
         c = S["n"]
         split = S.get("split", True)
         over_ram = G.get("mapped", False) and plink.mappedExceedsRam(G["data"], np=np)
-        slab_q = (
+        pair = None
+        if (
             not reuse
-            and not score
             and S.get("slab_q", False)
             and G.get("mapped", False)
             and markers is None
             and weights is None
             and (stop > c or over_ram)
-            and (pair := _slabAccumulators(S, stop, Q.shape[1])) is not None
-        )
+        ):
+            pair = _slabAccumulators(
+                S, stop, Q.shape[1], _pairBudget(G, P, Q, S.get("fixed_p", False))
+            )
+        slab_q = pair is not None and (not score or pair[0].shape[0] == stop)
         if slab_q:
             release = over_ram
             batch = pair[0].shape[0]
@@ -655,7 +685,7 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
                 for b in range(0, stop, batch):
                     e = min(b + batch, stop)
                     m = e - b
-                    _updateSlabQ(
+                    z = _updateSlabQ(
                         g,
                         L,
                         P,
@@ -670,7 +700,10 @@ def sqpMap(G, P, Q, P_out, Q_out, S, y=None, markers=None, weights=None, score=F
                         release=release,
                         n0=b,
                         owner=G["data"],
+                        score=score,
                     )
+                    if score:
+                        ll += z
         elif not reuse:
             hint = stop > c
             mapped = (
@@ -878,7 +911,7 @@ def _sqpPair(G, P, Q, P1, P2, Q1, Q2, S, y=None):
         return False
     N, K = Q.shape
     stop = N - y.shape[0] if y is not None and y.ndim == 2 else N
-    pair = _slabAccumulators(S, stop, K)
+    pair = _slabAccumulators(S, stop, K, _pairBudget(G, P, Q, False))
     if pair is None or pair[0].shape[0] != stop:
         return False
     gl, _, g, L, rows, kw = _sqpArgs(G, S, K)
@@ -1125,8 +1158,13 @@ def _optimizeRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False, gl=
 
     mapped = kernels.isMemoryMapped(G)
     K = Q.shape[1]
+    kp = K * (K + 1) // 2
     n_chunk = defaults.sqpSampleChunk(Q.shape[0], K, run.get("n_chunk"), mapped=mapped)
-    prefer_slab = mapped and (plink.mappedExceedsRam(G["data"], np=np) or Q.shape[0] > n_chunk)
+    over_ram = mapped and plink.mappedExceedsRam(G["data"], np=np)
+    prefer_slab = mapped and (over_ram or Q.shape[0] > n_chunk)
+    slab_score = not prefer_slab or (
+        over_ram and K <= 16 and _pairBudget(G, P, Q, fixed) // max(1, 8 * (kp + K)) >= Q.shape[0]
+    )
     S = sqpState(
         E,
         Q,
@@ -1137,7 +1175,7 @@ def _optimizeRun(G, P, Q, q_nrm, y, run, L0=None, fixed=False, subset=False, gl=
         score=(
             not gl
             and y is None
-            and not prefer_slab
+            and slab_score
             and K < 64
             and Q.nbytes <= defaults.SQP_MARKER_WORKSPACE_BYTES
         ),

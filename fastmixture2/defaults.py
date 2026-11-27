@@ -57,6 +57,7 @@ SQP_MARKER_CHUNK = 65_536
 SQP_SAMPLE_CHUNK = 4_096
 SQP_MARKER_WORKSPACE_BYTES = 512 << 20
 SQP_PAIR_WORKSPACE_BYTES = 1 << 30
+SQP_PAIR_MAX_BYTES = 8 << 30
 SQP_SAMPLE_WORKSPACE_BYTES = 4 << 30
 SQP_BLAS_WORKSPACE_BYTES = 64 << 20
 CPU_READAHEAD_BYTES = 64 << 20
@@ -113,6 +114,17 @@ def sqpSampleChunk(N, K, chunk=None, mapped=False):
         chunk = 16_384 if K <= (32 if mapped else 16) else SQP_SAMPLE_CHUNK
     n = max(1, SQP_SAMPLE_WORKSPACE_BYTES // (8 * K * (K + 1)))
     return min(N, chunk, n)
+
+
+### Adapt the CPU pair-statistics budget to available host memory
+def sqpPairWorkspaceBytes(ram=0, data_bytes=0, work_bytes=0, over_ram=False):
+    base = SQP_PAIR_WORKSPACE_BYTES
+    cap = SQP_PAIR_MAX_BYTES
+    if base <= 0 or ram <= 0 or cap <= base or base < (1 << 30):
+        return max(0, base)
+    share = ram // 4
+    avail = share - work_bytes if over_ram else min(share, (3 * ram) // 4 - data_bytes - work_bytes)
+    return min(cap, max(base, avail))
 
 
 ### Bound the CUDA tile size

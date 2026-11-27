@@ -2477,7 +2477,7 @@ def updateBlas(
 
 
 ### Accumulate sequential marker slabs for paired P1/Q2 or Q-only updates
-cdef void _updateSlabBlas(
+cdef f64 _updateSlabBlas(
         const u8[:, ::1] G, const f32[:, :, ::1] L,
         const f64[:, ::1] P, const f64[:, ::1] Q1,
         f64[:, ::1] P1, f64[:, ::1] Q2,
@@ -2486,8 +2486,8 @@ cdef void _updateSlabBlas(
         Py_ssize_t fold, Py_ssize_t folds, uint64_t seed, f64 radius,
         const uintptr_t[::1] rows, Py_ssize_t limit,
         bint mixed, int slab, bint update_p, bint release=False,
-        Py_ssize_t n0=0, object owner=None, object cache=None
-    ) except *:
+        Py_ssize_t n0=0, object owner=None, object cache=None, bint score=False
+    ) except? -1.0:
     cdef:
         int M = P.shape[0], N = Q1.shape[0], stop = Q2.shape[0]
         int K = Q1.shape[1], kp = K * (K + 1) // 2
@@ -2495,17 +2495,21 @@ cdef void _updateSlabBlas(
         int nt = min(work.shape[0], omp.omp_get_max_threads())
         int nq_p, nq_q, slabs, s, b, e, nxt, nm, mode = 0, cap_rows
         int pre, blk, row, j0, jm, i0, ni, idx, ib, jb, k, c
+        int n_nan = 0, n_ninf = 0, n_pinf = 0, b_nan, b_ninf, b_pinf, tag
         Py_ssize_t width = 2 * tj * ti + ti * kp + tj * (kp + K) + tj * K
-        Py_ssize_t used = 0, free_dbl, qp_stride = 0
+        Py_ssize_t used = 0, free_dbl, qp_stride = 0, need, avail
         Py_ssize_t row_bytes, cap_bytes
+        f64 total = 0.0, ll, val
         const u8* raw_ptr = NULL
         const uintptr_t* row_ptr = NULL
+        f32[:, ::1] single = None
         f32[:, ::1] q32_arr = None
         f32[:, ::1] prod32_q = None
         f32[:, ::1] p32_slab = None
         f32[:, ::1] prod32_p = None
         f64[:, ::1] prod_q = None
         f64[:, ::1] prod_p = None
+        f64[::1] parts = None
         f64[::1] qp_arr = None
         f32* q32_ptr = NULL
         f32* z32_q_ptr = NULL
@@ -2518,6 +2522,8 @@ cdef void _updateSlabBlas(
         f64* t = NULL
         f64* w = NULL
         f64* z = NULL
+        f64* v = NULL
+        f64* logs = NULL
         f64* hp = NULL
         f64* gp = NULL
         f64* pb = NULL
@@ -2528,6 +2534,8 @@ cdef void _updateSlabBlas(
         const f64* p_src = NULL
     if _blas.d32 == NULL and _blas.d64 == NULL:
         raise RuntimeError("Create the BLAS workspace before updating statistics")
+    if score and (gl or update_p):
+        raise ValueError("Scored slab updates require called genotypes and Q updates")
     if (not 1 <= K <= K_MAX or nt < 1
             or stop < 1 or stop > N or Q2.shape[1] != K
             or hq.shape[0] != stop or hq.shape[1] != kp
@@ -2538,7 +2546,9 @@ cdef void _updateSlabBlas(
             raise ValueError("Invalid paired BLAS workspace")
     else:
         ti = _sampleTile(stop, nt)
-        width = 2 * tj * ti + tj * kp + ti * (kp + K) + tj * K
+        if K >= 64:
+            ti = min(ti, 32)
+        width = 2 * tj * ti + tj * kp + max(3 * ti if score else 0, ti * (kp + K) + tj * K)
         if work.shape[1] < width:
             raise ValueError("Invalid paired BLAS workspace")
     row_bytes = 12 * <Py_ssize_t>samples if gl else (<Py_ssize_t>samples + 3) // 4
@@ -2546,7 +2556,7 @@ cdef void _updateSlabBlas(
     if update_p and slab <= 0 and M > 0 and nt > 1:
         while tj > 16 and (cap_bytes // max(1, row_bytes)) // tj < nt:
             tj //= 2
-    ti_q = ti if (update_p and stop >= ti * nt) else _sampleTile(stop, nt)
+    ti_q = ti if not update_p else (ti if stop >= ti * nt else _sampleTile(stop, nt))
     if K >= 64:
         ti_q = min(ti_q, 32)
     nq_p = (<Py_ssize_t>N + ti - 1) // ti
@@ -2595,12 +2605,28 @@ cdef void _updateSlabBlas(
         if update_p
         else <Py_ssize_t>work.shape[1]
     )
-
+    if score and slabs > 0:
+        import numpy as np
+        parts = _cacheBuf(cache, "parts", (nq_q,), np.float64)
+    if slabs > 0 and mixed and score:
+        need = 2 * <Py_ssize_t>tj * ti_q + <Py_ssize_t>tj * K + <Py_ssize_t>(tj + ti_q) * kp
+        avail = 2 * (free_dbl - 2 * <Py_ssize_t>tj * ti_q)
+        if need > avail:
+            if used + 4 * <Py_ssize_t>nt * need <= limit:
+                import numpy as np
+                try:
+                    single = _cacheBuf(cache, "single", (nt, need), np.float32)
+                except MemoryError:
+                    pass
+                else:
+                    used += 4 * <Py_ssize_t>nt * need
+            mixed = single is not None
     if slabs > 0 and mixed:
         p32_slab, prod32_p, used = _allocCache32(slab, K, kp, used, limit, True, cache, "sp")
-        q32_arr, prod32_q, used = _allocCache32(
-            N if update_p else stop, K, kp, used, limit, update_p, cache, "sq"
-        )
+        if not score:
+            q32_arr, prod32_q, used = _allocCache32(
+                N if update_p else stop, K, kp, used, limit, update_p, cache, "sq"
+            )
         if q32_arr is not None:
             q32_ptr = &q32_arr[0, 0]
         if prod32_q is not None:
@@ -2654,12 +2680,24 @@ cdef void _updateSlabBlas(
                 hp = t + free_dbl
                 gp = hp + tj * kp
                 pb = gp + tj * K
+            if score:
+                v = z + tj * kp
+                logs = v + 2 * ti_q
             if mixed:
-                t32 = <f32*>t
-                w32 = t32 + tj * ti
-                tail = <f32*>w
-                if update_p:
-                    p_blk = <f32*>pb
+                if single is not None:
+                    t32 = &single[omp.omp_get_thread_num(), 0]
+                    w32 = t32 + tj * ti_q
+                    tail = w32 + tj * ti_q
+                elif score:
+                    t32 = <f32*>(t + 2 * tj * ti_q)
+                    w32 = t32 + tj * ti_q
+                    tail = w32 + tj * ti_q
+                else:
+                    t32 = <f32*>t
+                    w32 = t32 + tj * ti
+                    tail = <f32*>w
+                    if update_p:
+                        p_blk = <f32*>pb
             for s in range(slabs):
                 b = s * slab
                 e = b + min(slab, M - b)
@@ -2718,6 +2756,16 @@ cdef void _updateSlabBlas(
                         )
                     fm_barrier()
                 for blk in prange(nq_q, schedule="dynamic", chunksize=1):
+                    ll = 0.0
+                    b_nan = b_ninf = b_pinf = 0
+                    if score and s > 0:
+                        tag = fm_nonfinite_tag(parts[blk])
+                        if tag:
+                            b_nan = (tag >> 2) & 1
+                            b_ninf = tag & 1
+                            b_pinf = (tag >> 1) & 1
+                        else:
+                            ll = parts[blk]
                     i0 = blk * ti_q
                     ni = min(ti_q, stop - i0)
                     hp_q = &hq[i0, 0]
@@ -2729,14 +2777,28 @@ cdef void _updateSlabBlas(
                             p_src = &P1[j0, 0]
                         else:
                             p_src = &P[j0, 0]
-                        _accumulateTile(
+                        val = _accumulateTile(
                             G, L, rows, p_src, &Q1[i0, 0],
                             p32_p_ptr + <Py_ssize_t>(j0 - b) * K if p32_p_ptr != NULL else NULL,
                             q32_ptr + <Py_ssize_t>i0 * K if q32_ptr != NULL else NULL,
                             z32_p_ptr + <Py_ssize_t>(j0 - b) * kp if z32_p_ptr != NULL else NULL,
                             &prod_p[j0 - b, 0] if prod_p is not None else NULL,
-                            gp_q, hp_q, t, w, z, NULL, NULL, t32, w32, tail, gl, mixed, False, True,
+                            gp_q, hp_q, t, w, z, v, logs, t32, w32, tail, gl, mixed, score, True,
                             j0, i0, jm, ni, K, kp, 0, n0, samples, fold, folds, seed, NULL, NULL
+                        )
+                        if score:
+                            tag = fm_nonfinite_tag(val)
+                            if tag:
+                                b_nan = b_nan | ((tag >> 2) & 1)
+                                b_ninf = b_ninf | (tag & 1)
+                                b_pinf = b_pinf | ((tag >> 1) & 1)
+                            else:
+                                ll = ll + val
+                    if score:
+                        parts[blk] = (
+                            fm_nonfinite_value(b_nan, b_ninf, b_pinf)
+                            if (b_nan or b_ninf or b_pinf)
+                            else ll
                         )
                 fm_barrier()
                 if release and _page and omp.omp_get_thread_num() == 0:
@@ -2750,6 +2812,21 @@ cdef void _updateSlabBlas(
     finally:
         if qp_arr is None:
             free(qp_all)
+    if score:
+        if slabs == 0:
+            return 0.0
+        for blk in range(nq_q):
+            tag = fm_nonfinite_tag(parts[blk])
+            if tag:
+                n_nan |= (tag >> 2) & 1
+                n_ninf |= tag & 1
+                n_pinf |= (tag >> 1) & 1
+            else:
+                total += parts[blk]
+        if n_nan or n_ninf or n_pinf:
+            return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
+        return total
+    return 0.0
 
 
 ### Fuse P1 updates and Q2 accumulation over sequential marker slabs
@@ -2780,13 +2857,14 @@ def updateSlabQ(
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0, f64 radius=0.02,
         const uintptr_t[::1] rows=None, Py_ssize_t limit=64 << 20,
         bint mixed=False, int slab=0, bint release=False,
-        Py_ssize_t n0=0, object owner=None, object cache=None
+        Py_ssize_t n0=0, object owner=None, object cache=None, bint score=False
     ):
-    _updateSlabBlas(
+    cdef f64 ll = _updateSlabBlas(
         G, L, P, Q, None, Q_out, hq, gq, work, gl, samples,
         fold, folds, seed, radius, rows, limit, mixed, slab, False, release,
-        n0, owner, cache
+        n0, owner, cache, score
     )
+    return ll if score else None
 
 
 cdef extern from *:
