@@ -8,15 +8,20 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   cuda:
     name: Require CUDA validation of the release commit
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: read
       actions: read
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check successful manual CUDA validation
@@ -38,11 +43,12 @@ jobs:
     name: Source distribution
     needs: cuda
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
       - name: Verify release version
@@ -61,7 +67,7 @@ jobs:
           python -m build --sdist
           python tests/validate_distribution.py dist/*.tar.gz
           python -m twine check dist/*
-      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: distributions-sdist
           path: dist/*.tar.gz
@@ -69,8 +75,9 @@ jobs:
 
   wheels:
     name: ${{ matrix.name }} wheels
-    needs: cuda
+    needs: [cuda, sdist]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -92,51 +99,81 @@ jobs:
             os: macos-15
             arch: arm64
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
       - name: Install OpenMP on macOS
         if: runner.os == 'macOS'
-        run: brew install libomp
-      - name: Build wheels
-        uses: pypa/cibuildwheel@1828c10ab37f080699c7b81cea34097c684a7074 # v4.2.0
+        run: |
+          brew install libomp
+          echo "LIBOMP_PREFIX=$(brew --prefix libomp)" >> "$GITHUB_ENV"
+      - name: Build and test wheels
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         env:
           CIBW_ARCHS: ${{ matrix.arch }}
           CIBW_BUILD: "cp311-* cp312-* cp313-* cp314-*"
           CIBW_SKIP: "*-musllinux_*"
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_MANYLINUX_AARCH64_IMAGE: manylinux_2_28
           CIBW_ENVIRONMENT: FASTMIXTURE2_PORTABLE=1
           # Match the Homebrew OpenMP runtime target
           CIBW_ENVIRONMENT_MACOS: FASTMIXTURE2_PORTABLE=1 MACOSX_DEPLOYMENT_TARGET=15.0
           CIBW_TEST_COMMAND: >-
+            python -m pip check &&
             python {project}/tests/check_portable.py --simd 1 --check-only &&
             python {project}/tests/run_tests.py --threads 1 &&
-            python {project}/tests/run_tests.py --threads 2
+            python {project}/tests/run_tests.py --threads 2 &&
+            fastmixture2 --version
       - name: Validate wheel contents
-        run: python tests/validate_distribution.py wheelhouse/*.whl
-      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        run: python tests/validate_distribution.py --bundled wheelhouse/*.whl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: distributions-${{ matrix.id }}
           path: wheelhouse/*.whl
           if-no-files-found: error
 
+  artifacts:
+    name: Validate release artifacts
+    needs: [cuda, sdist, wheels]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: distributions-*
+          path: dist
+          merge-multiple: true
+      - name: Validate distributions
+        run: |
+          python -m pip install --upgrade twine
+          python tests/validate_distribution.py --bundled dist/*
+          python -m twine check dist/*
+
   publish:
     name: Publish to PyPI
     if: github.event_name == 'release'
-    needs: [cuda, sdist, wheels]
+    needs: artifacts
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/p/fastmixture2
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: distributions-*
           path: dist
           merge-multiple: true
       - name: Publish distributions
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # release/v1
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

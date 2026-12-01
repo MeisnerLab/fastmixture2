@@ -4,6 +4,7 @@ __author__ = "Jonas Meisner"
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from importlib.metadata import version
 from io import StringIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -28,9 +30,9 @@ from helpers import (
     writeBeagle,
     writePlink,
 )
-from validate_distribution import _EXTENSIONS, _PKG_FILES, _validateWheel
+from validate_distribution import _EXTENSIONS, _PKG_FILES, _expectedRequires, _validateWheel
 
-from fastmixture2 import __version__, defaults, functions, gpu, kernels, utils
+from fastmixture2 import __version__, defaults, functions, gpu, kernels, plink, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.main import THREAD_ENV, buildParser
 
@@ -847,8 +849,10 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                 return sample(G, s, idx, rest, min(2048, limit), run=run)
 
             def fit(name, *args):
-                with redirect_stdout(StringIO()):
+                console = StringIO()
+                with redirect_stdout(console):
                     app.main(parser.parse_args(opts + ["--out", str(root / name), *args]))
+                return console.getvalue()
 
             with (
                 patch.object(defaults, "INITIALIZATION_MARKERS", 40),
@@ -861,12 +865,15 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                     wraps=kernels._shared.estimateLikelihoodFreq,
                 ) as freq,
             ):
-                fit("batch", "--K", "2", "3", "--seed", "42", "43")
+                text = fit("batch", "--K", "2", "3", "--seed", "42", "43")
                 self.assertEqual(svd_sketch.call_count, 2)
                 self.assertEqual(split.call_count, 2)
                 self.assertEqual(freq.call_count, 1)
-                for seed in (42, 43):
-                    for k in (2, 3):
+                i = 0
+                for k in (2, 3):
+                    for seed in (42, 43):
+                        i += 1
+                        self.assertIn(f"Fit {i}/4 | Unsupervised mode\nK={k}, seed={seed},", text)
                         stem = f"K{k}.s{seed}"
                         fit(stem, "--K", str(k), "--seed", str(seed))
                         for ext in ("P", "Q"):
@@ -1100,6 +1107,7 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                 "--K",
                 "2",
                 "3",
+                "4",
                 "--seed",
                 "42",
                 "43",
@@ -1111,31 +1119,32 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             with redirect_stdout(StringIO()):
                 app.main(parser.parse_args(base + ["--out", str(ref_out)]))
 
-            # Interrupt mid-batch during fit #2 (K=3, seed=42) after its first checkpoint lands
+            # Interrupt mid-batch during fit #2 (K=2, seed=43) after its first checkpoint lands
             out = root / "batch"
             ckpt = root / "batch.ckpt"
             fit_ckpt = Path(f"{ckpt}.fit.npz")
             orig_save = app.saveCheckpoint
-            calls = {"k3_42": 0}
+            calls = {"k2_43": 0}
 
-            def _interrupt_second(pth, P, Q, L, it, mode, seed, source=""):
+            def interruptSecond(pth, P, Q, L, it, mode, seed, source=""):
                 orig_save(pth, P, Q, L, it, mode, seed, source)
-                if seed == 42 and Q.shape[1] == 3:
-                    calls["k3_42"] += 1
-                    if calls["k3_42"] == 2:
+                if seed == 43 and Q.shape[1] == 2:
+                    calls["k2_43"] += 1
+                    if calls["k2_43"] == 2:
                         raise RuntimeError("simulated preemption")
 
             with (
                 patch.object(defaults, "CHECKPOINT_INTERVAL", 1),
-                patch.object(app, "saveCheckpoint", side_effect=_interrupt_second),
+                patch.object(app, "saveCheckpoint", side_effect=interruptSecond),
                 redirect_stdout(StringIO()),
                 self.assertRaisesRegex(RuntimeError, "simulated preemption"),
             ):
                 app.main(parser.parse_args(base + ["--out", str(out), "--checkpoint", str(ckpt)]))
 
             dat = json.loads(ckpt.read_text(encoding="utf-8"))
+            self.assertEqual(dat["fits"], [[2, 42], [2, 43], [3, 42], [3, 43], [4, 42], [4, 43]])
             self.assertEqual(list(dat["completed"]), ["2:42"])
-            self.assertEqual(dat["active"], {"K": 3, "seed": 42})
+            self.assertEqual(dat["active"], {"K": 2, "seed": 43})
             self.assertTrue(fit_ckpt.is_file())
 
             # Resume into a new manifest path while keeping the old manifest intact
@@ -1152,21 +1161,23 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                     )
                 )
             text = console.getvalue()
-            self.assertNotIn("Fit 1/4", text)
-            self.assertIn("Fit 2/4", text)
+            self.assertNotIn("Fit 1/6", text)
+            self.assertIn("Fit 2/6 | Unsupervised mode\nK=2, seed=43,", text)
             self.assertIn("Resumed checkpoint at iteration 1.", text)
-            self.assertIn("Fit 3/4", text)
-            self.assertIn("Fit 4/4", text)
-            # Only seed=43 runs SVD initialization (shared across K=2,3); resumed K=3 s=42 skips it
-            self.assertEqual(svd.call_count, 1)
+            for i, (k, s) in enumerate(((3, 42), (3, 43), (4, 42), (4, 43)), 3):
+                self.assertIn(f"Fit {i}/6 | Unsupervised mode\nK={k}, seed={s},", text)
+            # Resumed K=2 s=43 skips SVD; seeds 42 and 43 each share one sketch across K=3,4
+            self.assertEqual(svd.call_count, 2)
             self.assertFalse(Path(f"{ckpt2}.fit.npz").exists())
             self.assertTrue(fit_ckpt.is_file())
             dat2 = json.loads(ckpt2.read_text(encoding="utf-8"))
-            self.assertEqual(sorted(dat2["completed"]), ["2:42", "2:43", "3:42", "3:43"])
+            self.assertEqual(
+                sorted(dat2["completed"]), ["2:42", "2:43", "3:42", "3:43", "4:42", "4:43"]
+            )
             self.assertIsNone(dat2["active"])
-            self.assertIn("Initialization: Checkpoint", Path(f"{out}.K3.s42.log").read_text())
-            self.assertNotIn("Initialization: Checkpoint", Path(f"{out}.K2.s43.log").read_text())
-            for k, s in ((2, 42), (2, 43), (3, 43)):
+            self.assertIn("Initialization: Checkpoint", Path(f"{out}.K2.s43.log").read_text())
+            self.assertNotIn("Initialization: Checkpoint", Path(f"{out}.K3.s42.log").read_text())
+            for k, s in ((2, 42), (3, 42), (3, 43), (4, 42), (4, 43)):
                 for ext in ("P", "Q"):
                     self.assertEqual(
                         Path(f"{out}.K{k}.s{s}.{ext}").read_bytes(),
@@ -1180,28 +1191,31 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
                 redirect_stdout(done_out),
             ):
                 app.main(parser.parse_args(base + ["--out", str(out), "--resume", str(ckpt2)]))
-            self.assertIn("All 4 batch fits are already complete.", done_out.getvalue())
+            self.assertIn("All 6 batch fits are already complete.", done_out.getvalue())
 
             # Validation rejects mismatched fits, options, single-fit npz, and tampered outputs
-            with self.assertRaisesRegex(ValueError, "fits do not match"):
-                app.main(
-                    parser.parse_args(
-                        [
-                            "--bfile",
-                            str(src),
-                            "--K",
-                            "2",
-                            "4",
-                            "--seed",
-                            "42",
-                            "43",
-                            "--out",
-                            str(out),
-                            "--resume",
-                            str(ckpt2),
-                        ]
+            for ks, seeds in ((("2", "3", "5"), ("42", "43")), (("2", "3", "4"), ("43", "42"))):
+                with self.assertRaisesRegex(ValueError, "fits do not match"):
+                    app.main(
+                        parser.parse_args(
+                            [
+                                "--bfile",
+                                str(src),
+                                "--K",
+                                *ks,
+                                "--seed",
+                                *seeds,
+                                "--iter",
+                                "3",
+                                "--tole",
+                                "0",
+                                "--out",
+                                str(out),
+                                "--resume",
+                                str(ckpt2),
+                            ]
+                        )
                     )
-                )
             with self.assertRaisesRegex(ValueError, "options do not match"):
                 app.main(
                     parser.parse_args(
@@ -1217,6 +1231,251 @@ print(int("numpy" in sys.modules), *(os.environ[key] for key in THREAD_ENV))
             with self.assertRaisesRegex(ValueError, "output is missing"):
                 app.main(parser.parse_args(base + ["--out", str(out), "--resume", str(ckpt2)]))
 
+    def test_batch_k_first_order_and_cache_bounds(self):
+        parser = buildParser()
+        G_fix, _, _, _ = makeEmFixture("packed", 64, 32, 4)
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            src = root / "panel"
+            writePlink(src, _unpack(G_fix))
+            opts = ["--bfile", str(src), "--iter", "2"]
+
+            def fit(name, *args):
+                console = StringIO()
+                with threadLimit(1), redirect_stdout(console):
+                    app.main(parser.parse_args(opts + ["--out", str(root / name), *args]))
+                return console.getvalue()
+
+            with (
+                patch.object(defaults, "INITIALIZATION_MARKERS", 40),
+                patch.object(utils, "_svdSketch", wraps=utils._svdSketch) as sketch,
+                patch.object(utils, "_subsetData", wraps=utils._subsetData) as subset,
+            ):
+                text = fit("batch", "--K", "2", "3", "4", "--seed", "1", "2", "3")
+                self.assertEqual(sketch.call_count, 3)
+                self.assertEqual(subset.call_count, 3)
+
+            expected = [(k, s) for k in (2, 3, 4) for s in (1, 2, 3)]
+            pos = -1
+            for i, (k, s) in enumerate(expected, 1):
+                header = f"Fit {i}/9 | Unsupervised mode\nK={k}, seed={s},"
+                nxt = text.find(header)
+                self.assertGreater(nxt, pos)
+                pos = nxt
+                stem = f"K{k}.s{s}"
+                with patch.object(defaults, "INITIALIZATION_MARKERS", 40):
+                    fit("single", "--K", str(k), "--seed", str(s))
+                for ext in ("P", "Q"):
+                    self.assertEqual(
+                        (root / f"batch.{stem}.{ext}").read_bytes(),
+                        (root / f"single.{stem}.{ext}").read_bytes(),
+                    )
+
+            # Tight shared RAM cap caches one seed across K without exceeding the budget
+            sketch_bytes = 4 * (40 + 32) * defaults.svdWidth(40, 32, 3)
+            cap = sketch_bytes + sketch_bytes // 2
+            with (
+                patch.object(defaults, "INITIALIZATION_MARKERS", 40),
+                patch.object(defaults, "BATCH_CACHE_BYTES", cap),
+                patch.object(plink, "availableHostRamBytes", return_value=16 * cap),
+                patch.object(utils, "_svdSketch", wraps=utils._svdSketch) as sketch,
+            ):
+                fit("capped", "--K", "2", "3", "4", "--seed", "1", "2", "3")
+                self.assertEqual(sketch.call_count, 7)
+            for k, s in ((2, 1), (4, 1), (4, 3)):
+                stem = f"K{k}.s{s}"
+                for ext in ("P", "Q"):
+                    self.assertEqual(
+                        (root / f"capped.{stem}.{ext}").read_bytes(),
+                        (root / f"batch.{stem}.{ext}").read_bytes(),
+                    )
+
+            # Tight scratch disk avoids pinning mapped panels across multiple active seeds
+            sub_fn = utils._subsetData
+            panel_bytes = 40 * ((32 + 3) // 4)
+            tight_free = panel_bytes + (64 << 20) + max(1, panel_bytes // 16)
+
+            def mappedSubset(G_in, s, limit, order=None, run=None):
+                return sub_fn(G_in, s, min(64, limit), order=order, run=run)
+
+            with (
+                patch.object(defaults, "INITIALIZATION_MARKERS", 40),
+                patch.object(utils, "_subsetData", side_effect=mappedSubset) as subset,
+                patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=tight_free)),
+            ):
+                fit("tight", "--K", "2", "3", "4", "--seed", "1", "2", "3")
+                self.assertEqual(subset.call_count, 9)
+
+    def test_prelock_batch_resume_seed_and_svd_cache_guards(self):
+        parser = buildParser()
+        G_fix, _, _, _ = makeEmFixture("packed", 48, 36, 4)
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            src = root / "panel"
+            writePlink(src, _unpack(G_fix))
+
+            # Seed validation rejects bool/float and casts numpy integers cleanly for JSON manifests
+            base_args = parser.parse_args(["--bfile", str(src), "--K", "2", "--iter", "1"])
+            for bad_seed in (True, 1.5):
+                bad = SimpleNamespace(**(vars(base_args) | {"seed": bad_seed}))
+                with self.assertRaisesRegex(ValueError, "Please select a seed"):
+                    app._validateArgs(bad)
+            np_ckpt = root / "np.ckpt"
+            np_args = SimpleNamespace(
+                **(
+                    vars(base_args)
+                    | {
+                        "K": [np.int64(2), np.int64(3)],
+                        "seed": [np.int64(7)],
+                        "out": str(root / "np_fit"),
+                        "checkpoint": str(np_ckpt),
+                    }
+                )
+            )
+            with threadLimit(1), redirect_stdout(StringIO()):
+                app.main(np_args)
+            self.assertEqual(json.loads(np_ckpt.read_text())["fits"], [[2, 7], [3, 7]])
+
+            # Out-of-order active fit in a batch manifest is rejected
+            bad_manifest = root / "bad.ckpt"
+            out_m = root / "order"
+            m_args = parser.parse_args(
+                [
+                    "--bfile",
+                    str(src),
+                    "--K",
+                    "2",
+                    "1",
+                    "--seed",
+                    "1",
+                    "2",
+                    "--iter",
+                    "1",
+                    "--out",
+                    str(out_m),
+                    "--checkpoint",
+                    str(bad_manifest),
+                ]
+            )
+            with threadLimit(1), redirect_stdout(StringIO()):
+                app.main(m_args)
+            dat = json.loads(bad_manifest.read_text(encoding="utf-8"))
+            dat["completed"] = {}
+            dat["active"] = {"K": 2, "seed": 2}
+            bad_manifest.write_text(json.dumps(dat), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid batch checkpoint manifest"):
+                app.main(
+                    parser.parse_args(
+                        [
+                            "--bfile",
+                            str(src),
+                            "--K",
+                            "2",
+                            "1",
+                            "--seed",
+                            "1",
+                            "2",
+                            "--iter",
+                            "1",
+                            "--out",
+                            str(out_m),
+                            "--resume",
+                            str(bad_manifest),
+                        ]
+                    )
+                )
+
+            # Resuming a batch with only K=1 fits pending does not reserve subset scratch
+            k1_ckpt = root / "k1.ckpt"
+            k1_out = root / "k1"
+            k1_args = [
+                "--bfile",
+                str(src),
+                "--K",
+                "2",
+                "1",
+                "--seed",
+                "1",
+                "--iter",
+                "1",
+                "--out",
+                str(k1_out),
+            ]
+            with threadLimit(1), redirect_stdout(StringIO()):
+                app.main(parser.parse_args(k1_args + ["--checkpoint", str(k1_ckpt)]))
+            dat_k1 = json.loads(k1_ckpt.read_text(encoding="utf-8"))
+            dat_k1["completed"].pop("1:1")
+            k1_ckpt.write_text(json.dumps(dat_k1), encoding="utf-8")
+            seen_reserve = []
+            orig_read = utils.readPlink
+
+            def spyRead(bfile, run=None):
+                seen_reserve.append(bool(run and run.get("reserve_subset")))
+                return orig_read(bfile, run=run)
+
+            with (
+                patch.object(utils, "readPlink", side_effect=spyRead),
+                threadLimit(1),
+                redirect_stdout(StringIO()),
+            ):
+                app.main(parser.parse_args(k1_args + ["--resume", str(k1_ckpt)]))
+            self.assertEqual(seen_reserve, [False])
+
+            # Uncacheable svd_rank does not inflate smaller-K SVD widths and still caches width L
+            widths = []
+            orig_sketch = utils._svdSketch
+
+            def spySketch(G_in, f, M, N, L, chunk, power, rng, s):
+                widths.append(L)
+                return orig_sketch(G_in, f, M, N, L, chunk, power, rng, s)
+
+            l_small = defaults.svdWidth(48, 36, 1)
+            l_large = defaults.svdWidth(48, 36, 13)
+            self.assertGreater(l_large, l_small)
+            cap = 4 * (48 + 36) * l_small
+            with (
+                patch.object(defaults, "BATCH_CACHE_BYTES", cap),
+                patch.object(utils, "_svdSketch", side_effect=spySketch),
+                threadLimit(1),
+                redirect_stdout(StringIO()),
+            ):
+                app.main(
+                    parser.parse_args(
+                        [
+                            "--bfile",
+                            str(src),
+                            "--K",
+                            "2",
+                            "3",
+                            "14",
+                            "--seed",
+                            "5",
+                            "--iter",
+                            "1",
+                            "--out",
+                            str(root / "svd_cap"),
+                        ]
+                    )
+                )
+            self.assertEqual(widths, [l_small, l_large])
+
+            # Empty-sample subset panel returns early without caching in init_cache
+            g_empty = _unpack(G_fix).copy()
+            g_empty[:20, 0] = 9
+            G_empty = packGenotypes(g_empty)
+            cache = {"keep_panel": True}
+            p_sub = np.full((20, 2), 0.5)
+            q_sub = np.full((36, 2), 0.5)
+            utils._refineSubset(
+                G_empty,
+                p_sub,
+                q_sub,
+                np.arange(20, dtype=np.uint32),
+                {"init_cache": cache, "iter": 1},
+                lambda *a, **kw: self.fail("Unexpected fit"),
+            )
+            self.assertNotIn("panel", cache)
+
 
 ### Check wheel validation with repaired OpenMP runtime libraries
 class DistributionTest(unittest.TestCase):
@@ -1228,21 +1487,25 @@ class DistributionTest(unittest.TestCase):
         self.files = dict.fromkeys(_PKG_FILES, "")
         self.files.update({f"fastmixture2/{name}.so": "" for name in _EXTENSIONS})
         self.files["fastmixture2/__init__.py"] = '__version__ = "1.2.3"\n'
+        deps = "".join(f"Requires-Dist: {dep}\n" for dep in _expectedRequires())
         self.files[f"{info}/METADATA"] = (
             "Metadata-Version: 2.4\nName: fastmixture2\nVersion: 1.2.3\n"
+            "License-Expression: GPL-3.0-only\n"
             "Project-URL: Source, https://github.com/MeisnerLab/fastmixture2\n"
+            f"{deps}"
         )
         self.files[f"{info}/entry_points.txt"] = (
             "[console_scripts]\nfastmixture2 = fastmixture2.main:main\n"
         )
+        self.files[f"{info}/licenses/LICENSE"] = "GPL-3.0\n"
 
-    def checkWheel(self, extra=()):
+    def checkWheel(self, extra=(), bundled=False):
         with zipfile.ZipFile(self.path, "w") as archive:
             for name, data in self.files.items():
                 archive.writestr(name, data)
             for name in extra:
                 archive.writestr(name, "")
-        _validateWheel(self.path)
+        _validateWheel(self.path, bundled=bundled)
 
     def test_unrepaired_and_repaired_wheels_are_valid(self):
         for name, extra in (
@@ -1262,9 +1525,27 @@ class DistributionTest(unittest.TestCase):
         ):
             with self.subTest(wheel=name, repaired=bool(extra)):
                 self.path = self.path.with_name(name)
-                self.checkWheel(extra)
+                self.checkWheel(extra, bundled=bool(extra))
 
     def test_invalid_wheel_contents_and_paths_are_rejected(self):
+        # Bundled validation requires libgomp or libomp, not unrelated runtime libraries
+        with self.assertRaisesRegex(ValueError, "Missing bundled OpenMP"):
+            self.checkWheel((), bundled=True)
+        with self.assertRaisesRegex(ValueError, "Missing bundled OpenMP"):
+            self.checkWheel(("fastmixture2.libs/libgcc_s-134fc219.so",), bundled=True)
+
+        # Missing license or mismatched dependencies fail cleanly with ValueError
+        info = "fastmixture2-1.2.3.dist-info"
+        saved_lic = self.files.pop(f"{info}/licenses/LICENSE")
+        with self.assertRaisesRegex(ValueError, "Missing wheel metadata files"):
+            self.checkWheel()
+        self.files[f"{info}/licenses/LICENSE"] = saved_lic
+
+        saved_meta = self.files[f"{info}/METADATA"]
+        self.files[f"{info}/METADATA"] = saved_meta.replace("numpy>=2.0", "numpy>=1.0")
+        with self.assertRaisesRegex(ValueError, "dependencies do not match"):
+            self.checkWheel()
+        self.files[f"{info}/METADATA"] = saved_meta
         for name in (
             "fastmixture2/experimental.py",
             "fastmixture2/.dylibs/helper.py",

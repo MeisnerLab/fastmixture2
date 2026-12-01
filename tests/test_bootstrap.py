@@ -587,7 +587,7 @@ class BootstrapTest(unittest.TestCase):
                         if p is not None and p.size:
                             p[u] = 0.4 + j * 0.03
 
-                    def sqp_map(_G, p, q, po, qo, S, y, markers, weights):
+                    def sqpMap(_G, p, q, po, qo, S, y, markers, weights):
                         nonlocal maps
                         np.testing.assert_array_equal(markers, u)
                         np.testing.assert_array_equal(weights, w)
@@ -606,7 +606,7 @@ class BootstrapTest(unittest.TestCase):
                         return args[-3]
 
                     with (
-                        patch.object(functions, "sqpMap", side_effect=sqp_map),
+                        patch.object(functions, "sqpMap", side_effect=sqpMap),
                         patch.object(functions, "_zalExtrapolate", side_effect=zal),
                         patch.object(kernels, "loglikeWeighted", side_effect=scores) as score,
                         patch.object(functions, "_bootstrapEmStep", side_effect=em) as fallback,
@@ -740,6 +740,29 @@ class BootstrapTest(unittest.TestCase):
                 np.testing.assert_allclose(se[3], se_ref, atol=1e-5, rtol=2e-3)
                 for n_it in (30, 300):
                     np.testing.assert_allclose(se[n_it], se_ref, atol=1e-7, rtol=1e-6)
+
+    def test_boot_weights_dense_bincount_matches_exact_draws(self):
+        M = 57
+        segs = (((0, M),), ((0, 11), (11, 29), (29, 30), (30, M)))
+        for seg in segs:
+            for h in (1, 2, 3, 7, 13):
+                with self.subTest(seg=seg, h=h):
+                    u, w = functions.bootWeights(M, h, np.random.default_rng(77 + h), seg)
+                    ref = np.zeros(M, dtype=np.uint32)
+                    rng = np.random.default_rng(77 + h)
+                    for a, z in seg:
+                        span = z - a
+                        bw = min(h, span)
+                        hi = span - bw + 1
+                        n = (span + bw - 1) // bw
+                        for b, j0 in enumerate(rng.integers(0, hi, size=n, dtype=np.int64)):
+                            d = min(bw, span - b * bw)
+                            j = a + int(j0)
+                            ref[j : j + d] += 1
+                    u_ref = np.flatnonzero(ref).astype(np.uint32)
+                    np.testing.assert_array_equal(u, u_ref)
+                    np.testing.assert_array_equal(w, ref[u_ref])
+                    self.assertEqual(int(w.sum()), M)
 
 
 ### Check weighted maps, safeguards, and online CUDA bootstrap uncertainty
@@ -891,7 +914,7 @@ class CudaBootstrapTest(unittest.TestCase):
                         if p is not None and p.size:
                             p[:] = 0.4 + j * 0.03
 
-                    def sqp_map(D, p, q, p1, q1):
+                    def sqpMap(D, p, q, p1, q1):
                         nonlocal maps
                         maps += 1
                         state(p1, q1, maps)
@@ -910,7 +933,7 @@ class CudaBootstrapTest(unittest.TestCase):
                         return L
 
                     with (
-                        patch.object(gpu, "_bootSqpMap", side_effect=sqp_map),
+                        patch.object(gpu, "_bootSqpMap", side_effect=sqpMap),
                         patch.object(gpu, "_bootScan", side_effect=lambda *_: next(ls)) as scan,
                         patch.object(gpu, "_zalExtrapolate", side_effect=zal),
                         patch.object(gpu, "_superQ"),
@@ -1039,14 +1062,14 @@ class CudaBootstrapTest(unittest.TestCase):
             D[name] = Q0.copy()
         seen = []
 
-        def sqp_map(D, p, q, p1, q1, mixed=False):
+        def sqpMap(D, p, q, p1, q1, mixed=False):
             seen.append(mixed)
             q1[:] = [0.2, 0.8]
             p1[:] = 0.45
             return -110.0 if mixed else -90.0
 
         with (
-            patch.object(gpu, "_bootSqpMap", side_effect=sqp_map),
+            patch.object(gpu, "_bootSqpMap", side_effect=sqpMap),
             patch.object(gpu, "_bootScan", return_value=-85.0),
             patch.object(gpu, "_zalExtrapolate", return_value=True),
             patch.object(gpu, "_superQ"),
@@ -1298,6 +1321,45 @@ class CudaBootstrapTest(unittest.TestCase):
                             L1 = gpu._bootStep(D, L0)
                             self.assertGreaterEqual(L1, L0)
                             del p, out, D
+
+    def test_fixed_point_replicates_classify_as_converged_or_short_refit(self):
+        # Exact K=1 fixed point classifies as converged (with tole) or short refit (without)
+        rng = np.random.default_rng(2027)
+        geno = rng.integers(0, 3, (24, 15), dtype=np.uint8)
+        X = packGenotypes(geno)
+        f = np.empty(24, dtype=np.float32)
+        kernels.estimateFreq(X, f)
+        P1 = np.clip(f[:, None].astype(np.float64), 1e-5, 1.0 - 1e-5)
+        Q1 = np.ones((15, 1), dtype=np.float64)
+        for cuda in (False, True):
+            if cuda:
+                ctx = cudaSession()
+            else:
+                from contextlib import nullcontext
+
+                ctx = nullcontext()
+            with ctx:
+                for tole, want in ((None, "Short refit=2"), (1e-4, "Converged=2")):
+                    with self.subTest(cuda=cuda, tole=tole), redirect_stdout(StringIO()):
+                        logs = []
+                        run = {
+                            "boot": 2,
+                            "block": 4,
+                            "boot_iter": 3,
+                            "boot_tole": tole,
+                            "quiet": True,
+                            "fixed": False,
+                            "gpu": cuda,
+                            "log": logs.append,
+                        }
+                        if cuda:
+                            se = gpu.bootRun(X, P1, Q1, None, np.random.default_rng(11), run)
+                        else:
+                            se = functions.bootRun(X, P1, Q1, None, np.random.default_rng(11), run)
+                        self.assertEqual(se.shape, Q1.shape)
+                        self.assertTrue(np.all(np.isfinite(se)))
+                        self.assertTrue(any(want in line for line in logs))
+                        self.assertFalse(any("Stalled=" in line for line in logs))
 
 
 if __name__ == "__main__":

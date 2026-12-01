@@ -654,3 +654,86 @@ class PlinkFilesCudaTest(unittest.TestCase):
                 for key in ("avg", "std"):
                     np.testing.assert_allclose(out[0][key], out[1][key], atol=2e-12, rtol=0)
                 self.assertEqual(out[0]["folds"], out[1]["folds"])
+
+    def test_mapped_stream_skips_random_on_multipage_rows_and_parallel_take_rows(self):
+        # Multi-page rows skip MADV_RANDOM so intra-row kernel readahead stays intact
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            wide_pth = root / "wide.bin"
+            wide_data = np.arange(32 * 8192, dtype=np.uint8).reshape(32, 8192)
+            wide_data.tofile(wide_pth)
+            mm_wide = np.memmap(wide_pth, mode="r", dtype=np.uint8, shape=(32, 8192))
+            narrow_pth = root / "narrow.bin"
+            narrow_data = np.arange(32 * 256, dtype=np.uint8).reshape(32, 256)
+            narrow_data.tofile(narrow_pth)
+            mm_narrow = np.memmap(narrow_pth, mode="r", dtype=np.uint8, shape=(32, 256))
+            try:
+                seen_wide, seen_narrow = [], []
+                with (
+                    patch.object(
+                        mm_wide, "_mmap", SimpleNamespace(madvise=lambda v: seen_wide.append(v))
+                    ),
+                    patch.object(
+                        mm_narrow, "_mmap", SimpleNamespace(madvise=lambda v: seen_narrow.append(v))
+                    ),
+                    patch.object(
+                        plink,
+                        "mmap",
+                        SimpleNamespace(
+                            MADV_RANDOM=1, MADV_SEQUENTIAL=2, MADV_NORMAL=0, PAGESIZE=4096
+                        ),
+                    ),
+                ):
+                    with plink.mappedStream(mm_wide, np, random=True):
+                        pass
+                    with plink.mappedStream(mm_narrow, np, random=True):
+                        pass
+                self.assertEqual(seen_wide, [])
+                self.assertEqual(seen_narrow, [1, 0])
+
+                # Parallel mapped gather matches numpy indexing for sorted and unsorted rows
+                idx_s = np.arange(0, 32, 2, dtype=np.uint32)
+                idx_u = np.array([31, 0, 17, 5, 29, 3, 19, 11], dtype=np.uint32)
+                out_s = np.empty((len(idx_s), 8192), dtype=np.uint8)
+                out_u = np.empty((len(idx_u), 8192), dtype=np.uint8)
+                with patch.object(plink, "_gatherWorkers", return_value=2):
+                    plink._takeMappedParallel(((mm_wide, idx_s, out_s),), np, sorted_idx=True)
+                    plink._takeMappedParallel(((mm_wide, idx_u, out_u),), np, sorted_idx=False)
+                np.testing.assert_array_equal(out_s, wide_data[idx_s])
+                np.testing.assert_array_equal(out_u, wide_data[idx_u])
+                # parallel=False suppresses nested parallel gathers on readonly memmaps
+                out_seq = np.empty((len(idx_s), 8192), dtype=np.uint8)
+                with (
+                    patch.object(plink, "_useParallelGather", return_value=True),
+                    patch.object(
+                        plink, "_takeMappedParallel", side_effect=AssertionError("nested pool")
+                    ),
+                ):
+                    plink.takeRows(mm_wide, idx_s, out=out_seq, parallel=False)
+                np.testing.assert_array_equal(out_seq, wide_data[idx_s])
+            finally:
+                mm_wide._mmap.close()
+                mm_narrow._mmap.close()
+
+    def test_take_rows_validates_shape_overlap_and_gather_workers(self):
+        from fastmixture2 import shared
+
+        X = np.arange(160, dtype=np.uint8).reshape(32, 5)
+        idx = np.arange(0, 20, 2, dtype=np.uint32)
+        # Mismatched and broadcastable output shapes must raise rather than silently corrupt
+        for bad_shape in ((10, 4), (10, 1), (9, 5)):
+            with self.assertRaises(ValueError):
+                plink.takeRows(X, idx, out=np.empty(bad_shape, dtype=np.uint8))
+        # In-place overlapping output must produce the exact same result as a fresh buffer
+        X_copy = X.copy()
+        expected = X[idx].copy()
+        plink.takeRows(X_copy, idx, out=X_copy[1:11])
+        np.testing.assert_array_equal(X_copy[1:11], expected)
+        # _gatherWorkers respects runtime shared.setThreads rather than OMP_NUM_THREADS max
+        old = shared.getThreads()
+        try:
+            shared.setThreads(1)
+            with patch.dict("os.environ", {"OMP_NUM_THREADS": "8"}):
+                self.assertEqual(plink._gatherWorkers(1024), 1)
+        finally:
+            shared.setThreads(old)

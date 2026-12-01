@@ -8,7 +8,7 @@ import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 from itertools import product
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -1409,6 +1409,168 @@ class FrequencyCacheTest(unittest.TestCase):
                     app._validatePaths(
                         args, *(tmp_path / x for x in ("q", "p", "se", "log")), cache
                     )
+
+    def test_beagle_read_fused_frequencies_match_rescan_and_persist_cache(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            source = root / "source.beagle.gz"
+            cache = root / "panel.gl.npy"
+            _writeSeededBeagle(source)
+            G_ref, _, M, _, _ = utils.readBeagle(source)
+            f_ref = np.empty(M, dtype=np.float32)
+            shared.estimateLikelihoodFreq(G_ref["data"], f_ref, -1, 1, 0, -1.0)
+            with patch.object(defaults, "LIKELIHOOD_PARSE_BLOCK_BYTES", 512):
+                G_tmp, _, _, _, _ = utils.readBeagle(source, freq=True)
+                G_c, _, _, _, cached = utils.readBeagle(source, cache, freq=True)
+            self.assertFalse(cached)
+            np.testing.assert_array_equal(G_tmp["freq"], f_ref)
+            np.testing.assert_array_equal(G_c["freq"], f_ref)
+            with patch.object(
+                shared, "estimateLikelihoodFreq", side_effect=AssertionError("GL rescanned")
+            ):
+                loaded, _, _, _, reused = utils.readBeagle(source, cache, freq=True)
+                self.assertTrue(reused and "freq" in loaded)
+                np.testing.assert_array_equal(loaded["freq"], f_ref)
+                f_got = np.empty(M, dtype=np.float32)
+                kernels.estimateFreq(loaded, f_got, empty=-1.0)
+                np.testing.assert_array_equal(f_got, f_ref)
+
+            # Mutating source while rebuilding cache must not clobber the previously valid cache
+            cache_bytes = cache.read_bytes()
+            meta_bytes = Path(f"{cache}.json").read_bytes()
+            orig_write = utils._writeBeagleData
+
+            def mutateDuringParse(*a, **kw):
+                res = orig_write(*a, **kw)
+                _writeSeededBeagle(source, seed=999)
+                return res
+
+            with (
+                patch.object(utils, "_openLikelihoodCache", return_value=None),
+                patch.object(utils, "_writeBeagleData", side_effect=mutateDuringParse),
+                self.assertRaisesRegex(ValueError, "Beagle input changed"),
+            ):
+                utils.readBeagle(source, cache, freq=True)
+            self.assertEqual(cache.read_bytes(), cache_bytes)
+            self.assertEqual(Path(f"{cache}.json").read_bytes(), meta_bytes)
+
+            # _retainFrequencies does not cache frequencies on writable likelihood arrays
+            L_rw = G_ref["data"].copy()
+            G_rw = kernels.likelihoodData(L_rw, check=False)
+            utils._retainFrequencies(G_rw, f_ref)
+            self.assertNotIn("freq", G_rw)
+            L_rw.setflags(write=False)
+            utils._retainFrequencies(G_rw, f_ref)
+            np.testing.assert_array_equal(G_rw["freq"], f_ref)
+
+    def test_decimal_scale_ascii_whitespace_and_concurrent_cache_safety(self):
+        # Exact decimal scale table accepts 1e300 and tiny subnormal-adjacent powers
+        out = np.empty((1, 3), dtype=np.float32)
+        for line, want in (
+            (b"m1 A G 1e300 0 0\n", [1.0, 0.0, 0.0]),
+            (b"m2 A G 9.9999999999992e299 0 0\n", [1.0, 0.0, 0.0]),
+            (b"m3 A G 0.1e301 0 0\n", [1.0, 0.0, 0.0]),
+            (b"m4 A G 1e-300 1e-300 1e-300\n", [1.0 / 3.0] * 3),
+            (b"m5 A G 1e-308 1e-308 1e-308\n", [1.0 / 3.0] * 3),
+        ):
+            self.assertEqual(shared.parseLikelihoodLine(out, line), 0)
+            np.testing.assert_allclose(out[0], want, rtol=1e-6, atol=1e-6)
+
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            # Non-ASCII/vertical whitespace matches shared.pyx ASCII-only Beagle delimiters
+            src_vt = root / "vt.beagle.gz"
+            with gzip.open(src_vt, "wb") as dst:
+                dst.write(b"marker allele1 allele2 S1 S1 S1\n")
+                dst.write(b"m1\x0btag\tA\tG\t1\t0\t0\n")
+            meta_vt = BytesIO()
+            samples_vt = []
+            _, _, M, N, _ = utils.readBeagle(src_vt, meta=meta_vt, samples=samples_vt)
+            self.assertEqual((M, N), (1, 1))
+            self.assertEqual(samples_vt, ["S1"])
+            self.assertEqual(meta_vt.getvalue(), b"m1\x0btag\tG\tA\n")
+            c_pth = root / "nbsp.npy"
+            c_pth.write_bytes(b"x")
+            m_pth = root / "nbsp.npy.meta"
+            m_pth.write_text("S1\nrs1\u00a0a\tA\tG\n", encoding="utf-8")
+            key = utils._likelihoodCacheKey(c_pth)
+            saved = {**key, "metadata": utils._likelihoodCacheKey(m_pth)}
+            names = []
+            self.assertTrue(
+                utils._readCachedBeagleMeta(str(c_pth), key, BytesIO(), names, 1, 1, None, saved)
+            )
+            self.assertEqual(names, ["S1"])
+
+            # Peer-published cache is adopted by _cacheBeagle without clobbering inode or metadata
+            source, cache, _, _ = _makeCachedFixture(root)
+            stat0 = os.stat(cache)
+            meta0 = Path(f"{cache}.json").read_bytes()
+            key_src = utils._beagleKey(source)
+            orig_open = utils._openLikelihoodCache
+            calls = {"n": 0}
+
+            def openPeer(*a, **kw):
+                calls["n"] += 1
+                return None if calls["n"] == 1 else orig_open(*a, **kw)
+
+            with patch.object(utils, "_openLikelihoodCache", side_effect=openPeer):
+                G_peer, _, _, _, cached = utils.readBeagle(source, cache, freq=True)
+            self.assertFalse(cached)
+            self.assertEqual(os.stat(cache).st_ino, stat0.st_ino)
+            self.assertEqual(Path(f"{cache}.json").read_bytes(), meta0)
+            self.assertIsNotNone(G_peer["data"])
+
+            # Replaced cache before metadata write fails checkKey without overwriting .json
+            orig_cache = utils._cacheBeagle
+
+            def replaceAfterCache(*a, **kw):
+                res = orig_cache(*a, **kw)
+                tmp = root / "other.npy"
+                np.save(tmp, np.zeros_like(res[0]))
+                os.replace(tmp, bad_cache)
+                return res
+
+            bad_cache = root / "race.gl.npy"
+            with (
+                patch.object(utils, "_cacheBeagle", side_effect=replaceAfterCache),
+                self.assertRaisesRegex(ValueError, "Likelihood cache changed"),
+            ):
+                utils.readBeagle(source, bad_cache)
+            self.assertFalse(Path(f"{bad_cache}.json").exists())
+
+            # Stale frequency cache publish refuses to overwrite a newer cache generation
+            tmp_f = root / "f_only.gl.npy"
+            G_f, _, _, _, _ = utils.readBeagle(source, tmp_f)
+            f_path, f_key = G_f["frequency_cache"]
+            G_f["frequency_cache"] = (f_path, {**f_key, "cache_size": f_key["cache_size"] + 1})
+            utils._saveFrequencyCache(G_f, np.zeros(G_f["data"].shape[0], dtype=np.float32))
+            self.assertFalse(Path(f"{tmp_f}.freq.npy").exists())
+
+            # NpzFile at cache path is closed cleanly and triggers cache rebuild
+            npz_cache = root / "bad_npz.gl.npy"
+            np.savez(npz_cache, a=np.zeros((2, 2, 3), dtype=np.float32))
+            os.replace(f"{npz_cache}.npz", npz_cache)
+            k_npz = utils._likelihoodCacheKey(npz_cache)
+            utils._writeLikelihoodMeta(npz_cache, {**key_src, **k_npz, "markers": 2, "samples": 2})
+            self.assertIsNone(utils._openLikelihoodCache(npz_cache, key_src))
+
+            # Bucket cache survives truncation and adopts peer hits without recopying
+            self.assertIsNone(
+                utils._localLikelihoods(str(cache), (2, 2, 3), os.path.getsize(cache) + 64, None)
+            )
+            with (
+                patch.object(
+                    utils, "_bucketPath", side_effect=lambda p, m=None: str(p) == str(cache)
+                ),
+                patch.object(utils, "_openLikelihoodCache", return_value=None),
+                patch.object(
+                    utils, "_localLikelihoods", side_effect=AssertionError("re-downloaded")
+                ),
+            ):
+                G_bkt, _, _, _, cached_bkt = utils.readBeagle(source, cache, freq=True)
+            self.assertFalse(cached_bkt)
+            self.assertEqual(os.stat(cache).st_ino, stat0.st_ino)
+            self.assertIsNotNone(G_bkt["data"])
 
 
 if __name__ == "__main__":

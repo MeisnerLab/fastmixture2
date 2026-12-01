@@ -15,6 +15,7 @@ import zlib
 from contextlib import ExitStack, suppress
 from datetime import datetime
 from itertools import product
+from numbers import Integral
 from time import perf_counter as time
 from types import SimpleNamespace
 
@@ -82,8 +83,8 @@ def _pathIdentity(pth, mounts, cache):
     return cache[pth]
 
 
-### Check input and output paths for aliases
-def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
+### Reject empty, directory, or aliased input and output paths
+def _checkPathAliases(args, extra_inputs, writes, cache, allowed):
     from fastmixture2.utils import _mountTable
 
     inputs = (
@@ -100,39 +101,27 @@ def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
         for name, pth in (
             ("Supervision input", args.supervised),
             ("Projection input", args.projection),
-            ("Resume input", args.resume),
+            *extra_inputs,
         )
         if pth is not None
     ]
-    ckpt = args.checkpoint if args.checkpoint is not None else args.resume
-
-    # Include optional outputs so stale files can be removed
-    writes = [
-        ("Q output", q_path),
-        ("P output", p_path),
-        ("Q standard-error output", se_path),
-        ("Log output", log_path),
-    ]
     if cache is not None:
-        writes += [
+        writes = [
+            *writes,
             ("Likelihood cache", cache),
             ("Likelihood cache metadata", f"{cache}.json"),
             ("Likelihood variant metadata", f"{cache}.meta"),
             ("Likelihood frequency cache", f"{cache}.freq.npy"),
         ]
-    if ckpt is not None:
-        writes.append(("Checkpoint", ckpt))
-    txn = _transactionPath(q_path)
-    writes.append(("Output transaction", txn))
 
     mounts = _mountTable()
     stats = {}
-    resolved_in = [(source, os.path.realpath(os.path.abspath(src))) for source, src in inputs]
     in_paths = {}
     in_ids = {}
-    for source, src in resolved_in:
-        in_paths.setdefault(src, []).append(source)
-        ident = _pathIdentity(src, mounts, stats)
+    for source, src in inputs:
+        dst = os.path.realpath(os.path.abspath(src))
+        in_paths.setdefault(dst, []).append(source)
+        ident = _pathIdentity(dst, mounts, stats)
         if ident is not None:
             in_ids.setdefault(ident, []).append(source)
 
@@ -153,10 +142,30 @@ def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
             out_ids[ident] = name
         matches = (*in_paths.get(dst, ()), *(() if ident is None else in_ids.get(ident, ())))
         for source in matches:
-            # Continue saving to the resumed checkpoint by default
-            if name == "Checkpoint" and source == "Resume input":
+            if (name, source) in allowed:
                 continue
             raise ValueError(f"{name} path aliases {source}: {pth}")
+
+
+### Check input and output paths for aliases
+def _validatePaths(args, q_path, p_path, se_path, log_path, cache):
+    ckpt = args.checkpoint if args.checkpoint is not None else args.resume
+
+    # Include optional outputs so stale files can be removed
+    writes = [
+        ("Q output", q_path),
+        ("P output", p_path),
+        ("Q standard-error output", se_path),
+        ("Log output", log_path),
+    ]
+    if ckpt is not None:
+        writes.append(("Checkpoint", ckpt))
+    writes.append(("Output transaction", _transactionPath(q_path)))
+
+    # Continue saving to the resumed checkpoint by default
+    _checkPathAliases(
+        args, (("Resume input", args.resume),), writes, cache, {("Checkpoint", "Resume input")}
+    )
 
 
 ### Remove a temporary file if present
@@ -192,9 +201,16 @@ def _uploadOutputs(stack, pairs):
     return files
 
 
+### Canonicalize parent symlinks while keeping leaf paths intact
+def _canonPath(pth):
+    abs_pth = os.path.abspath(os.fspath(pth))
+    parent, name = os.path.split(abs_pth)
+    return os.path.join(os.path.realpath(parent), name) if name else os.path.realpath(abs_pth)
+
+
 ### Derive the transaction path from the Q output
 def _transactionPath(q_path):
-    return f"{os.path.abspath(q_path)}.transaction"
+    return f"{_canonPath(q_path)}.transaction"
 
 
 ### Flush one directory after atomic metadata changes
@@ -266,29 +282,35 @@ def _cloneOutput(src, dst):
         raise
 
 
-### Save transaction state atomically
-def _writeTransaction(txn, dat):
-    from fastmixture2.utils import _fsyncFd, _tempFile
+### Atomically save compact UTF-8 JSON state
+def _writeJson(pth, dat):
+    from fastmixture2.utils import _fdopenTemp, _fsyncFd, _tempFile
 
-    dr = os.path.dirname(txn)
-    fd, tmp = _tempFile(txn)
+    pth = os.path.abspath(pth)
+    dr = os.path.dirname(pth)
+    fd, tmp = _tempFile(pth)
     try:
-        with os.fdopen(fd, "w") as out:
+        with _fdopenTemp(fd, tmp, "w", encoding="utf-8") as out:
             json.dump(dat, out, sort_keys=True, separators=(",", ":"))
             out.write("\n")
             out.flush()
             _fsyncFd(out.fileno())
-        os.replace(tmp, txn)
+        os.replace(tmp, pth)
         _syncDir(dr)
     except BaseException:
         _removeFile(tmp)
         raise
 
 
+### Save transaction state atomically
+def _writeTransaction(txn, dat):
+    _writeJson(txn, dat)
+
+
 ### Validate transaction state and output paths
 def _readTransaction(txn, allowed):
     try:
-        with open(txn) as inp:
+        with open(txn, encoding="utf-8") as inp:
             dat = json.load(inp)
     except (OSError, ValueError) as err:
         raise OSError(f"Invalid output transaction: {txn}") from err
@@ -303,7 +325,7 @@ def _readTransaction(txn, allowed):
     ):
         raise OSError(f"Invalid output transaction: {txn}")
 
-    allowed = {os.path.abspath(os.fspath(pth)) for pth in allowed}
+    allowed = {_canonPath(pth) for pth in allowed}
     seen = set()
     for row in dat["files"]:
         if not isinstance(row, dict) or set(row) != {"target", "backup", "original"}:
@@ -311,7 +333,7 @@ def _readTransaction(txn, allowed):
         pth, old, original = row["target"], row["backup"], row["original"]
         if not isinstance(pth, str) or not isinstance(original, bool):
             raise OSError(f"Invalid output transaction: {txn}")
-        pth = os.path.abspath(pth)
+        pth = _canonPath(pth)
         if pth not in allowed or pth in seen:
             raise OSError(f"Unexpected target in output transaction: {pth}")
         seen.add(pth)
@@ -320,7 +342,7 @@ def _readTransaction(txn, allowed):
         if old is not None:
             if not isinstance(old, str):
                 raise OSError(f"Invalid output transaction: {txn}")
-            old = os.path.abspath(old)
+            old = _canonPath(old)
             name = os.path.basename(old)
             prefix = f".{os.path.basename(pth)}."
             if (
@@ -330,7 +352,7 @@ def _readTransaction(txn, allowed):
             ):
                 raise OSError(f"Invalid recovery path: {old}")
         row.update(target=pth, backup=old)
-    if txn != _transactionPath(dat["files"][0]["target"]):
+    if _canonPath(txn) != _transactionPath(dat["files"][0]["target"]):
         raise OSError(f"Invalid output transaction: {txn}")
     return dat
 
@@ -411,10 +433,7 @@ def _recoverOutputs(txn, allowed):
 
 ### Publish grouped outputs with interruption recovery
 def _publishOutputs(pairs, recovery=None):
-    pairs = [
-        (None if tmp is None else os.fspath(tmp), os.path.abspath(os.fspath(pth)))
-        for tmp, pth in pairs
-    ]
+    pairs = [(None if tmp is None else os.fspath(tmp), _canonPath(pth)) for tmp, pth in pairs]
     txn = _transactionPath(pairs[0][1])
     allowed = [pth for _, pth in pairs] if recovery is None else recovery
     _recoverOutputs(txn, allowed)
@@ -469,7 +488,7 @@ def _writeSection(out, name, rows):
         if (
             sep
             and not row.startswith("--")
-            and key not in {"Source", "P matrix", "Q matrix", "Q standard errors", "Log file"}
+            and key not in {"Source", "P matrix", "Q matrix", "Q standard errors"}
         ):
             beg = len(val) - len(val.lstrip())
             if beg < len(val) and val[beg].isalpha():
@@ -482,13 +501,13 @@ def _writeSection(out, name, rows):
 def saveCheckpoint(pth, P, Q, L, it, mode, seed, source=""):
     import numpy as np
 
-    from fastmixture2.utils import _bucketPath, _fsyncFd, _tempFile
+    from fastmixture2.utils import _bucketPath, _fdopenTemp, _fsyncFd, _tempFile
 
     pth = os.path.abspath(pth)
     dr = os.path.dirname(pth)
     fd, tmp = _tempFile(pth)
     try:
-        with os.fdopen(fd, "wb", buffering=8 << 20) as out:
+        with _fdopenTemp(fd, tmp, "wb", buffering=8 << 20) as out:
             dat = {
                 "version": np.int64(CHECKPOINT_VERSION),
                 "Q": np.ascontiguousarray(Q),
@@ -522,7 +541,11 @@ def loadCheckpoint(pth, M, N, K, mode, seed, source=""):
     import numpy as np
 
     try:
-        with np.load(pth, allow_pickle=False) as dat:
+        src = np.load(pth, allow_pickle=False)
+    except (EOFError, TypeError, ValueError, zipfile.BadZipFile, zlib.error) as err:
+        raise ValueError("Invalid checkpoint file") from err
+    try:
+        with src as dat:
             req = {"version", "Q", "likelihood", "iteration", "mode", "seed", "source"}
             if not req.issubset(dat.files):
                 raise ValueError("Checkpoint is missing required arrays")
@@ -554,7 +577,16 @@ def loadCheckpoint(pth, M, N, K, mode, seed, source=""):
             Q = np.ascontiguousarray(dat["Q"], dtype=np.float64)
             L = scalar["likelihood"]
             it = scalar["iteration"]
-    except (AttributeError, EOFError, TypeError, zipfile.BadZipFile, zlib.error) as err:
+    except (
+        AttributeError,
+        EOFError,
+        NotImplementedError,
+        RuntimeError,
+        TypeError,
+        zipfile.BadZipFile,
+        zipfile.LargeZipFile,
+        zlib.error,
+    ) as err:
         raise ValueError("Invalid checkpoint file") from err
     if P is not None and P.shape != (M, K):
         raise ValueError("Checkpoint P dimensions do not match the analysis")
@@ -612,6 +644,9 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
 
     K = defaults.validateK(K)
     n = run["cv"]
+    if isinstance(n, (bool, np.bool_)) or not isinstance(n, (int, np.integer)) or n < 2:
+        raise ValueError("Entry-masked CV requires at least two folds")
+    n = int(n)
     if (P0 is None) != (Q0 is None):
         raise ValueError("CV warm starts require both P and Q")
     hot = P0 is not None
@@ -676,7 +711,7 @@ def cvRun(G, P0, Q0, q_nrm0, K, rng, run):
                 if run.get("random_init", False):
                     P, Q = utils.initializeRandom(X, K, rng)
                 else:
-                    ### Prefix fold initialization details in the main log
+                    # Prefix fold initialization details in the main log
                     def log(val):
                         functions.logInfo(run, f"CV fold {f + 1}: {val}")
 
@@ -740,9 +775,14 @@ def _fitValues(x):
 def _validateArgs(args):
     for K in _fitValues(args.K):
         defaults.validateK(K)
-    if args.threads <= 0:
+    if not isinstance(args.threads, Integral) or isinstance(args.threads, bool) or args.threads < 1:
         raise ValueError("Please select at least one thread")
-    if any(not 0 <= seed < 1 << 63 for seed in _fitValues(args.seed)):
+    if args.threads > 0x7FFFFFFF:
+        raise ValueError("Please select at most 2147483647 threads")
+    if any(
+        not isinstance(seed, Integral) or isinstance(seed, bool) or not 0 <= seed < 1 << 63
+        for seed in _fitValues(args.seed)
+    ):
         raise ValueError("Please select a seed from 0 through 9223372036854775807")
     if args.iter <= 0:
         raise ValueError("Please select at least one optimizer iteration")
@@ -816,7 +856,7 @@ def _batchFitKey(K, seed):
 
 ### Derive the active per-fit checkpoint path for a batch manifest
 def _batchFitCheckpointPath(ckpt):
-    return f"{os.path.abspath(ckpt)}.fit.npz"
+    return f"{_canonPath(ckpt)}.fit.npz"
 
 
 ### Derive the output paths for one fit
@@ -858,27 +898,6 @@ def _batchConfig(args):
     }
 
 
-### Atomically save a batch checkpoint manifest
-def _saveBatchManifest(pth, dat):
-    from fastmixture2.utils import _fsyncFd, _tempFile
-
-    pth = os.path.abspath(pth)
-    dr = os.path.dirname(pth)
-    os.makedirs(dr, exist_ok=True)
-    fd, tmp = _tempFile(pth)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as out:
-            json.dump(dat, out, sort_keys=True, separators=(",", ":"))
-            out.write("\n")
-            out.flush()
-            _fsyncFd(out.fileno())
-        os.replace(tmp, pth)
-        _syncDir(dr)
-    except BaseException:
-        _removeFile(tmp)
-        raise
-
-
 ### Load and validate a batch checkpoint manifest and its completed outputs
 def _loadBatchManifest(pth, mode, src_key, pairs, args):
     from fastmixture2 import utils
@@ -911,6 +930,7 @@ def _loadBatchManifest(pth, mode, src_key, pairs, args):
 
     valid_keys = {_batchFitKey(K, seed): (K, seed) for K, seed in pairs}
     completed = {}
+    mounts = utils._mountTable()
     for fit_key, saved_keys in dat["completed"].items():
         if fit_key not in valid_keys or not isinstance(saved_keys, list) or not saved_keys:
             raise ValueError(msg)
@@ -924,7 +944,7 @@ def _loadBatchManifest(pth, mode, src_key, pairs, args):
             if not os.path.isfile(out_pth):
                 raise ValueError(f"Completed batch output is missing: {out_pth}")
             try:
-                cur = utils.fileKeys([out_pth])[0]
+                cur = utils.fileKey(out_pth, mounts)
             except OSError as err:
                 raise ValueError(f"Completed batch output is missing: {out_pth}") from err
             utils.checkKey(
@@ -946,50 +966,16 @@ def _loadBatchManifest(pth, mode, src_key, pairs, args):
         ):
             raise ValueError(msg)
         active = active_raw["K"], active_raw["seed"]
-        active_key = _batchFitKey(*active)
-        if active_key not in valid_keys or active_key in completed:
+        first_pending = next((pair for pair in pairs if _batchFitKey(*pair) not in completed), None)
+        if active != first_pending:
             raise ValueError(msg)
     return completed, active
 
 
 ### Check batch inputs, outputs, and manifest paths for aliases
 def _validateBatchPaths(args, pairs, batch_ckpt, batch_resume):
-    from fastmixture2.utils import _mountTable
-
-    inputs = (
-        [
-            (f"{ext.upper()} input", f"{pfx}.{ext}")
-            for pfx in plink.prefixes(args.bfile)
-            for ext in ("bed", "bim", "fam")
-        ]
-        if args.bfile is not None
-        else [("Beagle input", args.beagle)]
-    )
-    inputs += [
-        (name, pth)
-        for name, pth in (
-            ("Supervision input", args.supervised),
-            ("Projection input", args.projection),
-            ("Resume manifest", batch_resume),
-            (
-                "Resume checkpoint",
-                None if batch_resume is None else _batchFitCheckpointPath(batch_resume),
-            ),
-        )
-        if pth is not None
-    ]
     writes = []
-    cache = f"{args.out}.gl.npy" if args.save_gl_cache else args.gl_cache
-    if cache is not None:
-        writes += [
-            ("Likelihood cache", cache),
-            ("Likelihood cache metadata", f"{cache}.json"),
-            ("Likelihood variant metadata", f"{cache}.meta"),
-            ("Likelihood frequency cache", f"{cache}.freq.npy"),
-        ]
     if batch_ckpt is not None:
-        if not batch_ckpt:
-            raise ValueError("Batch checkpoint path must not be empty")
         writes += [
             ("Batch checkpoint", batch_ckpt),
             ("Fit checkpoint", _batchFitCheckpointPath(batch_ckpt)),
@@ -1003,40 +989,20 @@ def _validateBatchPaths(args, pairs, batch_ckpt, batch_resume):
             ("Log output", log_path),
             ("Output transaction", _transactionPath(q_path)),
         ]
-
-    mounts = _mountTable()
-    stats = {}
-    resolved_in = [(source, os.path.realpath(os.path.abspath(src))) for source, src in inputs]
-    in_paths = {}
-    in_ids = {}
-    for source, src in resolved_in:
-        in_paths.setdefault(src, []).append(source)
-        ident = _pathIdentity(src, mounts, stats)
-        if ident is not None:
-            in_ids.setdefault(ident, []).append(source)
-
-    out_paths = {}
-    out_ids = {}
-    for name, pth in writes:
-        if not pth:
-            raise ValueError(f"{name} path must not be empty")
-        if os.path.isdir(pth):
-            raise ValueError(f"{name} path is a directory: {pth}")
-        dst = os.path.realpath(os.path.abspath(pth))
-        ident = _pathIdentity(dst, mounts, stats)
-        other = out_paths.get(dst) or (None if ident is None else out_ids.get(ident))
-        if other is not None:
-            raise ValueError(f"{name} path aliases {other}: {pth}")
-        out_paths[dst] = name
-        if ident is not None:
-            out_ids[ident] = name
-        matches = (*in_paths.get(dst, ()), *(() if ident is None else in_ids.get(ident, ())))
-        for source in matches:
-            if (name == "Batch checkpoint" and source == "Resume manifest") or (
-                name == "Fit checkpoint" and source == "Resume checkpoint"
-            ):
-                continue
-            raise ValueError(f"{name} path aliases {source}: {pth}")
+    cache = f"{args.out}.gl.npy" if args.save_gl_cache else args.gl_cache
+    _checkPathAliases(
+        args,
+        (
+            ("Resume manifest", batch_resume),
+            (
+                "Resume checkpoint",
+                None if batch_resume is None else _batchFitCheckpointPath(batch_resume),
+            ),
+        ),
+        writes,
+        cache,
+        {("Batch checkpoint", "Resume manifest"), ("Fit checkpoint", "Resume checkpoint")},
+    )
 
 
 ### Run each K and seed with its own optimizer state
@@ -1045,7 +1011,8 @@ def main(args):
 
     setThreads(args.threads)
     _validateArgs(args)
-    ks, seeds = (tuple(dict.fromkeys(_fitValues(x))) for x in (args.K, args.seed))
+    ks = tuple(dict.fromkeys(int(x) for x in _fitValues(args.K)))
+    seeds = tuple(dict.fromkeys(int(x) for x in _fitValues(args.seed)))
     n = len(ks) * len(seeds)
     if len(ks) > 1 and args.projection is not None:
         raise ValueError("Projection requires a single K matching the frequency file")
@@ -1061,9 +1028,7 @@ def main(args):
             and args.supervised is None
             and args.projection is None
         )
-        pairs = tuple(
-            ((K, seed) for seed, K in product(seeds, ks)) if reuse else product(ks, seeds)
-        )
+        pairs = tuple(product(ks, seeds))
         batch_resume = args.resume
         batch_ckpt = args.checkpoint if args.checkpoint is not None else batch_resume
         _validateBatchPaths(args, pairs, batch_ckpt, batch_resume)
@@ -1081,20 +1046,25 @@ def main(args):
             if _batchFitKey(K, seed) not in completed
         ]
         if not pending:
+            if batch_ckpt is not None and active is None:
+                _removeFile(_batchFitCheckpointPath(batch_ckpt))
             print(f"All {n} batch fits are already complete.")
             return
 
         manifest = None
         fit_ckpt = None
         resume_fit_ckpt = None
+        batch_ckpt_path = None
+        prepare_ckpt = None
         if batch_ckpt is not None:
-            fit_ckpt = _batchFitCheckpointPath(batch_ckpt)
+            batch_ckpt_path = _canonPath(batch_ckpt)
+            fit_ckpt = _batchFitCheckpointPath(batch_ckpt_path)
             if batch_resume is not None:
                 cand = _batchFitCheckpointPath(batch_resume)
                 if active is not None and os.path.isfile(cand):
                     resume_fit_ckpt = cand
             same_manifest = batch_resume is not None and os.path.realpath(
-                os.path.abspath(batch_ckpt)
+                batch_ckpt_path
             ) == os.path.realpath(os.path.abspath(batch_resume))
             manifest = {
                 "version": BATCH_MANIFEST_VERSION,
@@ -1109,91 +1079,131 @@ def main(args):
                     else None
                 ),
             }
-            if not same_manifest or (active is not None and resume_fit_ckpt is None):
-                _saveBatchManifest(batch_ckpt, manifest)
-            if resume_fit_ckpt is None or os.path.realpath(
-                os.path.abspath(fit_ckpt)
-            ) != os.path.realpath(os.path.abspath(resume_fit_ckpt)):
-                _removeFile(fit_ckpt)
+            need_write = not same_manifest or (active is not None and resume_fit_ckpt is None)
+            need_remove = resume_fit_ckpt is None or fit_ckpt != resume_fit_ckpt
+            if need_write or need_remove:
+                # Defer modifying batch checkpoints until inputs and CUDA validation succeed
+                def prepareBatchCheckpoint():
+                    if need_write:
+                        _writeJson(batch_ckpt_path, manifest)
+                    if need_remove:
+                        _removeFile(fit_ckpt)
 
+                prepare_ckpt = prepareBatchCheckpoint
+
+        pending_k = max(K for _, K, _ in pending)
         batch = {
             "stack": stack,
             "n": n,
             "K": max(ks),
+            "K_pending": pending_k,
             "K_min": min(ks),
             "need_init": any(
                 K > 1 and not (active == (K, seed) and resume_fit_ckpt is not None)
                 for _, K, seed in pending
             ),
+            "need_freq": any(
+                not (active == (K, seed) and resume_fit_ckpt is not None) for _, K, seed in pending
+            ),
         }
         if batch_ckpt is not None:
             batch["src_key"] = src_key
+            batch["files"] = files
+            if prepare_ckpt is not None:
+                batch["prepare_ckpt"] = prepare_ckpt
         if args.gpu:
             from fastmixture2 import gpu
 
             batch["cuda"] = stack.enter_context(ExitStack())
-            gpu._cudaScope(
-                gpu._loadCupy(), batch["cuda"], args.threads, max_k=max(K for _, K, _ in pending)
-            )
+            gpu._cudaScope(gpu._loadCupy(), batch["cuda"], args.threads, max_k=pending_k)
 
         init_groups = {}
         if reuse:
             for _, K, seed in pending:
                 if K > 1 and not (active == (K, seed) and resume_fit_ckpt is not None):
                     init_groups.setdefault(seed, []).append(K)
+        init_caches = {}
+        init_peers = sum(len(grp) > 1 for grp in init_groups.values())
+        init_budget = {"svd": 0, "panel": 0}
 
-        for idx, (i, K, seed) in enumerate(pending, 1):
-            resuming_fit = active == (K, seed) and resume_fit_ckpt is not None
-            fit_opt = opt | {"K": K, "seed": seed, "checkpoint": None, "resume": None}
-            batch.update(
-                i=i,
-                first=idx == 1,
-                last=idx == len(pending),
-                fit_ckpt=fit_ckpt,
-                fit_resume=resume_fit_ckpt if resuming_fit else None,
-                batch_ckpt=batch_ckpt,
-                batch_resume=batch_resume if resuming_fit else None,
-            )
-            if manifest is not None:
-                ### Record the active fit once its first checkpoint lands on disk
-                def markActive(k_val=K, s_val=seed):
-                    cur = {"K": k_val, "seed": s_val}
-                    if manifest["active"] != cur:
-                        manifest["active"] = cur
-                        _saveBatchManifest(batch_ckpt, manifest)
+        try:
+            for idx, (i, K, seed) in enumerate(pending, 1):
+                resuming_fit = active == (K, seed) and resume_fit_ckpt is not None
+                fit_opt = opt | {"K": K, "seed": seed, "checkpoint": None, "resume": None}
+                batch.update(
+                    i=i,
+                    first=idx == 1,
+                    last=idx == len(pending),
+                    fit_ckpt=fit_ckpt,
+                    fit_resume=resume_fit_ckpt if resuming_fit else None,
+                    batch_ckpt=batch_ckpt,
+                    batch_resume=batch_resume if resuming_fit else None,
+                )
+                if manifest is not None:
+                    # Record the active fit once its first checkpoint lands on disk
+                    def markActive(k_val=K, s_val=seed):
+                        cur = {"K": k_val, "seed": s_val}
+                        if manifest["active"] != cur:
+                            manifest["active"] = cur
+                            _writeJson(batch_ckpt_path, manifest)
 
-                batch["mark_active"] = markActive
-            else:
-                batch.pop("mark_active", None)
-            if reuse:
-                grp = init_groups.get(seed, ())
-                if len(grp) > 1 and K in grp:
-                    if K == grp[0]:
-                        batch["init_cache"] = {
-                            "keep_panel": not args.restarts,
-                            "svd_rank": max(grp) - 1,
-                        }
-                    batch["init_last"] = K == grp[-1]
-                else:
-                    batch.pop("init_cache", None)
-                    batch["init_last"] = False
-            with ExitStack() as fit:
-                _run(SimpleNamespace(**fit_opt), fit, batch)
-            if manifest is not None:
+                    batch["mark_active"] = markActive
+                if reuse:
+                    grp = init_groups.get(seed, ())
+                    if len(grp) > 1 and K in grp:
+                        cache = init_caches.get(seed)
+                        if K == grp[-1]:
+                            if cache is not None and ("svd" in cache or "panel" in cache):
+                                cache["store"] = False
+                                if "svd" not in cache:
+                                    cache.pop("svd_rank", None)
+                                batch["init_cache"] = cache
+                                batch["init_last"] = True
+                            else:
+                                init_caches.pop(seed, None)
+                                batch.pop("init_cache", None)
+                                batch["init_last"] = False
+                        else:
+                            if cache is None:
+                                cache = {
+                                    "keep_panel": not args.restarts,
+                                    "svd_rank": max(grp) - 1,
+                                    "peers": init_peers,
+                                    "budget": init_budget,
+                                }
+                                init_caches[seed] = cache
+                            batch["init_cache"] = cache
+                            batch["init_last"] = False
+                    else:
+                        batch.pop("init_cache", None)
+                        batch["init_last"] = False
+                with ExitStack() as fit:
+                    _run(SimpleNamespace(**fit_opt), fit, batch)
+                if reuse and batch.get("init_last"):
+                    init_caches.pop(seed, None)
+                if manifest is not None:
+                    from fastmixture2 import utils
+
+                    pub = _publishedFitPaths(args, K, seed)
+                    manifest["completed"][_batchFitKey(K, seed)] = utils.fileKeys(pub)
+                    manifest["active"] = None
+                    _writeJson(batch_ckpt_path, manifest)
+                    _removeFile(fit_ckpt)
+                    if resuming_fit:
+                        active = None
+                        resume_fit_ckpt = None
+        finally:
+            if init_caches:
                 from fastmixture2 import utils
 
-                pub = _publishedFitPaths(args, K, seed)
-                manifest["completed"][_batchFitKey(K, seed)] = utils.fileKeys(pub)
-                manifest["active"] = None
-                _saveBatchManifest(batch_ckpt, manifest)
-                _removeFile(fit_ckpt)
-                if resuming_fit:
-                    active = None
-                    resume_fit_ckpt = None
+                for cache in init_caches.values():
+                    utils._releaseInitCache(cache)
+                init_caches.clear()
+            batch.pop("init_cache", None)
 
 
 ### Load one input snapshot and keep Beagle metadata with it
-def _readData(args, stack, run, files, cache, need_v):
+def _readData(args, stack, run, files, cache, need_v, need_freq=False):
     from fastmixture2 import utils
 
     if args.beagle is None:
@@ -1210,7 +1220,7 @@ def _readData(args, stack, run, files, cache, need_v):
         )
         labels = [] if args.write_info or args.supervised is not None else None
         G, q_nrm, M, N, cached = utils.readBeagle(
-            args.beagle, cache, v_meta, run=run, samples=labels
+            args.beagle, cache, v_meta, run=run, samples=labels, freq=need_freq
         )
     if "cache_key" in G:
         files.append((cache, G.pop("cache_key")))
@@ -1237,7 +1247,9 @@ def _run(args, stack, batch=None):
     from fastmixture2 import utils
 
     data = None if batch is None else batch.pop("data", None)
-    files = _inputFiles(args) if data is None else data[-1]
+    files = batch.pop("files", None) if batch is not None and data is None else None
+    if files is None:
+        files = _inputFiles(args) if data is None else data[-1]
     resume_path = args.resume if batch is None else batch.get("fit_resume")
     ckpt = (
         (args.checkpoint if args.checkpoint is not None else args.resume)
@@ -1332,7 +1344,7 @@ def _run(args, stack, batch=None):
     projection = None if batch is None else batch.get("projection")
     if args.projection is not None and projection is None:
         p_src = stack.enter_context(
-            open(args.projection, "r", buffering=1024 * 1024, encoding="utf-8")
+            open(args.projection, "r", buffering=1024 * 1024, encoding="utf-8-sig")
         )
         p_head = utils._readTextHeader(p_src)
         p_info = utils._isProjectionHeader(p_head[0])
@@ -1340,22 +1352,34 @@ def _run(args, stack, batch=None):
             raise ValueError("--allow-ambiguous requires an annotated --projection file")
     reused = data is not None
     if data is None:
+        k_sub = args.K if batch is None else batch["K_pending"]
         run["reserve_subset"] = (
             mode == "unsupervised"
-            and k_max > 1
+            and k_sub > 1
             and (
                 args.restarts > 0
                 or (
                     not args.random_init
-                    and (
-                        resume_path is None or (batch is not None and batch.get("need_init", False))
-                    )
+                    and (resume_path is None if batch is None else batch.get("need_init", False))
                 )
+            )
+        )
+        need_freq = mode == "unsupervised" and (
+            (args.restarts > 0 and k_sub > 1)
+            or (
+                not args.random_init
+                and (resume_path is None if batch is None else batch.get("need_freq", False))
             )
         )
         need_v = p_info or (args.write_info and save_p)
         data = _readData(
-            args, stack if batch is None else batch["stack"], run, files, cache, need_v
+            args,
+            stack if batch is None else batch["stack"],
+            run,
+            files,
+            cache,
+            need_v,
+            need_freq=need_freq,
         )
     else:
         utils.checkFiles(files, "Analysis inputs changed between fits")
@@ -1371,7 +1395,7 @@ def _run(args, stack, batch=None):
     del data
     v_src = {"bfile": args.bfile, "meta": v_meta}
 
-    ### Stream physical sample identifiers for metadata validation and output
+    # Stream physical sample identifiers for metadata validation and output
     def sampleRows():
         if labels is not None:
             return ((x, x) for x in labels)
@@ -1467,8 +1491,11 @@ def _run(args, stack, batch=None):
     elif args.projection is not None:
         ts = time()
         if projection is None:
-            rows = utils.variantRows(**v_src) if p_info else None
-            projection = utils._readProjection(p_src, p_head, M, args.K, rows, args.allow_ambiguous)
+            ref_src = v_src if p_info and v_src.get("bfile") is not None else None
+            rows = None if not p_info or ref_src is not None else utils.variantRows(**v_src)
+            projection = utils._readProjection(
+                p_src, p_head, M, args.K, rows, args.allow_ambiguous, ref_src=ref_src
+            )
             p_src.close()
             np.clip(projection[0], 1e-5, 1.0 - 1e-5, out=projection[0])
             if batch is not None:
@@ -1522,9 +1549,12 @@ def _run(args, stack, batch=None):
                 P, Q = utils.initializeUnsupervised(G, args.K, rng, run=run)
             run.pop("init_cache", None)
             if batch is not None and batch.get("init_last"):
-                batch.pop("init_cache", None)
-            if batch is not None and gl and "freq" in G:
-                batch["freq"] = G["freq"]
+                utils._releaseInitCache(batch.pop("init_cache", None))
+            if batch is not None and gl:
+                if "freq" in G and not batch["last"]:
+                    batch["freq"] = G["freq"]
+                elif batch["last"] and not n_rs:
+                    batch.pop("freq", None)
             sec = time() - ts
             if "init" in run:
                 label = "SVD/ALS and subset refinement"
@@ -1539,6 +1569,8 @@ def _run(args, stack, batch=None):
 
     # Reject input changes during parsing or initialization
     utils.checkFiles(files, "Analysis inputs changed while reading")
+    if batch is not None and (prep := batch.pop("prepare_ckpt", None)) is not None:
+        prep()
 
     if resumed is not None:
         if not use_gpu:
@@ -1557,7 +1589,7 @@ def _run(args, stack, batch=None):
     if ckpt is not None:
         mark_active = None if batch is None else batch.get("mark_active")
 
-        ### Persist the latest accepted optimizer state
+        # Persist the latest accepted optimizer state
         def saveAccepted(P1, Q1, L, it):
             utils.checkFiles(files, "Analysis inputs changed during optimization")
             saveCheckpoint(ckpt, P1, Q1, L, it, mode, args.seed, src_key)
@@ -1575,8 +1607,11 @@ def _run(args, stack, batch=None):
         rs_rng = np.random.default_rng([args.seed, 0x5253])
         opt = {**run, "log": rs_log.append, "scratch_log": runtime.append}
         res = functions.restartRun(G, P, Q, q_nrm, rs_rng, opt, res, n_rs)
-        if batch is not None and gl and "freq" in G:
-            batch["freq"] = G["freq"]
+        if batch is not None and gl:
+            if "freq" in G and not batch["last"]:
+                batch["freq"] = G["freq"]
+            elif batch["last"]:
+                batch.pop("freq", None)
         G.pop("freq", None)
 
     # Refit isolated entry-masked folds from scalable or exact starts
@@ -1617,18 +1652,25 @@ def _run(args, stack, batch=None):
 
     # Save estimates in physical input order
     q_tmp = _stagePath(stack, q_path, scratch)
-    q_rows = sampleRows() if args.write_info else None
-    utils.saveQ(q_tmp, Q, rows=q_rows, pops=pops)
+    q_raw = ("fam", args.bfile) if args.write_info and labels is None else None
+    q_rows = sampleRows() if args.write_info and q_raw is None else None
+    utils.saveQ(q_tmp, Q, rows=q_rows, pops=pops, raw_src=q_raw, atomic=False)
     se_tmp = None
     if Q_se is not None:
         se_tmp = _stagePath(stack, se_path, scratch)
-        se_rows = sampleRows() if args.write_info else None
-        utils.saveQ(se_tmp, Q_se, rows=se_rows, pops=pops)
+        se_rows = sampleRows() if args.write_info and q_raw is None else None
+        utils.saveQ(se_tmp, Q_se, rows=se_rows, pops=pops, raw_src=q_raw, atomic=False)
     p_tmp = None
     if save_p:
         p_tmp = _stagePath(stack, p_path, scratch)
-        p_rows = utils.variantRows(**v_src) if args.write_info else None
-        utils.saveP(p_tmp, P, rows=p_rows)
+        p_raw = (
+            ("bim", v_src["bfile"])
+            if args.write_info and v_src["bfile"] is not None
+            else ("meta", v_src["meta"])
+            if args.write_info and v_src["meta"] is not None
+            else None
+        )
+        utils.saveP(p_tmp, P, raw_src=p_raw, atomic=False)
 
     t_tot = time() - ts0
     t_min = int(t_tot // 60)

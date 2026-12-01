@@ -40,7 +40,9 @@ cdef extern from *:
         for (int i = 0; i < 2; ++i) {
             void *h = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
             if (!h) continue;
-            fm_v2log_t fn = (fm_v2log_t)dlsym(h, "_ZGVnN2v_log");
+            void *sym = dlsym(h, "_ZGVnN2v_log");
+            fm_v2log_t fn = NULL;
+            memcpy(&fn, &sym, sizeof(fn));
             if (fn != NULL) {
                 fm_v2log_fn = fn;
                 return;
@@ -49,39 +51,51 @@ cdef extern from *:
         }
     }
     #elif defined(FM_X86_64_LIBMVEC)
+    // Clang lowers untargeted indirect vector calls to stack byval under target()
+    #if FM_AVX512_NATIVE || (FM_AVX512 && !defined(__clang__))
+    #define FM_LIBMVEC_V8 1
+    #else
+    #define FM_LIBMVEC_V8 0
+    #endif
+    #if FM_AVX2_FMA_NATIVE || (FM_AVX2_FMA && !defined(__clang__))
+    #define FM_LIBMVEC_V4 1
+    #else
+    #define FM_LIBMVEC_V4 0
+    #endif
     static void *fm_v2log_sym = NULL;
-    #if FM_AVX2_NATIVE
+    #if FM_LIBMVEC_V4
     static void *fm_v4log_sym = NULL;
     #endif
-    #if FM_AVX512_NATIVE
+    #if FM_LIBMVEC_V8
     static void *fm_v8log_sym = NULL;
     #endif
 
     static void fm_log_once(void) {
+        (void)fm_simd_init();
         static const char *const libs[2] = {"libmvec.so.1", "libm.so.6"};
         for (int i = 0; i < 2; ++i) {
             void *h = dlopen(libs[i], RTLD_LAZY | RTLD_LOCAL);
             if (!h) continue;
             void *v2 = dlsym(h, "_ZGVbN2v_log");
-            #if FM_AVX2_NATIVE
+            #if FM_LIBMVEC_V4
             void *v4 = dlsym(h, "_ZGVdN4v_log");
             #endif
-            #if FM_AVX512_NATIVE
+            #if FM_LIBMVEC_V8
             void *v8 = dlsym(h, "_ZGVeN8v_log");
             #endif
             if (v2 != NULL
-                #if FM_AVX2_NATIVE
+                #if FM_LIBMVEC_V4
                 || v4 != NULL
                 #endif
-                #if FM_AVX512_NATIVE
+                #if FM_LIBMVEC_V8
                 || v8 != NULL
                 #endif
             ) {
                 fm_v2log_sym = v2;
-                #if FM_AVX2_NATIVE
+                #if FM_LIBMVEC_V4
                 fm_v4log_sym = v4;
                 #endif
-                #if FM_AVX512_NATIVE
+                #if FM_LIBMVEC_V8
                 fm_v8log_sym = v8;
                 #endif
                 return;
@@ -89,6 +103,32 @@ cdef extern from *:
             dlclose(h);
         }
     }
+
+    #if FM_LIBMVEC_V8
+    static FM_UNUSED FM_TARGET_AVX512 size_t fm_log_values_v8(
+            const double *x, double *out, size_t n) {
+        typedef __m512d (*fn8_t)(__m512d);
+        fn8_t fn8;
+        memcpy(&fn8, &fm_v8log_sym, sizeof(fn8));
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8)
+            _mm512_storeu_pd(out + i, fn8(_mm512_loadu_pd(x + i)));
+        return i;
+    }
+    #endif
+
+    #if FM_LIBMVEC_V4
+    static FM_UNUSED FM_TARGET_AVX2_FMA size_t fm_log_values_v4(
+            const double *x, double *out, size_t n) {
+        typedef __m256d (*fn4_t)(__m256d);
+        fn4_t fn4;
+        memcpy(&fn4, &fm_v4log_sym, sizeof(fn4));
+        size_t i = 0;
+        for (; i + 4 <= n; i += 4)
+            _mm256_storeu_pd(out + i, fn4(_mm256_loadu_pd(x + i)));
+        return i;
+    }
+    #endif
     #endif
 
     static inline FM_UNUSED void fm_log_init(void) {
@@ -162,23 +202,13 @@ cdef extern from *:
         for (size_t i = 0; i < n; ++i) out[i] = log(x[i]);
         #elif defined(FM_X86_64_LIBMVEC)
         size_t i = 0;
-        #if FM_AVX512_NATIVE
-        if (fm_v8log_sym != NULL) {
-            typedef __m512d (*fn8_t)(__m512d);
-            fn8_t fn8;
-            memcpy(&fn8, &fm_v8log_sym, sizeof(fn8));
-            for (; i + 8 <= n; i += 8)
-                _mm512_storeu_pd(out + i, fn8(_mm512_loadu_pd(x + i)));
-        }
+        #if FM_LIBMVEC_V8
+        if (fm_avx512 && fm_v8log_sym != NULL && n >= 8)
+            i = fm_log_values_v8(x, out, n);
         #endif
-        #if FM_AVX2_NATIVE
-        if (fm_v4log_sym != NULL && i + 4 <= n) {
-            typedef __m256d (*fn4_t)(__m256d);
-            fn4_t fn4;
-            memcpy(&fn4, &fm_v4log_sym, sizeof(fn4));
-            for (; i + 4 <= n; i += 4)
-                _mm256_storeu_pd(out + i, fn4(_mm256_loadu_pd(x + i)));
-        }
+        #if FM_LIBMVEC_V4
+        if (fm_avx2_fma && fm_v4log_sym != NULL && i + 4 <= n)
+            i += fm_log_values_v4(x + i, out + i, n - i);
         #endif
         if (fm_v2log_sym != NULL && i + 2 <= n) {
             typedef __m128d (*fn2_t)(__m128d);
@@ -201,32 +231,18 @@ cdef extern from *:
         int n_nan = 0, n_ninf = 0, n_pinf = 0;
         for (size_t row = 0; row < rows; ++row) {
             const size_t base = row * cols;
-            size_t i = 0;
-            for (; i + group <= cols; i += group) {
+            for (size_t i = 0; i < cols; i += group) {
+                const size_t n = (cols - i < group) ? (cols - i) : group;
                 double prod = 1.0;
-                for (size_t j = 0; j < group; ++j) prod *= x[base + i + j];
+                for (size_t j = 0; j < n; ++j) prod *= x[base + i + j];
                 const uint64_t bits = fm_double_bits(prod);
                 if ((bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000)) {
                     if (bits == UINT64_C(0x7ff0000000000000)) n_pinf = 1;
                     else n_nan = 1;
                 } else if (prod < 1e-280) {
                     // Preserve tiny terms when their product underflows
-                    for (size_t j = 0; j < group; ++j)
+                    for (size_t j = 0; j < n; ++j)
                         extra += fm_log_safe(x[base + i + j], &n_nan, &n_ninf, &n_pinf);
-                } else if (bits != UINT64_C(0x3ff0000000000000)) {
-                    x[count++] = prod;
-                }
-            }
-            if (i < cols) {
-                double prod = 1.0;
-                for (size_t j = i; j < cols; ++j) prod *= x[base + j];
-                const uint64_t bits = fm_double_bits(prod);
-                if ((bits & UINT64_C(0x7ff0000000000000)) == UINT64_C(0x7ff0000000000000)) {
-                    if (bits == UINT64_C(0x7ff0000000000000)) n_pinf = 1;
-                    else n_nan = 1;
-                } else if (prod < 1e-280) {
-                    for (size_t j = i; j < cols; ++j)
-                        extra += fm_log_safe(x[base + j], &n_nan, &n_ninf, &n_pinf);
                 } else if (bits != UINT64_C(0x3ff0000000000000)) {
                     x[count++] = prod;
                 }
@@ -356,6 +372,7 @@ cdef extern from *:
     ctypedef struct fm_log_batch:
         double extra
     void fm_log_init() noexcept nogil
+    void fm_log_values(const double*, double*, size_t) noexcept nogil
     double fm_packed_term(double, int, int*, int*, int*) noexcept nogil
     double fm_log_products(double*, double*, size_t, size_t, size_t) noexcept nogil
     double fm_packed_products(

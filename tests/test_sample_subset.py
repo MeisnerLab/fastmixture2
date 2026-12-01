@@ -811,7 +811,7 @@ class SubsetPlanTest(unittest.TestCase):
         G = packGenotypes(np.ones((M, N), dtype=np.uint8))
         refs, want = {}, {}
 
-        def svd_fn(*args):
+        def svdFn(*args):
             out = (np.ones((m, K - 1)), np.ones(K - 1), np.ones((N, K - 1)))
             refs.update((name, weakref.ref(a)) for name, a in zip(("U", "S", "V"), out))
             return out
@@ -839,7 +839,7 @@ class SubsetPlanTest(unittest.TestCase):
 
         with (
             patch.object(defaults, "INITIALIZATION_MARKERS", m),
-            patch.object(utils, "randomSVD", new=svd_fn),
+            patch.object(utils, "randomSVD", new=svdFn),
             patch.object(utils, "factorALS", new=factor),
             patch.object(functions, "sqpRun", new=fit),
             patch.object(utils, "_projectP", new=project),
@@ -901,7 +901,7 @@ class SubsetPlanTest(unittest.TestCase):
         for mode, G in (("fold", fold), ("zero iterations", called)):
             seen = []
 
-            def svd_fn(X, f, rank, B, chunk, powers, rng, s):
+            def svdFn(X, f, rank, B, chunk, powers, rng, s):
                 seen.append((B, powers))
                 return np.ones((B, rank)), np.ones(rank), np.ones((N, rank))
 
@@ -914,7 +914,7 @@ class SubsetPlanTest(unittest.TestCase):
                 patch.object(defaults, "INITIALIZATION_MARKERS", 30),
                 patch.object(defaults, "SVD_POWER_ITERATIONS", 7),
                 patch.object(kernels, "estimateFreq", side_effect=freq),
-                patch.object(utils, "randomSVD", side_effect=svd_fn),
+                patch.object(utils, "randomSVD", side_effect=svdFn),
                 patch.object(utils, "factorSubStream", return_value=(p, q)) as factor,
                 patch.object(functions, "sqpRun", side_effect=AssertionError("Refined fallback")),
             ):

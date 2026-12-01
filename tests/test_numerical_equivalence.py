@@ -10,7 +10,7 @@ from unittest.mock import patch
 import numpy as np
 from helpers import assertSvd, cpuSqp, cudaSession, foldMask, makeFixture, packGenotypes
 
-from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp, utils
+from fastmixture2 import defaults, functions, gpu, kernels, shared, sqp, svd, utils
 
 
 ### Check a repeated SVD cutoff without choosing one of its valid bases
@@ -324,6 +324,90 @@ class CpuEquivalenceTest(unittest.TestCase):
         for a, b in zip(*out, strict=True):
             np.testing.assert_allclose(a, b, atol=4 * np.finfo(np.float32).eps, rtol=0)
 
+    def test_fused_als_kernels_match_dense_float64_contractions(self):
+        rng = np.random.default_rng(713)
+        for m in (0, 517):
+            for dtype in (np.float32, np.float64):
+                x = rng.normal(size=(m, 9)).astype(dtype)
+                a = rng.uniform(0.05, 0.95, (m, 7)).astype(dtype)
+                aa, ab = svd.alsGram(a, x)
+                np.testing.assert_allclose(
+                    aa, a.astype(float).T @ a.astype(float), atol=1e-10, rtol=1e-12
+                )
+                np.testing.assert_allclose(
+                    ab, a.astype(float).T @ x.astype(float), atol=1e-10, rtol=1e-12
+                )
+                c = np.ascontiguousarray(rng.normal(size=(7, 9)), dtype=np.float64)
+                prev = rng.uniform(0.05, 0.95, (m, 7)).astype(np.float32)
+                for q_side in (False, True):
+                    for gram in (False, True):
+                        out = np.empty((m, 7), dtype=np.float32)
+                        ga, gb, rmse = svd.alsUpdate(x, c, out, prev, q_side, gram)
+                        ref = (x.astype(float) @ c.T).astype(np.float32)
+                        if q_side:
+                            svd.projectQ(ref)
+                        else:
+                            svd.projectP(ref)
+                        np.testing.assert_allclose(out, ref, atol=4e-6, rtol=0)
+                        if m:
+                            np.testing.assert_allclose(
+                                rmse, svd.rmseQ(out, prev), atol=1e-6, rtol=1e-6
+                            )
+                        else:
+                            self.assertEqual(rmse, 0.0)
+                        if gram:
+                            np.testing.assert_allclose(
+                                ga, out.astype(float).T @ out.astype(float), atol=1e-10, rtol=1e-12
+                            )
+                            np.testing.assert_allclose(
+                                gb, out.astype(float).T @ x.astype(float), atol=1e-10, rtol=1e-12
+                            )
+                        else:
+                            self.assertIsNone(ga)
+                            self.assertIsNone(gb)
+
+    def test_finish_project_p_and_simd_gl_counts_and_fold_bounds(self):
+        rng = np.random.default_rng(761)
+        P = rng.normal(scale=0.8, size=(129, 7))
+        f = rng.uniform(0.05, 0.95, 129).astype(np.float32)
+        ref = np.clip(0.5 * P + f[:, None], 1e-5, 1.0 - 1e-5)
+        got = P.copy()
+        svd.finishProjectP(got, f)
+        np.testing.assert_allclose(got, ref, atol=1e-15, rtol=0)
+        svd.finishProjectP(np.empty((0, 4), dtype=np.float64), np.empty(0, dtype=np.float32))
+        svd.finishProjectP(np.empty((4, 0), dtype=np.float64), np.empty(4, dtype=np.float32))
+
+        for n in (0, 1, 7, 15, 16, 17, 63, 64, 65, 131):
+            gl = rng.uniform(0.05, 1.0, (9, n, 3)).astype(np.float32)
+            if n > 0:
+                gl[0, :, :] = 1.0 / 3.0
+                gl[1, 0, :] = np.nan
+                if n > 5:
+                    gl[2, 5, :] = 0.25
+            info = ~((gl[:, :, 0] == gl[:, :, 1]) & (gl[:, :, 1] == gl[:, :, 2]))
+            counts = np.empty(9, dtype=np.uint32)
+            shared.informativeMarkerCounts(None, gl, counts, n)
+            np.testing.assert_array_equal(counts, info.sum(axis=1))
+            self.assertEqual(shared.informativeLikelihoodCount(gl, -1, 0, 0), int(info.sum()))
+            w = np.arange(1, 10, dtype=np.uint32)
+            idx = np.arange(9, dtype=np.uint32)
+            self.assertEqual(
+                shared.informativeWeightedCount(None, gl, idx, w, n, -1, 0, 0),
+                int((info.sum(axis=1) * w).sum()),
+            )
+            if n > 0:
+                for folds in (1, 2, 3, 5):
+                    fold = folds - 1
+                    mask = foldMask((9, n), fold, folds, 91)
+                    keep = info & ~mask
+                    self.assertEqual(
+                        shared.informativeLikelihoodCount(gl, fold, folds, 91), int(keep.sum())
+                    )
+                    self.assertEqual(
+                        shared.informativeWeightedCount(None, gl, idx, w, n, fold, folds, 91),
+                        int((keep.sum(axis=1) * w).sum()),
+                    )
+
     def test_full_svd_matches_identity_marker_selection(self):
         rng = np.random.default_rng(721)
         g = rng.integers(0, 3, (137, 53), dtype=np.uint8)
@@ -336,6 +420,72 @@ class CpuEquivalenceTest(unittest.TestCase):
             for s in (None, np.arange(137, dtype=np.uint32))
         ]
         assertSvd(*out)
+
+    def test_native_nan_consistency_and_input_guards(self):
+        rng = np.random.default_rng(733)
+        # NaN in genotype likelihoods propagates identically across SIMD and scalar tail lanes
+        for n in (5, 9, 17):
+            gl = np.full((2, n, 3), 0.25, dtype=np.float32)
+            gl[:, :, 0] = 0.5
+            p = np.full((2, 3), 0.4)
+            q = np.full((n, 3), 1.0 / 3.0)
+            for idx in (0, n - 1):
+                bad = gl.copy()
+                bad[0, idx, 0] = np.nan
+                self.assertTrue(np.isnan(shared.loglikeLikelihood(bad, p, q)))
+                res = np.zeros(2)
+                shared.likelihoodFold(bad, p, q, res, 0, 1, 0)
+                self.assertTrue(np.isnan(res[0]))
+
+        # GL EM SIMD and scalar lanes propagate NaN instead of producing ~1e300 garbage
+        m, n, k = 64, 17, 5
+        gl = np.tile(np.array([0.6, 0.3, 0.1], dtype=np.float32), (m, n, 1))
+        gl[0, 0, 0] = np.nan
+        gl[1, n - 1, 2] = np.nan
+        p = rng.uniform(0.1, 0.9, (m, k))
+        q = rng.dirichlet(np.ones(k), n)
+        state = sqp.emWorkspace(k, m, n, False, defaults.SQP_BLAS_WORKSPACE_BYTES)
+        self.assertIsNotNone(state)
+        _, work, sums, qc = state
+        p1, t_buf = np.empty_like(p), np.zeros_like(q)
+        sqp.updateEm(None, gl, p, p1, q, t_buf, work, sums, qc)
+        self.assertTrue(np.all(np.isnan(t_buf[0])))
+        self.assertTrue(np.all(np.isnan(t_buf[n - 1])))
+
+        # Packed deviance distinguishes +Inf boundary values from NaN and exercises batch flushes
+        n_big = 260
+        g_big = packGenotypes(np.full((2, n_big), 2, dtype=np.uint8))["data"]
+        p_ok = np.full((2, 2), 0.4)
+        q_big = np.full((n_big, 2), 0.5)
+        res_ok = np.zeros(2)
+        shared.devianceFoldPacked(g_big, p_ok, q_big, res_ok, n_big, 0, 1, 0)
+        self.assertTrue(np.isfinite(res_ok[0]))
+        self.assertEqual(int(res_ok[1]), 2 * n_big)
+        p_zero = np.zeros((2, 2))
+        res_inf = np.zeros(2)
+        shared.devianceFoldPacked(g_big, p_zero, q_big, res_inf, n_big, 0, 1, 0)
+        self.assertTrue(np.isposinf(res_inf[0]))
+
+        # Native defensive guards reject aliasing, empty inputs, and malformed buffers
+        buf = np.zeros((10, 2), dtype=np.float32)
+        c_mat = np.eye(2, dtype=np.float64)
+        with self.assertRaises(ValueError):
+            svd.alsUpdate(buf[:8], c_mat, buf[2:], gram=False)
+        with self.assertRaises(ValueError):
+            svd.alsUpdate(np.zeros((8, 2), dtype=np.float32), c_mat, buf[:8], prev=buf[2:])
+        self.assertEqual(svd.rmseQ(np.empty((0, 2), np.float32), np.empty((0, 2), np.float32)), 0.0)
+        z1 = np.zeros((1, 4), dtype=np.float32)
+        z0 = np.zeros((1, 0), dtype=np.float32)
+        self.assertFalse(shared.zalProducts(z1, z0, z1, z1, np.zeros((1, 1)), np.zeros(1), 0))
+        with self.assertRaises(ValueError):
+            sqp.prefetch(None, None, True, 4, 0, 1, 0, 4, 4096)
+        with self.assertRaises(ValueError):
+            sqp.prefetch(None, None, False, 4, 0, 1, 0, 4, 4096)
+        # Fixed scored workspace fits mixed float32 buffers without shortfall
+        _, w_fix = sqp.blasWorkspace(4, 64, 64, True, score=True)
+        need_f32 = 2 * 64 * 64 + 64 * 4 + 128 * (4 * 5 // 2)
+        free_dbl = w_fix.shape[1] - 64 * (4 * 5 // 2 + 4) - 64 * 4
+        self.assertGreaterEqual(2 * (free_dbl - 2 * 64 * 64), need_f32)
 
 
 ### Compare CUDA proposals and scores with independent CPU calculations
@@ -753,6 +903,86 @@ class CudaEquivalenceTest(unittest.TestCase):
             with patch.object(cp, "empty", side_effect=bounded):
                 proj = gpu._projectSVD(cp, np, tiles_sm, S, V)
             np.testing.assert_array_equal(proj, ref)
+
+    def test_gpu_coalesced_q32_decode_outer_and_fused_match_reference(self):
+        with cudaSession() as cp:
+            rng = np.random.default_rng(762)
+            # decode_centered_packed matches CPU for divisible-by-4 and tail sample counts
+            for n in (64, 67):
+                g = rng.integers(0, 3, (40, n), dtype=np.uint8)
+                g[0, 0] = 9
+                packed = packGenotypes(g)
+                f = rng.uniform(0.05, 0.95, 40).astype(np.float32)
+                tiles = gpu._svdTiles(cp, np, packed, f, 3, 1 << 20)
+                dev = gpu._svdCenter(tiles, cp.asarray(packed["data"]), cp.asarray(f)).get()
+                ref = np.empty((40, n), dtype=np.float32)
+                svd.plinkChunkPacked(packed["data"], ref, f, n, 0)
+                np.testing.assert_array_equal(dev, ref)
+
+            # Half-warp outer32 matches exact upper products including odd row counts
+            for k in (4, 8, 12, 16):
+                kern, _ = gpu._compileKernels(cp, k, 128, ("outer32",), gl=False)
+                for n in (13, 37):
+                    x = rng.uniform(0.05, 0.95, (n, k)).astype(np.float32)
+                    xd = cp.asarray(x)
+                    zd = cp.empty((n, k * (k + 1) // 2), dtype=cp.float32)
+                    kern["outer32"](((n + 7) // 8,), (128,), (np.int32(n), xd, zd))
+                    ii, jj = np.triu_indices(k)
+                    np.testing.assert_array_equal(zd.get(), x[:, ii] * x[:, jj])
+
+            # Coalesced K <= 3 FP32 Q-side matches sqp_native<float> with and without frozen tails
+            for gl in (False, True):
+                for k in (2, 3):
+                    m, n = 300, 41
+                    p = rng.uniform(0.1, 0.9, (m, k))
+                    q = rng.dirichlet(np.ones(k), n)
+                    if gl:
+                        raw = rng.uniform(0.05, 1.0, (m, n, 3)).astype(np.float32)
+                        raw /= raw.sum(axis=-1, keepdims=True)
+                        raw[0, 0, :] = 1.0 / 3.0
+                        data = kernels.likelihoodData(raw)
+                    else:
+                        g = rng.integers(0, 3, (m, n), dtype=np.uint8)
+                        g[0, 0] = 9
+                        data = packGenotypes(g)
+                    for stream in (False, True):
+                        D = (
+                            gpu._makeStreamedBackend(
+                                cp, np, data, p, q, max_bytes=data["data"].nbytes, gl=gl, mixed=True
+                            )
+                            if stream
+                            else gpu._makeResidentBackend(cp, np, data, p, q, gl=gl, mixed=True)
+                        )
+                        self.assertIsNotNone(D["q32"])
+                        gpu._prepareSupervision(D, q[-5:])
+                        pd, qd = cp.asarray(p), cp.asarray(q)
+                        o1, o2 = cp.empty_like(qd), cp.empty_like(qd)
+                        fn = gpu._streamedQMap if stream else gpu._residentQMap
+                        fn(D, pd, qd, o1, True)
+                        q32_saved = D["q32"]
+                        D["q32"] = None
+                        fn(D, pd, qd, o2, True)
+                        D["q32"] = q32_saved
+                        with self.subTest(gl=gl, K=k, stream=stream):
+                            np.testing.assert_allclose(o1.get(), o2.get(), atol=5e-6, rtol=1e-5)
+                            np.testing.assert_array_equal(o1.get()[-5:], q[-5:])
+                        gpu._releaseMixed(D)
+                        self.assertIsNone(D["q32"])
+
+            # Fused SPAN=256 Q-side (K=6, 9) matches exact float64 reference
+            for k in (6, 9):
+                m, n = 2048, 1024
+                g = rng.integers(0, 3, (m, n), dtype=np.uint8)
+                packed = packGenotypes(g)
+                p = rng.uniform(0.1, 0.9, (m, k))
+                q = rng.dirichlet(np.ones(k), n)
+                D = gpu._residentBackend(cp, np, packed, p, q, mixed=True)
+                pd, qd = cp.asarray(p), cp.asarray(q)
+                qo, q_ref = cp.empty_like(qd), cp.empty_like(qd)
+                gpu._residentQMap(D, pd, qd, qo, True)
+                gpu._residentQMap(D, pd, qd, q_ref, False)
+                with self.subTest(fused_K=k):
+                    np.testing.assert_allclose(qo.get(), q_ref.get(), atol=5e-5, rtol=1e-4)
 
 
 if __name__ == "__main__":

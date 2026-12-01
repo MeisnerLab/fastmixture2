@@ -582,7 +582,7 @@ class FrozenQTest(unittest.TestCase):
             update, like = sqp.updateBlas, kernels.loglikeMissing
             seen = []
 
-            def check_update(*a, **kw):
+            def checkUpdate(*a, **kw):
                 if a[9]:
                     self.assertLessEqual(kw.get("n0", 0) + len(a[3]), 9)
                 else:
@@ -591,11 +591,11 @@ class FrozenQTest(unittest.TestCase):
                 seen.append(a[9])
                 return update(*a, **kw)
 
-            def check_like(X, a, b):
+            def checkLike(X, a, b):
                 np.testing.assert_array_equal(b[9:], anchor)
                 return like(X, a, b)
 
-            with self.subTest(kind=kind), patch.object(sqp, "updateBlas", side_effect=check_update):
+            with self.subTest(kind=kind), patch.object(sqp, "updateBlas", side_effect=checkUpdate):
                 S = functions.sqpState(p, q, n_chunk=6)
                 Z = functions.zalState(p, q)
                 functions.sqpZal(g, p, q, p1, p2, q1, q2, S, Z, anchor)
@@ -615,15 +615,15 @@ class FrozenQTest(unittest.TestCase):
                         q1,
                         q2,
                         np.zeros_like(q),
-                        check_like,
+                        checkLike,
                         like(g, p, q),
                         anchor,
                     )
                     np.testing.assert_array_equal(q1[9:], anchor)
                     np.testing.assert_array_equal(q2[9:], anchor)
                 with (
-                    patch.object(kernels, "loglike", side_effect=check_like),
-                    patch.object(kernels, "loglikeMissing", side_effect=check_like),
+                    patch.object(kernels, "loglike", side_effect=checkLike),
+                    patch.object(kernels, "loglikeMissing", side_effect=checkLike),
                 ):
                     res = functions.hybridRun(g, p, q, nr, anchor, {**run, "L0": 1e99})
                 np.testing.assert_array_equal(q[9:], anchor)
@@ -663,13 +663,13 @@ class FrozenQTest(unittest.TestCase):
         y, out = q[stop:].copy(), np.empty_like(q)
         seen = []
 
-        def q_map(grid, block, args, shared_mem):
+        def qMap(grid, block, args, shared_mem):
             self.assertEqual(grid, (stop,))
             self.assertEqual(args[2], N)
             args[-1][:stop] = 1 / K
             seen.append("q")
 
-        def p_map(grid, block, args, shared_mem):
+        def pMap(grid, block, args, shared_mem):
             self.assertEqual(grid, (M,))
             self.assertEqual(args[2], N)
             np.testing.assert_array_equal(args[-2][stop:], y)
@@ -686,9 +686,8 @@ class FrozenQTest(unittest.TestCase):
             "block": 64,
             "sqp_mem": 32,
             "G": object(),
-            "V": object(),
-            "q_sqp": q_map,
-            "p_sqp": p_map,
+            "q_sqp": qMap,
+            "p_sqp": pMap,
         }
         gpu._prepareSupervision(D, y)
         self.assertEqual(gpu._supervisionBytes(np, y), y.nbytes)
@@ -714,7 +713,7 @@ class FrozenQTest(unittest.TestCase):
             self.assertEqual(args[0], stop)
             args[-1][:stop] = 1 / K
 
-        def p_map(grid, block, args, shared_mem):
+        def pMap(grid, block, args, shared_mem):
             self.assertEqual(args[2], N)
             self.assertEqual(len(args[-2]), N)
             np.testing.assert_array_equal(args[-2][stop:], y)
@@ -729,19 +728,12 @@ class FrozenQTest(unittest.TestCase):
             "dims": (N, 4),
             "block": 64,
             "stats_mem": 32,
-            "V": object(),
             "g_q": np.empty_like(q),
             "H_q": np.empty((N, K, K)),
             "q_acc": accumulate,
             "q_solve": solve,
-            "p_map": p_map,
-            "em": {
-                "q_mem": 32,
-                "p_mem": 64,
-                "q_em": accumulate,
-                "p_em": p_map,
-                "q_em_solve": solve,
-            },
+            "p_map": pMap,
+            "em": {"q_mem": 32, "p_mem": 64, "q_em": accumulate, "p_em": pMap, "q_em_solve": solve},
         }
         gpu._prepareSupervision(D, y)
         with patch.object(gpu, "_backendTiles", side_effect=lambda _: iter(tiles)):
@@ -879,6 +871,47 @@ class CudaRestartTest(unittest.TestCase):
     def test_cuda_cli_multifile_likelihood_checkpoint_and_resume(self):
         with cudaSession():
             _checkCli(self, True)
+
+    def test_restart_run_keeps_exact_best_state_under_nontransitive_scores(self):
+        g, p0, q0, _ = makeEmFixture("packed", 29, 17, 3)
+        nrm, run = _controls(g, cuda=False, it=1)
+        p, q = p0.copy(), q0.copy()
+        # Craft real non-transitive scoreImproves: Restart 2 Track 1 has top=True, ok=False
+        s0 = -1000.0
+        full_scores = iter([s0 + 1.5e-9, s0 + 2.1e-9, s0 - 5.0, s0 + 2.7e-9])
+        states = []
+
+        def fakeFit(X, a, b, *args, **kwargs):
+            # Subset refinement calls pass a non-None supervision/held-out vector y
+            if args[1] is not None:
+                return {"like": s0, "iter": 1, "elapsed": 0.0, "conv": False, "status": "limit"}
+            idx = len(states)
+            val = next(full_scores)
+            a.fill(0.2 + 0.1 * idx)
+            b[:] = np.full_like(b, 1.0 / b.shape[1])
+            b[:, 0] = 0.2 + 0.1 * idx
+            b[:, 1] = 0.5 - 0.1 * idx
+            b[:, 2] = 0.3
+            states.append((a.copy(), b.copy(), val))
+            # Omit "elapsed" on the final restart to verify safe default handling
+            out = {"like": val, "iter": idx + 1, "conv": False, "status": "iteration limit"}
+            if idx < 3:
+                out["elapsed"] = 0.1
+            return out
+
+        def fakeMutate(a, b, rng, idx):
+            return a.copy(), b.copy()
+
+        res0 = {"like": s0, "iter": 1, "elapsed": 0.1, "conv": False, "status": "iteration limit"}
+        with (
+            patch.object(defaults, "INITIALIZATION_MARKERS", 100),
+            patch.object(functions, "hybridRun", side_effect=fakeFit),
+            patch.object(utils, "_mergeSplit", side_effect=fakeMutate),
+        ):
+            out = functions.restartRun(g, p, q, nrm, np.random.default_rng(7), run, res0, 2)
+        self.assertEqual(out["like"], s0 + 2.7e-9)
+        np.testing.assert_array_equal(p, states[3][0])
+        np.testing.assert_array_equal(q, states[3][1])
 
 
 if __name__ == "__main__":

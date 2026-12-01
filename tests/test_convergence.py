@@ -790,6 +790,60 @@ class ConvergenceTest(unittest.TestCase):
                         np.testing.assert_array_equal(p, P if fixed else P + 0.001)
                         np.testing.assert_array_equal(q, Q[:, ::-1])
 
+    def test_exact_fixed_point_converges_when_em_clamp_retreats(self):
+        rng = np.random.default_rng(77)
+        M, N, K = 80, 24, 4
+        P = rng.uniform(0.05, 0.95, (M, K))
+        Q_true = np.zeros((N, K))
+        Q_true[np.arange(N), np.arange(N) % K] = 1.0
+        geno = rng.binomial(2, np.clip(P @ Q_true.T, 1e-6, 1 - 1e-6)).astype(np.uint8)
+        G = packGenotypes(geno)
+        q_nrm = np.full(N, 2.0 * M)
+        Q = rng.dirichlet(np.ones(K), N)
+        res = functions.sqpRun(
+            G,
+            P.copy(),
+            Q,
+            q_nrm,
+            None,
+            {"iter": 50, "tole": 1e-9, "check": 50, "quiet": True},
+            fixed=True,
+        )
+        self.assertTrue(res["conv"])
+        self.assertEqual(res["status"], "converged")
+
+        # Simulated exact SQP fixed point (L1 within ULP of L) + EM boundary retreat converges
+        q0 = Q.copy()
+        L0 = kernels.loglike(G, P, q0)
+
+        def sqpFixed(g, p, q, p1, p2, q1, q2, *args):
+            np.copyto(q1, q)
+            return np.nextafter(L0, -np.inf), True
+
+        def emRetreat(g, p, q, p1, p2, q1, q2, *args):
+            q1.fill(1.0 / K)
+            return L0 - 1e-3, True
+
+        with (
+            patch.object(functions, "_sqpCandidate", side_effect=sqpFixed),
+            patch.object(functions, "_emCandidate", side_effect=emRetreat),
+        ):
+            r2 = functions.sqpRun(
+                G,
+                P.copy(),
+                q0,
+                q_nrm,
+                None,
+                {"iter": 10, "tole": 1e-9, "check": 50, "quiet": True},
+                L0=L0,
+                fixed=True,
+            )
+        self.assertTrue(r2["conv"])
+        self.assertEqual(r2["status"], "converged")
+        self.assertEqual(r2["iter"], 1)
+        self.assertEqual(r2["like"], L0)
+        np.testing.assert_array_equal(q0, Q)
+
 
 ### Require native CUDA kernels for convergence regressions
 class CudaConvergenceTest(unittest.TestCase):
@@ -851,6 +905,60 @@ class CudaConvergenceTest(unittest.TestCase):
                 np.testing.assert_allclose(q2.get(), b, atol=1e-12, rtol=1e-12)
                 if not fixed:
                     np.testing.assert_allclose(p2.get(), a, atol=1e-12, rtol=1e-12)
+
+    def test_exact_fixed_point_converges_when_em_clamp_retreats(self):
+        with cudaSession():
+            rng = np.random.default_rng(77)
+            M, N, K = 80, 24, 4
+            P = rng.uniform(0.05, 0.95, (M, K))
+            Q_true = np.zeros((N, K))
+            Q_true[np.arange(N), np.arange(N) % K] = 1.0
+            geno = rng.binomial(2, np.clip(P @ Q_true.T, 1e-6, 1 - 1e-6)).astype(np.uint8)
+            G = packGenotypes(geno)
+            q_nrm = np.full(N, 2.0 * M)
+            Q = rng.dirichlet(np.ones(K), N)
+            res = gpu.sqpRun(
+                G,
+                P.copy(),
+                Q,
+                q_nrm,
+                None,
+                {"iter": 50, "tole": 1e-9, "check": 50, "quiet": True},
+                fixed=True,
+            )
+            self.assertTrue(res["conv"])
+            self.assertEqual(res["status"], "converged")
+
+            q0 = Q.copy()
+            L0 = kernels.loglike(G, P, q0)
+
+            def sqpFixed(cp, d, p, q, p1, p2, q1, q2, *args):
+                cp.copyto(q1, q)
+                return np.nextafter(L0, -np.inf), True
+
+            def emRetreat(d, g, host, p, q, p1, p2, q1, q2, *args):
+                q1.fill(1.0 / K)
+                return L0 - 1e-3, True
+
+            with (
+                patch.object(gpu, "_sqpProposal", side_effect=sqpFixed),
+                patch.object(gpu, "_emProposal", side_effect=emRetreat),
+            ):
+                r2 = gpu.sqpRun(
+                    G,
+                    P.copy(),
+                    q0,
+                    q_nrm,
+                    None,
+                    {"iter": 10, "tole": 1e-9, "check": 50, "quiet": True},
+                    L0=L0,
+                    fixed=True,
+                )
+            self.assertTrue(r2["conv"])
+            self.assertEqual(r2["status"], "converged")
+            self.assertEqual(r2["iter"], 1)
+            self.assertEqual(r2["like"], L0)
+            np.testing.assert_array_equal(q0, Q)
 
 
 if __name__ == "__main__":

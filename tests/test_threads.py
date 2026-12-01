@@ -52,6 +52,36 @@ assert np.isnan(work[1:]).all()
             limit=1,
         )
 
+    def test_als_kernels_reduce_only_the_actual_worker_team(self):
+        self.runCode(
+            """
+import numpy as np
+from fastmixture2 import shared, svd, utils
+
+shared.setThreads(4)
+rng = np.random.default_rng(8755)
+x = rng.normal(size=(1029, 7)).astype(np.float32)
+w = rng.normal(size=(517, 7)).astype(np.float32)
+p = rng.uniform(0.05, 0.95, x.shape).astype(np.float32)
+aa, ab = svd.alsGram(p, x)
+np.testing.assert_allclose(aa, p.astype(float).T @ p.astype(float), atol=1e-11, rtol=1e-12)
+np.testing.assert_allclose(ab, p.astype(float).T @ x.astype(float), atol=1e-11, rtol=1e-12)
+c = np.ascontiguousarray(np.linalg.solve(aa, ab).T, dtype=np.float64)
+q = np.empty_like(w)
+prev = rng.dirichlet(np.ones(7), w.shape[0]).astype(np.float32)
+qa, qb, rmse = svd.alsUpdate(w, c, q, prev, True, True)
+ref = (w.astype(float) @ c.T).astype(np.float32)
+svd.projectQ(ref)
+np.testing.assert_allclose(q, ref, atol=2e-6, rtol=0)
+np.testing.assert_allclose(qa, q.astype(float).T @ q.astype(float), atol=1e-11, rtol=1e-12)
+np.testing.assert_allclose(qb, q.astype(float).T @ w.astype(float), atol=1e-11, rtol=1e-12)
+np.testing.assert_allclose(rmse, svd.rmseQ(q, prev), atol=1e-6, rtol=1e-6)
+out_p, out_q = utils._factorALS(x, w, 4, 0.0, np.random.default_rng(19))
+assert np.isfinite(out_p).all() and np.isfinite(out_q).all()
+""",
+            limit=1,
+        )
+
     def test_deprecated_nesting_setting_is_removed_before_native_imports(self):
         code = """
 import ctypes

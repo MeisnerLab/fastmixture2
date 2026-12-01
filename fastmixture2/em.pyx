@@ -12,8 +12,9 @@ from libc.stdint cimport uint8_t, uint32_t, uint64_t, uintptr_t
 from libc.stdlib cimport calloc, free
 
 from fastmixture2.packed cimport (
-    clampP, decodePacked, dotRow, flatLikelihood, fm_barrier, fm_em_gl_ratio,
-    fm_simd_init, heldOut, packedCount, packedRow
+    clampP, decodePacked, dotRow, flatLikelihood, fm_barrier, fm_ctz64,
+    fm_em_gl_ratio, fm_fold_base, fm_fold_bounds, fm_held_mask64,
+    fm_isfinite64, fm_simd_init, heldOut, packedCount, packedRow
 )
 
 ctypedef uint8_t u8
@@ -346,6 +347,8 @@ cdef const size_t EM_SCRATCH_BYTES = 1_073_741_824
 
 ### Clamp one quasi-Newton acceleration factor
 cdef inline f64 _clampA(f64 a) noexcept nogil:
+    if not fm_isfinite64(a):
+        return ACC_MIN
     return fmax(ACC_MIN, fmin(a, ACC_MAX))
 
 
@@ -353,6 +356,64 @@ cdef inline f64 _clampA(f64 a) noexcept nogil:
 cdef int _memoryError() except -1 nogil:
     with gil:
         raise MemoryError("Unable to allocate EM workspace")
+
+
+### Raise a native input validation error
+cdef int _valueError(const char* msg) except -1 nogil:
+    with gil:
+        raise ValueError(msg.decode("ascii"))
+
+
+### Validate EM panel, factor, and marker-index dimensions
+cdef int _validateEm(
+        const u8[:, ::1] B, const f32[:, :, ::1] L,
+        const f64[:, ::1] P, f64[:, ::1] P1,
+        const f64[:, ::1] Q, f64[:, ::1] T, const Py_ssize_t N,
+        const u32[::1] s, const u32[::1] w,
+        const uintptr_t[::1] rows
+    ) except -1 nogil:
+    cdef:
+        bint gl = L is not None
+        bint fixed = P1 is None
+        bint ordered = True
+        Py_ssize_t panel, M, K, j
+    if P is None or Q is None or T is None:
+        _valueError(b"Missing EM model buffers")
+    if not gl and B is None and rows is None:
+        _valueError(b"Missing EM genotype panel")
+    panel = L.shape[0] if gl else packedCount(B, rows)
+    M = panel if s is None else s.shape[0]
+    K = Q.shape[1]
+    if N < 0:
+        _valueError(b"EM dimensions must be positive")
+    if M <= 0 or N == 0 or K <= 0:
+        return 1
+    if (
+        N > Q.shape[0] or T.shape[0] < N or T.shape[1] != K or P.shape[1] != K
+        or (not fixed and (P1.shape[0] != P.shape[0] or P1.shape[1] != K))
+    ):
+        _valueError(b"Invalid EM dimensions")
+    if gl:
+        if L.shape[1] != N or L.shape[2] != 3:
+            _valueError(b"Invalid likelihood panel dimensions")
+    elif rows is None and B.shape[1] < (N + 3) // 4:
+        _valueError(b"Packed genotype row width is too small")
+    if w is not None and w.shape[0] != M:
+        _valueError(b"Marker indices and weights must have matching lengths")
+    if s is None:
+        if P.shape[0] < M:
+            _valueError(b"P is smaller than the genotype panel")
+        return 0
+    for j in range(M):
+        if <Py_ssize_t>s[j] >= P.shape[0] or <Py_ssize_t>s[j] >= panel:
+            _valueError(b"Weighted marker index is outside the panel")
+        if not fixed and j and s[j] <= s[j - 1]:
+            ordered = False
+    if not fixed and not ordered:
+        with gil:
+            if len(set(s)) != M:
+                raise ValueError("Weighted marker indices must be unique")
+    return 0
 
 
 ### Bound the EM thread count by private scratch space
@@ -405,23 +466,35 @@ cdef inline void _unpackPackedRow(const u8* row, u8* out, const Py_ssize_t N) no
             i += 1
 
 
+### Mask held-out entries in an unpacked genotype span using 64-wide bitmasks
+cdef inline void _maskPackedSpan(
+        u8* out, const Py_ssize_t n, const Py_ssize_t marker,
+        const Py_ssize_t start, const Py_ssize_t N, const Py_ssize_t fold,
+        const Py_ssize_t folds, const uint64_t seed
+    ) noexcept nogil:
+    cdef:
+        Py_ssize_t i = 0, blk
+        uint64_t lo = 0, span = 0, base, mask
+    if not fm_fold_bounds(<uint64_t>fold, <uint64_t>folds, &lo, &span):
+        return
+    base = fm_fold_base(<uint64_t>marker, <uint64_t>start, <uint64_t>N, seed)
+    while i < n:
+        blk = min(<Py_ssize_t>64, n - i)
+        mask = fm_held_mask64(base + <uint64_t>i, <int>blk, lo, span)
+        while mask:
+            out[i + fm_ctz64(mask)] = 9
+            mask &= mask - 1
+        i += blk
+
+
 ### Decode one fold-masked packed marker row
 cdef inline void _unpackPackedRowFold(
         const u8* row, u8* out, const Py_ssize_t marker,
         const Py_ssize_t N, const Py_ssize_t fold,
         const Py_ssize_t folds, const uint64_t seed
     ) noexcept nogil:
-    cdef:
-        u8[4] recode = [2, 9, 1, 0]
-        u8 byte
-        Py_ssize_t i = 0, k, end
-    while i < N:
-        byte = row[i >> 2]
-        end = min(i + 4, N)
-        for k in range(i, end):
-            out[k] = 9 if heldOut(marker, k, N, fold, folds, seed) else recode[byte & 3]
-            byte >>= 2
-        i = end
+    _unpackPackedRow(row, out, N)
+    _maskPackedSpan(out, N, marker, 0, N, fold, folds, seed)
 
 
 ### Finalize one temporary Q row
@@ -722,13 +795,8 @@ cdef int _markerEm(
     cdef:
         bint gl = L is not None
         bint fixed = P1 is None
-        bint masked = fold >= 0
-        Py_ssize_t M = (L.shape[0] if gl else packedCount(B, rows)) if s is None else s.shape[0]
-        Py_ssize_t K = Q.shape[1]
-        Py_ssize_t n_q = N * K
-        Py_ssize_t g_stride = (N + 127) & ~127
-        Py_ssize_t p_stride = (2 * K + 15) & ~15
-        Py_ssize_t q_stride = (n_q + 15) & ~15
+        bint masked = fold >= 0 and folds > 0
+        Py_ssize_t M = 0, K = 0, n_q = 0, g_stride = 0, p_stride = 0, q_stride = 0
         Py_ssize_t j, x, blk, b, e
         int tid = 0, n_thr
         u8* g_thr = NULL
@@ -738,9 +806,21 @@ cdef int _markerEm(
         f64* p_all = NULL
         f64* q_all = NULL
         f64* t = NULL
+    if P is None or Q is None or T is None:
+        _valueError(b"Missing EM model buffers")
+    if not gl and B is None and rows is None:
+        _valueError(b"Missing EM genotype panel")
+    M = (L.shape[0] if gl else packedCount(B, rows)) if s is None else s.shape[0]
     if M <= 0:
         return 0
+    K = Q.shape[1]
     n_thr = _emWorkers(N, K, M)
+    if _validateEm(B, L, P, P1, Q, T, N, s, w, rows):
+        return 0
+    n_q = N * K
+    g_stride = (N + 127) & ~127
+    p_stride = (2 * K + 15) & ~15
+    q_stride = (n_q + 15) & ~15
     t = &T[0, 0]
     g_all = NULL if gl else <u8*>calloc(<size_t>n_thr * <size_t>g_stride, sizeof(u8))
     p_all = NULL if fixed else <f64*>calloc(<size_t>n_thr * <size_t>p_stride, sizeof(f64))
@@ -755,18 +835,11 @@ cdef int _markerEm(
         p_thr = NULL if fixed else &p_all[tid * p_stride]
         q_thr = &q_all[tid * q_stride]
         g_thr = NULL if gl else &g_all[tid * g_stride]
-        if gl:
-            for j in prange(M, schedule="guided", chunksize=64):
-                _markerStep(
-                    B, L, P, P1, Q, q_thr, p_thr, g_thr, j, N, K,
-                    s, w, True, fixed, masked, fold, folds, seed, rows
-                )
-        else:
-            for j in prange(M, schedule="static"):
-                _markerStep(
-                    B, L, P, P1, Q, q_thr, p_thr, g_thr, j, N, K,
-                    s, w, False, fixed, masked, fold, folds, seed, rows
-                )
+        for j in prange(M, schedule="static"):
+            _markerStep(
+                B, L, P, P1, Q, q_thr, p_thr, g_thr, j, N, K,
+                s, w, gl, fixed, masked, fold, folds, seed, rows
+            )
     for blk in prange((n_q + 255) // 256, schedule="static"):
         b = blk * 256
         e = min(b + 256, n_q)
@@ -798,7 +871,7 @@ cpdef int accelLikelihood(
         f64[:, ::1] T, const u32[::1] s=None, const u32[::1] w=None,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
     ) except -1 nogil:
-    return _markerEm(None, G, P, P1, Q, T, G.shape[1], s, w, fold, folds, seed)
+    return _markerEm(None, G, P, P1, Q, T, 0 if Q is None else Q.shape[0], s, w, fold, folds, seed)
 
 
 ### Accumulate a genotype tile with sample-owned Q reductions
@@ -812,21 +885,22 @@ cdef int _tiledEm(
     ) except -1 nogil:
     cdef:
         bint gl = L is not None
-        Py_ssize_t M = (L.shape[0] if gl else packedCount(B, rows)) if s is None else s.shape[0]
-        Py_ssize_t K = Q.shape[1]
+        Py_ssize_t M = 0, K = 0
         Py_ssize_t c, n_blk, m_blocks, g_stride, p_stride, chunks
         Py_ssize_t mb, nb, b, e, beg, end, j, marker, z, i, k, x, r
         int tid, n_thr, n_use
         bint fixed = P1 is None
-        bint masked = fold >= 0
+        bint masked = fold >= 0 and folds > 0
         bint weighted = weights is not None
         u32 w
         u8* g_all
         u8* g_buf
         f64* p_all
         f64* pa
-    if M <= 0 or N <= 0 or K <= 0:
+    if _validateEm(B, L, P, P1, Q, T, N, s, weights, rows):
         return 0
+    M = (L.shape[0] if gl else packedCount(B, rows)) if s is None else s.shape[0]
+    K = Q.shape[1]
     c = min(128, max(1, _EM_DATA_TILE_BYTES // (12 * N if gl else (N + 3) // 4)))
     n_blk = min(4096, max(16, _EM_STATS_TILE_BYTES // (8 * K)))
     m_blocks = (M + c - 1) // c
@@ -895,21 +969,16 @@ cdef int _tiledEm(
                                 marker, z, r, N, K, w, fixed, fold, folds, seed
                             )
                         continue
-                    if not masked:
-                        i = 0
-                        while i < r and ((z + i) & 3):
-                            g_buf[i] = decodePacked(packedRow(B, rows, marker), z + i)
-                            i = i + 1
-                        if i < r:
-                            _unpackPackedRow(
-                                packedRow(B, rows, marker) + ((z + i) >> 2), g_buf + i, r - i
-                            )
-                    else:
-                        for i in range(r):
-                            if heldOut(marker, z + i, N, fold, folds, seed):
-                                g_buf[i] = 9
-                            else:
-                                g_buf[i] = decodePacked(packedRow(B, rows, marker), z + i)
+                    i = 0
+                    while i < r and ((z + i) & 3):
+                        g_buf[i] = decodePacked(packedRow(B, rows, marker), z + i)
+                        i = i + 1
+                    if i < r:
+                        _unpackPackedRow(
+                            packedRow(B, rows, marker) + ((z + i) >> 2), g_buf + i, r - i
+                        )
+                    if masked:
+                        _maskPackedSpan(g_buf, r, marker, z, N, fold, folds, seed)
                     if fixed:
                         fm_q_row(&P[marker, 0], &Q[z, 0], &T[z, 0], g_buf, r, w, K)
                     else:
@@ -951,4 +1020,6 @@ cpdef int tiledLikelihood(
         const u32[::1] s=None, const u32[::1] weights=None,
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0
     ) except -1 nogil:
-    return _tiledEm(None, L, P, P1, Q, T, Q.shape[0], s, weights, fold, folds, seed)
+    return _tiledEm(
+        None, L, P, P1, Q, T, 0 if Q is None else Q.shape[0], s, weights, fold, folds, seed
+    )

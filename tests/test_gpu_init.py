@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 import numpy as np
 from helpers import (
+    _unpack,
     assertSvd,
     assertValid,
     calledToLikelihood,
@@ -495,8 +496,8 @@ class SvdCacheTest(unittest.TestCase):
                         a, b = gpu.initializeUnsupervised(G, 5, np.random.default_rng(955), run=run)
                     alloc.assert_called_once()
                     self.assertIs(state["input"], B)
-                    np.testing.assert_array_equal(a, p)
-                    np.testing.assert_array_equal(b, q)
+                    np.testing.assert_allclose(a, p, atol=2e-6, rtol=2e-6)
+                    np.testing.assert_allclose(b, q, atol=2e-6, rtol=2e-6)
 
     def test_likelihood_initialization_saves_and_reuses_device_frequencies(self):
         with cudaSession():
@@ -677,6 +678,184 @@ class SvdCacheTest(unittest.TestCase):
                         ref = out
                     else:
                         assertSvd(out, ref, atol=2e-5, rtol=2e-5)
+
+    def test_gpu_batch_k_first_order_reuses_per_seed_sketches(self):
+        with cudaSession(), tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            src = root / "panel"
+            G, _, _, _ = makeEmFixture("packed", 80, 259, 4)
+            writePlink(src, _unpack(G))
+            parser = buildParser()
+            opts = [
+                "--bfile",
+                str(src),
+                "--gpu",
+                "--iter",
+                "2",
+                "--threads",
+                os.environ.get("OMP_NUM_THREADS", "1"),
+            ]
+            console = StringIO()
+            with (
+                patch.object(defaults, "INITIALIZATION_MARKERS", 48),
+                patch.object(defaults, "SVD_POWER_ITERATIONS", 2),
+                patch.object(defaults, "ALS_MAX_ITERATIONS", 2),
+                patch.object(gpu, "_svdSketch", wraps=gpu._svdSketch) as sketch,
+                redirect_stdout(console),
+            ):
+                app.main(
+                    parser.parse_args(
+                        opts
+                        + ["--K", "2", "3", "4", "--seed", "1", "2", "3", "--out", str(root / "b")]
+                    )
+                )
+            self.assertEqual(sketch.call_count, 3)
+            text = console.getvalue()
+            pos = -1
+            for i, (k, s) in enumerate(((k, s) for k in (2, 3, 4) for s in (1, 2, 3)), 1):
+                nxt = text.find(f"Fit {i}/9 | Unsupervised mode\nK={k}, seed={s},")
+                self.assertGreater(nxt, pos)
+                pos = nxt
+            with (
+                patch.object(defaults, "INITIALIZATION_MARKERS", 48),
+                patch.object(defaults, "SVD_POWER_ITERATIONS", 2),
+                patch.object(defaults, "ALS_MAX_ITERATIONS", 2),
+                redirect_stdout(StringIO()),
+            ):
+                app.main(
+                    parser.parse_args(opts + ["--K", "4", "--seed", "2", "--out", str(root / "s")])
+                )
+            for ext in ("P", "Q"):
+                np.testing.assert_allclose(
+                    np.loadtxt(root / f"b.K4.s2.{ext}"),
+                    np.loadtxt(root / f"s.K4.s2.{ext}"),
+                    atol=1e-10,
+                    rtol=0,
+                )
+
+    def test_fused_packed_projection_covers_all_bk_tiers_and_wide_fallback(self):
+        with cudaSession() as cp:
+            M, N = 71, 2051
+            G, _, _, rng = makeEmFixture("packed", M, N, 5)
+            B = G["data"]
+            G = kernels.packedGenotypes(plink.packedFiles((B[:29], B[29:])), N, mapped=True)
+            f = np.empty(M, np.float32)
+            kernels.estimateFreq(G, f)
+            X = np.empty((M, N), np.float32)
+            utils._centeredChunk(G, X, f, 0)
+            X64 = X.astype(np.float64)
+            for K in (3, 8, 12, 16, 20, 24, 33, 64, 65):
+                with self.subTest(K=K):
+                    Q = rng.dirichlet(np.ones(K), N)
+                    V = rng.standard_normal((N, K), dtype=np.float32) / np.sqrt(np.float32(N))
+                    S = np.arange(1, K + 1, dtype=np.float32)
+                    T = gpu._svdTiles(cp, np, G, f, K, 16 << 20, project=True)
+                    ref_p = utils._projectP(G, f, Q)
+                    ref_u = X64 @ (V / S)
+                    if K <= gpu._FUSED_MAX_K:
+                        self.assertIsNone(T["X"])
+                        with patch.object(gpu, "_svdCenter", side_effect=AssertionError("Decoded")):
+                            p = gpu._projectP(cp, np, utils, {**T, "mapped": False}, Q)
+                            u = gpu._projectSVD(cp, np, T, S, V)
+                    else:
+                        self.assertIsNotNone(T["X"])
+                        p = gpu._projectP(cp, np, utils, {**T, "mapped": False}, Q)
+                        u = gpu._projectSVD(cp, np, T, S, V)
+                    np.testing.assert_allclose(p, ref_p, atol=3e-6, rtol=0)
+                    np.testing.assert_allclose(u, ref_u, atol=3e-6, rtol=0)
+
+            # Split-N scratch OOM cleanly falls back to split_n=1 without error
+            T = gpu._svdTiles(cp, np, G, f, 12, 16 << 20, project=True)
+            Q = rng.dirichlet(np.ones(12), N)
+            ref_p = utils._projectP(G, f, Q)
+            empty = cp.empty
+
+            def failSplit(shape, *args, **kwargs):
+                if isinstance(shape, int) and shape > M * 12:
+                    raise cp.cuda.memory.OutOfMemoryError(1, 0)
+                return empty(shape, *args, **kwargs)
+
+            with patch.object(cp, "empty", side_effect=failSplit):
+                p_oom = gpu._projectP(cp, np, utils, {**T, "mapped": False}, Q)
+            np.testing.assert_allclose(p_oom, ref_p, atol=3e-6, rtol=0)
+
+    def test_fused_packed_svd_matches_decoded_reference_across_cache_modes(self):
+        with cudaSession() as cp:
+            rng = np.random.default_rng(981)
+            M, N, K_true = 317, 513, 6
+            P_t = rng.uniform(0.1, 0.9, (M, K_true))
+            Q_t = rng.dirichlet(np.full(K_true, 0.1), N)
+            g = rng.binomial(2, P_t @ Q_t.T).astype(np.uint8)
+            g[::11, ::7] = 9
+            G = packGenotypes(g)
+            f = np.empty(M, dtype=np.float32)
+            kernels.estimateFreq(G, f)
+            sub = np.arange(1, M, 2, dtype=np.uint32)
+
+            for K, s in ((5, None), (5, sub), (12, None)):
+                with self.subTest(K=K, subset=s is not None):
+                    T_ref = gpu._svdTiles(cp, np, G, f, K, 16 << 20)
+                    with patch.object(gpu, "_FUSED_MAX_K", 0):
+                        ref = gpu._randomSVD(cp, np, T_ref, s, K, 2, np.random.default_rng(982))
+
+                    # Cached packed fused path avoids dense X allocation and _svdCenter
+                    T = gpu._svdTiles(cp, np, G, f, K, 16 << 20)
+                    self.assertIsNone(T["X"])
+                    with patch.object(gpu, "_svdCenter", side_effect=AssertionError("Decoded")):
+                        out_cached = gpu._randomSVD(cp, np, T, s, K, 2, np.random.default_rng(982))
+                    assertSvd(out_cached, ref, atol=3e-5, rtol=3e-5)
+
+                    # Streamed fused path (no device cache) matches decoded reference
+                    T_sm = gpu._svdTiles(cp, np, G, f, K, 64 * 4 * N)
+                    self.assertIsNone(T_sm["X"])
+                    with (
+                        patch.object(cp.cuda.runtime, "memGetInfo", return_value=(0, 8 << 30)),
+                        patch.object(gpu, "_svdCenter", side_effect=AssertionError("Decoded")),
+                    ):
+                        out_stream = gpu._randomSVD(
+                            cp, np, T_sm, s, K, 2, np.random.default_rng(982)
+                        )
+                    assertSvd(out_stream, ref, atol=3e-5, rtol=3e-5)
+
+                    # Resident input path (and subset compaction) matches decoded reference
+                    with ExitStack() as stack:
+                        gpu._cudaScope(cp, stack, 1)
+                        gpu._cudaInput(G)
+                        state = gpu._CUDA_SCOPE.get()
+                        state.update(input=cp.asarray(G["data"]), device=cp.cuda.Device().id)
+                        with patch.object(gpu, "_svdCenter", side_effect=AssertionError("Decoded")):
+                            out_res = gpu._randomSVD(cp, np, T, s, K, 2, np.random.default_rng(982))
+                        assertSvd(out_res, ref, atol=3e-5, rtol=3e-5)
+
+    def test_gpu_eig_svd_preserves_fp64_gram_precision_on_ill_conditioned_fp32(self):
+        with cudaSession() as cp:
+            rng = np.random.default_rng(985)
+            Q1, _ = np.linalg.qr(rng.standard_normal((1024, 8)))
+            Q2, _ = np.linalg.qr(rng.standard_normal((8, 8)))
+            S_true = np.geomspace(1.0, 1e-4, 8)
+            X = np.ascontiguousarray((Q1 * S_true) @ Q2.T, dtype=np.float32)
+            with patch.object(cp.linalg, "svd", side_effect=AssertionError("Fell back to SVD")):
+                U, S, V = gpu._eigSVD(cp, cp.asarray(X), 8)
+            self.assertEqual((U.dtype, S.dtype, V.dtype), (cp.float32, cp.float32, cp.float32))
+            np.testing.assert_allclose(S.get(), S_true, atol=2e-6, rtol=5e-4)
+            np.testing.assert_allclose(U.get().T @ U.get(), np.eye(8), atol=2e-4, rtol=0)
+            np.testing.assert_allclose(V.get().T @ V.get(), np.eye(8), atol=1e-5, rtol=0)
+
+            # Rank-deficient matrices fall back from Gram eigh to exact SVD and raise when K > rank
+            for dtype in (np.float32, np.float64):
+                C = np.ascontiguousarray(
+                    rng.standard_normal((200, 2)) @ rng.standard_normal((2, 10)), dtype=dtype
+                )
+                Cd = cp.asarray(C)
+                with self.assertRaisesRegex(ValueError, "rank deficient"):
+                    gpu._eigSVD(cp, Cd, 5)
+                U2, S2, V2 = gpu._eigSVD(cp, Cd)
+                np.testing.assert_allclose(U2.get().T @ U2.get(), np.eye(10), atol=1e-4, rtol=0)
+                np.testing.assert_allclose(V2.get().T @ V2.get(), np.eye(10), atol=1e-4, rtol=0)
+            bad = cp.asarray(X, dtype=cp.float64)
+            bad[0, 0] = cp.nan
+            with self.assertRaises((ValueError, np.linalg.LinAlgError)):
+                gpu._eigSVD(cp, bad, 2)
 
 
 if __name__ == "__main__":

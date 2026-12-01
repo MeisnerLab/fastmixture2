@@ -4,7 +4,7 @@ __author__ = "Jonas Meisner"
 
 import tempfile
 import unittest
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from platform import machine
 from unittest.mock import patch
@@ -53,6 +53,59 @@ class GenotypesTest(unittest.TestCase):
                     utils.readProjection(pth, 2, 2, rows)
             np.testing.assert_array_equal(P.view(np.uint64), ref.view(np.uint64))
             self.assertEqual((flips, ambig, pops), (1, 0, ("p1", "p2")))
+
+    def test_projection_variable_decimal_fast_path_and_fallbacks(self):
+        rng = np.random.default_rng(719)
+        rows = ["0 1 0.5 1.0 # inline note", "1 0 1.000000 0.000000#tight"]
+        for nd in range(1, 16):
+            hi = 10**nd
+            vals = rng.integers(0, hi, size=4)
+            rows.append(" ".join(f"0.{v:0{nd}d}" for v in vals))
+        rows.append("0.333333333333333 0.999999999999999 0.000000000000001 1.000000000000000")
+        text = "\n".join(rows) + "\n"
+        ref = np.loadtxt(StringIO(text))
+        P = np.empty_like(ref)
+        self.assertEqual(shared.projectionBlock(text, P, False), len(P))
+        np.testing.assert_array_equal(P.view(np.uint64), ref.view(np.uint64))
+
+        # Short rows ("0 1\n") and annotated ADMIXTURE %.6f rows must stay on the fast path
+        short_text = "0 1\n" * 64
+        P_short = np.empty((64, 2))
+        self.assertEqual(shared.projectionBlock(short_text, P_short, False), 64)
+        np.testing.assert_array_equal(P_short, np.tile([0.0, 1.0], (64, 1)))
+
+        ann_rows = [f"rs{i}\tA\tC\t{i / 63:.6f}\t{1.0 - i / 63:.6f}" for i in range(64)]
+        ann_text = "\n".join(ann_rows) + "\n"
+        P_ann = np.empty((64, 2))
+        self.assertEqual(shared.projectionBlock(ann_text, P_ann, True), 64)
+        ref_ann = np.loadtxt(StringIO(ann_text), usecols=(3, 4))
+        np.testing.assert_array_equal(P_ann.view(np.uint64), ref_ann.view(np.uint64))
+
+        with tempfile.TemporaryDirectory() as dr:
+            admix = Path(dr) / "admix.P"
+            admix.write_text("\n".join(f"{v:.6f} {1.0 - v:.6f}" for v in np.linspace(0, 1, 17)))
+            with patch.object(np, "loadtxt", side_effect=AssertionError("unexpected fallback")):
+                got, flips, ambig, pops = utils.readProjection(admix, 17, 2)
+            self.assertEqual((flips, ambig, pops), (None, None, None))
+            np.testing.assert_array_equal(got.view(np.uint64), np.loadtxt(admix).view(np.uint64))
+
+        # Edge formats that must safely fall back to np.loadtxt
+        buf = np.empty((2, 2))
+        for bad, info in (
+            ("0.3333333333333333 0.5\n", False),
+            ("0. 1.\n", False),
+            (".5 0.5\n", False),
+            ("1e-5 0.5\n", False),
+            ("0.5e-1 0.5\n", False),
+            ("+0.5 0.5\n", False),
+            ("-0.0 0.5\n", False),
+            ("00 1\n", False),
+            ("1.000001 0.0\n", False),
+            ("0.5 0.5 0.5\n", False),
+            ("rs1 A C 0.5 0.5#c\n", True),
+        ):
+            with self.subTest(bad=bad, info=info):
+                self.assertEqual(shared.projectionBlock(bad, buf, info), -1)
 
     def test_packed_simd_is_selected_on_arm64(self):
         if machine().lower() in ("arm64", "aarch64"):
@@ -592,6 +645,121 @@ class WriterTest(unittest.TestCase):
         y = np.array([[0.2, 0.8]])
         with patch.object(defaults, "OUTPUT_FORMAT", "%.3e"):
             self.assertEqual("".join(utils._matrixText(y, " ", 2)), "2.000e-01 8.000e-01\n")
+
+    def test_fixed_annotated_text_and_raw_src_match_python_exactly(self):
+        rng = np.random.default_rng(1433)
+        M = 1280
+        X = rng.uniform(0.0, 1.0, (M, 4))
+        X[0] = [0.0, 1.0, 0.12345678905, 0.99999999995]
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            p1, p2 = root / "chr1", root / "chr2"
+            fam_lines = [f"Fam_{i}  Ind_{i}\t0 0 0 -9\n" for i in range(M)]
+            p1.with_suffix(".fam").write_text("".join(fam_lines), encoding="utf-8")
+            p2.with_suffix(".fam").write_text("".join(fam_lines), encoding="utf-8")
+            # Omit trailing newline on chr1.bim to verify clean multi-file fallback parity
+            bim1 = [f"1 rs{i} 0 {i + 1} a c\n" for i in range(600)]
+            bim1[-1] = bim1[-1].rstrip("\n")
+            bim2 = [f"2 rs{i} 0 {i + 1} g t\n" for i in range(600, M)]
+            p1.with_suffix(".bim").write_text("".join(bim1), encoding="utf-8")
+            p2.with_suffix(".bim").write_text("".join(bim2), encoding="utf-8")
+            meta_bytes = "".join(f"rs{i}\ta\tc\n" for i in range(M)).encode("ascii")
+
+            for chunk in (17, 65_536):
+                q_fast, q_ref = root / "q_fast.Q", root / "q_ref.Q"
+                utils.saveQ(q_fast, X, chunk=chunk, raw_src=("fam", p1))
+                utils.saveQ(q_ref, X, rows=utils.sampleRows(bfile=p1), chunk=chunk)
+                self.assertEqual(q_fast.read_bytes(), q_ref.read_bytes())
+
+                p_fast, p_ref = root / "p_fast.P", root / "p_ref.P"
+                utils.saveP(p_fast, X, chunk=chunk, raw_src=("bim", (p1, p2)))
+                utils.saveP(p_ref, X, rows=utils.variantRows(bfile=(p1, p2)), chunk=chunk)
+                self.assertEqual(p_fast.read_bytes(), p_ref.read_bytes())
+
+                m_fast, m_ref = root / "m_fast.P", root / "m_ref.P"
+                with patch.object(
+                    shared, "fixedAnnotatedText", wraps=shared.fixedAnnotatedText
+                ) as spy:
+                    utils.saveP(m_fast, X, chunk=chunk, raw_src=("meta", BytesIO(meta_bytes)))
+                if shared.FIXED_TEXT:
+                    self.assertGreater(spy.call_count, 0)
+                utils.saveP(m_ref, X, rows=utils.variantRows(meta=BytesIO(meta_bytes)), chunk=chunk)
+                self.assertEqual(m_fast.read_bytes(), m_ref.read_bytes())
+
+            # Non-ASCII, control characters, -0.0, out-of-range, and float32 fall back cleanly
+            edge = np.array([[0.0, -0.0], [1.25, 0.5]])
+            p3 = root / "edge"
+            p3.with_suffix(".fam").write_text(
+                "Fα I1 0 0 0 -9\nF2\x1cI2 0 0 0 -9\n", encoding="utf-8"
+            )
+            p3.with_suffix(".bim").write_text("1 rsα 0 1 a c\n1 rs2 0 2 g t\n", encoding="utf-8")
+            # Direct fixedAnnotatedText covers modes 0/1/2, CRLF, no final newline, and guards
+            unit = np.array([[0.25, 0.75], [0.5, 0.5]])
+            if shared.FIXED_TEXT:
+                want_var = (
+                    "rs1\tA\tC\t0.2500000000\t0.7500000000\nrs2\tG\tT\t0.5000000000\t0.5000000000\n"
+                )
+                self.assertEqual(
+                    shared.fixedAnnotatedText("F1 I1 0 0 0 -9\r\nF2 I2 0 0 0 -9", unit, 0),
+                    "F1\tI1\t0.2500000000\t0.7500000000\nF2\tI2\t0.5000000000\t0.5000000000\n",
+                )
+                self.assertEqual(
+                    shared.fixedAnnotatedText("1 rs1 0 1 a c\r\n1 rs2 0 2 g t", unit, 1), want_var
+                )
+                self.assertEqual(
+                    shared.fixedAnnotatedText("rs1\tA\tC\r\nrs2\tG\tT", unit, 2), want_var
+                )
+            for bad_args in (
+                ("F1 I1\nF2 I2\n", unit, -1),
+                ("F1 I1\nF2 I2\n", unit, 3),
+                ("", np.empty((0, 2)), 0),
+                ("F1 I1\n\nF2 I2\n", unit, 0),
+                ("F1 I1\n", unit, 0),
+            ):
+                self.assertIsNone(shared.fixedAnnotatedText(*bad_args))
+            self.assertIsNone(shared.fixedAnnotatedText("Fα I1\nF2 I2\n", edge[:2, :2], 0))
+            self.assertIsNone(
+                shared.fixedAnnotatedText("F1\x1cI1\nF2 I2\n", np.full((2, 2), 0.5), 0)
+            )
+            self.assertIsNone(shared.fixedAnnotatedText("F1 I1\nF2 I2\n", edge, 0))
+            for arr in (edge, edge.astype(np.float32)):
+                qf, qr = root / "ef.Q", root / "er.Q"
+                utils.saveQ(qf, arr, raw_src=("fam", p3))
+                utils.saveQ(qr, arr, rows=utils.sampleRows(bfile=p3))
+                self.assertEqual(qf.read_bytes(), qr.read_bytes())
+                pf, pr = root / "epf.P", root / "epr.P"
+                utils.saveP(pf, arr, raw_src=("bim", p3))
+                utils.saveP(pr, arr, rows=utils.variantRows(bfile=p3))
+                self.assertEqual(pf.read_bytes(), pr.read_bytes())
+            meta_u8 = "rsα\ta\tc\nrs2\tg\tt\n".encode("utf-8")
+            mf, mr = root / "emf.P", root / "emr.P"
+            utils.saveP(mf, np.full((2, 2), 0.25), raw_src=("meta", BytesIO(meta_u8)))
+            utils.saveP(mr, np.full((2, 2), 0.25), rows=utils.variantRows(meta=BytesIO(meta_u8)))
+            self.assertEqual(mf.read_bytes(), mr.read_bytes())
+
+            # Malformed lines, row mismatches, and atomic preservation on failure
+            keep = root / "keep.P"
+            keep.write_text("unchanged\n")
+            bad = root / "bad"
+            bad.with_suffix(".fam").write_text("F1 I1\nONLYONE\n")
+            with self.assertRaisesRegex(ValueError, "Invalid FAM row 2"):
+                utils.saveQ(keep, np.full((2, 2), 0.5), raw_src=("fam", bad))
+            bad.with_suffix(".bim").write_text("1 rs1 0 1 A C\n1 rs2 0 2\n")
+            with self.assertRaisesRegex(ValueError, "Invalid BIM row 2"):
+                utils.saveP(keep, np.full((2, 2), 0.5), raw_src=("bim", bad))
+            with self.assertRaisesRegex(ValueError, "Invalid cached Beagle marker row 2"):
+                utils.saveP(
+                    keep, np.full((2, 2), 0.5), raw_src=("meta", BytesIO(b"r1 A C\nr2 A C EXTRA\n"))
+                )
+            bad.with_suffix(".bim").write_text("1 rs1 0 1 A C\n1 rs2 0 2 A C\n1 rs3 0 3 A C\n")
+            with self.assertRaisesRegex(ValueError, "metadata do not match"):
+                utils.saveP(keep, np.full((2, 2), 0.5), raw_src=("bim", bad))
+            bad.with_suffix(".bim").write_text("1 rs1 0 1 A C\n1 rs2 0 2 A C\nBAD\n")
+            with self.assertRaisesRegex(ValueError, "Invalid BIM row 3"):
+                utils.saveP(keep, np.full((2, 2), 0.5), raw_src=("bim", bad))
+            with self.assertRaisesRegex(ValueError, "not both"):
+                utils.saveQ(keep, np.full((2, 2), 0.5), rows=[("F1", "I1")], raw_src=("fam", bad))
+            self.assertEqual(keep.read_text(), "unchanged\n")
 
 
 if __name__ == "__main__":

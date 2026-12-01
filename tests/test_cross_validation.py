@@ -25,7 +25,7 @@ from helpers import (
 from scipy.optimize import minimize_scalar
 from scipy.special import xlogy
 
-from fastmixture2 import defaults, functions, gpu, kernels, plink, shared, utils
+from fastmixture2 import defaults, functions, gpu, kernels, plink, shared, sqp, utils
 from fastmixture2 import fastmixture2 as app
 from fastmixture2.kernels import isFoldMasked, isMemoryMapped, maskFold, packedGenotypes
 from fastmixture2.main import buildParser
@@ -500,6 +500,216 @@ class CrossValidationTest(unittest.TestCase):
         self.assertEqual(res["folds"][1]["status"], "numerical failure")
         self.assertIn("2 (numerical failure)", out.getvalue())
 
+    def test_cv_bitmask_kernels_match_reference_across_tails_and_edges(self):
+        rng = np.random.default_rng(9421)
+        seed = 0xDEADBEEF12345678
+
+        # Packed CV frequencies and missing counts across mod-4 and mod-64 boundaries
+        for n in (1, 3, 4, 63, 64, 65, 131):
+            g = rng.choice(
+                np.array([0, 1, 2, 9], dtype=np.uint8), size=(17, n), p=[0.3, 0.3, 0.3, 0.1]
+            )
+            g[0, :] = 9
+            packed = packGenotypes(g)
+            B = packed["data"]
+            for fold, folds in ((0, 5), (1, 2), (5, 5)):
+                held = (
+                    foldMask(g.shape, fold, folds, seed)
+                    if fold < folds
+                    else np.zeros(g.shape, bool)
+                )
+                obs = (g != 9) & ~held
+                alleles = 2 * obs.sum(axis=1)
+                counts = np.where(obs, g, 0).sum(axis=1)
+                want_f = np.divide(
+                    counts, alleles, out=np.full(g.shape[0], -1.0), where=alleles != 0
+                ).astype(np.float32)
+                want_q = 2.0 * obs.sum(axis=0)
+                got_f = np.empty(g.shape[0], dtype=np.float32)
+                got_q = np.empty(n, dtype=np.float64)
+                shared.estimateFreqPacked(
+                    B, got_f, n, fold=fold, folds=folds, seed=seed, empty=-1.0
+                )
+                shared.countPackedRowsFold(B, got_q, n, fold, folds, seed)
+                np.testing.assert_array_equal(got_f, want_f)
+                np.testing.assert_array_equal(got_q, want_q)
+
+        # GL CV frequencies covering both stack-cached (N <= 8192) and overflow (N > 8192) paths
+        for n in (131, 8259):
+            L = rng.uniform(0.02, 1.0, size=(5, n, 3)).astype(np.float32)
+            L /= L.sum(axis=2, keepdims=True)
+            L[0, :, :] = np.float32(1.0 / 3.0)
+            L[1, ::7, :] = np.float32(0.5)
+            for fold, folds in ((0, 5), (5, 5)):
+                held = (
+                    foldMask((5, n), fold, folds, seed) if fold < folds else np.zeros((5, n), bool)
+                )
+                flat = (L[..., 0] == L[..., 1]) & (L[..., 1] == L[..., 2])
+                keep = ~held & ~flat
+                want_f = np.empty(5, dtype=np.float32)
+                for m in range(5):
+                    idx = np.flatnonzero(keep[m])
+                    if idx.size == 0:
+                        want_f[m] = -1.0
+                        continue
+                    l0 = L[m, idx, 0].astype(np.float64)
+                    l1 = L[m, idx, 1].astype(np.float64)
+                    l2 = L[m, idx, 2].astype(np.float64)
+                    p_est = 0.3
+                    for _ in range(20):
+                        u = 1.0 - p_est
+                        w0, w1, w2 = l0 * u * u, 2.0 * l1 * p_est * u, l2 * p_est * p_est
+                        den = np.maximum(w0 + w1 + w2, 1e-300)
+                        val = np.sum((w1 + 2.0 * w2) / den) / (2.0 * idx.size)
+                        p1 = float(np.clip(val, 1e-5, 1.0 - 1e-5))
+                        if abs(p1 - p_est) <= 1e-8:
+                            p_est = p1
+                            break
+                        p_est = p1
+                    want_f[m] = np.float32(p_est)
+                got_f = np.empty(5, dtype=np.float32)
+                obs_n = shared.estimateLikelihoodFreq(
+                    L, got_f, fold=fold, folds=folds, seed=seed, empty=-1.0
+                )
+                self.assertEqual(obs_n, int(keep.sum()))
+                np.testing.assert_allclose(got_f, want_f, atol=1e-7, rtol=0.0)
+
+        # Packed CV loglike, scored SQP Q-update, and SIMD CV EM (with non-finite held-out guard)
+        nt_em = shared.getThreads()
+        m_em, n_em, k_em = max(259, 128 * nt_em + 3), 131, 4
+        g_em = rng.choice(
+            np.array([0, 1, 2, 9], dtype=np.uint8), size=(m_em, n_em), p=[0.3, 0.3, 0.3, 0.1]
+        )
+        L_em = rng.uniform(0.05, 1.0, size=(m_em, n_em, 3)).astype(np.float32)
+        L_em /= L_em.sum(axis=2, keepdims=True)
+        L_em[::5, ::7, :] = np.float32(1.0 / 3.0)
+        p_em = rng.uniform(0.05, 0.95, size=(m_em, k_em))
+        q_em = rng.dirichlet(np.ones(k_em), size=n_em)
+        B_em = packGenotypes(g_em)["data"]
+        held = foldMask((m_em, n_em), 0, 5, seed)
+        g_masked = np.where(held, np.uint8(9), g_em)
+        B_masked = packGenotypes(g_masked)["data"]
+        L_masked = L_em.copy()
+        L_masked[held] = np.float32(1.0 / 3.0)
+
+        # Loglike parity across GEMM (_scorePackedTile) and blocked (_packedVectorFoldRange)
+        ll_gemm = shared.loglikePacked(
+            B_em, p_em, q_em, n_em, missing=True, fold=0, folds=5, seed=seed
+        )
+        ll_ref = shared.loglikePacked(B_masked, p_em, q_em, n_em, missing=True)
+        np.testing.assert_allclose(ll_gemm, ll_ref, atol=1e-11, rtol=0.0)
+        p_k2 = np.ascontiguousarray(p_em[:, :2])
+        q_k2 = rng.dirichlet(np.ones(2), size=n_em)
+        ll_blk = shared.loglikePacked(
+            B_em, p_k2, q_k2, n_em, missing=True, fold=0, folds=5, seed=seed
+        )
+        ll_blk_ref = shared.loglikePacked(B_masked, p_k2, q_k2, n_em, missing=True)
+        np.testing.assert_allclose(ll_blk, ll_blk_ref, atol=1e-11, rtol=0.0)
+
+        # Negative folds leaves unmasked outputs unchanged instead of wrapping to UINT64_MAX
+        ll_neg = shared.loglikePacked(
+            B_em, p_em, q_em, n_em, missing=True, fold=0, folds=-5, seed=seed
+        )
+        ll_full = shared.loglikePacked(B_em, p_em, q_em, n_em, missing=True)
+        np.testing.assert_allclose(ll_neg, ll_full, atol=1e-11, rtol=0.0)
+        f_neg = np.empty(m_em, dtype=np.float32)
+        f_full = np.empty(m_em, dtype=np.float32)
+        shared.estimateFreqPacked(B_em, f_neg, n_em, fold=0, folds=-5, seed=seed)
+        shared.estimateFreqPacked(B_em, f_full, n_em)
+        np.testing.assert_array_equal(f_neg, f_full)
+
+        # Scored SQP Q-update (_tileValuesScored + fm_fold_mask_scored) parity
+        pool, work = sqp.blasWorkspace(k_em, m_em, n_em)
+        q_cv, q_ref = np.empty_like(q_em), np.empty_like(q_em)
+        with kernels.serialBlas(pool):
+            ll_sqp = sqp.updateBlas(
+                B_em,
+                None,
+                p_em,
+                q_em,
+                q_cv,
+                None,
+                None,
+                None,
+                work,
+                True,
+                False,
+                n_em,
+                fold=0,
+                folds=5,
+                seed=seed,
+                score=True,
+            )
+            ll_sqp_ref = sqp.updateBlas(
+                B_masked,
+                None,
+                p_em,
+                q_em,
+                q_ref,
+                None,
+                None,
+                None,
+                work,
+                True,
+                False,
+                n_em,
+                score=True,
+            )
+        np.testing.assert_allclose(ll_sqp, ll_sqp_ref, atol=1e-11, rtol=0.0)
+        np.testing.assert_allclose(q_cv, q_ref, atol=1e-12, rtol=0.0)
+
+        # EM CV parity (both fixed=False and fixed=True, both ownership modes)
+        ref_p_pk, ref_q_pk = referenceEmMap(g_masked, p_em, q_em)
+        ref_p_gl, ref_q_gl = referenceEmMap(L_masked, p_em, q_em)
+        nrm_pk = 2.0 * np.sum(g_masked != 9, axis=0)
+        flat_m = (L_masked[..., 0] == L_masked[..., 1]) & (L_masked[..., 1] == L_masked[..., 2])
+        nrm_gl = 2.0 * np.sum(~flat_m, axis=0)
+        L_poison = L_em.copy()
+        held_pos = np.argwhere(held)
+        L_poison[held_pos[0, 0], held_pos[0, 1]] = [0.0, 0.0, 0.0]
+        L_poison[held_pos[1, 0], held_pos[1, 1]] = [np.nan, np.inf, 0.0]
+
+        for fixed in (False, True):
+            width = (1 if fixed else 3) * 128 * 128 + (1 if fixed else 3) * 128 * k_em + 128
+            sample_lim = 8 * nt_em * width + 16 * n_em
+            for marker_owned, limit in ((True, 64 << 20), (False, sample_lim)):
+                ws = sqp.emWorkspace(k_em, m_em, n_em, fixed=fixed, limit=limit)
+                if ws is None:
+                    continue
+                self.assertEqual(ws[2].shape[1], n_em * (k_em + 1) if marker_owned else n_em)
+                with kernels.serialBlas(ws[0]):
+                    for is_gl, ref_p, ref_q, nrm, data_l in (
+                        (False, ref_p_pk, ref_q_pk, nrm_pk, None),
+                        (True, ref_p_gl, ref_q_gl, nrm_gl, L_poison),
+                    ):
+                        out_p = None if fixed else np.empty_like(p_em)
+                        out_t = np.zeros_like(q_em)
+                        sqp.updateEm(
+                            None if is_gl else B_em,
+                            data_l,
+                            p_em,
+                            out_p,
+                            q_em,
+                            out_t,
+                            ws[1],
+                            ws[2],
+                            ws[3],
+                            fold=0,
+                            folds=5,
+                            seed=seed,
+                        )
+                        self.assertTrue(np.all(np.isfinite(out_t)))
+                        q1 = q_em.copy()
+                        keep = nrm > 0.0
+                        q1[keep] = np.clip(
+                            q_em[keep] * out_t[keep] / nrm[keep, None], 1e-5, 1.0 - 1e-5
+                        )
+                        q1[keep] /= q1[keep].sum(axis=1, keepdims=True)
+                        np.testing.assert_allclose(q1, ref_q, atol=1e-11, rtol=0.0)
+                        if not fixed:
+                            self.assertTrue(np.all(np.isfinite(out_p)))
+                            np.testing.assert_allclose(out_p, ref_p, atol=1e-11, rtol=0.0)
+
 
 ### Verify K=1 against pooled frequencies and independent held-out scores
 class SinglePopulationCVTest(unittest.TestCase):
@@ -674,6 +884,24 @@ class SinglePopulationCVTest(unittest.TestCase):
     def test_called_and_likelihood_cv_match_single_population_cuda_truth(self):
         with cudaSession():
             self.checkCV(True)
+
+    def test_fold_mask_and_cv_run_validate_arguments(self):
+        _, gl = singlePopulation(17)
+        Gp = packGenotypes(G)
+        folded = kernels.foldView(Gp, 0, 3, 19)
+        with tempfile.TemporaryFile() as out:
+            with self.assertRaisesRegex(ValueError, "unmasked packed genotypes"):
+                maskFold(gl, 0, 3, 19, out=out)
+            with self.assertRaisesRegex(ValueError, "unmasked packed genotypes"):
+                maskFold(folded, 0, 3, 19, out=out)
+        for bad_args in ((True, 3, 1), (0, False, 1), (0, 3, -1), (0, 3, 1 << 64), (0, 3, True)):
+            with self.assertRaises(ValueError):
+                kernels.foldView(Gp, *bad_args)
+        for bad_cv in (0, 1, -2, True, False, 2.5):
+            with self.assertRaisesRegex(ValueError, "at least two folds"):
+                app.cvRun(
+                    Gp, None, None, np.full(N, 2.0 * M), 2, np.random.default_rng(1), {"cv": bad_cv}
+                )
 
 
 if __name__ == "__main__":

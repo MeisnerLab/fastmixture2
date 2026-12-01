@@ -335,7 +335,7 @@ class GpuPlanningTest(unittest.TestCase):
         for comp in (7, 8, 9, 10):
             block, shared_mem, _ = gpu._kernelConfiguration(comp)
             stats = comp + comp * (comp + 1) // 2
-            width = block // 32 if comp == 8 or comp >= 10 else block
+            width = block // 32 if comp >= 8 else block
             self.assertEqual(shared_mem, stats * width * 8)
         for gl in (False, True):
             for fixed in (False, True):
@@ -545,7 +545,6 @@ class GpuPlanningTest(unittest.TestCase):
             "p_sqp32": None,
             "G": np.empty((1, 1), dtype=np.uint8),
             "dims": (5, 4, 1),
-            "V": np.eye(K),
         }
         gpu._prepareSupervision(D, y4)
         with patch.object(gpu, "_auxKernels", new=cudaAux):
@@ -567,7 +566,6 @@ class GpuPlanningTest(unittest.TestCase):
             "q_solve": lambda _g, _b, args: args[-1].__setitem__(slice(None), 1.0 / K),
             "g_q": np.empty_like(q),
             "H_q": np.empty((4, K * (K + 1) // 2)),
-            "V": np.eye(K),
         }
         gpu._prepareSupervision(Ds, y4)
         tiles = ((0, 5, 5, np.empty((5, 1), dtype=np.uint8)),)
@@ -608,7 +606,6 @@ class GpuPlanningTest(unittest.TestCase):
                 "stats_mem": 64,
                 "G": object(),
                 "dims": (np.int32(3),) if stream else (np.int32(5), np.int32(3)),
-                "V": object(),
                 "p_sqp": updateP,
                 "p_map": updateP,
                 "q_sqp": updateQ,
@@ -1128,7 +1125,12 @@ class GpuPlanningTest(unittest.TestCase):
         with patch.object(gpu, "_releaseCuda") as cleanup:
             for D in ({"cp": cp}, {"cp": cp, "blas": None}, {"cp": cp, "tiled": {}}):
                 gpu._releaseMixed(D)
+                self.assertIs(D["like_df"], False)
             cleanup.assert_not_called()
+            D_df = {"cp": cp, "like_df": {"q": object()}}
+            gpu._releaseMixed(D_df)
+            self.assertIs(D_df["like_df"], False)
+            cleanup.assert_called_once_with(cp, sync=False)
 
     def test_gpu_final_parameters_share_cpu_output_precision(self):
         p = np.array([[1e-5, 0.123456789123, 0.5], [0.99999, 0.7, 0.3]])
@@ -1255,7 +1257,7 @@ class GpuPlanningTest(unittest.TestCase):
             z[:] = x[:, i] * x[:, j]
 
         def solveQ(_grid, _block, args):
-            stats.append((True, args[3].copy(), args[4].copy()))
+            stats.append((True, args[2].copy(), args[3].copy()))
             args[-1][:] = (0.3, 0.7)
 
         def solveP(_grid, _block, args):
@@ -1292,7 +1294,6 @@ class GpuPlanningTest(unittest.TestCase):
             "P": p,
             "Q": q,
             "G": geno,
-            "V": object(),
             "dims": (*geno.shape, geno.shape[1]),
             "L": geno.shape[1],
         }
@@ -1732,18 +1733,18 @@ class GpuPlanningTest(unittest.TestCase):
         q1, q2 = np.empty_like(q), np.empty_like(q)
         calls = []
 
-        def p_map(_g, _b, args, shared_mem=0):
+        def pMap(_g, _b, args, shared_mem=0):
             calls.append(("p", shared_mem))
             args[5][:] = args[3] + 0.01
 
-        def q_acc(_g, _b, args, shared_mem=0):
+        def qAcc(_g, _b, args, shared_mem=0):
             calls.append(("q", shared_mem))
             args[5][:] += 1.0
             args[6][:] += 2.0
 
-        def q_solve(_g, _b, args):
+        def qSolve(_g, _b, args):
             calls.append(("solve",))
-            args[5][:] = args[1]
+            args[4][:] = args[1]
 
         cp, _, _ = fakeCupy(array_empty=True, sum=np.sum)
         D = {
@@ -1756,12 +1757,11 @@ class GpuPlanningTest(unittest.TestCase):
             "dims": (np.int32(5),),
             "block": 128,
             "stats_mem": 256,
-            "p_map": p_map,
-            "q_acc": q_acc,
-            "q_solve": q_solve,
+            "p_map": pMap,
+            "q_acc": qAcc,
+            "q_solve": qSolve,
             "g_q": np.empty((5, 2)),
             "H_q": np.empty((5, 3)),
-            "V": np.eye(2),
             "L_row": np.ones(6),
             "like": lambda *a, **kw: None,
         }
@@ -1999,7 +1999,7 @@ class WorkspacePlanTest(unittest.TestCase):
                 )
                 self.assertLessEqual(scratch, defaults.GPU_SQP_WORKSPACE_BYTES)
                 self.assertEqual(W["h"].dtype, np.float64)
-                self.assertEqual(W["tab"].shape, (1,) if 24 <= k <= 74 else (W["n"], k + 2, k + 2))
+                self.assertEqual(W["tab"].shape, (1,) if k <= 74 else (W["n"], k + 2, k + 2))
                 n_eff = W.get("n32", W["n"])
                 self.assertEqual(W["s"].shape, (W["m"] * W["n"],))
                 self.assertEqual(W["s32"].shape, (W["m"] * n_eff,))
@@ -2189,7 +2189,7 @@ class WorkspacePlanTest(unittest.TestCase):
         attr = {}
         cp, _, _ = fakeCupy()
         cp.cuda.Device = lambda: SimpleNamespace(attributes=attr)
-        D = {"cp": cp, "np": np, "M": 2, "N": 2, "V": None}
+        D = {"cp": cp, "np": np, "M": 2, "N": 2}
         for k, cap, shared_ok in (
             (96, 99, True),
             (97, 99, False),
@@ -2630,6 +2630,19 @@ class InitPlanTest(unittest.TestCase):
         self.assertEqual(T_proj["chunk"], (256 << 20) // L)
         self.assertGreaterEqual(T_proj["chunk"], 15 * T_dense["chunk"])
         self.assertEqual(T_dense["block"], 128)
+
+        # Fused SVD tile allocation follows effective rank K=54 (width 64) vs K=55 (width 65)
+        kern_f = {
+            **kern,
+            "packed_xq_8": object(),
+            **{f"packed_xq_{bk}": object() for bk in gpu._FUSED_BKS},
+            **{f"packed_xta_{bk}": object() for bk in gpu._FUSED_BKS},
+        }
+        with patch.object(gpu, "_auxKernels", return_value=kern_f):
+            T_fused = gpu._svdTiles(cp, np, Gp, None, 54, 256 << 20)
+            T_wide = gpu._svdTiles(cp, np, Gp, None, 55, 256 << 20)
+        self.assertIsNone(T_fused["X"])
+        self.assertIsNotNone(T_wide["X"])
 
     def test_gpu_svd_releases_tiles_and_cached_workspace(self):
         m, n, k = 8, 5, 3
@@ -3177,7 +3190,7 @@ class InitPlanTest(unittest.TestCase):
         G_try = packGenotypes(np.zeros((4, 8), np.uint8))
         calls = []
 
-        def fake_streamed(_cp, _np, _G, _P, _Q, **kw):
+        def fakeStreamed(_cp, _np, _G, _P, _Q, **kw):
             calls.append((kw["max_bytes"], kw["mixed"]))
             if kw["mixed"]:
                 raise cp.cuda.memory.OutOfMemoryError("oom")
@@ -3189,7 +3202,7 @@ class InitPlanTest(unittest.TestCase):
             patch.object(gpu, "_dropInput", return_value=False),
             patch.object(gpu, "_releaseCuda"),
         ):
-            gpu._streamedRetry(cp, np, fake_streamed, G_try, p[:4], q[:8], {}, True, 0, mixed=True)
+            gpu._streamedRetry(cp, np, fakeStreamed, G_try, p[:4], q[:8], {}, True, 0, mixed=True)
         total_bytes = G_try["data"].nbytes
         self.assertEqual(calls[0], (total_bytes, True))
         self.assertEqual(calls[-1], (total_bytes, False))
@@ -3197,13 +3210,13 @@ class InitPlanTest(unittest.TestCase):
         # _makeStreamedBackend forwards chunk into _tiledRows for 4 <= K <= 16
         seen_chunk = []
 
-        def record_rows(*a, **kw):
+        def recordRows(*a, **kw):
             seen_chunk.append(kw.get("chunk"))
             return 8
 
         with (
             patch.object(gpu, "_compileKernels", return_value=(defaultdict(MagicMock), 0.0)),
-            patch.object(gpu, "_tiledRows", side_effect=record_rows),
+            patch.object(gpu, "_tiledRows", side_effect=recordRows),
             patch.object(gpu, "_tiledWorkspace", return_value={}),
             patch.object(gpu, "_finishBackend", side_effect=lambda d, *a: d),
         ):
@@ -3228,7 +3241,7 @@ class InitPlanTest(unittest.TestCase):
         # _tiledSolve caps threads by max_threads_per_block and _reuseScoreQ matches slice views
         solve_cap = MagicMock()
         solve_cap.max_threads_per_block = 384
-        D_cap = {"np": np, "K": 96, "V": np.uint64(0), "tiled": {"solve": solve_cap, "tab": 0}}
+        D_cap = {"np": np, "K": 96, "tiled": {"solve": solve_cap, "tab": 0}}
         gpu._tiledSolve(D_cap, np.empty((2, 96)), np.empty((2, 96)), True, None, None)
         self.assertEqual(solve_cap.call_args.args[1], (256,))
         D_cap["score_q"] = p[:4], q[:4], True
@@ -3388,6 +3401,305 @@ class InitPlanTest(unittest.TestCase):
                 gl=False,
             )
         self.assertEqual(saved, [0, 2, 4])
+
+    def test_async_pair_q32_budget_pump_unwind_and_gl_fallback_oom(self):
+        # _tryAsyncPair respects host headroom and requires get_current_stream
+        cp, _, _ = fakeCupy(free=16 << 30, total=16 << 30, array_empty=True)
+        B = np.empty((4, 4), dtype=np.uint8)
+        self.assertIsNone(gpu._tryAsyncPair(cp, np, B))
+        cp.cuda.get_current_stream = lambda: SimpleNamespace(synchronize=lambda: None)
+        with patch.object(gpu.plink, "availableHostRamBytes", return_value=0):
+            self.assertIsNone(gpu._tryAsyncPair(cp, np, B))
+
+        # _makeCoalescedQ32 respects optimizer+reserve VRAM and frees blocks on partial OOM
+        kern = {
+            "coalesced_q_fp32": object(),
+            "fused_reduce32": object(),
+            "solve_q_statistics": object(),
+        }
+        cp_tight, _, _ = fakeCupy(free=1 << 20, total=2 << 30)
+        D_tight = {"cp": cp_tight, "M": 512, "N": 64, "K": 3, "fixed": False}
+        self.assertIsNone(gpu._makeCoalescedQ32(D_tight, kern, 512, resident=True))
+
+        alloc_calls = [0]
+
+        def failThird(*a, **kw):
+            alloc_calls[0] += 1
+            if alloc_calls[0] == 3:
+                raise MemoryError("h oom")
+            return np.empty(*a, **kw)
+
+        cp_oom, pool_oom, _ = fakeCupy(free=16 << 30, total=16 << 30, empty=failThird)
+        D_oom = {"cp": cp_oom, "M": 512, "N": 64, "K": 3, "fixed": False}
+        self.assertIsNone(gpu._makeCoalescedQ32(D_oom, kern, 512, resident=True))
+        pool_oom.free_all_blocks.assert_called_once()
+
+        # _asyncTilePump handles empty bounds and synchronizes both streams on abnormal unwind
+        class _Stream:
+            def __init__(self):
+                self.syncs = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def wait_event(self, _):
+                pass
+
+            def synchronize(self):
+                self.syncs += 1
+
+        class _Event:
+            def record(self, _):
+                pass
+
+            def synchronize(self):
+                pass
+
+        cur_s, copy_s = _Stream(), _Stream()
+        D_pump = {
+            "cp": SimpleNamespace(cuda=SimpleNamespace(get_current_stream=lambda: cur_s)),
+            "copy_stream": copy_s,
+            "copy_done": [_Event(), _Event()],
+            "compute_done": [_Event(), _Event()],
+            "tile_copied": [False, False],
+            "tile_used": [False, False],
+        }
+        self.assertEqual(
+            list(gpu._asyncTilePump(D_pump, iter(()), lambda *_: (), lambda *_: None)), []
+        )
+        gen = gpu._asyncTilePump(
+            D_pump, iter(((0, 2), (2, 4))), lambda *_: (), lambda b, e, *_: (b, e)
+        )
+        self.assertEqual(next(gen), (0, 2, (0, 2)))
+        gen.close()
+        self.assertEqual((copy_s.syncs, cur_s.syncs), (1, 1))
+
+        # GL convergence-check CPU fallback catches host MemoryError cleanly
+        class _Arr:
+            def __init__(self, data):
+                self.data = data
+
+            def get(self, out=None):
+                if out is not None:
+                    np.copyto(out, self.data)
+                    return out
+                return self.data.copy()
+
+            def set(self, data):
+                np.copyto(self.data, data)
+
+        p0 = np.full((4, 2), 0.5)
+        q0 = np.full((4, 2), 0.5)
+        cp_gl, _, _ = fakeCupy()
+        D_gl = {
+            "P": _Arr(p0.copy()),
+            "Q": _Arr(q0.copy()),
+            "p1": _Arr(p0.copy()),
+            "p2": _Arr(p0.copy()),
+            "q1": _Arr(q0.copy()),
+            "q2": _Arr(q0.copy()),
+            "Z": {},
+            "K": 2,
+            "mode": "resident",
+            "mixed": False,
+            "map": MagicMock(side_effect=MemoryError("gpu oom")),
+            "likelihood": MagicMock(return_value=-10.0),
+        }
+        run = {"iter": 1, "tole": 1.0, "check": 99, "quiet": True}
+        with (
+            patch.object(defaults, "LIKELIHOOD_CONVERGENCE_WINDOW", 1),
+            patch.object(gpu, "_selectBackend", return_value=D_gl),
+            patch.object(gpu, "_superQ"),
+            patch.object(gpu, "_cudaInfo"),
+            patch.object(gpu, "_fitStart", return_value=(8.0, -10.0)),
+            patch.object(gpu, "_sqpProposal", return_value=(-9.5, True)),
+            patch.object(gpu, "_emMap", side_effect=MemoryError("host oom")),
+            patch.object(gpu, "_releaseCuda"),
+        ):
+            res = gpu._optimizeRun(
+                cp_gl,
+                np,
+                {"data": np.zeros((4, 4, 3), np.float32), "likelihoods": True},
+                p0.copy(),
+                q0.copy(),
+                np.full(4, 8.0),
+                None,
+                run,
+                None,
+                False,
+                gl=True,
+            )
+        self.assertEqual(res["status"], "numerical failure")
+        D_gl["likelihood"].assert_not_called()
+
+        # _tiledWorkspace handles cap=0 with MagicMock kernels for 74 < K <= 96
+        cp_k80, _, _ = fakeCupy()
+        kern_k80 = {
+            "tile_solve": MagicMock(),
+            "tile_weights": MagicMock(),
+            "tile_outer": MagicMock(),
+        }
+        D_k80 = {"cp": cp_k80, "np": np, "M": 16, "N": 16, "K": 80, "gl": True}
+        W_k80 = gpu._tiledWorkspace(D_k80, kern_k80, mixed=False, rows=16)
+        self.assertEqual(W_k80.get("shared", 0), 0)
+
+        # _projectBuffered checks get_current_stream and host headroom before pinning
+        T_proj = {
+            "chunk": 16,
+            "M": 16,
+            "N": 16,
+            "B": np.empty((16, 4), dtype=np.uint8),
+            "G": np.empty((16, 4), dtype=np.uint8),
+            "f": np.empty(16, dtype=np.float32),
+            "f_host": np.empty(16, dtype=np.float32),
+        }
+        cp_p, _, _ = fakeCupy()
+        cp_p.cuda.alloc_pinned_memory = MagicMock(side_effect=AssertionError("Unexpected pin"))
+        self.assertIsNone(gpu._projectBuffered(cp_p, np, T_proj, 4, lambda *a: None))
+        cp_p.cuda.get_current_stream = lambda: SimpleNamespace()
+        with patch.object(gpu.plink, "availableHostRamBytes", return_value=0):
+            self.assertIsNone(gpu._projectBuffered(cp_p, np, T_proj, 4, lambda *a: None))
+        cp_p.cuda.alloc_pinned_memory.assert_not_called()
+
+    def test_resident_high_k_mixed_tiles_use_2048_within_64_mib_cap(self):
+        cp = cudaMemory([64 << 30], 64 << 30)
+        for k, exp_m32, exp_n32 in ((24, 2048, 2048), (32, 2048, 2048), (40, 2048, 1024)):
+            D = dict(cp=cp, M=100_000, N=10_000, K=k, mode="resident", fixed=False)
+            W = gpu._tiledWorkspace(D, dict.fromkeys(_TILED_NAMES), mixed=True)
+            size = sum(x.nbytes for x in W.values() if hasattr(x, "nbytes"))
+            with self.subTest(K=k):
+                self.assertLessEqual(size, defaults.SQP_BLAS_WORKSPACE_BYTES)
+                self.assertEqual((W["m"], W["n"]), (512, 512))
+                self.assertEqual((W.get("m32"), W.get("n32")), (exp_m32, exp_n32))
+                self.assertEqual(W["s32"].size, exp_m32 * exp_n32)
+                self.assertGreaterEqual(W["g"].shape[0], max(exp_m32, exp_n32))
+                self.assertEqual(W["tab"].shape, (1,))
+
+        # Fused resident K <= 9 workspace scales tiles within 64 MiB and uses SMEM tableaux
+        fused_names = gpu._FUSED_STATS + ("solve_q_statistics", "solve_p_statistics", "tile_solve")
+        kern = dict.fromkeys(fused_names, object())
+        for k in (2, 5, 8, 9):
+            D = dict(
+                cp=cp, M=100_000, N=10_000, K=k, P=cp.empty((100_000, k)), Q=cp.empty((10_000, k))
+            )
+            W = gpu._blasWorkspace(D, kern)
+            scratch = sum(W[key].nbytes for key in ("g64", "h64", "parts", "tab"))
+            with self.subTest(fused_k=k):
+                self.assertLessEqual(scratch, defaults.SQP_BLAS_WORKSPACE_BYTES)
+                self.assertEqual((W["m"], W["n"]), (16384, 10_000))
+                self.assertEqual(W["tab"].shape, (1,))
+
+    def test_prepare_supervision_tracks_free_spans_and_sparse_indices(self):
+        # 1D labels do not require D["N"] and preserve _supervisionBytes contract
+        for name, y, exp_range, has_free in (
+            ("prefix", np.array([1, 2, 1, 0, 0, 0], np.uint8), (3, 6), False),
+            ("suffix", np.array([0, 0, 0, 1, 2, 1], np.uint8), (0, 3), False),
+            ("interlv", np.array([1, 0, 2, 1, 2, 0, 1, 2], np.uint8), (1, 6), True),
+            ("full", np.array([1, 2, 3, 1], np.uint8), (0, 0), False),
+        ):
+            with self.subTest(layout=name):
+                D = {"np": np, "cp": np, "K": 3}
+                gpu._prepareSupervision(D, y)
+                self.assertEqual(
+                    D["y_idx"].nbytes + D["y_val"].nbytes, gpu._supervisionBytes(np, y)
+                )
+                self.assertEqual((D["q_start"], D["q_stop"]), exp_range)
+                self.assertEqual("q_free" in D, has_free)
+                if has_free:
+                    np.testing.assert_array_equal(
+                        D["q_free"], np.flatnonzero(y == 0).astype(np.int32)
+                    )
+                self.assertEqual(gpu._qCount(D), int(np.count_nonzero(y == 0)))
+        # GL and bootstrap backends keep contiguous bounds without sparse q_free
+        y_sp = np.array([1, 0, 2, 1, 2, 0, 1, 2], np.uint8)
+        for flag in ("gl", "boot"):
+            D = {"np": np, "cp": np, "K": 3, flag: True}
+            gpu._prepareSupervision(D, y_sp)
+            self.assertNotIn("q_free", D)
+            self.assertEqual((D["q_start"], D["q_stop"]), (1, 6))
+        # 2D frozen tail sets q_start=0 and q_stop=N-rows
+        D2 = {"np": np, "cp": np, "N": 10, "K": 3}
+        gpu._prepareSupervision(D2, np.full((4, 3), 1.0 / 3.0))
+        self.assertEqual((D2["q_start"], D2["q_stop"]), (0, 6))
+        self.assertEqual(gpu._qCount(D2), 6)
+
+    def test_k9_warp_layout_high_k_resident_widening_and_chunked_solve(self):
+        # K=9 uses 128-thread warp layout instead of 64-thread fallback
+        self.assertEqual(gpu._kernelConfiguration(9), (128, (9 + 45) * 4 * 8, 128 * 8))
+        self.assertTrue(gpu._useFused(2048, 1024, 12))
+        self.assertFalse(gpu._useFused(2048, 1024, 13))
+
+        # High-K resident mixed workspaces widen FP32 tiles within 64 MiB and chunk solves
+        cp = cudaMemory([64 << 30], 64 << 30)
+        for k, exp_m32 in ((64, 1024), (128, 256)):
+            D = dict(cp=cp, M=100_000, N=10_000, K=k, mode="resident", fixed=False)
+            W = gpu._tiledWorkspace(D, dict.fromkeys(_TILED_NAMES), mixed=True)
+            size = sum(v.nbytes for v in W.values() if hasattr(v, "nbytes"))
+            with self.subTest(K=k):
+                self.assertLessEqual(size, defaults.SQP_BLAS_WORKSPACE_BYTES)
+                self.assertEqual((W.get("m32"), W.get("n32")), (exp_m32, exp_m32))
+                if k == 128:
+                    self.assertEqual(W["tab"].shape, (64, 130, 130))
+
+        # Verify _tiledSolve chunks launches cleanly when rows exceed W["tab"] capacity
+        calls = []
+
+        def fakeSolve(grid, block, args, shared_mem=0):
+            calls.append((grid[0], block[0], int(args[0]), args[2].shape[0]))
+
+        D_sol = {"np": np, "K": 128, "tiled": {"solve": fakeSolve, "tab": np.empty((64, 130, 130))}}
+        x = np.zeros((150, 128))
+        g = np.zeros((150, 128))
+        h = np.zeros((150, 128 * 129 // 2))
+        out = np.zeros((150, 128))
+        gpu._tiledSolve(D_sol, x, out, True, g, h)
+        self.assertEqual(calls, [(64, 256, 64, 64), (64, 256, 64, 64), (22, 256, 22, 22)])
+
+        # Zero-row _tiledSolve is a clean no-op
+        calls.clear()
+        gpu._tiledSolve(D_sol, x[:0], out[:0], True, g[:0], h[:0])
+        self.assertEqual(calls, [])
+
+        # Widened n32 > r with m32 == m retains qn == n32 on resident workspaces
+        D_wide = dict(cp=cp, M=512, N=16_384, K=32, mode="resident", fixed=False)
+        W_wide = gpu._tiledWorkspace(D_wide, dict.fromkeys(_TILED_NAMES), mixed=True)
+        self.assertEqual(W_wide["m"], 512)
+        self.assertGreater(W_wide.get("n32", 0), W_wide["n"])
+        self.assertEqual(W_wide["qn"], W_wide["n32"])
+
+        # _releaseMixed drops m32/fused_groups and unused g64/h64 when solve is None
+        D_rel = {
+            "cp": cp,
+            "N": 16,
+            "K": 8,
+            "mode": "resident",
+            "blas": {
+                "p": np.zeros(1),
+                "s": np.zeros(1),
+                "g64": np.zeros((4, 8)),
+                "h64": np.zeros((4, 36)),
+                "tab": np.zeros(1),
+                "fused_groups": 2,
+                "solve": None,
+            },
+            "tiled": {
+                "p32": np.zeros(1),
+                "m32": 1024,
+                "n32": 1024,
+                "fused": object(),
+                "fused_groups": 2,
+                "parts": np.zeros(1),
+            },
+        }
+        with patch.object(gpu, "_releaseCuda"):
+            gpu._releaseMixed(D_rel)
+        for key in ("g64", "h64", "tab", "fused_groups"):
+            self.assertNotIn(key, D_rel["blas"])
+        for key in ("m32", "n32", "fused", "fused_groups", "parts"):
+            self.assertNotIn(key, D_rel["tiled"])
 
 
 if __name__ == "__main__":

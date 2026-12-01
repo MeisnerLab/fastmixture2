@@ -9,7 +9,7 @@ cimport openmp as omp
 from cython.parallel import parallel, prange
 from libc.math cimport fabs, fmax, fmin, sqrt
 from libc.stddef cimport size_t
-from libc.stdint cimport uint8_t, uint32_t, uint64_t, uintptr_t
+from libc.stdint cimport int32_t, uint8_t, uint32_t, uint64_t, uintptr_t
 from libc.stdlib cimport free, malloc
 from libc.string cimport memcpy
 
@@ -18,12 +18,15 @@ from fastmixture2.math cimport (
     fm_log_init, fm_packed_batch_push, fm_packed_term
 )
 from fastmixture2.packed cimport (
-    BlasApi, bindBlas, blasGemm, clampP, decodePacked, flatLikelihood, fm_barrier,
-    fm_blas_restore, fm_blas_serial, fm_em_gl_ratio, fm_fix_h_nonfinite,
-    fm_fold_mask_pair_f32, fm_fold_mask_pair_f64, fm_isfinite64, fm_nonfinite_tag,
-    fm_nonfinite_value, fm_simd_init, heldOut, packedCount, packedRow, real
+    BlasApi, bindBlas, blasGemm, clampP, fm_any_nonfinite, fm_any_nonfinite_mt,
+    fm_barrier, fm_blas_restore, fm_blas_serial, fm_ctz64, fm_fix_h_nonfinite,
+    fm_fold_base, fm_fold_bounds, fm_fold_mask_pair_f32, fm_fold_mask_pair_f64,
+    fm_fold_mask_scored, fm_held_mask64, fm_isfinite64, fm_nonfinite_mask,
+    fm_nonfinite_tag, fm_nonfinite_value, fm_simd_init, packedCount, packedRow,
+    real
 )
 
+ctypedef int32_t i32
 ctypedef uint8_t u8
 ctypedef uint32_t u32
 ctypedef float f32
@@ -166,7 +169,8 @@ cdef extern from *:
     #endif
 
     static inline void fm_sqp_lane(
-            int code, double *t, double *w, double *v, int scored, int *bad) {
+            int code, double *t, double *w, double *v,
+            float *t32, float *w32, int scored, int out32, int *bad) {
         const double d = code == 0 ? 2.0 : code == 2 ? 1.0 : 0.0;
         const double a = code == 3 ? 2.0 : code == 2 ? 1.0 : 0.0;
         double h = t[0], u = 1.0 - h;
@@ -178,8 +182,13 @@ cdef extern from *:
         u = 1.0 - h;
         const double inv = 1.0 / (h * u), ih = u * inv, ia = h * inv;
         const double s1 = d * ih, s0 = a * ia;
-        t[0] = s1 - s0;
-        w[0] = s1 * ih + s0 * ia;
+        if (out32) {
+            t32[0] = (float)(s1 - s0);
+            w32[0] = (float)(s1 * ih + s0 * ia);
+        } else {
+            t[0] = s1 - s0;
+            w[0] = s1 * ih + s0 * ia;
+        }
     }
 
     #if FM_AVX512
@@ -188,11 +197,14 @@ cdef extern from *:
     #endif
     static inline int fm_sqp_fused_avx512(
             const uint8_t *row, ptrdiff_t start, int n,
-            double *t, double *w, double *v, int scored, int *bad) {
+            double *t, double *w, double *v,
+            float *t32, float *w32, int scored, int out32, int *bad) {
         int i = 0;
         for (; i < n && ((start + i) & 3); ++i)
             fm_sqp_lane((row[(start + i) >> 2] >> (((start + i) & 3) * 2)) & 3,
-                        t + i, w + i, scored ? v + i : NULL, scored, bad);
+                        t + i, out32 ? NULL : w + i, scored ? v + i : NULL,
+                        out32 ? t32 + i : NULL, out32 ? w32 + i : NULL,
+                        scored, out32, bad);
         const __m512d td = _mm512_setr_pd(2, 0, 1, 0, 2, 0, 1, 0);
         const __m512d ta = _mm512_setr_pd(0, 0, 1, 2, 0, 0, 1, 2);
         const __m256i sh = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
@@ -224,8 +236,15 @@ cdef extern from *:
             const __m512d inv = _mm512_div_pd(one, _mm512_mul_pd(h, u));
             const __m512d ih = _mm512_mul_pd(u, inv), ia = _mm512_mul_pd(h, inv);
             const __m512d s1 = _mm512_mul_pd(d, ih), s0 = _mm512_mul_pd(a, ia);
-            _mm512_storeu_pd(t + i, _mm512_sub_pd(s1, s0));
-            _mm512_storeu_pd(w + i, _mm512_add_pd(_mm512_mul_pd(s1, ih), _mm512_mul_pd(s0, ia)));
+            const __m512d sv = _mm512_sub_pd(s1, s0);
+            const __m512d wv = _mm512_add_pd(_mm512_mul_pd(s1, ih), _mm512_mul_pd(s0, ia));
+            if (out32) {
+                _mm256_storeu_ps(t32 + i, _mm512_cvtpd_ps(sv));
+                _mm256_storeu_ps(w32 + i, _mm512_cvtpd_ps(wv));
+            } else {
+                _mm512_storeu_pd(t + i, sv);
+                _mm512_storeu_pd(w + i, wv);
+            }
         }
         if (scored && bad && bad_m) *bad = 1;
         return i;
@@ -234,13 +253,19 @@ cdef extern from *:
     #if !FM_AVX512_NATIVE
     static FM_TARGET_AVX512 int fm_sqp_values_avx512(
             const uint8_t *row, ptrdiff_t start, int n, double *t, double *w) {
-        return fm_sqp_fused_avx512(row, start, n, t, w, NULL, 0, NULL);
+        return fm_sqp_fused_avx512(row, start, n, t, w, NULL, NULL, NULL, 0, 0, NULL);
     }
 
     static FM_TARGET_AVX512 int fm_sqp_scored_avx512(
             const uint8_t *row, ptrdiff_t start, int n,
             double *t, double *w, double *v, int *bad) {
-        return fm_sqp_fused_avx512(row, start, n, t, w, v, 1, bad);
+        return fm_sqp_fused_avx512(row, start, n, t, w, v, NULL, NULL, 1, 0, bad);
+    }
+
+    static FM_TARGET_AVX512 int fm_sqp_scored32_avx512(
+            const uint8_t *row, ptrdiff_t start, int n,
+            double *t, float *t32, float *w32, double *v, int *bad) {
+        return fm_sqp_fused_avx512(row, start, n, t, NULL, v, t32, w32, 1, 1, bad);
     }
     #endif
     #endif
@@ -254,7 +279,8 @@ cdef extern from *:
     };
 
     static inline void fm_sqp_neon_pair(
-            int code, double *t, double *w, double *v, int scored, uint64x2_t *ok) {
+            int code, double *t, double *w, double *v,
+            float *t32, float *w32, int scored, int out32, uint64x2_t *ok) {
         const float64x2_t one = vdupq_n_f64(1.0), zero = vdupq_n_f64(0.0);
         const float64x2_t d = vld1q_f64(fm_neon_tab[code]);
         const float64x2_t a = vld1q_f64(fm_neon_tab[code] + 2);
@@ -276,8 +302,15 @@ cdef extern from *:
         const float64x2_t inv = vdivq_f64(one, vmulq_f64(h, u));
         const float64x2_t ih = vmulq_f64(u, inv), ia = vmulq_f64(h, inv);
         const float64x2_t s1 = vmulq_f64(d, ih), s0 = vmulq_f64(a, ia);
-        vst1q_f64(t, vsubq_f64(s1, s0));
-        vst1q_f64(w, vaddq_f64(vmulq_f64(s1, ih), vmulq_f64(s0, ia)));
+        const float64x2_t sv = vsubq_f64(s1, s0);
+        const float64x2_t wv = vaddq_f64(vmulq_f64(s1, ih), vmulq_f64(s0, ia));
+        if (out32) {
+            vst1_f32(t32, vcvt_f32_f64(sv));
+            vst1_f32(w32, vcvt_f32_f64(wv));
+        } else {
+            vst1q_f64(t, sv);
+            vst1q_f64(w, wv);
+        }
     }
     #endif
 
@@ -285,11 +318,14 @@ cdef extern from *:
     #define FM_DEFINE_SQP_AVX2(SFX, ATTR)                                            \
     static inline ATTR int fm_sqp_fused##SFX(                                        \
             const uint8_t *row, ptrdiff_t start, int n,                              \
-            double *t, double *w, double *v, int scored, int *bad) {                 \
+            double *t, double *w, double *v,                                         \
+            float *t32, float *w32, int scored, int out32, int *bad) {               \
         int i = 0;                                                                   \
         for (; i < n && ((start + i) & 3); ++i)                                      \
             fm_sqp_lane((row[(start + i) >> 2] >> (((start + i) & 3) * 2)) & 3,      \
-                        t + i, w + i, scored ? v + i : NULL, scored, bad);           \
+                        t + i, out32 ? NULL : w + i, scored ? v + i : NULL,          \
+                        out32 ? t32 + i : NULL, out32 ? w32 + i : NULL,              \
+                        scored, out32, bad);                                         \
         const __m128 td = _mm_setr_ps(2, 0, 1, 0), ta = _mm_setr_ps(0, 0, 1, 2);     \
         const __m128i sh = _mm_setr_epi32(0, 2, 4, 6), mask = _mm_set1_epi32(3);     \
         const __m256d one = _mm256_set1_pd(1.0), zero = _mm256_setzero_pd();         \
@@ -322,9 +358,16 @@ cdef extern from *:
             const __m256d inv = _mm256_div_pd(one, _mm256_mul_pd(h, u));             \
             const __m256d ih = _mm256_mul_pd(u, inv), ia = _mm256_mul_pd(h, inv);    \
             const __m256d s1 = _mm256_mul_pd(d, ih), s0 = _mm256_mul_pd(a, ia);      \
-            _mm256_storeu_pd(t + i, _mm256_sub_pd(s1, s0));                          \
-            _mm256_storeu_pd(                                                        \
-                w + i, _mm256_add_pd(_mm256_mul_pd(s1, ih), _mm256_mul_pd(s0, ia))); \
+            const __m256d sv = _mm256_sub_pd(s1, s0);                                \
+            const __m256d wv = _mm256_add_pd(                                        \
+                _mm256_mul_pd(s1, ih), _mm256_mul_pd(s0, ia));                       \
+            if (out32) {                                                             \
+                _mm_storeu_ps(t32 + i, _mm256_cvtpd_ps(sv));                         \
+                _mm_storeu_ps(w32 + i, _mm256_cvtpd_ps(wv));                         \
+            } else {                                                                 \
+                _mm256_storeu_pd(t + i, sv);                                         \
+                _mm256_storeu_pd(w + i, wv);                                         \
+            }                                                                        \
         }                                                                            \
         if (scored && bad && _mm256_movemask_pd(_mm256_castsi256_pd(ok)) != 15)      \
             *bad = 1;                                                                \
@@ -332,29 +375,42 @@ cdef extern from *:
     }                                                                                \
     static inline ATTR int fm_sqp_values##SFX(                                       \
             const uint8_t *row, ptrdiff_t start, int n, double *t, double *w) {      \
-        return fm_sqp_fused##SFX(row, start, n, t, w, NULL, 0, NULL);                \
+        return fm_sqp_fused##SFX(                                                    \
+            row, start, n, t, w, NULL, NULL, NULL, 0, 0, NULL);                      \
     }                                                                                \
     static inline ATTR int fm_sqp_scored##SFX(                                       \
             const uint8_t *row, ptrdiff_t start, int n,                              \
             double *t, double *w, double *v, int *bad) {                             \
-        return fm_sqp_fused##SFX(row, start, n, t, w, v, 1, bad);                    \
+        return fm_sqp_fused##SFX(row, start, n, t, w, v, NULL, NULL, 1, 0, bad);     \
+    }                                                                                \
+    static inline ATTR int fm_sqp_scored32##SFX(                                     \
+            const uint8_t *row, ptrdiff_t start, int n,                              \
+            double *t, float *t32, float *w32, double *v, int *bad) {                \
+        return fm_sqp_fused##SFX(row, start, n, t, NULL, v, t32, w32, 1, 1, bad);    \
     }
     FM_DEFINE_AVX2_FMA(FM_DEFINE_SQP_AVX2)
     #undef FM_DEFINE_SQP_AVX2
     #elif FM_NEON
     static inline int fm_sqp_fused_neon(
             const uint8_t *row, ptrdiff_t start, int n,
-            double *t, double *w, double *v, int scored, int *bad) {
+            double *t, double *w, double *v,
+            float *t32, float *w32, int scored, int out32, int *bad) {
         int i = 0;
         uint64x2_t ok = vdupq_n_u64(~UINT64_C(0));
         for (; i < n && ((start + i) & 3); ++i)
             fm_sqp_lane((row[(start + i) >> 2] >> (((start + i) & 3) * 2)) & 3,
-                        t + i, w + i, scored ? v + i : NULL, scored, bad);
+                        t + i, out32 ? NULL : w + i, scored ? v + i : NULL,
+                        out32 ? t32 + i : NULL, out32 ? w32 + i : NULL,
+                        scored, out32, bad);
         for (; i + 4 <= n; i += 4) {
             const uint8_t b = row[(start + i) >> 2];
-            fm_sqp_neon_pair(b & 15, t + i, w + i, scored ? v + i : NULL, scored, &ok);
             fm_sqp_neon_pair(
-                b >> 4, t + i + 2, w + i + 2, scored ? v + i + 2 : NULL, scored, &ok);
+                b & 15, t + i, out32 ? NULL : w + i, scored ? v + i : NULL,
+                out32 ? t32 + i : NULL, out32 ? w32 + i : NULL, scored, out32, &ok);
+            fm_sqp_neon_pair(
+                b >> 4, t + i + 2, out32 ? NULL : w + i + 2, scored ? v + i + 2 : NULL,
+                out32 ? t32 + i + 2 : NULL, out32 ? w32 + i + 2 : NULL,
+                scored, out32, &ok);
         }
         if (scored && bad && (vgetq_lane_u64(ok, 0) & vgetq_lane_u64(ok, 1)) != ~UINT64_C(0))
             *bad = 1;
@@ -366,7 +422,8 @@ cdef extern from *:
     // Bound scalar scratch even when Q tiles span more than 128 samples
     static inline void fm_sqp_scalar(
             const uint8_t *row, ptrdiff_t start, int n,
-            double *t, double *w, double *v, int scored, int *bad) {
+            double *t, double *w, double *v,
+            float *t32, float *w32, int scored, int out32, int *bad) {
         double d[128], a[128];
         int row_bad = 0;
         for (int b = 0; b < n; b += 128) {
@@ -385,8 +442,13 @@ cdef extern from *:
                 u = 1.0 - h;
                 const double inv = 1.0 / (h * u), ih = u * inv, ia = h * inv;
                 const double s1 = d[i] * ih, s0 = a[i] * ia;
-                t[j] = s1 - s0;
-                w[j] = s1 * ih + s0 * ia;
+                if (out32) {
+                    t32[j] = (float)(s1 - s0);
+                    w32[j] = (float)(s1 * ih + s0 * ia);
+                } else {
+                    t[j] = s1 - s0;
+                    w[j] = s1 * ih + s0 * ia;
+                }
             }
         }
         if (scored && bad && row_bad) *bad = 1;
@@ -395,11 +457,13 @@ cdef extern from *:
 
     static inline int fm_sqp_values_impl(
             const uint8_t *row, ptrdiff_t start, int n,
-            double *t, double *w, double *v, int scored) {
+            double *t, double *w, double *v,
+            float *t32, float *w32, int scored, int out32) {
         int bad = 0;
         #if !FM_AVX2_NATIVE && !FM_NEON
         if (!fm_avx512 && !fm_avx2) {
-            fm_sqp_scalar(row, start, n, t, w, v, scored, scored ? &bad : NULL);
+            fm_sqp_scalar(
+                row, start, n, t, w, v, t32, w32, scored, out32, scored ? &bad : NULL);
             return bad;
         }
         #endif
@@ -407,46 +471,60 @@ cdef extern from *:
         #if FM_AVX512_NATIVE
         if (n >= 8) {
             i = fm_sqp_fused_avx512(
-                row, start, n, t, w, v, scored, scored ? &bad : NULL);
+                row, start, n, t, w, v, t32, w32, scored, out32, scored ? &bad : NULL);
         }
         #elif FM_AVX512
         if (fm_avx512 && n >= 8) {
-            i = scored
-                ? fm_sqp_scored_avx512(row, start, n, t, w, v, &bad)
-                : fm_sqp_values_avx512(row, start, n, t, w);
+            i = out32
+                ? fm_sqp_scored32_avx512(row, start, n, t, t32, w32, v, &bad)
+                : (scored
+                    ? fm_sqp_scored_avx512(row, start, n, t, w, v, &bad)
+                    : fm_sqp_values_avx512(row, start, n, t, w));
         }
         #endif
         #if FM_AVX2
         if (fm_avx2 && i + 4 <= n) {
-            i += scored
+            i += out32
                 ? FM_CALL_AVX2_FMA(
-                    fm_sqp_scored, row, start + i, n - i, t + i, w + i, v + i, &bad)
-                : FM_CALL_AVX2_FMA(
-                    fm_sqp_values, row, start + i, n - i, t + i, w + i);
+                    fm_sqp_scored32, row, start + i, n - i,
+                    t + i, t32 + i, w32 + i, v + i, &bad)
+                : (scored
+                    ? FM_CALL_AVX2_FMA(
+                        fm_sqp_scored, row, start + i, n - i, t + i, w + i, v + i, &bad)
+                    : FM_CALL_AVX2_FMA(
+                        fm_sqp_values, row, start + i, n - i, t + i, w + i));
         }
         #elif FM_NEON
         if (i + 4 <= n) {
             i += fm_sqp_fused_neon(
-                row, start + i, n - i, t + i, w + i,
-                scored ? v + i : NULL, scored, scored ? &bad : NULL);
+                row, start + i, n - i, t + i, out32 ? NULL : w + i,
+                scored ? v + i : NULL, out32 ? t32 + i : NULL, out32 ? w32 + i : NULL,
+                scored, out32, scored ? &bad : NULL);
         }
         #endif
         for (; i < n; ++i)
             fm_sqp_lane((row[(start + i) >> 2] >> (((start + i) & 3) * 2)) & 3,
-                        t + i, w + i, scored ? v + i : NULL, scored,
-                        scored ? &bad : NULL);
+                        t + i, out32 ? NULL : w + i, scored ? v + i : NULL,
+                        out32 ? t32 + i : NULL, out32 ? w32 + i : NULL,
+                        scored, out32, scored ? &bad : NULL);
         return bad;
     }
 
     static inline void fm_sqp_values(
             const uint8_t *row, ptrdiff_t start, int n, double *t, double *w) {
-        (void)fm_sqp_values_impl(row, start, n, t, w, NULL, 0);
+        (void)fm_sqp_values_impl(row, start, n, t, w, NULL, NULL, NULL, 0, 0);
     }
 
     static inline int fm_sqp_values_scored(
             const uint8_t *row, ptrdiff_t start, int n,
             double *t, double *w, double *v) {
-        return fm_sqp_values_impl(row, start, n, t, w, v, 1);
+        return fm_sqp_values_impl(row, start, n, t, w, v, NULL, NULL, 1, 0);
+    }
+
+    static inline int fm_sqp_values_scored_f32(
+            const uint8_t *row, ptrdiff_t start, int n,
+            double *h, float *t32, float *w32, double *v) {
+        return fm_sqp_values_impl(row, start, n, h, NULL, v, t32, w32, 1, 1);
     }
 
     static inline void fm_sqp_lane32(int code, float *t, float *w) {
@@ -787,18 +865,6 @@ cdef extern from *:
         w[0] = z * z - a * c;
     }
 
-    #if FM_AVX512 || FM_AVX2
-    static inline unsigned fm_ctz32(unsigned m) {
-        #if defined(__GNUC__) || defined(__clang__)
-        return (unsigned)__builtin_ctz(m);
-        #else
-        unsigned lane = 0;
-        while (!(m & 1u)) { m >>= 1; ++lane; }
-        return lane;
-        #endif
-    }
-    #endif
-
     #if FM_AVX512
     static inline FM_TARGET_AVX512 int fm_sqp_gl_values32_avx512(
             const float *gl, int n, float *t, float *w,
@@ -958,11 +1024,36 @@ cdef extern from *:
         for (; i < n; ++i)
             fm_sqp_gl_lane32(gl + 3 * i, t + i, w + i, p, q + (ptrdiff_t)i * K, K);
     }
+    // Gather non-contiguous 2-bit calls into a compact stack byte buffer
+    static inline void fm_pack_indexed_codes(
+            const uint8_t *row, const int32_t *idx, int n, uint8_t *out) {
+        int i = 0;
+        for (; i + 4 <= n; i += 4) {
+            const int32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2], i3 = idx[i + 3];
+            const uint8_t c0 = (row[i0 >> 2] >> ((i0 & 3) << 1)) & 3;
+            const uint8_t c1 = (row[i1 >> 2] >> ((i1 & 3) << 1)) & 3;
+            const uint8_t c2 = (row[i2 >> 2] >> ((i2 & 3) << 1)) & 3;
+            const uint8_t c3 = (row[i3 >> 2] >> ((i3 & 3) << 1)) & 3;
+            out[i >> 2] = (uint8_t)(c0 | (c1 << 2) | (c2 << 4) | (c3 << 6));
+        }
+        if (i < n) {
+            uint8_t b = 0;
+            for (int k = 0; i + k < n; ++k) {
+                const int32_t ik = idx[i + k];
+                b |= (uint8_t)(((row[ik >> 2] >> ((ik & 3) << 1)) & 3) << (k << 1));
+            }
+            out[i >> 2] = b;
+        }
+    }
     """
+    void fm_pack_indexed_codes(const u8*, const i32*, int, u8*) noexcept nogil
     void fm_sqp_values(const u8*, Py_ssize_t, int, f64*, f64*) noexcept nogil
     void fm_sqp_values32(const u8*, Py_ssize_t, int, f32*, f32*) noexcept nogil
     int fm_sqp_values_scored(
         const u8*, Py_ssize_t, int, f64*, f64*, f64*
+    ) noexcept nogil
+    int fm_sqp_values_scored_f32(
+        const u8*, Py_ssize_t, int, f64*, f32*, f32*, f64*
     ) noexcept nogil
     void fm_sqp_gl_values(const f32*, int, f64*, f64*) noexcept nogil
     void fm_sqp_gl_values32(
@@ -976,6 +1067,8 @@ cdef enum:
     QP_STACK_K = 24
     QP_STACK_DIM = QP_STACK_K + 2
     K_CHOLESKY = 25
+    Q_IDX_PBUF_BYTES = 256
+    Q_IDX_TILE_MAX = Q_IDX_PBUF_BYTES * 4
 
 # Expose the stack limit for Python validation
 COMPILED_MAX_COMPONENTS = K_MAX
@@ -1162,7 +1255,7 @@ cdef extern from *:
     static int fm_pdqp(
             const double *T, const double *x, double *out, double *A, int n, int eq) {
         double b[128], v[128], d[128], dg[128];
-        int st[128], fr[128];
+        int st[128], fr[128], bd[128];
         if (A == NULL) return -1;
         const int ld = n + eq + 1;
         const double tgt = eq ? T[n * ld + ld - 1] : 0.0;
@@ -1175,23 +1268,37 @@ cdef extern from *:
             d[i] = 0.0;
         }
         for (int it = 0; it < 8; ++it) {
-            int nf = 0;
+            int nf = 0, nb = 0;
             double sb = 0.0, nu = 0.0;
             for (int i = 0; i < n; ++i) {
                 if (!st[i]) fr[nf++] = i;
                 else {
+                    bd[nb++] = i;
                     d[i] = st[i] < 0 ? -x[i] : 1.0 - x[i];
                     sb += d[i];
                 }
             }
             if (!nf && eq) return -2;
-            for (int a = 0; a < nf; ++a) {
-                const int ia = fr[a];
-                double z = T[ia * ld + ld - 1];
-                for (int i = 0; i < n; ++i)
-                    if (st[i]) z -= T[ia * ld + i] * d[i];
-                b[a] = z;
-                for (int j = a; j < nf; ++j) A[a * nf + j] = T[ia * ld + fr[j]];
+            if (nb == 0) {
+                for (int a = 0; a < nf; ++a) {
+                    const double *row = T + a * ld;
+                    b[a] = row[ld - 1];
+                    double *dst = A + a * nf;
+                    for (int j = a; j < nf; ++j) dst[j] = row[j];
+                }
+            } else {
+                for (int a = 0; a < nf; ++a) {
+                    const int ia = fr[a];
+                    const double *row = T + ia * ld;
+                    double z = row[ld - 1];
+                    for (int k = 0; k < nb; ++k) {
+                        const int ib = bd[k];
+                        z -= row[ib] * d[ib];
+                    }
+                    b[a] = z;
+                    double *dst = A + a * nf;
+                    for (int j = a; j < nf; ++j) dst[j] = row[fr[j]];
+                }
             }
             if (nf) {
                 if (!fm_pc(nf, A, dg, fr)) return -1;
@@ -1268,20 +1375,27 @@ cpdef Py_ssize_t prefetch(
         Py_ssize_t lo, Py_ssize_t hi, Py_ssize_t limit,
         const uintptr_t[::1] rows=None
     ) except -1 nogil:
-    cdef Py_ssize_t M = L.shape[0] if gl else packedCount(B, rows)
-    if not 0 <= b <= e <= M or not 0 <= lo <= hi <= N or limit < 0:
+    cdef Py_ssize_t M
+    if (gl and L is None) or (not gl and B is None and rows is None):
+        raise ValueError("Invalid prefetch buffer")
+    M = L.shape[0] if gl else packedCount(B, rows)
+    if (
+        not 0 <= b <= e <= M or not 0 <= lo <= hi <= N or limit < 0
+        or (gl and (L.shape[1] < N or L.shape[2] != 3))
+        or (not gl and rows is None and B.shape[1] < (N + 3) // 4)
+    ):
         raise ValueError("Invalid prefetch bounds")
     if b == e or lo == hi:
         return 0
     if gl:
-        return fm_sqp_prefetch(<const u8*>&L[0, 0, 0], NULL, 12 * <size_t>N,
+        return fm_sqp_prefetch(<const u8*>&L[0, 0, 0], NULL, 12 * <size_t>L.shape[1],
                                b, e, 12 * <size_t>lo, 12 * <size_t>hi, limit, _page)
     if rows is not None:
         return fm_sqp_prefetch(
             NULL, &rows[0], (N + 3) // 4, b, e, lo // 4, (hi + 3) // 4, limit, _page
         )
     return fm_sqp_prefetch(
-        &B[0, 0], NULL, (N + 3) // 4, b, e, lo // 4, (hi + 3) // 4, limit, _page
+        &B[0, 0], NULL, <size_t>B.shape[1], b, e, lo // 4, (hi + 3) // 4, limit, _page
     )
 
 
@@ -1437,8 +1551,6 @@ cdef void _simplexTableauPacked(
         int size = K + 2
         int i, j, c = 0
         f64 v, sk, inv_sk, sa, scale, b0, ridge, norm, x_sum
-    for i in range(size * size):
-        tab[i] = 0.0
     for i in range(K):
         row_sum[i] = 0.0
     for i in range(K):
@@ -1473,6 +1585,8 @@ cdef void _simplexTableauPacked(
     x_sum = 0.0
     for i in range(K):
         x_sum += x[i]
+    tab[K * size + K] = 0.0
+    tab[(K + 1) * size + K + 1] = 0.0
     tab[K * size + K + 1] = 1.0 - x_sum
     tab[(K + 1) * size + K] = 1.0 - x_sum
 
@@ -1484,8 +1598,6 @@ cdef inline void _boxTableauPacked(
     cdef:
         int size = K + 1
         int i, j, c = 0
-    for i in range(size * size):
-        tab[i] = 0.0
     for i in range(K):
         for j in range(i, K):
             tab[i * size + j] = hp[c]
@@ -1493,6 +1605,7 @@ cdef inline void _boxTableauPacked(
             c += 1
         tab[i * size + K] = gp[i]
         tab[K * size + i] = gp[i]
+    tab[K * size + K] = 0.0
 
 
 ### Solve one ancestry-proportion row from packed statistics
@@ -1545,7 +1658,7 @@ cdef inline void _solvePackedPRow(
 
 ### Preserve the native team when a shared OpenMP BLAS setter changes it
 def _blasSetter(fn):
-    ### Preserve the outer OpenMP team around serial BLAS limits
+    # Preserve the outer OpenMP team around serial BLAS limits
     def setThreads(n):
         nt = omp.omp_get_max_threads()
         try:
@@ -1612,7 +1725,7 @@ def blasWorkspace(
     if score and fixed:
         width += max(
             3 * 64,
-            64 * 64 + max(0, (64 * K - 512 - 2 * max(0, 64 * K - 4096) + 1) // 2),
+            64 * 64 + max(0, (64 * K - 2 * max(0, 64 * K - 4096) + 1) // 2),
         )
     if limit < width * 8:
         raise ValueError("BLAS workspace limit cannot hold one tile")
@@ -1627,18 +1740,24 @@ cdef inline void _tileValues(
         f64* t, f64* w, int j0, int i0, int jm, int ni,
         bint gl, Py_ssize_t m0, Py_ssize_t n0,
         Py_ssize_t samples, Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
-        const uintptr_t[::1] rows=None
+        const uintptr_t[::1] rows=None, const i32* q_idx=NULL
     ) noexcept nogil:
-    cdef int j
+    cdef:
+        int j
+        u8[Q_IDX_PBUF_BYTES] pbuf
     if gl:
         for j in range(jm):
             fm_sqp_gl_values(&L[j0 + j, n0 + i0, 0], ni, t + j * ni, w + j * ni)
+    elif q_idx != NULL:
+        for j in range(jm):
+            fm_pack_indexed_codes(packedRow(G, rows, j0 + j), q_idx, ni, pbuf)
+            fm_sqp_values(pbuf, 0, ni, t + j * ni, w + j * ni)
     else:
         for j in range(jm):
             fm_sqp_values(
                 packedRow(G, rows, j0 + j), n0 + i0, ni, t + j * ni, w + j * ni
             )
-    if fold >= 0:
+    if fold >= 0 and folds > 0:
         for j in range(jm):
             fm_fold_mask_pair_f64(
                 t + j * ni, w + j * ni, ni, <uint64_t>(m0 + j0 + j), <uint64_t>(n0 + i0),
@@ -1706,38 +1825,56 @@ cdef inline f64 _tileValuesScored(
         int j0, int i0, int jm, int ni,
         Py_ssize_t m0, Py_ssize_t n0, Py_ssize_t samples,
         Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
-        const uintptr_t[::1] rows=None
+        const uintptr_t[::1] rows=None, f32* t32=NULL, f32* w32=NULL
     ) noexcept nogil:
     cdef:
         fm_log_batch batch
-        int j, i, bad
+        int j, bad
+        bint has_fold = fold >= 0 and folds > 0
         Py_ssize_t start = n0 + i0
         const u8* row = NULL
         f64* h_row = v
         f64* f_row = v + ni
         f64* tj_row = NULL
         f64* wj_row = NULL
+        f32* t32_row = NULL
+        f32* w32_row = NULL
         u8* mask = <u8*>logs
     fm_log_batch_init(&batch)
     for j in range(jm):
         row = packedRow(G, rows, j0 + j)
         tj_row = t + j * ni
-        wj_row = w + j * ni
-        memcpy(h_row, tj_row, <size_t>ni * sizeof(f64))
-        bad = fm_sqp_values_scored(row, start, ni, tj_row, wj_row, f_row)
-        if fold >= 0:
-            for i in range(ni):
-                mask[i] = heldOut(m0 + j0 + j, start + i, samples, fold, folds, seed)
-                if mask[i]:
-                    tj_row[i] = wj_row[i] = 0.0
-                    f_row[i] = 1.0
+        if t32 != NULL:
+            t32_row = t32 + j * ni
+            w32_row = w32 + j * ni
+            bad = fm_sqp_values_scored_f32(row, start, ni, tj_row, t32_row, w32_row, f_row)
+            if has_fold:
+                fm_fold_mask_scored(
+                    mask, f_row, NULL, NULL, ni, <uint64_t>(m0 + j0 + j),
+                    <uint64_t>start, <uint64_t>samples, <uint64_t>fold, <uint64_t>folds, seed
+                )
+                fm_fold_mask_pair_f32(
+                    t32_row, w32_row, ni, <uint64_t>(m0 + j0 + j), <uint64_t>start,
+                    <uint64_t>samples, <uint64_t>fold, <uint64_t>folds, seed
+                )
+            h_row = tj_row
+        else:
+            wj_row = w + j * ni
+            h_row = v
+            memcpy(h_row, tj_row, <size_t>ni * sizeof(f64))
+            bad = fm_sqp_values_scored(row, start, ni, tj_row, wj_row, f_row)
+            if has_fold:
+                fm_fold_mask_scored(
+                    mask, f_row, tj_row, wj_row, ni, <uint64_t>(m0 + j0 + j),
+                    <uint64_t>start, <uint64_t>samples, <uint64_t>fold, <uint64_t>folds, seed
+                )
         if bad:
             fm_log_batch_add(
-                &batch, _packedLikelihoodRow(row, h_row, start, ni, mask if fold >= 0 else NULL)
+                &batch, _packedLikelihoodRow(row, h_row, start, ni, mask if has_fold else NULL)
             )
         else:
             fm_packed_batch_push(
-                &batch, row, start, h_row, f_row, ni, mask if fold >= 0 else NULL, 1.0
+                &batch, row, start, h_row, f_row, ni, mask if has_fold else NULL, 1.0
             )
     return fm_log_batch_finish(&batch)
 
@@ -1783,14 +1920,16 @@ cdef inline void _fillCache(
         _outer(src, prod64, rows, K)
 
 
-### Reuse one cached scratch array when shape and dtype match
+### Reuse one cached scratch array when capacity and dtype match
 cdef object _cacheBuf(object cache, str key, tuple shape, object dtype):
     import numpy as np
-
+    cdef Py_ssize_t total = 1, dim
+    for dim in shape:
+        total *= dim
     if cache is not None:
         buf = cache.get(key)
-        if buf is not None and buf.shape == shape and buf.dtype == dtype:
-            return buf
+        if buf is not None and buf.dtype == dtype and buf.size >= total:
+            return buf if buf.shape == shape else buf.ravel()[:total].reshape(shape)
     buf = np.empty(shape, dtype=dtype)
     if cache is not None:
         cache[key] = buf
@@ -1842,13 +1981,15 @@ cdef tuple _allocProd64(
 
 
 ### Precompute float64 packed outer products across shards
-def prepareProd64(const f64[:, ::1] X, Py_ssize_t limit, object out=None):
+def prepareProd64(const f64[:, ::1] X not None, Py_ssize_t limit, object out=None):
     cdef:
-        Py_ssize_t rows = X.shape[0], i, b
-        int K = X.shape[1], kp = K * (K + 1) // 2, jm
+        Py_ssize_t rows = X.shape[0], k_dim = X.shape[1], i, b
+        int K, kp, jm
         f64[:, ::1] prod = None
-    if rows == 0 or not 1 <= K <= K_MAX or limit <= 0:
+    if rows == 0 or not 1 <= k_dim <= K_MAX or limit <= 0:
         return None
+    K = <int>k_dim
+    kp = K * (K + 1) // 2
     if out is not None and out.shape == (rows, kp) and 8 * rows * kp <= limit:
         prod = out
     if prod is None:
@@ -1865,15 +2006,17 @@ def prepareProd64(const f64[:, ::1] X, Py_ssize_t limit, object out=None):
 
 ### Precompute float32 factors and optional packed outer products across shards
 def prepareCache32(
-        const f64[:, ::1] X, Py_ssize_t limit, bint outer=True, object out=None
+        const f64[:, ::1] X not None, Py_ssize_t limit, bint outer=True, object out=None
     ):
     cdef:
-        Py_ssize_t rows = X.shape[0], i, b
-        int K = X.shape[1], kp = K * (K + 1) // 2, jm
+        Py_ssize_t rows = X.shape[0], k_dim = X.shape[1], i, b
+        int K, kp, jm
         f32[:, ::1] arr = None
         f32[:, ::1] prod = None
-    if rows == 0 or not 1 <= K <= K_MAX or limit <= 0:
+    if rows == 0 or not 1 <= k_dim <= K_MAX or limit <= 0:
         return None, None
+    K = <int>k_dim
+    kp = K * (K + 1) // 2
     if out is not None and len(out) == 2:
         a_in, p_in = out
         if a_in is not None and a_in.shape == (rows, K) and 4 * rows * K <= limit:
@@ -1916,10 +2059,10 @@ cdef inline void _mixedTile(
         const u8[:, ::1] G, const f32[:, :, ::1] L, const uintptr_t[::1] rows,
         const f64* p, const f64* q, const f32* p_in, const f32* q_in,
         const f32* z_in, f64* gp, f64* hp, f32* t, f32* w, f32* tail,
-        const f64* t64, const f64* w64, bint gl, bint score, bint q_side,
+        bint gl, bint score, bint q_side,
         Py_ssize_t m0, Py_ssize_t start, Py_ssize_t samples,
         Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
-        int j0, int jm, int ni, int K, int kp
+        int j0, int jm, int ni, int K, int kp, const i32* q_idx=NULL
     ) noexcept nogil:
     cdef:
         int i, m = ni if q_side else jm, n = jm if q_side else ni
@@ -1931,9 +2074,7 @@ cdef inline void _mixedTile(
         const f32* x
         f32* tmp
         f32* r
-    if score:
-        fm_cast_f64_f32(t64, t, jm * ni)
-        fm_cast_f64_f32(w64, w, jm * ni)
+        u8[Q_IDX_PBUF_BYTES] pbuf
     if p32 == NULL:
         tmp = cur
         cur += jm * K
@@ -1952,10 +2093,14 @@ cdef inline void _mixedTile(
                     &L[j0 + i, start, 0], ni, t + i * ni, w + i * ni,
                     p + i * K, q, K
                 )
+        elif q_idx != NULL:
+            for i in range(jm):
+                fm_pack_indexed_codes(packedRow(G, rows, j0 + i), q_idx, ni, pbuf)
+                fm_sqp_values32(pbuf, 0, ni, t + i * ni, w + i * ni)
         else:
             for i in range(jm):
                 fm_sqp_values32(packedRow(G, rows, j0 + i), start, ni, t + i * ni, w + i * ni)
-        if fold >= 0:
+        if fold >= 0 and folds > 0:
             for i in range(jm):
                 fm_fold_mask_pair_f32(
                     t + i * ni, w + i * ni, ni, <uint64_t>(m0 + j0 + i), <uint64_t>start,
@@ -1974,6 +2119,22 @@ cdef inline void _mixedTile(
     fm_add_f32_f64(hp, r, m * kp)
 
 
+### Reduce partial score tiles while preserving non-finite semantics
+cdef inline f64 _sumScoreParts(const f64[::1] parts, int count) noexcept nogil:
+    cdef:
+        int blk, tag, nf = 0
+        f64 total = 0.0
+    for blk in range(count):
+        tag = fm_nonfinite_tag(parts[blk])
+        if tag:
+            nf |= tag
+        else:
+            total += parts[blk]
+    if nf:
+        return fm_nonfinite_mask(nf)
+    return total
+
+
 ### Accumulate one mixed or float64 tile into gradient and Hessian buffers
 cdef inline f64 _accumulateTile(
         const u8[:, ::1] G, const f32[:, :, ::1] L, const uintptr_t[::1] rows,
@@ -1983,26 +2144,29 @@ cdef inline f64 _accumulateTile(
         int j0, int i0, int jm, int ni, int K, int kp,
         Py_ssize_t m0, Py_ssize_t n0, Py_ssize_t samples,
         Py_ssize_t fold, Py_ssize_t folds, uint64_t seed,
-        const u32* ms, const u32* ws
+        const u32* ms, const u32* ws, bint check_nf=True, const i32* q_idx=NULL
     ) noexcept nogil:
     cdef f64 ll = 0.0
     if not mixed or score:
         blasGemm[f64](&_blas, b'N', b'T', jm, ni, K, p, K, q, K, 0.0, t, ni)
     if score:
-        fm_fix_h_nonfinite(p, q, t, jm, ni, K)
+        if check_nf:
+            fm_fix_h_nonfinite(p, q, t, jm, ni, K)
         ll = _tileValuesScored(
-            G, t, w, v, logs, j0, i0, jm, ni, m0, n0, samples, fold, folds, seed, rows
+            G, t, w, v, logs, j0, i0, jm, ni, m0, n0, samples, fold, folds, seed,
+            rows, t32 if mixed else NULL, w32 if mixed else NULL
         )
     if mixed:
         _mixedTile(
-            G, L, rows, p, q, p32, q32, z32, gp, hp, t32, w32, tail, t, w,
-            gl, score, q_side, m0, n0 + i0, samples, fold, folds, seed, j0, jm, ni, K, kp
+            G, L, rows, p, q, p32, q32, z32, gp, hp, t32, w32, tail,
+            gl, score, q_side, m0, n0 + i0, samples, fold, folds, seed, j0, jm, ni, K, kp,
+            q_idx
         )
         return ll
     if not score:
         if ms == NULL:
             _tileValues(
-                G, L, t, w, j0, i0, jm, ni, gl, m0, n0, samples, fold, folds, seed, rows
+                G, L, t, w, j0, i0, jm, ni, gl, m0, n0, samples, fold, folds, seed, rows, q_idx
             )
         else:
             _tileValuesWeighted(
@@ -2030,20 +2194,22 @@ def updateBlas(
         const f32[:, ::1] p32=None, const f32[:, ::1] pprod32=None,
         const f32[:, ::1] q32=None, const f32[:, ::1] qprod32=None,
         const f64[:, ::1] pprod64=None, const f64[:, ::1] qprod64=None,
-        object cache=None
+        object cache=None, const i32[::1] q_idx=None
     ):
     cdef:
-        int M = P.shape[0], N = Q.shape[0], K = Q.shape[1], kp = K * (K + 1) // 2
+        int M = 0, N = 0, K = 0, kp = 0
         int tj = 64, ti = 128
-        int nt = min(work.shape[0], omp.omp_get_max_threads())
+        int nt = 0
         int tiles, owner, source, nr, pre, pre_q, pre_p, mode = 0
         int ns = 1, nb, nm = 0, bi, nw, want, sp = 0, ja, batch = 1, pbatch = 1, producers
         Py_ssize_t width, size = 0, used = 0, pad = 0, need = 0, avail = 0, free_dbl = 0
         Py_ssize_t window = 0, cap = 0, nxt = 0, i1 = 0, qp_stride = 0
+        Py_ssize_t panel_rows = 0, p_rows = 0
         size_t row_bytes = 0, pre_lo = 0, pre_hi = 0
         const u8* raw_ptr = NULL
         const uintptr_t* row_ptr = NULL
-        bint wide = False, hint = False
+        const i32* q_idx_ptr = NULL
+        bint wide = False, hint = False, q_bad = False, p_bad = False, tile_nf = False
         f32[:, ::1] single = None
         f32[:, ::1] p32_arr = None
         f32[:, ::1] q32_arr = None
@@ -2072,29 +2238,61 @@ def updateBlas(
         f64* qp_thr = NULL
         f64[::1] parts = None
         f64[:, ::1] prod = None
-        f64 ll, val, total = 0.0
+        f64 ll, val
         const f64* p = NULL
         const u32* ms = NULL
         const u32* ws = NULL
         Py_ssize_t pos
         bint ordered = True
         int blk, beg, end, j0, i0, jm, ni, idx, row, k, l, c, count, jb, ib
-        int tag, b_nan, b_ninf, b_pinf, n_nan = 0, n_ninf = 0, n_pinf = 0
+        int tag, b_nf
     if score and (gl or not q_side or markers is not None or weights is not None):
         raise ValueError("Scored updates require unweighted genotype Q statistics")
     if mixed and (markers is not None or weights is not None):
         raise ValueError("Mixed statistics require unweighted inputs")
     if _blas.d32 == NULL and _blas.d64 == NULL:
         raise RuntimeError("Create the BLAS workspace before updating statistics")
-    if not 1 <= K <= K_MAX or nt < 1:
+    if (gl and L is None) or (not gl and G is None and rows is None):
+        raise ValueError("Missing genotype input")
+    if P is None or Q is None or out is None or work is None:
         raise ValueError("Invalid BLAS workspace")
+    p_rows = P.shape[0]
+    M = <int>p_rows
+    N = Q.shape[0]
+    if not 1 <= Q.shape[1] <= K_MAX:
+        raise ValueError("Invalid BLAS workspace")
+    K = <int>Q.shape[1]
+    kp = K * (K + 1) // 2
+    nt = min(work.shape[0], omp.omp_get_max_threads())
+    if (
+        nt < 1 or samples < 0 or P.shape[1] != K
+        or out.shape[0] != (N if q_side else p_rows) or out.shape[1] != K
+        or (grad is not None and (grad.shape[0] != out.shape[0] or grad.shape[1] != K))
+        or (
+            hess is not None
+            and (hess.shape[0] != out.shape[0] or hess.shape[1] != K or hess.shape[2] != K)
+        )
+    ):
+        raise ValueError("Invalid BLAS workspace")
+    panel_rows = L.shape[0] if gl else packedCount(G, rows)
+    if gl:
+        if L.shape[2] != 3 or L.shape[1] < samples:
+            raise ValueError("Invalid likelihood panel dimensions")
+    elif rows is None and G.shape[1] < (samples + 3) // 4:
+        raise ValueError("Packed genotype row width is too small")
     if (markers is None) != (weights is None):
         raise ValueError("Marker indices and weights must be paired")
     if markers is not None:
-        if markers.shape[0] != weights.shape[0] or markers.shape[0] > M:
+        if m0 < 0:
+            raise ValueError("Weighted marker offset must be non-negative")
+        if markers.shape[0] != weights.shape[0] or markers.shape[0] > p_rows:
             raise ValueError("Marker indices and weights must have matching lengths")
         for pos in range(markers.shape[0]):
-            if <Py_ssize_t>markers[pos] < m0 or <Py_ssize_t>markers[pos] - m0 >= M:
+            if (
+                <Py_ssize_t>markers[pos] < m0
+                or <Py_ssize_t>markers[pos] - m0 >= p_rows
+                or <Py_ssize_t>markers[pos] >= panel_rows
+            ):
                 raise ValueError("Weighted marker index is outside the P shard")
             if pos and markers[pos] <= markers[pos - 1]:
                 ordered = False
@@ -2104,18 +2302,31 @@ def updateBlas(
         if M == 0:
             return 0.0 if score else None
         ms, ws = &markers[0], &weights[0]
+    elif panel_rows < M:
+        raise ValueError("Genotype panel is smaller than P")
+    if q_idx is not None:
+        if not q_side or gl or score or fold >= 0 or markers is not None or q_idx.shape[0] != N:
+            raise ValueError("Indexed Q updates require unmasked unweighted called genotypes")
+        for pos in range(N):
+            if q_idx[pos] < 0 or q_idx[pos] >= samples:
+                raise ValueError("Sample index is outside the genotype panel")
+        if N > 0:
+            q_idx_ptr = &q_idx[0]
+        ahead = 0
+    elif n0 < 0 or n0 + N > samples:
+        raise ValueError("Sample slice is outside the genotype panel")
     if q_side:
         ti = _sampleTile(N, nt)
 
     # Wider Q tiles retain enough tasks through bounded marker splits
     if (
         split and q_side and ms == NULL and nt > 1 and _blas.parallel
-        and M >= 64 and (N >= 64 or M >= 4096)
+        and M >= 64 and N > 0 and (N >= 64 or M >= 4096)
     ):
         want = max(1, (2 * nt + (31 if nt >= 64 else 7)) // (32 if nt >= 64 else 8))
         bi = min(
             N,
-            max(64, <int>min(<Py_ssize_t>1024, ((<Py_ssize_t>N // want + 7) // 8) * 8)),
+            max(64, <int>min(<Py_ssize_t>Q_IDX_TILE_MAX, ((<Py_ssize_t>N // want + 7) // 8) * 8)),
         )
         nb, nm = (<Py_ssize_t>N + bi - 1) // bi, (<Py_ssize_t>M + 63) // 64
         ns = max(1, min(32 if nt >= 64 else 8, nm, (2 * nt + nb - 1) // nb))
@@ -2125,7 +2336,7 @@ def updateBlas(
             if mixed:
                 pad = max(
                     0,
-                    (2 * 64 * bi + 64 * K + (64 + bi) * kp - 2 * (nw - 2 * 64 * bi) + 1) // 2,
+                    (64 * K + (64 + bi) * kp - 2 * (nw - 2 * 64 * bi) + 1) // 2,
                 )
                 nw += pad
         elif mixed:
@@ -2133,7 +2344,7 @@ def updateBlas(
             nw += pad
         size = (<Py_ssize_t>work.shape[0] * work.shape[1] + min(nt, nb * ns) * <Py_ssize_t>nw
                 + ns * <Py_ssize_t>N * (kp + K) + nb * ns) * 8
-        if size <= min(limit, 128 << 20 if nt >= 64 else 64 << 20):
+        if size <= min(limit, 256 << 20 if nt >= 64 else 64 << 20):
             import numpy as np
             try:
                 scratch = _cacheBuf(cache, "w_work", (min(nt, nb * ns), nw), np.float64)
@@ -2141,6 +2352,9 @@ def updateBlas(
                 gg = _cacheBuf(cache, "w_gg", (ns, N, K), np.float64)
             except MemoryError:
                 scratch, hh, gg = None, None, None
+                if cache is not None:
+                    for key in ("w_work", "w_hh", "w_gg"):
+                        cache.pop(key, None)
             else:
                 work = scratch
                 nt = work.shape[0]
@@ -2171,7 +2385,7 @@ def updateBlas(
     if mixed:
         avail = <Py_ssize_t>work.shape[1] if wide else free_dbl
         if score:
-            need = 2 * <Py_ssize_t>tj * ti + <Py_ssize_t>tj * K + <Py_ssize_t>(tj + ti) * kp
+            need = <Py_ssize_t>tj * K + <Py_ssize_t>(tj + ti) * kp
             avail = 2 * (avail - 2 * <Py_ssize_t>tj * ti)
         else:
             need = <Py_ssize_t>(tj + ti) * (K + kp)
@@ -2239,7 +2453,11 @@ def updateBlas(
         if window > 0 and M > 0:
             raw_ptr = <const u8*>&L[0, 0, 0] if gl else (&G[0, 0] if rows is None else NULL)
             row_ptr = <const uintptr_t*>NULL if gl or rows is None else &rows[0]
-            row_bytes = 12 * <size_t>samples if gl else <size_t>((samples + 3) // 4)
+            row_bytes = (
+                12 * <size_t>L.shape[1]
+                if gl
+                else (<size_t>G.shape[1] if rows is None else <size_t>((samples + 3) // 4))
+            )
     if K > QP_STACK_K:
         qp_stride = ((<Py_ssize_t>(K + 2) * (K + 2) + <Py_ssize_t>K * K) + 15) & ~15
         if cache is not None:
@@ -2250,6 +2468,11 @@ def updateBlas(
             qp_all = <f64*>malloc(<size_t>nt * <size_t>qp_stride * sizeof(f64))
             if qp_all is NULL:
                 raise MemoryError("Unable to allocate quadratic program scratch")
+    if score and M > 0:
+        with nogil:
+            q_bad = fm_any_nonfinite_mt(&Q[0, 0], <size_t>N * <size_t>K, nt) != 0
+            if not q_bad and tiles > 1:
+                p_bad = fm_any_nonfinite_mt(&P[0, 0], <size_t>M * <size_t>K, nt) != 0
     try:
         with nogil, parallel(num_threads=nt):
             mode = fm_blas_serial()
@@ -2297,12 +2520,12 @@ def updateBlas(
                 v = z + source * kp
                 logs = v + 2 * ti
             if mixed:
-                if single is not None:
-                    t32 = &single[omp.omp_get_thread_num(), 0]
+                if score:
+                    t32 = <f32*>w
                     w32 = t32 + tj * ti
-                    tail = w32 + tj * ti
-                elif score:
-                    t32 = <f32*>(t + 2 * tj * ti)
+                    tail = &single[omp.omp_get_thread_num(), 0] if single is not None else <f32*>z
+                elif single is not None:
+                    t32 = &single[omp.omp_get_thread_num(), 0]
                     w32 = t32 + tj * ti
                     tail = w32 + tj * ti
                 else:
@@ -2311,7 +2534,7 @@ def updateBlas(
                     tail = <f32*>w
             for blk in prange(tiles, schedule="dynamic", chunksize=1):
                 ll = 0.0
-                b_nan = b_ninf = b_pinf = 0
+                b_nf = 0
                 beg = (blk // ns) * owner
                 end = beg + min(owner, (N if q_side else M) - beg)
                 count = end - beg
@@ -2360,6 +2583,10 @@ def updateBlas(
                             nxt = j0 + window
                         jm = min(tj, jb - j0)
                         p = _gatherP(P, pb, ms, ws, j0, jm, K, m0)
+                        tile_nf = score and (
+                            q_bad or p_bad
+                            or (tiles == 1 and fm_any_nonfinite(p, <size_t>jm * <size_t>K) != 0)
+                        )
                         val = _accumulateTile(
                             G, L, rows, p, &Q[i0, 0],
                             p32_ptr + <Py_ssize_t>j0 * K if p32_ptr != NULL else NULL,
@@ -2367,14 +2594,13 @@ def updateBlas(
                             z32_ptr + <Py_ssize_t>j0 * kp if z32_ptr != NULL else NULL,
                             z64_ptr + <Py_ssize_t>j0 * kp if z64_ptr != NULL else NULL,
                             gp, hp, t, w, z, v, logs, t32, w32, tail, gl, mixed, score, True,
-                            j0, i0, jm, ni, K, kp, m0, n0, samples, fold, folds, seed, ms, ws
+                            j0, i0, jm, ni, K, kp, m0, n0, samples, fold, folds, seed, ms, ws,
+                            tile_nf, q_idx_ptr + i0 if q_idx_ptr != NULL else NULL
                         )
                         if score:
                             tag = fm_nonfinite_tag(val)
                             if tag:
-                                b_nan = b_nan | ((tag >> 2) & 1)
-                                b_ninf = b_ninf | (tag & 1)
-                                b_pinf = b_pinf | ((tag >> 1) & 1)
+                                b_nf = b_nf | tag
                             else:
                                 ll = ll + val
                 else:
@@ -2396,11 +2622,7 @@ def updateBlas(
                             j0, i0, jm, ni, K, kp, m0, n0, samples, fold, folds, seed, ms, ws
                         )
                 if score:
-                    parts[blk] = (
-                        fm_nonfinite_value(b_nan, b_ninf, b_pinf)
-                        if (b_nan or b_ninf or b_pinf)
-                        else ll
-                    )
+                    parts[blk] = fm_nonfinite_mask(b_nf) if b_nf else ll
                 if wide:
                     continue
                 for idx in range(count):
@@ -2463,17 +2685,7 @@ def updateBlas(
         if qp_arr is None:
             free(qp_all)
     if score:
-        for blk in range(tiles):
-            tag = fm_nonfinite_tag(parts[blk])
-            if tag:
-                n_nan |= (tag >> 2) & 1
-                n_ninf |= tag & 1
-                n_pinf |= (tag >> 1) & 1
-            else:
-                total += parts[blk]
-        if n_nan or n_ninf or n_pinf:
-            return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
-        return total
+        return _sumScoreParts(parts, tiles)
 
 
 ### Accumulate sequential marker slabs for paired P1/Q2 or Q-only updates
@@ -2486,35 +2698,46 @@ cdef f64 _updateSlabBlas(
         Py_ssize_t fold, Py_ssize_t folds, uint64_t seed, f64 radius,
         const uintptr_t[::1] rows, Py_ssize_t limit,
         bint mixed, int slab, bint update_p, bint release=False,
-        Py_ssize_t n0=0, object owner=None, object cache=None, bint score=False
+        Py_ssize_t n0=0, object owner=None, object cache=None, bint score=False,
+        const f32[:, ::1] p32=None, const f32[:, ::1] pprod32=None,
+        const f64[:, ::1] pprod64=None, const i32[::1] q_idx=None
     ) except? -1.0:
     cdef:
-        int M = P.shape[0], N = Q1.shape[0], stop = Q2.shape[0]
-        int K = Q1.shape[1], kp = K * (K + 1) // 2
+        int M = 0, N = 0, stop = 0
+        int K = 0, kp = 0
         int tj = 64, ti = 128, ti_q
-        int nt = min(work.shape[0], omp.omp_get_max_threads())
-        int nq_p, nq_q, slabs, s, b, e, nxt, nm, mode = 0, cap_rows
+        int nt = 0
+        int nq_p, nq_q, slabs, s = 0, b = 0, e = 0, nxt = 0, nm = 0, mode = 0, cap_rows
         int pre, blk, row, j0, jm, i0, ni, idx, ib, jb, k, c
-        int n_nan = 0, n_ninf = 0, n_pinf = 0, b_nan, b_ninf, b_pinf, tag
-        Py_ssize_t width = 2 * tj * ti + ti * kp + tj * (kp + K) + tj * K
+        int b_nf, tag
+        bint q_bad = False, p_bad = False, tile_nf = False
+        Py_ssize_t width = 0, panel_rows = 0
         Py_ssize_t used = 0, free_dbl, qp_stride = 0, need, avail
         Py_ssize_t row_bytes, cap_bytes
-        f64 total = 0.0, ll, val
+        f64 ll, val
         const u8* raw_ptr = NULL
         const uintptr_t* row_ptr = NULL
+        const i32* q_idx_ptr = NULL
         f32[:, ::1] single = None
         f32[:, ::1] q32_arr = None
         f32[:, ::1] prod32_q = None
         f32[:, ::1] p32_slab = None
         f32[:, ::1] prod32_p = None
+        f32[:, ::1] q32_sub = None
         f64[:, ::1] prod_q = None
         f64[:, ::1] prod_p = None
+        f64[:, ::1] q_sub = None
         f64[::1] parts = None
         f64[::1] qp_arr = None
         f32* q32_ptr = NULL
         f32* z32_q_ptr = NULL
         f32* p32_p_ptr = NULL
         f32* z32_p_ptr = NULL
+        const f32* p32_full = NULL
+        const f32* z32_full = NULL
+        const f64* z64_full = NULL
+        const f64* q_src_ptr = NULL
+        const f32* q32_sub_ptr = NULL
         f32* t32 = NULL
         f32* w32 = NULL
         f32* tail = NULL
@@ -2534,13 +2757,48 @@ cdef f64 _updateSlabBlas(
         const f64* p_src = NULL
     if _blas.d32 == NULL and _blas.d64 == NULL:
         raise RuntimeError("Create the BLAS workspace before updating statistics")
+    if (gl and L is None) or (not gl and G is None and rows is None):
+        raise ValueError("Missing genotype input")
     if score and (gl or update_p):
         raise ValueError("Scored slab updates require called genotypes and Q updates")
-    if (not 1 <= K <= K_MAX or nt < 1
+    if P is None or Q1 is None or Q2 is None or hq is None or gq is None or work is None:
+        raise ValueError("Invalid paired BLAS workspace")
+    M = P.shape[0]
+    N = Q1.shape[0]
+    stop = Q2.shape[0]
+    if not 1 <= Q1.shape[1] <= K_MAX:
+        raise ValueError("Invalid paired BLAS workspace")
+    K = <int>Q1.shape[1]
+    kp = K * (K + 1) // 2
+    nt = min(work.shape[0], omp.omp_get_max_threads())
+    used = 8 * work.shape[0] * work.shape[1]
+    width = 2 * tj * ti + ti * kp + tj * (kp + K) + tj * K
+    if (nt < 1 or samples < 0 or P.shape[1] != K
             or stop < 1 or stop > N or Q2.shape[1] != K
             or hq.shape[0] != stop or hq.shape[1] != kp
             or gq.shape[0] != stop or gq.shape[1] != K):
         raise ValueError("Invalid paired BLAS workspace")
+    panel_rows = L.shape[0] if gl else packedCount(G, rows)
+    if panel_rows < M:
+        raise ValueError("Genotype panel is smaller than P")
+    if gl:
+        if L.shape[2] != 3 or L.shape[1] < samples:
+            raise ValueError("Invalid likelihood panel dimensions")
+    elif rows is None and G.shape[1] < (samples + 3) // 4:
+        raise ValueError("Packed genotype row width is too small")
+    if update_p and N > samples:
+        raise ValueError("Paired Q matrix exceeds the genotype panel")
+    if q_idx is not None:
+        if gl or score or fold >= 0 or q_idx.shape[0] != stop:
+            raise ValueError("Indexed slab Q updates require unmasked called genotypes")
+        for row in range(stop):
+            if q_idx[row] < 0 or q_idx[row] >= (N if update_p else samples):
+                raise ValueError("Sample index is outside the genotype panel")
+        q_idx_ptr = &q_idx[0]
+    elif n0 < 0 or n0 + stop > (N if update_p else samples):
+        raise ValueError(
+            "Paired Q slice is outside Q1" if update_p else "Q slice is outside the genotype panel"
+        )
     if update_p:
         if work.shape[1] < width or P1 is None or P1.shape[0] != M or P1.shape[1] != K:
             raise ValueError("Invalid paired BLAS workspace")
@@ -2552,7 +2810,9 @@ cdef f64 _updateSlabBlas(
         if work.shape[1] < width:
             raise ValueError("Invalid paired BLAS workspace")
     row_bytes = 12 * <Py_ssize_t>samples if gl else (<Py_ssize_t>samples + 3) // 4
-    cap_bytes = 512 << 20 if nt >= 64 else 256 << 20
+    cap_bytes = (
+        1 << 30 if (nt >= 128 and not release) else (512 << 20 if nt >= 64 else 256 << 20)
+    )
     if update_p and slab <= 0 and M > 0 and nt > 1:
         while tj > 16 and (cap_bytes // max(1, row_bytes)) // tj < nt:
             tj //= 2
@@ -2609,7 +2869,7 @@ cdef f64 _updateSlabBlas(
         import numpy as np
         parts = _cacheBuf(cache, "parts", (nq_q,), np.float64)
     if slabs > 0 and mixed and score:
-        need = 2 * <Py_ssize_t>tj * ti_q + <Py_ssize_t>tj * K + <Py_ssize_t>(tj + ti_q) * kp
+        need = <Py_ssize_t>tj * K + <Py_ssize_t>(tj + ti_q) * kp
         avail = 2 * (free_dbl - 2 * <Py_ssize_t>tj * ti_q)
         if need > avail:
             if used + 4 * <Py_ssize_t>nt * need <= limit:
@@ -2622,7 +2882,12 @@ cdef f64 _updateSlabBlas(
                     used += 4 * <Py_ssize_t>nt * need
             mixed = single is not None
     if slabs > 0 and mixed:
-        p32_slab, prod32_p, used = _allocCache32(slab, K, kp, used, limit, True, cache, "sp")
+        if not update_p and p32 is not None and p32.shape[0] == M and p32.shape[1] == K:
+            p32_full = &p32[0, 0]
+            if pprod32 is not None and pprod32.shape[0] == M and pprod32.shape[1] == kp:
+                z32_full = &pprod32[0, 0]
+        if p32_full == NULL:
+            p32_slab, prod32_p, used = _allocCache32(slab, K, kp, used, limit, True, cache, "sp")
         if not score:
             q32_arr, prod32_q, used = _allocCache32(
                 N if update_p else stop, K, kp, used, limit, update_p, cache, "sq"
@@ -2636,9 +2901,30 @@ cdef f64 _updateSlabBlas(
         if prod32_p is not None:
             z32_p_ptr = &prod32_p[0, 0]
     elif slabs > 0:
-        prod_p, used = _allocProd64(slab, kp, used, limit, cache, "sp64")
+        if (
+            not update_p
+            and pprod64 is not None
+            and pprod64.shape[0] == M
+            and pprod64.shape[1] == kp
+        ):
+            z64_full = &pprod64[0, 0]
+        else:
+            prod_p, used = _allocProd64(slab, kp, used, limit, cache, "sp64")
         if update_p:
             prod_q, used = _allocProd64(N, kp, used, limit, cache, "sq64")
+    if update_p and q_idx_ptr != NULL:
+        import numpy as np
+        q_sub = _cacheBuf(cache, "qsub", (stop, K), np.float64)
+        q_src_ptr = &q_sub[0, 0]
+        if mixed and q32_ptr != NULL:
+            q32_sub = _cacheBuf(cache, "qsub32", (stop, K), np.float32)
+            q32_sub_ptr = &q32_sub[0, 0]
+    elif update_p:
+        q_src_ptr = &Q1[n0, 0]
+        q32_sub_ptr = q32_ptr + <Py_ssize_t>n0 * K if q32_ptr != NULL else NULL
+    else:
+        q_src_ptr = &Q1[0, 0]
+        q32_sub_ptr = q32_ptr
 
     if K > QP_STACK_K:
         qp_stride = ((<Py_ssize_t>(K + 2) * (K + 2) + <Py_ssize_t>K * K) + 15) & ~15
@@ -2650,6 +2936,11 @@ cdef f64 _updateSlabBlas(
             qp_all = <f64*>malloc(<size_t>nt * <size_t>qp_stride * sizeof(f64))
             if qp_all is NULL:
                 raise MemoryError("Unable to allocate quadratic program scratch")
+    if score and slabs > 0:
+        with nogil:
+            q_bad = fm_any_nonfinite_mt(&Q1[0, 0], <size_t>stop * <size_t>K, nt) != 0
+            if not q_bad and nq_q > 1:
+                p_bad = fm_any_nonfinite_mt(&P[0, 0], <size_t>M * <size_t>K, nt) != 0
     try:
         with nogil, parallel(num_threads=nt):
             mode = fm_blas_serial()
@@ -2671,6 +2962,13 @@ cdef f64 _updateSlabBlas(
                         &prod_q[i0, 0] if prod_q is not None else NULL,
                         ni, K
                     )
+            if q_sub is not None:
+                for row in prange(stop, schedule="static"):
+                    idx = q_idx_ptr[row]
+                    for k in range(K):
+                        q_sub[row, k] = Q1[idx, k]
+                        if q32_sub is not None:
+                            q32_sub[row, k] = <f32>Q1[idx, k]
             fm_barrier()
             t = &work[omp.omp_get_thread_num(), 0]
             qp_thr = NULL if qp_all == NULL else &qp_all[omp.omp_get_thread_num() * qp_stride]
@@ -2684,14 +2982,10 @@ cdef f64 _updateSlabBlas(
                 v = z + tj * kp
                 logs = v + 2 * ti_q
             if mixed:
-                if single is not None:
-                    t32 = &single[omp.omp_get_thread_num(), 0]
+                if score:
+                    t32 = <f32*>w
                     w32 = t32 + tj * ti_q
-                    tail = w32 + tj * ti_q
-                elif score:
-                    t32 = <f32*>(t + 2 * tj * ti_q)
-                    w32 = t32 + tj * ti_q
-                    tail = w32 + tj * ti_q
+                    tail = &single[omp.omp_get_thread_num(), 0] if single is not None else <f32*>z
                 else:
                     t32 = <f32*>t
                     w32 = t32 + tj * ti
@@ -2755,15 +3049,13 @@ cdef f64 _updateSlabBlas(
                             jm, K
                         )
                     fm_barrier()
-                for blk in prange(nq_q, schedule="dynamic", chunksize=1):
+                for blk in prange(nq_q, schedule="static"):
                     ll = 0.0
-                    b_nan = b_ninf = b_pinf = 0
+                    b_nf = 0
                     if score and s > 0:
                         tag = fm_nonfinite_tag(parts[blk])
                         if tag:
-                            b_nan = (tag >> 2) & 1
-                            b_ninf = tag & 1
-                            b_pinf = (tag >> 1) & 1
+                            b_nf = tag
                         else:
                             ll = parts[blk]
                     i0 = blk * ti_q
@@ -2777,35 +3069,40 @@ cdef f64 _updateSlabBlas(
                             p_src = &P1[j0, 0]
                         else:
                             p_src = &P[j0, 0]
+                        tile_nf = score and (
+                            q_bad or p_bad
+                            or (nq_q == 1 and fm_any_nonfinite(p_src, <size_t>jm * <size_t>K) != 0)
+                        )
                         val = _accumulateTile(
-                            G, L, rows, p_src, &Q1[i0, 0],
-                            p32_p_ptr + <Py_ssize_t>(j0 - b) * K if p32_p_ptr != NULL else NULL,
-                            q32_ptr + <Py_ssize_t>i0 * K if q32_ptr != NULL else NULL,
-                            z32_p_ptr + <Py_ssize_t>(j0 - b) * kp if z32_p_ptr != NULL else NULL,
-                            &prod_p[j0 - b, 0] if prod_p is not None else NULL,
+                            G, L, rows, p_src, q_src_ptr + <Py_ssize_t>i0 * K,
+                            p32_full + <Py_ssize_t>j0 * K if p32_full != NULL else (
+                                p32_p_ptr + <Py_ssize_t>(j0 - b) * K if p32_p_ptr != NULL else NULL
+                            ),
+                            q32_sub_ptr + <Py_ssize_t>i0 * K if q32_sub_ptr != NULL else NULL,
+                            z32_full + <Py_ssize_t>j0 * kp if z32_full != NULL else (
+                                z32_p_ptr + <Py_ssize_t>(j0 - b) * kp if z32_p_ptr != NULL else NULL
+                            ),
+                            z64_full + <Py_ssize_t>j0 * kp if z64_full != NULL else (
+                                &prod_p[j0 - b, 0] if prod_p is not None else NULL
+                            ),
                             gp_q, hp_q, t, w, z, v, logs, t32, w32, tail, gl, mixed, score, True,
-                            j0, i0, jm, ni, K, kp, 0, n0, samples, fold, folds, seed, NULL, NULL
+                            j0, i0, jm, ni, K, kp, 0, n0, samples, fold, folds, seed, NULL, NULL,
+                            tile_nf, q_idx_ptr + i0 if q_idx_ptr != NULL else NULL
                         )
                         if score:
                             tag = fm_nonfinite_tag(val)
                             if tag:
-                                b_nan = b_nan | ((tag >> 2) & 1)
-                                b_ninf = b_ninf | (tag & 1)
-                                b_pinf = b_pinf | ((tag >> 1) & 1)
+                                b_nf = b_nf | tag
                             else:
                                 ll = ll + val
                     if score:
-                        parts[blk] = (
-                            fm_nonfinite_value(b_nan, b_ninf, b_pinf)
-                            if (b_nan or b_ninf or b_pinf)
-                            else ll
-                        )
+                        parts[blk] = fm_nonfinite_mask(b_nf) if b_nf else ll
                 fm_barrier()
                 if release and _page and omp.omp_get_thread_num() == 0:
                     fm_sqp_release(raw_ptr, row_ptr, row_bytes, b, e, _page)
             for row in prange(stop, schedule="guided", chunksize=16):
                 _solvePackedQRow(
-                    &Q1[row, 0], &Q2[row, 0], &hq[row, 0], &gq[row, 0],
+                    q_src_ptr + <Py_ssize_t>row * K, &Q2[row, 0], &hq[row, 0], &gq[row, 0],
                     K, gl, radius, qp_thr
                 )
             fm_blas_restore(mode)
@@ -2813,19 +3110,7 @@ cdef f64 _updateSlabBlas(
         if qp_arr is None:
             free(qp_all)
     if score:
-        if slabs == 0:
-            return 0.0
-        for blk in range(nq_q):
-            tag = fm_nonfinite_tag(parts[blk])
-            if tag:
-                n_nan |= (tag >> 2) & 1
-                n_ninf |= tag & 1
-                n_pinf |= (tag >> 1) & 1
-            else:
-                total += parts[blk]
-        if n_nan or n_ninf or n_pinf:
-            return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
-        return total
+        return 0.0 if slabs == 0 else _sumScoreParts(parts, nq_q)
     return 0.0
 
 
@@ -2839,12 +3124,13 @@ def updatePairBlas(
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0, f64 radius=0.02,
         const uintptr_t[::1] rows=None, Py_ssize_t limit=64 << 20,
         bint mixed=False, int slab=0, bint release=False,
-        object owner=None, object cache=None
+        object owner=None, object cache=None,
+        Py_ssize_t n0=0, const i32[::1] q_idx=None
     ):
     _updateSlabBlas(
         G, L, P, Q1, P1, Q2, hq, gq, work, gl, samples,
         fold, folds, seed, radius, rows, limit, mixed, slab, True, release,
-        0, owner, cache
+        n0, owner, cache, False, None, None, None, q_idx
     )
 
 
@@ -2857,12 +3143,14 @@ def updateSlabQ(
         Py_ssize_t fold=-1, Py_ssize_t folds=1, uint64_t seed=0, f64 radius=0.02,
         const uintptr_t[::1] rows=None, Py_ssize_t limit=64 << 20,
         bint mixed=False, int slab=0, bint release=False,
-        Py_ssize_t n0=0, object owner=None, object cache=None, bint score=False
+        Py_ssize_t n0=0, object owner=None, object cache=None, bint score=False,
+        const f32[:, ::1] p32=None, const f32[:, ::1] pprod32=None,
+        const f64[:, ::1] pprod64=None, const i32[::1] q_idx=None
     ):
     cdef f64 ll = _updateSlabBlas(
         G, L, P, Q, None, Q_out, hq, gq, work, gl, samples,
         fold, folds, seed, radius, rows, limit, mixed, slab, False, release,
-        n0, owner, cache, score
+        n0, owner, cache, score, p32, pprod32, pprod64, q_idx
     )
     return ll if score else None
 
@@ -3111,7 +3399,7 @@ cdef extern from *:
             const __mmask8 tiny = _mm512_cmp_pd_mask(den, eps, _CMP_LT_OQ);
             const __mmask8 keep = (const __mmask8)~(flat | tiny);
             const __mmask8 bad = (const __mmask8)(tiny & ~flat);
-            const __m512d inv = _mm512_div_pd(two, _mm512_max_pd(den, eps));
+            const __m512d inv = _mm512_div_pd(two, _mm512_max_pd(eps, den));
             const __m512d x = _mm512_maskz_mul_pd(
                 keep, _mm512_add_pd(_mm512_mul_pd(l1, v), _mm512_mul_pd(l2, h)), inv);
             const __m512d y = _mm512_maskz_mul_pd(
@@ -3174,7 +3462,7 @@ cdef extern from *:
             const __m256d skip = _mm256_or_pd(flat, tiny);                          \
             const unsigned bad = (unsigned)_mm256_movemask_pd(                      \
                 _mm256_andnot_pd(flat, tiny));                                      \
-            const __m256d inv = _mm256_div_pd(two, _mm256_max_pd(den, eps));        \
+            const __m256d inv = _mm256_div_pd(two, _mm256_max_pd(eps, den));        \
             const __m256d x = _mm256_andnot_pd(skip, _mm256_mul_pd(                 \
                 _mm256_add_pd(_mm256_mul_pd(l1, v), _mm256_mul_pd(l2, h)), inv));   \
             const __m256d y = _mm256_andnot_pd(skip, _mm256_mul_pd(                 \
@@ -3226,7 +3514,7 @@ cdef extern from *:
         const uint64x2_t tiny = vcltq_f64(den, eps);
         const uint64x2_t skip = vorrq_u64(flat, tiny);
         const uint64x2_t bad = vbicq_u64(tiny, flat);
-        const float64x2_t inv = vdivq_f64(two, vmaxnmq_f64(den, eps));
+        const float64x2_t inv = vdivq_f64(two, vmaxq_f64(den, eps));
         const float64x2_t x = vbslq_f64(skip, zero, vmulq_f64(
             vaddq_f64(vmulq_f64(l1, v), vmulq_f64(l2, h)), inv));
         const float64x2_t y = vbslq_f64(skip, zero, vmulq_f64(
@@ -3349,14 +3637,19 @@ cdef inline void _emValues(
         const uintptr_t[::1] rows
     ) noexcept nogil:
     cdef:
-        int j, i, marker
+        int j, i, marker, off, chunk, b, step, k, m, n_held
         u32 w = 1
         bint gl = L is not None
-        f64 h, v, inv, a = 0.0, b = 0.0
+        bint has_fold = False
+        uint64_t lo = 0, span = 0, base0, mask
+        f64[128] saved_bias
+        u8[128] held_idx
         f64* aa
         f64* bb
         f64* ss
-        u8 d
+        const u8* row
+    if fold >= 0 and folds > 0:
+        has_fold = fm_fold_bounds(<uint64_t>fold, <uint64_t>folds, &lo, &span) != 0
     for j in range(jm):
         marker = j0 + j if markers is None else markers[j0 + j]
         w = 1 if weights is None else weights[j0 + j]
@@ -3370,45 +3663,51 @@ cdef inline void _emValues(
                     aa[i] = bb[i] = 0.0
             continue
         fm_em_complement(p + j * K, q, qc, K, ni, ss, u)
-        if fold < 0:
+        if not has_fold:
             if gl:
                 fm_em_gl_values(&L[marker, i0, 0], ni, ss, aa, bb, bias, w, u)
             else:
                 fm_em_values(packedRow(G, rows, marker), i0, ni, ss, aa, bb, bias, w, u)
         else:
-            for i in range(ni):
-                if heldOut(marker, i0 + i, N, fold, folds, seed):
-                    ss[i] = 0.0
-                    if aa != NULL:
-                        aa[i] = bb[i] = 0.0
-                    continue
-                h = ss[i]
+            row = <const u8*>NULL if gl else packedRow(G, rows, marker)
+            base0 = fm_fold_base(<uint64_t>marker, <uint64_t>i0, <uint64_t>N, seed)
+            off = 0
+            while off < ni:
+                chunk = min(128, ni - off)
+                n_held = 0
+                b = 0
+                while b < chunk:
+                    step = min(64, chunk - b)
+                    mask = fm_held_mask64(base0 + <uint64_t>(off + b), step, lo, span)
+                    while mask:
+                        k = b + fm_ctz64(mask)
+                        mask &= mask - 1
+                        held_idx[n_held] = <u8>k
+                        saved_bias[n_held] = bias[off + k]
+                        n_held += 1
+                    b += 64
                 if gl:
-                    if flatLikelihood(
-                            L[marker, i0 + i, 0], L[marker, i0 + i, 1],
-                            L[marker, i0 + i, 2]
-                        ):
-                        ss[i] = 0.0
-                        if aa != NULL:
-                            aa[i] = bb[i] = 0.0
-                        continue
-                    v = clampP(h)
-                    fm_em_gl_ratio(
-                        &L[marker, i0 + i, 0], v, u[i] if h == v else 1.0 - v, &a, &b
+                    fm_em_gl_values(
+                        &L[marker, i0 + off, 0], chunk, ss + off,
+                        aa + off if aa != NULL else NULL,
+                        bb + off if bb != NULL else NULL,
+                        bias + off, w, u + off
                     )
                 else:
-                    d = decodePacked(packedRow(G, rows, marker), i0 + i)
-                    if d == 9:
-                        ss[i] = 0.0
-                        if aa != NULL:
-                            aa[i] = bb[i] = 0.0
-                        continue
-                    inv = 1.0 / (h * u[i])
-                    a, b = d * u[i] * inv, (2.0 - d) * h * inv
-                if aa != NULL:
-                    aa[i], bb[i] = a, b
-                ss[i] = w * (a - b)
-                bias[i] += w * b
+                    fm_em_values(
+                        row, i0 + off, chunk, ss + off,
+                        aa + off if aa != NULL else NULL,
+                        bb + off if bb != NULL else NULL,
+                        bias + off, w, u + off
+                    )
+                for m in range(n_held):
+                    k = held_idx[m]
+                    bias[off + k] = saved_bias[m]
+                    ss[off + k] = 0.0
+                    if aa != NULL:
+                        aa[off + k] = 0.0
+                        bb[off + k] = 0.0
+                off += chunk
 
 
 ### Multiply one simultaneous EM tile without Hessian products
@@ -3461,17 +3760,16 @@ def updateEm(
         uint64_t seed=0, const uintptr_t[::1] rows=None
     ):
     cdef:
-        int M = P.shape[0] if markers is None else markers.shape[0]
-        int N = Q.shape[0], K = Q.shape[1]
-        bint fixed = out is None, sample = sums.shape[1] == N
+        int M = 0, N = 0, K = 0
+        bint fixed = out is None, sample = False, ordered = True
         int tj = 128, ti = 128, off = (1 if fixed else 3) * 128 * 128
-        int nt = min(work.shape[0], omp.omp_get_max_threads(), N)
+        int nt = 0
         int tid = 0, threads = 0, mode = 0, blk = 0, nb = 0, j0 = 0, i0 = 0
-        int blocks = (<Py_ssize_t>M + tj - 1) // tj
+        int blocks = 0
         int jm = 0, ni = 0, beg = 0, end = 0, j = 0, k = 0, t = 0
-        Py_ssize_t pos = 0, qspan = <Py_ssize_t>N * K, span = <Py_ssize_t>N * (K + 1)
-        const u32* ms = <const u32*>NULL if markers is None or M == 0 else &markers[0]
-        const u32* ws = <const u32*>NULL if weights is None or M == 0 else &weights[0]
+        Py_ssize_t pos = 0, qspan = 0, span = 0, panel_rows = 0
+        const u32* ms = NULL
+        const u32* ws = NULL
         const f64* p = NULL
         f64* h = NULL
         f64* ab = NULL
@@ -3483,8 +3781,50 @@ def updateEm(
         f64 beta = 0.0, bval = 0.0
     if _blas.d32 == NULL and _blas.d64 == NULL:
         raise RuntimeError("Create the EM workspace before updating")
-    if nt < 1 or work.shape[1] < off + (1 if fixed else 3) * tj * K + ti:
+    if P is None or Q is None or T is None or work is None or sums is None or qc is None:
         raise ValueError("Invalid EM workspace")
+    M = P.shape[0] if markers is None else markers.shape[0]
+    N = Q.shape[0]
+    if not 1 <= Q.shape[1] <= K_MAX:
+        raise ValueError("Invalid EM workspace")
+    K = <int>Q.shape[1]
+    sample = sums.shape[1] == N
+    nt = min(work.shape[0], omp.omp_get_max_threads(), N)
+    blocks = (<Py_ssize_t>M + tj - 1) // tj
+    qspan = <Py_ssize_t>N * K
+    span = <Py_ssize_t>N * (K + 1)
+    if M > 0 and L is None and G is None and rows is None:
+        raise ValueError("Missing genotype input")
+    if (
+        nt < 1 or P.shape[1] != K or T.shape[0] != N or T.shape[1] != K
+        or qc.shape[0] < N
+        or work.shape[1] < <Py_ssize_t>off + <Py_ssize_t>(1 if fixed else 3) * tj * K + ti
+        or (not fixed and (out.shape[0] != P.shape[0] or out.shape[1] != K))
+        or (sample and sums.shape[0] < 1)
+        or (not sample and (sums.shape[0] < nt or sums.shape[1] < span))
+        or (weights is not None and weights.shape[0] != M)
+    ):
+        raise ValueError("Invalid EM workspace")
+    if M > 0:
+        panel_rows = L.shape[0] if L is not None else packedCount(G, rows)
+        if L is not None:
+            if L.shape[1] < N or L.shape[2] != 3:
+                raise ValueError("Invalid likelihood panel dimensions")
+        elif rows is None and G.shape[1] < (N + 3) // 4:
+            raise ValueError("Packed genotype row width is too small")
+        if markers is None:
+            if panel_rows < M:
+                raise ValueError("Genotype panel is smaller than P")
+        else:
+            for pos in range(M):
+                if <Py_ssize_t>markers[pos] >= P.shape[0] or <Py_ssize_t>markers[pos] >= panel_rows:
+                    raise ValueError("Weighted marker index is outside the panel")
+                if not fixed and pos and markers[pos] <= markers[pos - 1]:
+                    ordered = False
+            if not fixed and not ordered and len(set(markers)) != M:
+                raise ValueError("Weighted marker indices must be unique")
+        ms = <const u32*>NULL if markers is None else &markers[0]
+        ws = <const u32*>NULL if weights is None else &weights[0]
     with nogil, parallel(num_threads=nt):
         mode = fm_blas_serial()
         tid = omp.omp_get_thread_num()

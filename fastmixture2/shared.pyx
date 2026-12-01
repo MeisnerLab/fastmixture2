@@ -8,22 +8,24 @@ __author__ = "Jonas Meisner"
 cimport openmp as omp
 from cpython.unicode cimport Py_UNICODE_ISSPACE, PyUnicode_1BYTE_DATA, PyUnicode_New
 from cython.parallel import parallel, prange
-from libc.math cimport fabs, fmax, log, pow
+from libc.math cimport fabs, fmax, log
 from libc.stddef cimport size_t
 from libc.stdint cimport uint8_t, uint32_t, uint64_t, uintptr_t
 from libc.stdlib cimport calloc, free, malloc
-from libc.string cimport memchr, memcpy
+from libc.string cimport memchr, memcpy, memset
 
 from fastmixture2.math cimport (
     fm_log_batch, fm_log_batch_add, fm_log_batch_finish, fm_log_batch_init,
-    fm_log_init, fm_log_products, fm_packed_batch_push, fm_packed_products,
-    fm_packed_term
+    fm_log_init, fm_log_products, fm_log_values, fm_packed_batch_push,
+    fm_packed_products, fm_packed_term
 )
 from fastmixture2.packed cimport (
     BlasApi, PRO_MAX, PRO_MIN, bindBlas, blasGemm, clampP, decodePacked, dotRow,
-    flatLikelihood, fm_barrier, fm_blas_restore, fm_blas_serial, fm_fix_h_nonfinite,
-    fm_fold_mask_one_f64, fm_isfinite64, fm_nonfinite_tag, fm_nonfinite_value,
-    fm_qnan, fm_simd_init, heldOut, packedCount, packedRow
+    flatLikelihood, fm_any_nonfinite, fm_any_nonfinite_mt, fm_barrier,
+    fm_blas_restore, fm_blas_serial, fm_ctz64, fm_fix_h_nonfinite, fm_fold_base,
+    fm_fold_bounds, fm_fold_mask_one_f64, fm_fold_mask_scored, fm_held_mask64,
+    fm_isfinite64, fm_keep_mask64, fm_nonfinite_mask, fm_nonfinite_tag,
+    fm_nonfinite_value, fm_qnan, fm_simd_init, heldOut, packedCount, packedRow
 )
 
 ctypedef uint8_t u8
@@ -59,8 +61,7 @@ def setThreads(int n):
     omp.omp_set_max_active_levels(1)
 
     # Accelerate has no runtime API for an arbitrary thread cap
-    if n == 1:
-        fm_blas_serial_apple()
+    fm_blas_threads_apple(n)
 
 
 ### Return the active OpenMP thread count
@@ -73,11 +74,32 @@ cdef extern from *:
     #include <math.h>
     #include <stddef.h>
     #include <stdint.h>
+    #include <stdio.h>
+    #include <stdlib.h>
     #include <string.h>
 
-    static inline void fm_blas_serial_apple(void) {
+    // Build exact decimal powers without fast-math pow(10, e) drift
+    static inline void fm_init_decimal_scale(double *out) {
+        char buf[24];
+        for (int e = -308; e <= 308; ++e) {
+            snprintf(buf, sizeof(buf), "1e%d", e);
+            out[e + 308] = strtod(buf, NULL);
+        }
+    }
+
+    static inline void fm_blas_threads_apple(int n) {
         #ifdef __APPLE__
-        if (fm_blas_init()) fm_blas_serial();
+        static int saved = -1;
+        if (!fm_blas_init()) return;
+        if (n == 1) {
+            const int old = fm_blas_ctrl(1, 0);
+            if (saved < 0 && old >= 0) saved = old;
+        } else if (saved >= 0) {
+            (void)fm_blas_ctrl(2, saved);
+            saved = -1;
+        }
+        #else
+        (void)n;
         #endif
     }
 
@@ -156,11 +178,24 @@ cdef extern from *:
         #if defined(__clang__)
         #pragma float_control(precise, on)
         #endif
-        #if defined(__INTEL_COMPILER) || defined(__NVCOMPILER)
-        const volatile double scale = 10000000000.0;
-        #else
-        const double scale = 10000000000.0;
-        #endif
+        static const double pow10[16] = {
+            1.0,
+            10.0,
+            100.0,
+            1000.0,
+            10000.0,
+            100000.0,
+            1000000.0,
+            10000000.0,
+            100000000.0,
+            1000000000.0,
+            10000000000.0,
+            100000000000.0,
+            1000000000000.0,
+            10000000000000.0,
+            100000000000000.0,
+            1000000000000000.0,
+        };
         if (info) {
             for (int j = 0; j < 3; ++j) {
                 while (p < e && fm_projection_space(*p)) ++p;
@@ -172,20 +207,318 @@ cdef extern from *:
         }
         for (size_t j = 0; j < k; ++j) {
             while (p < e && fm_projection_space(*p)) ++p;
-            if (e - p < 12 || (p[0] != '0' && p[0] != '1') || p[1] != '.') return 1;
-            uint64_t n = 0;
-            for (int i = 2; i < 12; ++i) {
-                unsigned int d = (unsigned int)p[i] - '0';
-                if (d > 9) return 1;
-                n = 10 * n + d;
+            if (p == e || (p[0] != '0' && p[0] != '1')) return 1;
+            const uint8_t head = *p++;
+            if (p < e && *p == '.') {
+                ++p;
+                uint64_t n = 0;
+                int nd = 0;
+                while (p < e) {
+                    const unsigned int d = (unsigned int)(*p) - '0';
+                    if (d > 9) break;
+                    if (nd == 15) return 1;
+                    n = 10 * n + d;
+                    ++nd;
+                    ++p;
+                }
+                if (nd == 0) return 1;
+                if (head == '1') {
+                    if (n != 0) return 1;
+                    out[j] = 1.0;
+                } else {
+                    #if defined(__INTEL_COMPILER) || defined(__NVCOMPILER)
+                    const volatile double scale = pow10[nd];
+                    #else
+                    const double scale = pow10[nd];
+                    #endif
+                    out[j] = (double)n / scale;
+                }
+            } else {
+                out[j] = head == '1' ? 1.0 : 0.0;
             }
-            if (p[0] == '1' && n != 0) return 1;
-            out[j] = p[0] == '1' ? 1.0 : (double)n / scale;
-            p += 12;
-            if (j + 1 < k && (p == e || !fm_projection_space(*p))) return 1;
+            if (j + 1 < k) {
+                if (p == e || !fm_projection_space(*p)) return 1;
+            } else if (p < e && !fm_projection_space(*p) && (info || *p != '#')) {
+                return 1;
+            }
         }
         while (p < e && fm_projection_space(*p)) ++p;
         return p != e && (info || *p != '#');
+    }
+
+    static inline int fm_ascii_space(uint8_t c) {
+        return c == 32 || (c >= 9 && c <= 13);
+    }
+
+    static inline uint8_t fm_upper_ascii(uint8_t c) {
+        return (c >= 'a' && c <= 'z') ? (uint8_t)(c - 32) : c;
+    }
+
+    static inline uint8_t fm_comp_base(uint8_t c) {
+        switch (c) {
+            case 'A': return 'T';
+            case 'T': return 'A';
+            case 'C': return 'G';
+            case 'G': return 'C';
+            default: return 0;
+        }
+    }
+
+    static inline int fm_eq_ci(
+            const uint8_t *a, size_t la, const uint8_t *b, size_t lb) {
+        if (la != lb) return 0;
+        for (size_t i = 0; i < la; ++i) {
+            if (fm_upper_ascii(a[i]) != fm_upper_ascii(b[i])) return 0;
+        }
+        return 1;
+    }
+
+    // Match one projection row against target variant tokens
+    static inline int fm_align_projection_tokens(
+            const uint8_t *pb, const uint8_t *pe,
+            const uint8_t *ts, size_t lts,
+            const uint8_t *t1, size_t lt1,
+            const uint8_t *t2, size_t lt2,
+            int allow_ambig) {
+        const uint8_t *p = pb;
+        const uint8_t *tok[3];
+        size_t len[3];
+        for (int j = 0; j < 3; ++j) {
+            while (p < pe && fm_projection_space(*p)) ++p;
+            if (p == pe) return -1;
+            tok[j] = p;
+            while (p < pe && !fm_projection_space(*p)) {
+                if (*p < 32 || *p >= 127) return -1;
+                ++p;
+            }
+            len[j] = (size_t)(p - tok[j]);
+        }
+        while (p < pe && fm_projection_space(*p)) ++p;
+        if (p == pe) return -1;
+        if (len[0] != lts || memcmp(tok[0], ts, lts) != 0) return -1;
+        if (lt1 == 0 || lt2 == 0) return -1;
+        const uint8_t ut1 = lt1 == 1 ? fm_upper_ascii(t1[0]) : 0;
+        const uint8_t ut2 = lt2 == 1 ? fm_upper_ascii(t2[0]) : 0;
+        const uint8_t ct1 = lt1 == 1 ? fm_comp_base(ut1) : 0;
+        const int ambig = (ct1 != 0 && ct1 == ut2);
+        const uint8_t cp1 = len[1] == 1 ? fm_comp_base(fm_upper_ascii(tok[1][0])) : 0;
+        const uint8_t cp2 = len[2] == 1 ? fm_comp_base(fm_upper_ascii(tok[2][0])) : 0;
+        int flip = -1;
+        if (fm_eq_ci(tok[1], len[1], t1, lt1) && fm_eq_ci(tok[2], len[2], t2, lt2)) {
+            flip = 0;
+        } else if (fm_eq_ci(tok[1], len[1], t2, lt2) && fm_eq_ci(tok[2], len[2], t1, lt1)) {
+            flip = 1;
+        } else if (cp1 != 0 && cp2 != 0 && cp1 == ut1 && cp2 == ut2) {
+            flip = 0;
+        } else if (cp1 != 0 && cp2 != 0 && cp1 == ut2 && cp2 == ut1) {
+            flip = 1;
+        } else {
+            return -1;
+        }
+        if (ambig && !allow_ambig) return -1;
+        return (ambig << 1) | flip;
+    }
+
+    // Match one projection row against a raw BIM or meta row
+    static inline int fm_align_projection_line(
+            const uint8_t *pb, const uint8_t *pe,
+            const uint8_t *rb, const uint8_t *re,
+            int bim, int allow_ambig) {
+        const uint8_t *r = rb;
+        const uint8_t *rtok[6];
+        size_t rlen[6];
+        const int need = bim ? 6 : 3;
+        for (int j = 0; j < need; ++j) {
+            while (r < re && fm_ascii_space(*r)) ++r;
+            if (r == re) return -1;
+            rtok[j] = r;
+            while (r < re && !fm_ascii_space(*r)) {
+                if (*r < 32 || *r >= 127) return -1;
+                ++r;
+            }
+            rlen[j] = (size_t)(r - rtok[j]);
+        }
+        if (!bim) {
+            while (r < re && fm_ascii_space(*r)) ++r;
+            if (r != re) return -1;
+            return fm_align_projection_tokens(
+                pb, pe, rtok[0], rlen[0], rtok[1], rlen[1], rtok[2], rlen[2], allow_ambig);
+        }
+        return fm_align_projection_tokens(
+            pb, pe, rtok[1], rlen[1], rtok[4], rlen[4], rtok[5], rlen[5], allow_ambig);
+    }
+
+    typedef struct {
+        uint32_t off[3];
+        uint32_t len[3];
+        size_t prefix;
+    } fm_meta_span;
+
+    // Parse raw FAM (0), BIM (1), or Beagle metadata (2) token spans
+    static inline int fm_parse_meta_line(
+            const uint8_t *rb, const uint8_t *re, int mode, fm_meta_span *out) {
+        if ((size_t)(re - rb) > UINT32_MAX) return -1;
+        const uint8_t *r = rb;
+        const uint8_t *tok[6];
+        uint32_t len[6];
+        const int need = mode == 0 ? 2 : (mode == 1 ? 6 : 3);
+        for (int j = 0; j < need; ++j) {
+            while (r < re && fm_ascii_space(*r)) ++r;
+            if (r == re) return -1;
+            tok[j] = r;
+            while (r < re && !fm_ascii_space(*r)) {
+                if (*r < 33 || *r > 126) return -1;
+                ++r;
+            }
+            len[j] = (uint32_t)(r - tok[j]);
+        }
+        if (mode == 2) {
+            while (r < re && fm_ascii_space(*r)) ++r;
+            if (r != re) return -1;
+        }
+        if (mode == 0) {
+            out->off[0] = (uint32_t)(tok[0] - rb);
+            out->len[0] = len[0];
+            out->off[1] = (uint32_t)(tok[1] - rb);
+            out->len[1] = len[1];
+            out->off[2] = 0;
+            out->len[2] = 0;
+            out->prefix = (size_t)len[0] + (size_t)len[1] + 2;
+        } else if (mode == 1) {
+            out->off[0] = (uint32_t)(tok[1] - rb);
+            out->len[0] = len[1];
+            out->off[1] = (uint32_t)(tok[4] - rb);
+            out->len[1] = len[4];
+            out->off[2] = (uint32_t)(tok[5] - rb);
+            out->len[2] = len[5];
+            out->prefix = (size_t)len[1] + (size_t)len[4] + (size_t)len[5] + 3;
+        } else {
+            out->off[0] = (uint32_t)(tok[0] - rb);
+            out->len[0] = len[0];
+            out->off[1] = (uint32_t)(tok[1] - rb);
+            out->len[1] = len[1];
+            out->off[2] = (uint32_t)(tok[2] - rb);
+            out->len[2] = len[2];
+            out->prefix = (size_t)len[0] + (size_t)len[1] + (size_t)len[2] + 3;
+        }
+        return 0;
+    }
+
+    // Emit one annotated metadata prefix followed by tab-separated fixed values
+    static inline void fm_write_annotated_row(
+            const uint8_t *rb, const fm_meta_span *sp, const double *x,
+            uint8_t *dst, size_t k, int mode) {
+        memcpy(dst, rb + sp->off[0], sp->len[0]);
+        dst += sp->len[0];
+        *dst++ = 9;
+        if (mode == 1) {
+            const uint8_t *s1 = rb + sp->off[1];
+            for (uint32_t j = 0; j < sp->len[1]; ++j) dst[j] = fm_upper_ascii(s1[j]);
+            dst += sp->len[1];
+            *dst++ = 9;
+            const uint8_t *s2 = rb + sp->off[2];
+            for (uint32_t j = 0; j < sp->len[2]; ++j) dst[j] = fm_upper_ascii(s2[j]);
+            dst += sp->len[2];
+            *dst++ = 9;
+        } else {
+            memcpy(dst, rb + sp->off[1], sp->len[1]);
+            dst += sp->len[1];
+            *dst++ = 9;
+            if (mode == 2) {
+                memcpy(dst, rb + sp->off[2], sp->len[2]);
+                dst += sp->len[2];
+                *dst++ = 9;
+            }
+        }
+        fm_fixed_row(x, dst, k, 9);
+    }
+
+    #if FM_AVX512 || FM_AVX2
+    static inline int fm_popcnt32(unsigned int x) {
+    #if defined(__GNUC__) || defined(__clang__)
+        return __builtin_popcount(x);
+    #else
+        int c = 0;
+        while (x) { x &= x - 1; ++c; }
+        return c;
+    #endif
+    }
+    #endif
+
+    #if FM_AVX512
+    static FM_TARGET_AVX512 uint64_t fm_gl_info_avx512(
+            const float *gl, ptrdiff_t n, ptrdiff_t *done) {
+        ptrdiff_t i = 0;
+        uint64_t count = 0;
+        for (; i + 16 <= n; i += 16) {
+            __m512 l0, l1, l2;
+            FM_GL_LOAD16(gl + 3 * i, l0, l1, l2);
+            const unsigned int keep = (unsigned int)(uint16_t)~(
+                _mm512_cmp_ps_mask(l0, l1, _CMP_EQ_OQ)
+                & _mm512_cmp_ps_mask(l1, l2, _CMP_EQ_OQ));
+            count += (uint64_t)fm_popcnt32(keep);
+        }
+        *done = i;
+        return count;
+    }
+    #endif
+
+    #if FM_AVX2
+    static FM_TARGET_AVX2 uint64_t fm_gl_info_avx2(
+            const float *gl, ptrdiff_t n, ptrdiff_t *done) {
+        ptrdiff_t i = 0;
+        uint64_t count = 0;
+        for (; i + 8 <= n; i += 8) {
+            __m256 l0, l1, l2;
+            FM_GL_LOAD8(gl + 3 * i, l0, l1, l2);
+            const __m256 flat = _mm256_and_ps(
+                _mm256_cmp_ps(l0, l1, _CMP_EQ_OQ),
+                _mm256_cmp_ps(l1, l2, _CMP_EQ_OQ));
+            const unsigned int keep = (unsigned int)(~_mm256_movemask_ps(flat) & 0xff);
+            count += (uint64_t)fm_popcnt32(keep);
+        }
+        *done = i;
+        return count;
+    }
+    #endif
+
+    #if FM_NEON
+    static inline uint64_t fm_gl_info_neon(const float *gl, ptrdiff_t n, ptrdiff_t *done) {
+        ptrdiff_t i = 0;
+        uint64_t count = 0;
+        const uint32x4_t one = vdupq_n_u32(1);
+        for (; i + 4 <= n; i += 4) {
+            const float32x4x3_t g = vld3q_f32(gl + 3 * i);
+            const uint32x4_t flat = vandq_u32(
+                vceqq_f32(g.val[0], g.val[1]), vceqq_f32(g.val[1], g.val[2]));
+            count += (uint64_t)vaddvq_u32(vbicq_u32(one, flat));
+        }
+        *done = i;
+        return count;
+    }
+    #endif
+
+    // Count non-flat genotype-likelihood triplets across SIMD tiers
+    static inline uint64_t fm_gl_informative_count(const float *gl, ptrdiff_t n) {
+        ptrdiff_t i = 0;
+        uint64_t count = 0;
+        #if FM_AVX512
+        if (fm_avx512 && n >= 16) count = fm_gl_info_avx512(gl, n, &i);
+        #endif
+        #if FM_AVX2
+        if (fm_avx2 && i + 8 <= n) {
+            ptrdiff_t d = 0;
+            count += fm_gl_info_avx2(gl + 3 * i, n - i, &d);
+            i += d;
+        }
+        #elif FM_NEON
+        if (n >= 4) count = fm_gl_info_neon(gl, n, &i);
+        #endif
+        for (; i < n; ++i) {
+            const float a = gl[3 * i], b = gl[3 * i + 1], c = gl[3 * i + 2];
+            if (!(a == b && b == c)) ++count;
+        }
+        return count;
     }
 
     // Sum packed calls with byte lookup tables
@@ -242,17 +575,9 @@ cdef extern from *:
                 if (missing) {
                     uint64_t mm = ~(uint64_t)_mm512_cmpeq_epi8_mask(w, eight);
                     while (mm) {
-                        #if defined(__GNUC__) || defined(__clang__)
-                        const int k = __builtin_ctzll(mm);
+                        const int k = fm_ctz64(mm);
                         mm &= mm - 1;
                         fm_freq_miss_byte(row[b + k], missing, miss, b + k);
-                        #else
-                        for (int k = 0; k < 64; ++k) {
-                            if (mm & (UINT64_C(1) << k))
-                                fm_freq_miss_byte(row[b + k], missing, miss, b + k);
-                        }
-                        break;
-                        #endif
                     }
                 }
             }
@@ -299,17 +624,9 @@ cdef extern from *:
                 if (missing) {
                     uint32_t mm = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(w, eight));
                     while (mm) {
-                        #if defined(__GNUC__) || defined(__clang__)
-                        const int k = __builtin_ctz(mm);
+                        const int k = fm_ctz32(mm);
                         mm &= mm - 1;
                         fm_freq_miss_byte(row[b + k], missing, miss, b + k);
-                        #else
-                        for (int k = 0; k < 32; ++k) {
-                            if (mm & (UINT32_C(1) << k))
-                                fm_freq_miss_byte(row[b + k], missing, miss, b + k);
-                        }
-                        break;
-                        #endif
                     }
                 }
             }
@@ -788,10 +1105,12 @@ cdef extern from *:
             } else if (fm_isfinite64(h[i])) {
                 const double p = fmax(1e-5, fmin(h[i], 1.0 - 1e-5));
                 const double u = 1.0 - p;
-                h[i] = fmax(l0 * u * u + 2.0 * (double)f1 * p * u + (double)f2 * p * p, 1e-300);
+                const double val = l0 * u * u + 2.0 * (double)f1 * p * u + (double)f2 * p * p;
+                const int tag = fm_nonfinite_tag(val);
+                h[i] = (tag & 4) ? fm_qnan()
+                    : (tag == 2 ? val : (tag == 1 ? 1e-300 : fmax(val, 1e-300)));
             } else {
-                const uint64_t qnan = 0x7ff8000000000000ULL;
-                memcpy(&h[i], &qnan, sizeof(double));
+                h[i] = fm_qnan();
             }
         }
     }
@@ -957,11 +1276,7 @@ cdef extern from *:
         }                                                                               \
         acc[0] = a00; acc[9] = b0;
 
-    #define FM_ZAL_SLICE_2(U, V, J, BEG, END, WT_DECL, WT_MUL, STEP)                    \
-        const float *__restrict u0 = (U), *__restrict u1 = (U) + (J);                   \
-        const float *__restrict v0 = (V), *__restrict v1 = (V) + (J);                   \
-        double a00 = acc[0], a01 = acc[1], a10 = acc[3], a11 = acc[4];                  \
-        double b0 = acc[9], b1 = acc[10];                                               \
+    #define FM_ZAL_LOOP_2(BEG, END, WT_DECL, WT_MUL, STEP, REF)                         \
         for (size_t m = (BEG); m < (END); ++m) {                                        \
             WT_DECL                                                                     \
             for (size_t c = 0; c < (STEP); ++c) {                                       \
@@ -969,15 +1284,42 @@ cdef extern from *:
                 const double x0 = (double)u0[j], x1 = (double)u1[j];                    \
                 const double d0 = (double)(u0[j] - v0[j]);                              \
                 const double d1 = (double)(u1[j] - v1[j]);                              \
-                const double ref = sel == 0 ? x0 : x1;                                  \
                 const double w0 = WT_MUL x0, w1 = WT_MUL x1;                            \
-                b0 -= w0 * ref; b1 -= w1 * ref;                                         \
+                b0 -= w0 * (REF); b1 -= w1 * (REF);                                     \
                 a00 += w0 * d0; a01 += w0 * d1;                                         \
                 a10 += w1 * d0; a11 += w1 * d1;                                         \
             }                                                                           \
+        }
+
+    #define FM_ZAL_SLICE_2(U, V, J, BEG, END, WT_DECL, WT_MUL, STEP)                    \
+        const float *__restrict u0 = (U), *__restrict u1 = (U) + (J);                   \
+        const float *__restrict v0 = (V), *__restrict v1 = (V) + (J);                   \
+        double a00 = acc[0], a01 = acc[1], a10 = acc[3], a11 = acc[4];                  \
+        double b0 = acc[9], b1 = acc[10];                                               \
+        if (sel == 0) {                                                                 \
+            FM_ZAL_LOOP_2(BEG, END, WT_DECL, WT_MUL, STEP, x0)                          \
+        } else {                                                                        \
+            FM_ZAL_LOOP_2(BEG, END, WT_DECL, WT_MUL, STEP, x1)                          \
         }                                                                               \
         acc[0] = a00; acc[1] = a01; acc[3] = a10; acc[4] = a11;                         \
         acc[9] = b0; acc[10] = b1;
+
+    #define FM_ZAL_LOOP_3(BEG, END, WT_DECL, WT_MUL, STEP, REF)                         \
+        for (size_t m = (BEG); m < (END); ++m) {                                        \
+            WT_DECL                                                                     \
+            for (size_t c = 0; c < (STEP); ++c) {                                       \
+                const size_t j = m * (STEP) + c;                                        \
+                const double x0 = (double)u0[j], x1 = (double)u1[j], x2 = (double)u2[j]; \
+                const double d0 = (double)(u0[j] - v0[j]);                              \
+                const double d1 = (double)(u1[j] - v1[j]);                              \
+                const double d2 = (double)(u2[j] - v2[j]);                              \
+                const double w0 = WT_MUL x0, w1 = WT_MUL x1, w2 = WT_MUL x2;            \
+                b0 -= w0 * (REF); b1 -= w1 * (REF); b2 -= w2 * (REF);                   \
+                a00 += w0 * d0; a01 += w0 * d1; a02 += w0 * d2;                         \
+                a10 += w1 * d0; a11 += w1 * d1; a12 += w1 * d2;                         \
+                a20 += w2 * d0; a21 += w2 * d1; a22 += w2 * d2;                         \
+            }                                                                           \
+        }
 
     #define FM_ZAL_SLICE_3(U, V, J, BEG, END, WT_DECL, WT_MUL, STEP)                    \
         const float *__restrict u0 = (U), *__restrict u1 = (U) + (J);                   \
@@ -988,21 +1330,12 @@ cdef extern from *:
         double a10 = acc[3], a11 = acc[4], a12 = acc[5];                                \
         double a20 = acc[6], a21 = acc[7], a22 = acc[8];                                \
         double b0 = acc[9], b1 = acc[10], b2 = acc[11];                                 \
-        for (size_t m = (BEG); m < (END); ++m) {                                        \
-            WT_DECL                                                                     \
-            for (size_t c = 0; c < (STEP); ++c) {                                       \
-                const size_t j = m * (STEP) + c;                                        \
-                const double x0 = (double)u0[j], x1 = (double)u1[j], x2 = (double)u2[j]; \
-                const double d0 = (double)(u0[j] - v0[j]);                              \
-                const double d1 = (double)(u1[j] - v1[j]);                              \
-                const double d2 = (double)(u2[j] - v2[j]);                              \
-                const double ref = sel == 0 ? x0 : sel == 1 ? x1 : x2;                  \
-                const double w0 = WT_MUL x0, w1 = WT_MUL x1, w2 = WT_MUL x2;            \
-                b0 -= w0 * ref; b1 -= w1 * ref; b2 -= w2 * ref;                         \
-                a00 += w0 * d0; a01 += w0 * d1; a02 += w0 * d2;                         \
-                a10 += w1 * d0; a11 += w1 * d1; a12 += w1 * d2;                         \
-                a20 += w2 * d0; a21 += w2 * d1; a22 += w2 * d2;                         \
-            }                                                                           \
+        if (sel == 0) {                                                                 \
+            FM_ZAL_LOOP_3(BEG, END, WT_DECL, WT_MUL, STEP, x0)                          \
+        } else if (sel == 1) {                                                          \
+            FM_ZAL_LOOP_3(BEG, END, WT_DECL, WT_MUL, STEP, x1)                          \
+        } else {                                                                        \
+            FM_ZAL_LOOP_3(BEG, END, WT_DECL, WT_MUL, STEP, x2)                          \
         }                                                                               \
         acc[0] = a00; acc[1] = a01; acc[2] = a02;                                       \
         acc[3] = a10; acc[4] = a11; acc[5] = a12;                                       \
@@ -1046,7 +1379,9 @@ cdef extern from *:
     FM_INSTANTIATE_X86_FMA(FM_DEFINE_ZAL_SET)
     #undef FM_DEFINE_ZAL_SET
     #undef FM_ZAL_SLICE_1
+    #undef FM_ZAL_LOOP_2
     #undef FM_ZAL_SLICE_2
+    #undef FM_ZAL_LOOP_3
     #undef FM_ZAL_SLICE_3
 
     static inline void fm_zal_span(size_t n, size_t tid, size_t nt, size_t *beg, size_t *end) {
@@ -1065,7 +1400,9 @@ cdef extern from *:
         double a20 = 0.0, a21 = 0.0, a22 = 0.0;
         double b0 = 0.0, b1 = 0.0, b2 = 0.0;
         const size_t np = weights != NULL ? jp / K : jp;
+        #ifdef _OPENMP
         #pragma omp parallel reduction(+:a00,a01,a02,a10,a11,a12,a20,a21,a22,b0,b1,b2)
+        #endif
         {
             #ifdef _OPENMP
             const size_t tid = (size_t)omp_get_thread_num();
@@ -1116,13 +1453,29 @@ cdef extern from *:
     void fm_fixed_row(const f64*, u8*, size_t, u8) noexcept nogil
     int fm_projection_space(u8) noexcept nogil
     int fm_projection_row(const u8*, const u8*, f64*, size_t, int) noexcept nogil
+    int fm_align_projection_tokens(
+        const u8*, const u8*, const u8*, size_t, const u8*, size_t, const u8*, size_t, int
+    ) noexcept nogil
+    int fm_align_projection_line(
+        const u8*, const u8*, const u8*, const u8*, int, int
+    ) noexcept nogil
+    ctypedef struct fm_meta_span:
+        uint32_t[3] off
+        uint32_t[3] len
+        size_t prefix
+    int fm_parse_meta_line(const u8*, const u8*, int, fm_meta_span*) noexcept nogil
+    void fm_write_annotated_row(
+        const u8*, const fm_meta_span*, const f64*, u8*, size_t, int
+    ) noexcept nogil
+    uint64_t fm_gl_informative_count(const f32*, Py_ssize_t) noexcept nogil
     Py_ssize_t fm_freq(
         const u8*, u32*, const u8*, Py_ssize_t, uint64_t*, uint64_t*
     ) noexcept nogil
     void fm_touch_packed(const u8*, Py_ssize_t, Py_ssize_t) noexcept nogil
     int fm_likelihood_triplet_valid(f32, f32, f32, int) noexcept nogil
     void fm_store_likelihood(f32*, f32) noexcept nogil
-    void fm_blas_serial_apple() noexcept nogil
+    void fm_init_decimal_scale(f64*) noexcept nogil
+    void fm_blas_threads_apple(int) noexcept nogil
     void fm_h_row(const f64*, const f64*, f64*, size_t, size_t) noexcept nogil
     int fm_call_factors(const u8*, size_t, size_t, const f64*, f64*) noexcept nogil
     void fm_gl_factors(const f32*, size_t, f64*) noexcept nogil
@@ -1151,9 +1504,7 @@ del _b, _i, _c
 
 # Cache decimal scales once for scientific-notation likelihoods
 cdef f64[617] _DECIMAL_SCALE
-for _exp in range(-308, 309):
-    _DECIMAL_SCALE[_exp + 308] = pow(10.0, <f64>_exp)
-del _exp
+fm_init_decimal_scale(_DECIMAL_SCALE)
 
 cdef const f64 DEV_MIN = 1e-10
 
@@ -1166,6 +1517,12 @@ cdef const size_t SHARED_SCRATCH_BYTES = 536_870_912
 cdef int _memoryError() except -1 nogil:
     with gil:
         raise MemoryError("Unable to allocate shared kernel workspace")
+
+
+### Raise a native input validation error
+cdef int _valueError(const char* msg) except -1 nogil:
+    with gil:
+        raise ValueError(msg.decode("ascii"))
 
 
 ### Check thread workspace size without overflow
@@ -1262,19 +1619,66 @@ cdef inline f32 _packedFrequencyFold(
     cdef:
         u8[4] recode = [2, 9, 1, 0]
         u8 byte, geno
-        Py_ssize_t i = 0, k, end
+        Py_ssize_t off = 0, i, blk_end
+        int step
+        uint64_t lo = 0, span = 0, base0, keep
         uint64_t count = 0
         uint64_t alleles = 0
-    while i < N:
-        byte = row[i >> 2]
-        end = min(i + 4, N)
-        for k in range(i, end):
-            geno = recode[byte & 3]
-            if geno != 9 and not heldOut(marker, k, N, fold, folds, seed):
-                count += geno
-                alleles += 2
-            byte >>= 2
-        i = end
+        bint has_fold = (
+            fold >= 0
+            and folds > 0
+            and fm_fold_bounds(<uint64_t>fold, <uint64_t>folds, &lo, &span) != 0
+        )
+    base0 = fm_fold_base(<uint64_t>marker, 0, <uint64_t>N, seed)
+    while off < N:
+        step = <int>min(<Py_ssize_t>64, N - off)
+        if has_fold:
+            keep = fm_keep_mask64(base0 + <uint64_t>off, step, lo, span)
+        else:
+            keep = ~(<uint64_t>0) if step == 64 else ((<uint64_t>1 << step) - 1)
+        blk_end = off + step
+        i = off
+        while i + 4 <= blk_end:
+            if (keep & 15) == 15:
+                byte = row[i >> 2]
+                count += _PACKED_SUM[byte]
+                alleles += _PACKED_ALLELES[byte]
+            elif (keep & 15) != 0:
+                byte = row[i >> 2]
+                if keep & 1:
+                    geno = recode[byte & 3]
+                    if geno != 9:
+                        count += geno
+                        alleles += 2
+                if keep & 2:
+                    geno = recode[(byte >> 2) & 3]
+                    if geno != 9:
+                        count += geno
+                        alleles += 2
+                if keep & 4:
+                    geno = recode[(byte >> 4) & 3]
+                    if geno != 9:
+                        count += geno
+                        alleles += 2
+                if keep & 8:
+                    geno = recode[byte >> 6]
+                    if geno != 9:
+                        count += geno
+                        alleles += 2
+            keep >>= 4
+            i += 4
+        if i < blk_end:
+            byte = row[i >> 2]
+            while i < blk_end:
+                if keep & 1:
+                    geno = recode[byte & 3]
+                    if geno != 9:
+                        count += geno
+                        alleles += 2
+                byte >>= 2
+                keep >>= 1
+                i += 1
+        off = blk_end
     return <f32>(<f64>count / <f64>alleles) if alleles > 0 else empty
 
 
@@ -1346,7 +1750,7 @@ cdef inline void _begQ(f64* q, const u8 y, const Py_ssize_t K) noexcept nogil:
 
 ### Score grouped binomial probabilities from exact native frequencies
 cdef inline f64 _packedVector(
-        const u8* row, f64* h, f64* a, f64* v,
+        const u8* row, f64* h, f64* v,
         const Py_ssize_t n, const bint missing
     ) noexcept nogil:
     cdef int bad = fm_call_factors(row, 0, n, h, v)
@@ -1357,22 +1761,19 @@ cdef inline f64 _packedVector(
 
 ### Score grouped probabilities outside the held-out fold
 cdef inline f64 _packedVectorFoldRange(
-        const u8* row, f64* h, f64* a, f64* v,
+        const u8* row, f64* h, u8* mask, f64* v,
         const Py_ssize_t marker,
         const Py_ssize_t n0, const Py_ssize_t n,
         const Py_ssize_t N, const Py_ssize_t fold,
         const Py_ssize_t folds, const uint64_t seed
     ) noexcept nogil:
-    cdef:
-        Py_ssize_t i
-        u8* mask = <u8*>a
     if fm_call_factors(row, n0, n, h, v) & 2:
         return _packedLikelihoodFoldRange(row, h, marker, n0, n, N, fold, folds, seed)
 
-    for i in range(n):
-        mask[i] = heldOut(marker, n0 + i, N, fold, folds, seed)
-        if mask[i]:
-            v[i] = 1.0
+    fm_fold_mask_scored(
+        mask, v, NULL, NULL, n, <uint64_t>marker, <uint64_t>n0, <uint64_t>N,
+        <uint64_t>fold, <uint64_t>folds, seed
+    )
     return fm_packed_products(row, n0, h, v, n, mask)
 
 
@@ -1406,7 +1807,7 @@ cdef inline f64 _packedLikelihoodFoldRange(
 
 ### Score one packed sample span with optional clamping and fold masking
 cdef inline f64 _scorePackedSpan(
-        const u8* row, f64* h, f64* a, f64* c,
+        const u8* row, f64* h, u8* mask, f64* c,
         const Py_ssize_t marker, const Py_ssize_t i0, const Py_ssize_t n,
         const Py_ssize_t N, const bint vec, const bint missing, const bint clamp,
         const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
@@ -1416,12 +1817,12 @@ cdef inline f64 _scorePackedSpan(
         for i in range(n):
             if fm_isfinite64(h[i]):
                 h[i] = clampP(h[i])
-    if fold >= 0:
+    if fold >= 0 and folds > 0:
         if vec:
-            return _packedVectorFoldRange(row, h, a, c, marker, i0, n, N, fold, folds, seed)
+            return _packedVectorFoldRange(row, h, mask, c, marker, i0, n, N, fold, folds, seed)
         return _packedLikelihoodFoldRange(row, h, marker, i0, n, N, fold, folds, seed)
     if vec:
-        return _packedVector(&row[i0 >> 2], h, a, c, n, missing)
+        return _packedVector(&row[i0 >> 2], h, c, n, missing)
     return _packedLikelihood(&row[i0 >> 2], h, n, missing)
 
 
@@ -1433,7 +1834,7 @@ cdef inline f64 _scoreLikelihoodSpan(
         const Py_ssize_t folds, const uint64_t seed
     ) noexcept nogil:
     fm_gl_factors(gl, n, h)
-    if fold >= 0:
+    if fold >= 0 and folds > 0:
         fm_fold_mask_one_f64(
             h, n, <uint64_t>marker, <uint64_t>i0, <uint64_t>N,
             <uint64_t>fold, <uint64_t>folds, seed
@@ -1444,33 +1845,34 @@ cdef inline f64 _scoreLikelihoodSpan(
 ### Evaluate packed likelihood in sample blocks
 cdef inline f64 _packedLoglikeBlocked(
         const u8* row, const f64* Q, const f64* p,
-        f64* h, f64* log_h, f64* log_c,
+        f64* h, u8* mask, f64* log_c,
         const Py_ssize_t marker, const Py_ssize_t N,
         const Py_ssize_t K, const Py_ssize_t blk,
         const bint vec, const bint missing, const bint clamp,
-        const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
+        const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed,
+        bint q_bad
     ) noexcept nogil:
     cdef:
         Py_ssize_t beg = 0, n
         f64 res = 0.0, val
-        int tag, n_nan = 0, n_ninf = 0, n_pinf = 0
+        int tag, nf = 0
+        bint check = q_bad or fm_any_nonfinite(p, <size_t>K) != 0
     while beg < N:
         n = min(blk, N - beg)
         fm_h_row(&Q[beg * K], p, h, n, K)
-        fm_fix_h_nonfinite(p, &Q[beg * K], h, 1, <int>n, <int>K)
+        if check:
+            fm_fix_h_nonfinite(p, &Q[beg * K], h, 1, <int>n, <int>K)
         val = _scorePackedSpan(
-            row, h, log_h, log_c, marker, beg, n, N, vec, missing, clamp, fold, folds, seed
+            row, h, mask, log_c, marker, beg, n, N, vec, missing, clamp, fold, folds, seed
         )
         tag = fm_nonfinite_tag(val)
         if tag:
-            n_nan += (tag >> 2) & 1
-            n_ninf += tag & 1
-            n_pinf += (tag >> 1) & 1
+            nf |= tag
         else:
             res += val
         beg += blk
-    if n_nan or n_ninf or n_pinf:
-        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
+    if nf:
+        return fm_nonfinite_mask(nf)
     return res
 
 
@@ -1482,17 +1884,66 @@ cdef inline void _countPackedRowFoldMissing(
         const uint64_t seed
     ) noexcept nogil:
     cdef:
-        u8[4] recode = [2, 9, 1, 0]
-        u8 byte
-        Py_ssize_t i = 0, k, end
-    while i < N:
-        byte = row[i >> 2]
-        end = min(i + 4, N)
-        for k in range(i, end):
-            if recode[byte & 3] == 9 or heldOut(marker, k, N, fold, folds, seed):
-                missing[k] += 1
-            byte >>= 2
-        i = end
+        u8 m4
+        Py_ssize_t off = 0, i, blk_end
+        int step
+        uint64_t lo = 0, span = 0, base0, held
+        bint has_fold = (
+            fold >= 0
+            and folds > 0
+            and fm_fold_bounds(<uint64_t>fold, <uint64_t>folds, &lo, &span) != 0
+        )
+    base0 = fm_fold_base(<uint64_t>marker, 0, <uint64_t>N, seed)
+    while off < N:
+        step = <int>min(<Py_ssize_t>64, N - off)
+        held = fm_held_mask64(base0 + <uint64_t>off, step, lo, span) if has_fold else 0
+        blk_end = off + step
+        i = off
+        while i + 4 <= blk_end:
+            m4 = _PACKED_MISS[row[i >> 2]] | (<u8>held & 15)
+            if m4:
+                if m4 & 1:
+                    missing[i] += 1
+                if m4 & 2:
+                    missing[i + 1] += 1
+                if m4 & 4:
+                    missing[i + 2] += 1
+                if m4 & 8:
+                    missing[i + 3] += 1
+            held >>= 4
+            i += 4
+        if i < blk_end:
+            m4 = _PACKED_MISS[row[i >> 2]] | (<u8>held & 15)
+            while i < blk_end:
+                if m4 & 1:
+                    missing[i] += 1
+                m4 >>= 1
+                i += 1
+        off = blk_end
+
+
+### Check whether two byte ranges overlap in memory
+cdef inline bint _rangesOverlap(
+        const uintptr_t a, const size_t na, const uintptr_t b, const size_t nb
+    ) noexcept nogil:
+    return na > 0 and nb > 0 and a < b + nb and b < a + na
+
+
+### Allocate reusable thread-private inspection scratch across chunked scans
+def inspectScratch(Py_ssize_t N, bint likelihood=False):
+    import numpy as np
+
+    if N <= 0 or (<uint64_t>N) > (<uint64_t>1 << 60):
+        return None
+    cdef:
+        Py_ssize_t stride = (N + 15) & ~15 if likelihood else (N + 31) & ~31
+        size_t item = sizeof(f64) if likelihood else sizeof(u32)
+        int n_thr
+    try:
+        n_thr = _sharedWorkers(omp.omp_get_max_threads(), stride, item, 1)
+        return np.empty(n_thr * stride, dtype=np.float64 if likelihood else np.uint32)
+    except (MemoryError, OverflowError):
+        return None
 
 
 ### Inspect packed rows and optionally estimate frequencies
@@ -1501,7 +1952,8 @@ cdef int _inspectPackedRows(
         const Py_ssize_t N, const f32 empty,
         const uintptr_t[::1] rows=None,
         Py_ssize_t fold=-1, Py_ssize_t folds=1,
-        uint64_t seed=0, Py_ssize_t m0=0
+        uint64_t seed=0, Py_ssize_t m0=0,
+        u32[::1] scratch=None
     ) except -1 nogil:
     cdef:
         u32* missing
@@ -1509,24 +1961,69 @@ cdef int _inspectPackedRows(
         Py_ssize_t M = packedCount(B, rows)
         Py_ssize_t stride = (N + 31) & ~31
         Py_ssize_t i, j, blk, b, e
-        int n_thr = _sharedWorkers(M, stride, sizeof(u32), 1)
-        int tid
+        int n_thr, n_act = 0, tid
+        int* n_act_ptr = &n_act
+        bint owned = True
         size_t mem = 0
     if N <= 0:
+        if f is not NULL:
+            for j in range(M):
+                f[j] = empty
         return 0
+    if M <= 0:
+        if q_nrm is None or q_nrm.shape[0] < N:
+            _valueError(b"Invalid sample count buffer")
+        for i in range(N):
+            q_nrm[i] = 0.0
+        return 0
+    n_thr = _sharedWorkers(M, stride, sizeof(u32), 1)
+    if q_nrm is None or q_nrm.shape[0] < N:
+        _valueError(b"Invalid sample count buffer")
+    if rows is None and (B is None or B.shape[1] < (N + 3) // 4):
+        _valueError(b"Packed genotype row width is too small")
     i = 0
     missing = NULL
     for i in prange(N, schedule="static"):
         q_nrm[i] = 2.0 * M
-    _workspaceSize(&mem, <size_t>n_thr, <size_t>stride, sizeof(u32))
-    miss_all = <u32*>calloc(1, mem)
-    if miss_all is NULL:
-        _memoryError()
+    if (
+        scratch is not None
+        and scratch.shape[0] >= <Py_ssize_t>n_thr * stride
+        and not _rangesOverlap(
+            <uintptr_t>&scratch[0], <size_t>scratch.shape[0] * sizeof(u32),
+            <uintptr_t>&q_nrm[0], <size_t>N * sizeof(f64),
+        )
+        and (
+            f is NULL
+            or not _rangesOverlap(
+                <uintptr_t>&scratch[0], <size_t>scratch.shape[0] * sizeof(u32),
+                <uintptr_t>f, <size_t>M * sizeof(f32),
+            )
+        )
+        and (
+            rows is not None
+            or not _rangesOverlap(
+                <uintptr_t>&scratch[0], <size_t>scratch.shape[0] * sizeof(u32),
+                <uintptr_t>&B[0, 0], <size_t>B.shape[0] * <size_t>B.shape[1],
+            )
+        )
+    ):
+        miss_all = &scratch[0]
+        owned = False
+    else:
+        _workspaceSize(&mem, <size_t>n_thr, <size_t>stride, sizeof(u32))
+        miss_all = <u32*>calloc(1, mem)
+        if miss_all is NULL:
+            _memoryError()
     with nogil, parallel(num_threads=n_thr):
         # Merge thread-local counts without entry-wise atomics
-        missing = &miss_all[omp.omp_get_thread_num() * stride]
+        tid = omp.omp_get_thread_num()
+        if tid == 0:
+            n_act_ptr[0] = omp.omp_get_num_threads()
+        missing = &miss_all[tid * stride]
+        if not owned:
+            memset(missing, 0, <size_t>stride * sizeof(u32))
         for j in prange(M, schedule="static"):
-            if fold >= 0:
+            if fold >= 0 and folds > 0:
                 _countPackedRowFoldMissing(
                     packedRow(B, rows, j), missing, m0 + j, N, fold, folds, seed
                 )
@@ -1537,10 +2034,11 @@ cdef int _inspectPackedRows(
     for blk in prange((N + 255) // 256, schedule="static"):
         b = blk * 256
         e = min(b + 256, N)
-        for tid in range(n_thr):
+        for tid in range(n_act_ptr[0]):
             for i in range(b, e):
                 q_nrm[i] -= 2.0 * miss_all[tid * stride + i]
-    free(miss_all)
+    if owned:
+        free(miss_all)
     return 0
 
 
@@ -1585,17 +2083,34 @@ cdef inline void _copyLikelihoodRow(
 cdef void _gatherPackedSamples(
         const u8[:, ::1] B, u8[:, ::1] A, u8[:, ::1] C,
         const u32[::1] s, const u32[::1] idx, const u32[::1] rest,
-        const uintptr_t[::1] rows=None):
+        const uintptr_t[::1] rows=None) except *:
+    if (B is None and rows is None) or A is None or s is None or idx is None or (
+        C is not None and rest is None
+    ):
+        raise ValueError("Missing packed sample gather inputs")
     cdef:
-        Py_ssize_t j = 0, n = idx.shape[0], m = s.shape[0]
+        Py_ssize_t i = 0, j = 0, n = idx.shape[0], m = s.shape[0]
         Py_ssize_t nr = 0 if C is None else rest.shape[0]
-        const u8 *row = NULL
+        Py_ssize_t M_in = packedCount(B, rows)
+        Py_ssize_t N_cap = 4 * B.shape[1] if B is not None else 0
+        const u8* row = NULL
     if m < 1 or n < 1 or A.shape[0] != m or (C is not None and (nr < 1 or C.shape[0] != m)):
         raise ValueError(
             "Invalid selection dimensions" if C is None else "Invalid split dimensions"
         )
     if A.shape[1] != (n + 3) // 4 or (C is not None and C.shape[1] != (nr + 3) // 4):
         raise ValueError("Invalid selection row width" if C is None else "Invalid split row widths")
+    for j in range(m):
+        if <Py_ssize_t>s[j] >= M_in:
+            raise ValueError("Marker index is outside the genotype panel")
+    if B is not None:
+        for i in range(n):
+            if <Py_ssize_t>idx[i] >= N_cap:
+                raise ValueError("Sample index is outside the genotype panel")
+        if C is not None:
+            for i in range(nr):
+                if <Py_ssize_t>rest[i] >= N_cap:
+                    raise ValueError("Sample index is outside the genotype panel")
     for j in prange(m, nogil=True, schedule="static"):
         row = packedRow(B, rows, s[j])
         fm_select_samples(row, &A[j, 0], &idx[0], n)
@@ -1606,11 +2121,14 @@ cdef void _gatherPackedSamples(
 ### Gather likelihood sample subsets into one or two output panels
 cdef void _gatherLikelihoodSamples(
         const f32[:, :, ::1] L, f32[:, :, ::1] A, f32[:, :, ::1] C,
-        const u32[::1] s, const u32[::1] idx, const u32[::1] rest):
+        const u32[::1] s, const u32[::1] idx, const u32[::1] rest) except *:
+    if L is None or A is None or s is None or idx is None or (C is not None and rest is None):
+        raise ValueError("Missing likelihood sample gather inputs")
     cdef:
-        Py_ssize_t j = 0, n = idx.shape[0], m = s.shape[0]
+        Py_ssize_t i = 0, j = 0, n = idx.shape[0], m = s.shape[0]
         Py_ssize_t nr = 0 if C is None else rest.shape[0]
-        const f32 *row = NULL
+        Py_ssize_t M_in = L.shape[0], N_in = L.shape[1]
+        const f32* row = NULL
     if m < 1 or n < 1 or A.shape[0] != m or (C is not None and (nr < 1 or C.shape[0] != m)):
         raise ValueError(
             "Invalid selection dimensions" if C is None else "Invalid split dimensions"
@@ -1620,6 +2138,16 @@ cdef void _gatherLikelihoodSamples(
         raise ValueError(
             "Invalid likelihood selection shape" if C is None else "Invalid likelihood split shape"
         )
+    for j in range(m):
+        if <Py_ssize_t>s[j] >= M_in:
+            raise ValueError("Marker index is outside the likelihood panel")
+    for i in range(n):
+        if <Py_ssize_t>idx[i] >= N_in:
+            raise ValueError("Sample index is outside the likelihood panel")
+    if C is not None:
+        for i in range(nr):
+            if <Py_ssize_t>rest[i] >= N_in:
+                raise ValueError("Sample index is outside the likelihood panel")
     for j in prange(m, nogil=True, schedule="static"):
         row = &L[s[j], 0, 0]
         _copyLikelihoodRow(row, &A[j, 0, 0], &idx[0], n)
@@ -1661,18 +2189,26 @@ def splitLikelihoodSamples(
 cpdef int countPackedRows(
         const u8[:, ::1] B, f64[::1] q_nrm,
         const Py_ssize_t N,
-        const uintptr_t[::1] rows=None
+        const uintptr_t[::1] rows=None,
+        u32[::1] scratch=None
     ) except -1 nogil:
-    return _inspectPackedRows(B, NULL, q_nrm, N, 0.5, rows)
+    return _inspectPackedRows(B, NULL, q_nrm, N, 0.5, rows, -1, 1, 0, 0, scratch)
 
 
 ### Count observed alleles and estimate frequencies in one packed pass
 cpdef int inspectPackedRows(
         const u8[:, ::1] B, f32[::1] f, f64[::1] q_nrm,
         const Py_ssize_t N, f32 empty=0.5,
-        const uintptr_t[::1] rows=None
+        const uintptr_t[::1] rows=None,
+        u32[::1] scratch=None
     ) except -1 nogil:
-    return _inspectPackedRows(B, NULL if f.shape[0] == 0 else &f[0], q_nrm, N, empty, rows)
+    cdef Py_ssize_t M = packedCount(B, rows)
+    if f is not None and f.shape[0] < M:
+        _valueError(b"Frequency buffer is smaller than the marker panel")
+    return _inspectPackedRows(
+        B, NULL if (f is None or M == 0) else &f[0],
+        q_nrm, N, empty, rows, -1, 1, 0, 0, scratch
+    )
 
 
 ### Count fold-observed alleles in one packed pass
@@ -1680,9 +2216,12 @@ cpdef int countPackedRowsFold(
         const u8[:, ::1] B, f64[::1] q_nrm, const Py_ssize_t N,
         const Py_ssize_t fold, const Py_ssize_t folds,
         const uint64_t seed,
-        const uintptr_t[::1] rows=None, Py_ssize_t m0=0
+        const uintptr_t[::1] rows=None, Py_ssize_t m0=0,
+        u32[::1] scratch=None
     ) except -1 nogil:
-    return _inspectPackedRows(B, NULL, q_nrm, N, 0.5, rows, fold, folds, seed, m0)
+    return _inspectPackedRows(
+        B, NULL, q_nrm, N, 0.5, rows, fold, folds, seed, m0, scratch
+    )
 
 
 ### Copy and mask one reproducible packed marker row
@@ -1692,18 +2231,29 @@ cdef inline void _maskPackedRow(
         const uint64_t seed
     ) noexcept nogil:
     cdef:
+        uint64_t lo = 0, span = 0, base, mask
+        Py_ssize_t b = 0, i, nb
+        int m, k, sh
         u8 byte
-        Py_ssize_t i = 0, k, end, shift
-    while i < N:
-        byte = row[i >> 2]
-        end = min(i + 4, N)
-        shift = 0
-        for k in range(i, end):
-            if ((byte >> shift) & 3) != 1 and heldOut(marker, k, N, fold, folds, seed):
-                byte = (byte & <u8>(~<u8>(3 << shift))) | <u8>(1 << shift)
-            shift += 2
-        out[i >> 2] = byte
-        i = end
+    if N <= 0:
+        return
+    nb = (N + 3) >> 2
+    memcpy(out, row, <size_t>nb)
+    if fold < 0 or folds <= 0 or not fm_fold_bounds(<uint64_t>fold, <uint64_t>folds, &lo, &span):
+        return
+    base = fm_fold_base(<uint64_t>marker, 0, <uint64_t>N, seed)
+    while b < N:
+        m = <int>min(<Py_ssize_t>64, N - b)
+        mask = fm_held_mask64(base + <uint64_t>b, m, lo, span)
+        while mask:
+            k = fm_ctz64(mask)
+            mask &= mask - 1
+            i = b + k
+            sh = <int>((i & 3) << 1)
+            byte = out[i >> 2]
+            if ((byte >> sh) & 3) != 1:
+                out[i >> 2] = (byte & <u8>(~<u8>(3 << sh))) | <u8>(1 << sh)
+        b += 64
 
 
 ### Copy packed marker rows with the training fold mask
@@ -1712,50 +2262,155 @@ cpdef void maskFoldPacked(
         const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed,
         Py_ssize_t m0=0, const uintptr_t[::1] rows=None
     ) noexcept nogil:
-    cdef Py_ssize_t j
+    cdef Py_ssize_t j, M = packedCount(B, rows), nb = (N + 3) // 4
+    if (
+        out is None or N <= 0 or out.shape[0] <= 0 or m0 < 0
+        or m0 + out.shape[0] > M or out.shape[1] < nb
+        or (rows is None and (B is None or B.shape[1] < nb))
+    ):
+        return
     for j in prange(out.shape[0], schedule="static"):
         _maskPackedRow(packedRow(B, rows, m0 + j), &out[j, 0], m0 + j, N, fold, folds, seed)
+
+
+### Accumulate per-sample kept likelihood observations for one row
+cdef inline void _countFoldRowL(
+        const f32* gl, f64* count, Py_ssize_t N,
+        uint64_t base, uint64_t lo, uint64_t span
+    ) noexcept nogil:
+    cdef:
+        Py_ssize_t pos = 0, i
+        int m
+        uint64_t keep
+    while pos < N:
+        m = <int>min(<Py_ssize_t>64, N - pos)
+        keep = fm_keep_mask64(base + <uint64_t>pos, m, lo, span)
+        while keep:
+            i = pos + fm_ctz64(keep)
+            keep &= keep - 1
+            if not flatLikelihood(gl[3 * i], gl[3 * i + 1], gl[3 * i + 2]):
+                count[i] += 2.0
+        pos += 64
+
+
+### Count kept informative likelihood triplets for one row
+cdef inline uint64_t _countFoldInfoL(
+        const f32* gl, Py_ssize_t N, uint64_t base, uint64_t lo, uint64_t span
+    ) noexcept nogil:
+    cdef:
+        Py_ssize_t pos = 0, i
+        int m
+        uint64_t keep, total = 0
+    while pos < N:
+        m = <int>min(<Py_ssize_t>64, N - pos)
+        keep = fm_keep_mask64(base + <uint64_t>pos, m, lo, span)
+        while keep:
+            i = pos + fm_ctz64(keep)
+            keep &= keep - 1
+            if not flatLikelihood(gl[3 * i], gl[3 * i + 1], gl[3 * i + 2]):
+                total += 1
+        pos += 64
+    return total
+
+
+### Count kept observed calls for one packed row
+cdef inline uint64_t _countFoldInfoB(
+        const u8* row, Py_ssize_t N, uint64_t base, uint64_t lo, uint64_t span
+    ) noexcept nogil:
+    cdef:
+        Py_ssize_t pos = 0, i
+        int m
+        uint64_t keep, total = 0
+    while pos < N:
+        m = <int>min(<Py_ssize_t>64, N - pos)
+        keep = fm_keep_mask64(base + <uint64_t>pos, m, lo, span)
+        while keep:
+            i = pos + fm_ctz64(keep)
+            keep &= keep - 1
+            if decodePacked(row, i) != 9:
+                total += 1
+        pos += 64
+    return total
 
 
 ### Count per-sample likelihood observations outside one fold
 cpdef int countLikelihoodFold(
         const f32[:, :, ::1] L, f64[::1] q_nrm,
         const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed,
-        Py_ssize_t m0=0
+        Py_ssize_t m0=0, f64[::1] scratch=None
     ) except -1 nogil:
     cdef:
         f64* count
         f64* count_all
-        Py_ssize_t M = L.shape[0]
-        Py_ssize_t N = L.shape[1]
-        Py_ssize_t stride = (N + 15) & ~15
-        Py_ssize_t i, j, blk, b, e
-        int n_thr = _sharedWorkers(M, stride, sizeof(f64), 1)
-        int tid
+        Py_ssize_t M, N, stride, i, j, blk, b, e
+        int n_thr, n_act = 0, tid, valid
+        int* n_act_ptr = &n_act
+        bint owned = True
+        uint64_t lo = 0, span = 0, base
         size_t mem = 0
+    if L is None or L.shape[2] != 3:
+        _valueError(b"Invalid likelihood panel dimensions")
+    M = L.shape[0]
+    N = L.shape[1]
     if N <= 0:
         return 0
-    _workspaceSize(&mem, <size_t>n_thr, <size_t>stride, sizeof(f64))
-    count_all = <f64*>calloc(1, mem)
-    if count_all is NULL:
-        _memoryError()
+    if q_nrm is None or q_nrm.shape[0] < N:
+        _valueError(b"Invalid sample count buffer")
+    if M <= 0:
+        for i in range(N):
+            q_nrm[i] = 0.0
+        return 0
+    stride = (N + 15) & ~15
+    n_thr = _sharedWorkers(M, stride, sizeof(f64), 1)
+    valid = (
+        fm_fold_bounds(<uint64_t>fold, <uint64_t>folds, &lo, &span)
+        if fold >= 0 and folds > 0 else 0
+    )
+    if (
+        scratch is not None
+        and scratch.shape[0] >= <Py_ssize_t>n_thr * stride
+        and not _rangesOverlap(
+            <uintptr_t>&scratch[0], <size_t>scratch.shape[0] * sizeof(f64),
+            <uintptr_t>&q_nrm[0], <size_t>N * sizeof(f64),
+        )
+        and not _rangesOverlap(
+            <uintptr_t>&scratch[0], <size_t>scratch.shape[0] * sizeof(f64),
+            <uintptr_t>&L[0, 0, 0], <size_t>M * <size_t>N * 3 * sizeof(f32),
+        )
+    ):
+        count_all = &scratch[0]
+        owned = False
+    else:
+        _workspaceSize(&mem, <size_t>n_thr, <size_t>stride, sizeof(f64))
+        count_all = <f64*>calloc(1, mem)
+        if count_all is NULL:
+            _memoryError()
     count = NULL
     with nogil, parallel(num_threads=n_thr):
-        count = &count_all[omp.omp_get_thread_num() * stride]
+        tid = omp.omp_get_thread_num()
+        if tid == 0:
+            n_act_ptr[0] = omp.omp_get_num_threads()
+        count = &count_all[tid * stride]
+        if not owned:
+            memset(count, 0, <size_t>stride * sizeof(f64))
         for j in prange(M, schedule="static"):
-            for i in range(N):
-                if not flatLikelihood(L[j, i, 0], L[j, i, 1], L[j, i, 2]):
-                    if not heldOut(m0 + j, i, N, fold, folds, seed):
+            if not valid:
+                for i in range(N):
+                    if not flatLikelihood(L[j, i, 0], L[j, i, 1], L[j, i, 2]):
                         count[i] += 2.0
+            else:
+                base = fm_fold_base(<uint64_t>(m0 + j), 0, <uint64_t>N, seed)
+                _countFoldRowL(&L[j, 0, 0], count, N, base, lo, span)
     for blk in prange((N + 255) // 256, schedule="static"):
         b = blk * 256
         e = min(b + 256, N)
         for i in range(b, e):
             q_nrm[i] = 0.0
-        for tid in range(n_thr):
+        for tid in range(n_act_ptr[0]):
             for i in range(b, e):
                 q_nrm[i] += count_all[tid * stride + i]
-    free(count_all)
+    if owned:
+        free(count_all)
     return 0
 
 
@@ -1767,14 +2422,20 @@ cpdef uint64_t informativeLikelihoodCount(
     cdef:
         Py_ssize_t M = L.shape[0]
         Py_ssize_t N = L.shape[1]
-        Py_ssize_t i, j
+        Py_ssize_t j
         uint64_t count = 0
+        uint64_t lo = 0, span = 0, base
+        int valid = 0
+    if N <= 0:
+        return 0
+    if fold >= 0 and folds > 0:
+        valid = fm_fold_bounds(<uint64_t>fold, <uint64_t>folds, &lo, &span)
     for j in prange(M, schedule="static"):
-        for i in range(N):
-            if fold >= 0 and heldOut(m0 + j, i, N, fold, folds, seed):
-                continue
-            if not flatLikelihood(L[j, i, 0], L[j, i, 1], L[j, i, 2]):
-                count += 1
+        if not valid:
+            count += fm_gl_informative_count(&L[j, 0, 0], N)
+        else:
+            base = fm_fold_base(<uint64_t>(m0 + j), 0, <uint64_t>N, seed)
+            count += _countFoldInfoL(&L[j, 0, 0], N, base, lo, span)
     return count
 
 
@@ -1801,15 +2462,12 @@ cpdef void informativeMarkerCounts(
     ) noexcept nogil:
     cdef:
         Py_ssize_t M = counts.shape[0]
-        Py_ssize_t j, i
-        u32 total
+        Py_ssize_t j
     for j in prange(M, schedule="static"):
-        if L is not None:
-            total = 0
-            for i in range(N):
-                if not flatLikelihood(L[j, i, 0], L[j, i, 1], L[j, i, 2]):
-                    total = total + 1
-            counts[j] = total
+        if N <= 0:
+            counts[j] = 0
+        elif L is not None:
+            counts[j] = <u32>fm_gl_informative_count(&L[j, 0, 0], N)
         else:
             counts[j] = <u32>_countPackedObs(packedRow(B, rows, j), N)
 
@@ -1823,28 +2481,30 @@ cpdef uint64_t informativeWeightedCount(
         const uintptr_t[::1] rows=None
     ) noexcept nogil:
     cdef:
-        Py_ssize_t z, j, i
+        Py_ssize_t z, j
         uint64_t count = 0
-        uint64_t wt
-        u8 d
+        uint64_t wt, lo = 0, span = 0, base
+        int valid = 0
+    if N <= 0:
+        return 0
+    if fold >= 0 and folds > 0:
+        valid = fm_fold_bounds(<uint64_t>fold, <uint64_t>folds, &lo, &span)
     for z in prange(markers.shape[0], schedule="static"):
         wt = weights[z]
         if wt == 0:
             continue
         j = markers[z]
-        if L is None and fold < 0:
-            count += wt * _countPackedObs(packedRow(B, rows, j), N)
-            continue
-        for i in range(N):
-            if fold >= 0 and heldOut(j, i, N, fold, folds, seed):
-                continue
+        if not valid:
             if L is not None:
-                if not flatLikelihood(L[j, i, 0], L[j, i, 1], L[j, i, 2]):
-                    count += wt
+                count += wt * fm_gl_informative_count(&L[j, 0, 0], N)
             else:
-                d = decodePacked(packedRow(B, rows, j), i)
-                if d != 9:
-                    count += wt
+                count += wt * _countPackedObs(packedRow(B, rows, j), N)
+            continue
+        base = fm_fold_base(<uint64_t>j, 0, <uint64_t>N, seed)
+        if L is not None:
+            count += wt * _countFoldInfoL(&L[j, 0, 0], N, base, lo, span)
+        else:
+            count += wt * _countFoldInfoB(packedRow(B, rows, j), N, base, lo, span)
     return count
 
 
@@ -1956,11 +2616,12 @@ cpdef int initLikelihoodP(
         Py_ssize_t K = P.shape[1]
         Py_ssize_t stride = (K + 15) & ~15
         Py_ssize_t j, k, n_lab = 0
-        int n_thr = _sharedWorkers(M, stride, sizeof(f64) + sizeof(Py_ssize_t), 1)
+        int n_thr
         size_t count_mem = 0
         size_t total_mem = 0
     if M <= 0 or K <= 0:
         return 0
+    n_thr = _sharedWorkers(M, stride, sizeof(f64) + sizeof(Py_ssize_t), 1)
     _workspaceSize(&count_mem, <size_t>n_thr, <size_t>stride, sizeof(Py_ssize_t))
     _workspaceSize(&total_mem, <size_t>n_thr, <size_t>stride, sizeof(f64))
     _collectLabels(y, N, K, &l_idx, &l_pop, &n_lab)
@@ -1998,20 +2659,26 @@ cpdef int initLikelihoodP(
 
 ### Initialize supervised Q
 cpdef void initQ(f64[:, ::1] Q, const u8[::1] y) noexcept nogil:
-    cdef:
-        Py_ssize_t N = Q.shape[0]
-        Py_ssize_t K = Q.shape[1]
-        Py_ssize_t i
+    cdef Py_ssize_t N, K, i
+    if Q is None or y is None:
+        return
+    N = Q.shape[0]
+    K = Q.shape[1]
+    if N <= 0 or K <= 0 or y.shape[0] < N:
+        return
     for i in prange(N, schedule="static"):
         _begQ(&Q[i, 0], y[i], K)
 
 
 ### Restore fixed supervised Q rows
 cpdef void superQ(f64[:, ::1] Q, const u8[::1] y) noexcept nogil:
-    cdef:
-        Py_ssize_t N = Q.shape[0]
-        Py_ssize_t K = Q.shape[1]
-        Py_ssize_t i
+    cdef Py_ssize_t N, K, i
+    if Q is None or y is None:
+        return
+    N = Q.shape[0]
+    K = Q.shape[1]
+    if N <= 0 or K <= 0 or y.shape[0] < N:
+        return
     for i in prange(N, schedule="static"):
         if y[i] > 0:
             _setQ(&Q[i, 0], y[i] - 1, K)
@@ -2026,10 +2693,16 @@ cpdef void prefaultPacked(
         Py_ssize_t j
         Py_ssize_t M = packedCount(B, rows)
         Py_ssize_t lo, hi
-    if b >= e or M == 0:
+    if b < 0 or b >= e or M <= 0:
         return
     lo = b // 4
     hi = (e - 1) // 4
+    if rows is None:
+        if B is None or B.shape[1] <= 0:
+            return
+        hi = min(hi, B.shape[1] - 1)
+        if lo > hi:
+            return
     for j in prange(M, schedule="static"):
         fm_touch_packed(packedRow(B, rows, j), lo, hi)
 
@@ -2044,8 +2717,13 @@ cpdef void estimateFreqPacked(
     cdef:
         Py_ssize_t M = packedCount(B, rows)
         Py_ssize_t j
+    if (
+        f is None or M <= 0 or N <= 0 or f.shape[0] < M
+        or (rows is None and (B is None or B.shape[1] < (N + 3) // 4))
+    ):
+        return
     for j in prange(M, schedule="static"):
-        if fold >= 0:
+        if fold >= 0 and folds > 0:
             f[j] = _packedFrequencyFold(
                 packedRow(B, rows, j), m0 + j, N, fold, folds, seed, empty
             )
@@ -2060,52 +2738,94 @@ cpdef int initPPacked(
         const uintptr_t[::1] rows=None
     ) except -1 nogil:
     cdef:
-        f64* x
-        f64* s
-        f64* buf_all
+        u8[4] obs_lut = [2, 0, 2, 2]
+        u8[4] alt_lut = [2, 0, 1, 0]
+        uint64_t* obs
+        uint64_t* alt
+        uint64_t* buf_all
         Py_ssize_t* l_idx = NULL
         u8* l_pop = NULL
         const u8* row
-        u8 geno
+        u8 byte, code
         Py_ssize_t M = packedCount(B, rows)
         Py_ssize_t K = P.shape[1]
         Py_ssize_t stride = (K + 15) & ~15
-        Py_ssize_t m, j, k, n_lab = 0
+        Py_ssize_t m, j, k, n_lab = 0, start = 0, idx
+        bint contig = False
         f64 a
-        int n_thr = _sharedWorkers(M, 2 * stride, sizeof(f64), 1)
+        int n_thr
         size_t mem = 0
     if M <= 0 or K <= 0:
         return 0
-    _workspaceSize(&mem, <size_t>n_thr, <size_t>(2 * stride), sizeof(f64))
+    n_thr = _sharedWorkers(M, 2 * stride, sizeof(uint64_t), 1)
+    _workspaceSize(&mem, <size_t>n_thr, <size_t>(2 * stride), sizeof(uint64_t))
     _collectLabels(y, N, K, &l_idx, &l_pop, &n_lab)
     if n_lab == 0:
         for j in prange(M, schedule="static"):
             for k in range(K):
                 P[j, k] = clampP(P[j, k])
         return 0
-    x = NULL
-    s = NULL
-    buf_all = <f64*>calloc(1, mem)
+    start = l_idx[0]
+    contig = l_idx[n_lab - 1] - start + 1 == n_lab
+    obs = NULL
+    alt = NULL
+    buf_all = <uint64_t*>calloc(1, mem)
     if buf_all is NULL:
         free(l_idx)
         free(l_pop)
         _memoryError()
     with nogil, parallel(num_threads=n_thr):
-        x = &buf_all[omp.omp_get_thread_num() * 2 * stride]
-        s = x + stride
+        obs = &buf_all[omp.omp_get_thread_num() * 2 * stride]
+        alt = obs + stride
         for j in prange(M, schedule="static"):
             row = packedRow(B, rows, j)
-            for m in range(n_lab):
-                geno = decodePacked(row, l_idx[m])
-                if geno != 9:
+            if contig:
+                m = 0
+                while m < n_lab and ((start + m) & 3):
+                    idx = start + m
+                    code = (row[idx >> 2] >> ((idx & 3) << 1)) & 3
                     k = l_pop[m]
-                    x[k] += 2.0
-                    s[k] += <f64>geno
+                    obs[k] += obs_lut[code]
+                    alt[k] += alt_lut[code]
+                    m += 1
+                while m + 4 <= n_lab:
+                    byte = row[(start + m) >> 2]
+                    code = byte & 3
+                    k = l_pop[m]
+                    obs[k] += obs_lut[code]
+                    alt[k] += alt_lut[code]
+                    code = (byte >> 2) & 3
+                    k = l_pop[m + 1]
+                    obs[k] += obs_lut[code]
+                    alt[k] += alt_lut[code]
+                    code = (byte >> 4) & 3
+                    k = l_pop[m + 2]
+                    obs[k] += obs_lut[code]
+                    alt[k] += alt_lut[code]
+                    code = byte >> 6
+                    k = l_pop[m + 3]
+                    obs[k] += obs_lut[code]
+                    alt[k] += alt_lut[code]
+                    m += 4
+                while m < n_lab:
+                    idx = start + m
+                    code = (row[idx >> 2] >> ((idx & 3) << 1)) & 3
+                    k = l_pop[m]
+                    obs[k] += obs_lut[code]
+                    alt[k] += alt_lut[code]
+                    m += 1
+            else:
+                for m in range(n_lab):
+                    idx = l_idx[m]
+                    code = (row[idx >> 2] >> ((idx & 3) << 1)) & 3
+                    k = l_pop[m]
+                    obs[k] += obs_lut[code]
+                    alt[k] += alt_lut[code]
             for k in range(K):
-                a = s[k] / x[k] if x[k] > 0.0 else P[j, k]
+                a = <f64>alt[k] / <f64>obs[k] if obs[k] > 0 else P[j, k]
                 P[j, k] = clampP(a)
-                x[k] = 0.0
-                s[k] = 0.0
+                obs[k] = 0
+                alt[k] = 0
     free(buf_all)
     free(l_idx)
     free(l_pop)
@@ -2123,7 +2843,8 @@ cdef inline f64 _scorePackedTile(
     ) noexcept nogil:
     cdef:
         fm_log_batch batch
-        int j, i, bad, tag, n_nan = 0, n_ninf = 0, n_pinf = 0
+        int j, i, bad, tag, nf = 0
+        bint has_fold = fold >= 0 and folds > 0
         Py_ssize_t row_id, mark_id
         const u8* row
         f64* hj
@@ -2135,18 +2856,16 @@ cdef inline f64 _scorePackedTile(
             mark_id = row_id if weighted else m0 + row_id
             hj = h + j * n
             s = _scorePackedSpan(
-                packedRow(B, rows, row_id), hj, a, c, mark_id, i0, n, N,
+                packedRow(B, rows, row_id), hj, mask, c, mark_id, i0, n, N,
                 False, missing, weighted, fold, folds, seed
             )
             tag = fm_nonfinite_tag(s)
             if tag:
-                n_nan += (tag >> 2) & 1
-                n_ninf += tag & 1
-                n_pinf += (tag >> 1) & 1
+                nf |= tag
             else:
                 r += m_wt[j] * s if weighted else s
-        if n_nan or n_ninf or n_pinf:
-            return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
+        if nf:
+            return fm_nonfinite_mask(nf)
         return r
     fm_log_batch_init(&batch)
     for j in range(cnt):
@@ -2160,19 +2879,19 @@ cdef inline f64 _scorePackedTile(
                 if fm_isfinite64(hj[i]):
                     hj[i] = clampP(hj[i])
         bad = fm_call_factors(row, i0, n, hj, c)
-        if (bad & 2) or (fold < 0 and not missing and (bad & 1)):
-            if fold >= 0:
+        if (bad & 2) or (not has_fold and not missing and (bad & 1)):
+            if has_fold:
                 s = _packedLikelihoodFoldRange(row, hj, mark_id, i0, n, N, fold, folds, seed)
             else:
                 s = _packedLikelihood(&row[i0 >> 2], hj, n, missing)
             fm_log_batch_add(&batch, s if fm_nonfinite_tag(s) else wt * s)
             continue
-        if fold >= 0:
-            for i in range(n):
-                mask[i] = heldOut(mark_id, i0 + i, N, fold, folds, seed)
-                if mask[i]:
-                    c[i] = 1.0
-        fm_packed_batch_push(&batch, row, i0, hj, c, n, mask if fold >= 0 else NULL, wt)
+        if has_fold:
+            fm_fold_mask_scored(
+                mask, c, NULL, NULL, n, <uint64_t>mark_id, <uint64_t>i0, <uint64_t>N,
+                <uint64_t>fold, <uint64_t>folds, seed
+            )
+        fm_packed_batch_push(&batch, row, i0, hj, c, n, mask if has_fold else NULL, wt)
     return fm_log_batch_finish(&batch)
 
 
@@ -2184,16 +2903,17 @@ cdef f64 _scoreGemmBlock(
         const Py_ssize_t b, const int jm, const Py_ssize_t N,
         const int K, const int bn, const bint vec, const bint missing,
         const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed,
-        Py_ssize_t m0=0
+        Py_ssize_t m0, bint q_bad
     ) noexcept nogil:
     cdef:
         Py_ssize_t[64] m_idx
         f64[64] m_wt
-        int cnt = jm, j, n, tag, n_nan = 0, n_ninf = 0, n_pinf = 0
+        int cnt = jm, j, n, tag, nf = 0
         Py_ssize_t i0 = 0, row_id, mark_id
         const f64* p_src
         f64* hj
         f64 r = 0.0, s
+        bint check
     if markers is not None:
         cnt = 0
         for j in range(jm):
@@ -2209,10 +2929,12 @@ cdef f64 _scoreGemmBlock(
         p_src = p_blk
     else:
         p_src = &P[b, 0]
+    check = q_bad or fm_any_nonfinite(p_src, <size_t>cnt * <size_t>K) != 0
     while i0 < N:
         n = <int>min(<Py_ssize_t>bn, N - i0)
         blasGemm[f64](&_blas, b'N', b'T', cnt, n, K, p_src, K, &Q[i0 * K], K, 0.0, h, n)
-        fm_fix_h_nonfinite(p_src, &Q[i0 * K], h, cnt, n, K)
+        if check:
+            fm_fix_h_nonfinite(p_src, &Q[i0 * K], h, cnt, n, K)
         if L is None:
             s = _scorePackedTile(
                 B, rows, h, a, c, m_idx, m_wt, b, cnt, i0, n, N,
@@ -2220,9 +2942,7 @@ cdef f64 _scoreGemmBlock(
             )
             tag = fm_nonfinite_tag(s)
             if tag:
-                n_nan += (tag >> 2) & 1
-                n_ninf += tag & 1
-                n_pinf += (tag >> 1) & 1
+                nf |= tag
             else:
                 r += s
             i0 += bn
@@ -2233,7 +2953,7 @@ cdef f64 _scoreGemmBlock(
                 mark_id = m0 + row_id
                 hj = h + j * n
                 fm_gl_factors(&L[row_id, i0, 0], n, hj)
-                if fold >= 0:
+                if fold >= 0 and folds > 0:
                     fm_fold_mask_one_f64(
                         hj, n, <uint64_t>mark_id, <uint64_t>i0, <uint64_t>N,
                         <uint64_t>fold, <uint64_t>folds, seed
@@ -2241,9 +2961,7 @@ cdef f64 _scoreGemmBlock(
             s = fm_log_products(h, a, cnt, n, 8)
             tag = fm_nonfinite_tag(s)
             if tag:
-                n_nan += (tag >> 2) & 1
-                n_ninf += tag & 1
-                n_pinf += (tag >> 1) & 1
+                nf |= tag
             else:
                 r += s
             i0 += bn
@@ -2256,14 +2974,12 @@ cdef f64 _scoreGemmBlock(
             )
             tag = fm_nonfinite_tag(s)
             if tag:
-                n_nan += (tag >> 2) & 1
-                n_ninf += tag & 1
-                n_pinf += (tag >> 1) & 1
+                nf |= tag
             else:
                 r += m_wt[j] * s
         i0 += bn
-    if n_nan or n_ninf or n_pinf:
-        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
+    if nf:
+        return fm_nonfinite_mask(nf)
     return r
 
 
@@ -2274,30 +2990,30 @@ cdef inline f64 _scoreSampleSlab(
         const Py_ssize_t b0, const Py_ssize_t b1, const int bm,
         const Py_ssize_t i0, const int n, const Py_ssize_t N, const int K,
         const bint vec, const bint missing, const Py_ssize_t fold,
-        const Py_ssize_t folds, const uint64_t seed, const Py_ssize_t m0
+        const Py_ssize_t folds, const uint64_t seed, const Py_ssize_t m0,
+        bint check_nf
     ) noexcept nogil:
     cdef:
         Py_ssize_t b = b0
-        int jm, tag, n_nan = 0, n_ninf = 0, n_pinf = 0
+        int jm, tag, nf = 0
         f64 r = 0.0, s
     while b < b1:
         jm = <int>min(<Py_ssize_t>bm, b1 - b)
         blasGemm[f64](&_blas, b'N', b'T', jm, n, K, &P[b, 0], K, q_src, K, 0.0, h, n)
-        fm_fix_h_nonfinite(&P[b, 0], q_src, h, jm, n, K)
+        if check_nf:
+            fm_fix_h_nonfinite(&P[b, 0], q_src, h, jm, n, K)
         s = _scorePackedTile(
             B, rows, h, a, c, NULL, NULL, b, jm, i0, n, N,
             vec, missing, False, fold, folds, seed, m0
         )
         tag = fm_nonfinite_tag(s)
         if tag:
-            n_nan += (tag >> 2) & 1
-            n_ninf += tag & 1
-            n_pinf += (tag >> 1) & 1
+            nf |= tag
         else:
             r += s
         b += bm
-    if n_nan or n_ninf or n_pinf:
-        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
+    if nf:
+        return fm_nonfinite_mask(nf)
     return r
 
 
@@ -2316,7 +3032,7 @@ cdef f64 _loglikeGemm(
         Py_ssize_t row_bytes, slab_m = M, slabs = 1, work_units
         int bm = 64, bn = <int>min(N, 256), mode = 0, n_thr, tid, n = 0
         int tag = 0, n_nan = 0, n_ninf = 0, n_pinf = 0, s_nan = 0, s_ninf = 0, s_pinf = 0
-        bint sample_tiled
+        bint sample_tiled, q_bad = False, check_nf = False
         size_t mem = 0
         f64* buf = NULL
         f64* h = NULL
@@ -2357,6 +3073,10 @@ cdef f64 _loglikeGemm(
         _memoryError()
     for tid in range(n_thr):
         buf[tid * stride + stride - 1] = 0.0
+    with nogil:
+        q_bad = fm_any_nonfinite_mt(&Q[0, 0], <size_t>N * <size_t>K, n_thr) != 0
+        if sample_tiled:
+            check_nf = q_bad or fm_any_nonfinite_mt(&P[0, 0], <size_t>M * <size_t>K, n_thr) != 0
     try:
         from fastmixture2.kernels import serialBlas
         with serialBlas(pool):
@@ -2376,7 +3096,7 @@ cdef f64 _loglikeGemm(
                             n = <int>min(<Py_ssize_t>bn, N - i0)
                             val = _scoreSampleSlab(
                                 B, rows, P, &Q[i0, 0], h, a, c, b0, b1, bm, i0, n, N,
-                                <int>K, vec, missing, fold, folds, seed, m0
+                                <int>K, vec, missing, fold, folds, seed, m0, check_nf
                             )
                             tag = fm_nonfinite_tag(val)
                             if tag:
@@ -2392,7 +3112,7 @@ cdef f64 _loglikeGemm(
                         val = _scoreGemmBlock(
                             B, L, rows, P, &Q[0, 0], markers, weights, h, a, c, p_blk,
                             j * bm, <int>min(<Py_ssize_t>bm, M - j * bm), N,
-                            <int>K, bn, vec, missing, fold, folds, seed, m0
+                            <int>K, bn, vec, missing, fold, folds, seed, m0, q_bad
                         )
                         tag = fm_nonfinite_tag(val)
                         if tag:
@@ -2425,45 +3145,62 @@ cpdef f64 loglikePacked(
     ) except? -1:
     cdef:
         f64* h = NULL
-        f64* log_h = NULL
+        u8* mask = NULL
         f64* log_c = NULL
         f64* h_all = NULL
-        f64* log_h_all = NULL
+        u8* mask_all = NULL
         f64* log_c_all = NULL
         Py_ssize_t M = packedCount(B, rows)
-        Py_ssize_t K = Q.shape[1]
-        Py_ssize_t blk = min(N, LIKELIHOOD_SAMPLE_BLOCK)
-        Py_ssize_t stride = (blk + 15) & ~15
+        Py_ssize_t K = 0
+        Py_ssize_t blk = 0
+        Py_ssize_t stride = 0
         Py_ssize_t j
-        bint vec = N >= 64
+        bint vec = False, need_mask = False, q_bad = False
         f64 r = 0.0, val = 0.0
         int n_thr, tag = 0, n_nan = 0, n_ninf = 0, n_pinf = 0
-        size_t mem = 0
-    if M == 0 or N == 0:
+        size_t mem = 0, mask_mem = 0
+    if M <= 0 or N <= 0:
         return 0.0
+    if P is None or Q is None:
+        raise ValueError("Missing packed likelihood model matrices")
+    K = Q.shape[1]
+    if (
+        K < 1 or P.shape[0] < M or P.shape[1] != K or Q.shape[0] < N
+        or (rows is None and (B is None or B.shape[1] < (N + 3) // 4))
+    ):
+        raise ValueError("Invalid packed likelihood dimensions")
+    blk = min(N, LIKELIHOOD_SAMPLE_BLOCK)
+    stride = (blk + 15) & ~15
+    vec = N >= 64
+    need_mask = vec and fold >= 0 and folds > 0
     if (K >= 4 or (K >= 2 and N >= 8192)) and M >= 16 and N >= 64:
         return _loglikeGemm(
             B, None, rows, P, Q, M, N, vec, missing, None, None, fold, folds, seed, m0
         )
-    n_thr = _sharedWorkers(M, stride, sizeof(f64), 3)
+    n_thr = _sharedWorkers(M, stride, sizeof(f64), 2 if vec else 1)
     _workspaceSize(&mem, <size_t>n_thr, <size_t>stride, sizeof(f64))
+    if need_mask:
+        _workspaceSize(&mask_mem, <size_t>n_thr, <size_t>stride, sizeof(u8))
     h_all = <f64*>malloc(mem)
-    log_h_all = <f64*>malloc(mem) if vec else NULL
+    mask_all = <u8*>malloc(mask_mem) if need_mask else NULL
     log_c_all = <f64*>malloc(mem) if vec else NULL
-    if h_all is NULL or (vec and (log_h_all is NULL or log_c_all is NULL)):
+    if h_all is NULL or (need_mask and mask_all is NULL) or (vec and log_c_all is NULL):
         free(h_all)
-        free(log_h_all)
+        free(mask_all)
         free(log_c_all)
         _memoryError()
+    with nogil:
+        q_bad = fm_any_nonfinite_mt(&Q[0, 0], <size_t>N * <size_t>K, n_thr) != 0
     with nogil, parallel(num_threads=n_thr):
         h = &h_all[omp.omp_get_thread_num() * stride]
+        if need_mask:
+            mask = &mask_all[omp.omp_get_thread_num() * stride]
         if vec:
-            log_h = &log_h_all[omp.omp_get_thread_num() * stride]
             log_c = &log_c_all[omp.omp_get_thread_num() * stride]
         for j in prange(M, schedule="static"):
             val = _packedLoglikeBlocked(
-                packedRow(B, rows, j), &Q[0, 0], &P[j, 0], h, log_h,
-                log_c, m0 + j, N, K, blk, vec, missing, False, fold, folds, seed
+                packedRow(B, rows, j), &Q[0, 0], &P[j, 0], h, mask,
+                log_c, m0 + j, N, K, blk, vec, missing, False, fold, folds, seed, q_bad
             )
             tag = fm_nonfinite_tag(val)
             if tag:
@@ -2473,7 +3210,7 @@ cpdef f64 loglikePacked(
             else:
                 r += val
     free(h_all)
-    free(log_h_all)
+    free(mask_all)
     free(log_c_all)
     if n_nan or n_ninf or n_pinf:
         return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
@@ -2490,18 +3227,37 @@ cdef inline f64 _devianceTerm(f64 h, f64 d) noexcept nogil:
     return r
 
 
-### Score one grouped deviance product with saturated fallback
-cdef inline f64 _devianceGroup(f64 v, const f64* h, const u8* g, int n) noexcept nogil:
+### Score one nearly saturated deviance group term-by-term
+cdef inline f64 _devianceSaturated(const f64* h, const u8* g, int n) noexcept nogil:
     cdef:
         f64 r = 0.0
         int i
-    if v <= 0.5:
-        return -log(v)
-
-    # Avoid loss of precision for nearly saturated calls
     for i in range(n):
         r += _devianceTerm(h[i], g[i])
     return r
+
+
+### Accumulate negated vector logs from one batch buffer
+cdef inline f64 _flushNegLogs(const f64* prods, f64* logs, int n) noexcept nogil:
+    cdef:
+        f64 s = 0.0
+        int t
+    fm_log_values(prods, logs, <size_t>n)
+    for t in range(n):
+        s -= logs[t]
+    return s
+
+
+### Queue one product into a 64-entry negated-log batch and flush when full
+cdef inline f64 _pushNegLog(f64* prods, f64* logs, int* np_log, f64 val) noexcept nogil:
+    cdef int k = np_log[0]
+    prods[k] = val
+    k += 1
+    if k == 64:
+        np_log[0] = 0
+        return _flushNegLogs(prods, logs, 64)
+    np_log[0] = k
+    return 0.0
 
 
 ### Accumulate held-out deviance and count for one row
@@ -2520,35 +3276,57 @@ cdef _FoldDeviance _devianceRow(
         _FoldDeviance z = _FoldDeviance(0.0, 0)
         f64 h[16]
         u8 g[16]
-        int n = 0
+        f64 prods[64]
+        f64 logs[64]
+        int n = 0, np_log = 0, m
         bint bad = False
-        Py_ssize_t i
+        Py_ssize_t pos = 0, i
+        uint64_t lo = 0, span = 0, base, mask
         u8 d
         f64 x, a, b, v = 1.0
-    for i in range(N):
-        d = decodePacked(row, i)
-        if d == 9 or not heldOut(j, i, N, fold, folds, seed):
-            continue
-        z.count += 1
-        x = 2.0 * dotRow(p, &Q[i, 0], K)
-        if not fm_isfinite64(x):
-            bad = True
-            continue
+    if N <= 0 or fold < 0 or folds <= 0 or not fm_fold_bounds(
+        <uint64_t>fold, <uint64_t>folds, &lo, &span
+    ):
+        return z
+    base = fm_fold_base(<uint64_t>j, 0, <uint64_t>N, seed)
+    while pos < N:
+        m = <int>min(<Py_ssize_t>64, N - pos)
+        mask = fm_held_mask64(base + <uint64_t>pos, m, lo, span)
+        while mask:
+            i = pos + fm_ctz64(mask)
+            mask &= mask - 1
+            d = decodePacked(row, i)
+            if d == 9:
+                continue
+            z.count += 1
+            x = 2.0 * dotRow(p, &Q[i, 0], K)
+            if not fm_isfinite64(x):
+                bad = True
+                continue
 
-        # Keep the original arithmetic at extremes and keep grouped products normal
-        if x < 2e-9 or x > 2.0 - 2e-9:
-            z.dev += _devianceTerm(x, d)
-            continue
-        a = 0.5 * x
-        b = 1.0 - a
-        v *= b * b if d == 0 else 4.0 * a * b if d == 1 else a * a
-        h[n], g[n] = x, d
-        n += 1
-        if n == 16:
-            z.dev += _devianceGroup(v, h, g, n)
-            v, n = 1.0, 0
+            # Keep the original arithmetic at extremes and keep grouped products normal
+            if x < 2e-9 or x > 2.0 - 2e-9:
+                z.dev += _devianceTerm(x, d)
+                continue
+            a = 0.5 * x
+            b = 1.0 - a
+            v *= b * b if d == 0 else 4.0 * a * b if d == 1 else a * a
+            h[n], g[n] = x, d
+            n += 1
+            if n == 16:
+                if v <= 0.5:
+                    z.dev += _pushNegLog(prods, logs, &np_log, v)
+                else:
+                    z.dev += _devianceSaturated(h, g, n)
+                v, n = 1.0, 0
+        pos += 64
     if n != 0:
-        z.dev += _devianceGroup(v, h, g, n)
+        if v <= 0.5:
+            z.dev += _pushNegLog(prods, logs, &np_log, v)
+        else:
+            z.dev += _devianceSaturated(h, g, n)
+    if np_log != 0:
+        z.dev += _flushNegLogs(prods, logs, np_log)
     if bad:
         z.dev = fm_qnan()
     return z
@@ -2565,19 +3343,36 @@ cpdef void devianceFoldPacked(
     ) noexcept nogil:
     cdef:
         Py_ssize_t M = packedCount(B, rows)
-        Py_ssize_t K = Q.shape[1]
+        Py_ssize_t K = 0
         Py_ssize_t j, count = 0
-        int bad = 0
+        int tag = 0, n_nan = 0, n_ninf = 0, n_pinf = 0
         f64 r = 0.0
         _FoldDeviance z
-    for j in prange(M, schedule="guided"):
+    if res is None or res.shape[0] < 2:
+        return
+    if P is None or Q is None or M <= 0 or N <= 0:
+        res[0] = 0.0
+        res[1] = 0.0
+        return
+    K = Q.shape[1]
+    if (
+        K <= 0 or P.shape[0] < M or P.shape[1] != K or Q.shape[0] < N
+        or (rows is None and (B is None or B.shape[1] < (N + 3) // 4))
+    ):
+        res[0] = 0.0
+        res[1] = 0.0
+        return
+    for j in prange(M, schedule="static"):
         z = _devianceRow(packedRow(B, rows, j), &P[j, 0], Q, m0 + j, N, K, fold, folds, seed)
-        if not fm_isfinite64(z.dev):
-            bad += 1
+        tag = fm_nonfinite_tag(z.dev)
+        if tag:
+            n_nan += (tag >> 2) & 1
+            n_ninf += tag & 1
+            n_pinf += (tag >> 1) & 1
         else:
             r += z.dev
         count += z.count
-    res[0] = fm_qnan() if bad else r
+    res[0] = fm_nonfinite_value(n_nan, n_ninf, n_pinf) if (n_nan or n_ninf or n_pinf) else r
     res[1] = count
 
 
@@ -2613,7 +3408,12 @@ cpdef bint zalProducts(
         const u32* w = NULL
         Py_ssize_t n = UP.shape[0]
         Py_ssize_t K = 1
-    if n < 1 or n > 3 or j < 0 or j >= n or UQ.shape[1] == 0:
+    if (
+        n < 1 or n > 3 or j < 0 or j >= n or UQ.shape[1] == 0
+        or VP.shape[0] != n or VP.shape[1] != UP.shape[1]
+        or UQ.shape[0] != n or VQ.shape[0] != n or VQ.shape[1] != UQ.shape[1]
+        or A.shape[0] < n or A.shape[1] != n or b.shape[0] < n
+    ):
         return False
     up = &UQ[0, 0] if UP.shape[1] == 0 else &UP[0, 0]
     vp = &UQ[0, 0] if VP.shape[1] == 0 else &VP[0, 0]
@@ -2725,6 +3525,7 @@ cdef inline char* _parseLikelihoodFloat(char* pos, f64* value) noexcept nogil:
     cdef:
         unsigned char c
         int digit = 0
+        int nonzero = 0
         int exp = 0
         int exp_sign = 1
         int nf = 0
@@ -2745,6 +3546,8 @@ cdef inline char* _parseLikelihoodFloat(char* pos, f64* value) noexcept nogil:
         pos += 1
     c = <unsigned char>pos[0]
     while 48 <= c <= 57:
+        if c != 48:
+            nonzero = 1
         x = 10.0 * x + <f64>(c - 48)
         digit = 1
         pos += 1
@@ -2753,6 +3556,8 @@ cdef inline char* _parseLikelihoodFloat(char* pos, f64* value) noexcept nogil:
         pos += 1
         c = <unsigned char>pos[0]
         while 48 <= c <= 57:
+            if c != 48:
+                nonzero = 1
             if nf < 18:
                 frac = 10 * frac + <uint64_t>(c - 48)
                 nf += 1
@@ -2782,21 +3587,27 @@ cdef inline char* _parseLikelihoodFloat(char* pos, f64* value) noexcept nogil:
             return NULL
         while 48 <= c <= 57:
             # Saturate before signed integer overflow
-            if exp <= 308:
+            if exp <= 325:
                 exp = 10 * exp + <int>(c - 48)
-                if exp > 308:
-                    exp = 309
+                if exp > 325:
+                    exp = 326
             pos += 1
             c = <unsigned char>pos[0]
         if exp > 308:
             if exp_sign > 0 and x != 0.0:
                 return NULL
-            x = 0.0
+            if exp_sign < 0 and exp <= 325:
+                x = x * _DECIMAL_SCALE[0] * _DECIMAL_SCALE[308 - (exp - 308)]
+            else:
+                x = 0.0
         else:
             x *= _DECIMAL_SCALE[308 + exp_sign * exp]
     if x > 1e300:
         return NULL
-    value[0] = sign * x
+    if sign < 0.0 and nonzero:
+        value[0] = -1.0
+    else:
+        value[0] = sign * x
     return pos
 
 
@@ -2836,9 +3647,10 @@ cpdef bint canonicalLikelihoods(f32[:, :, ::1] L) noexcept nogil:
 
 ### Parse a Beagle marker into normalized triplets
 cdef int _parseLikelihoodRow(
-        f32* out, char* pos, Py_ssize_t N, u8* support, Py_ssize_t* info_out
+        f32* out, char* pos, Py_ssize_t size, Py_ssize_t N, u8* support, Py_ssize_t* info_out
     ) noexcept nogil:
     cdef:
+        char* start = pos
         Py_ssize_t i, obs = 0
         f64 l0 = 0.0
         f64 l1 = 0.0
@@ -2889,7 +3701,7 @@ cdef int _parseLikelihoodRow(
                 obs += 1
     while pos[0] == 32 or pos[0] == 9 or pos[0] == 10 or pos[0] == 13:
         pos += 1
-    if pos[0] != 0:
+    if pos[0] != 0 or pos - start != size:
         return 1
     if info_out != NULL:
         info_out[0] = obs
@@ -2897,7 +3709,7 @@ cdef int _parseLikelihoodRow(
 
 
 ### Parse a single likelihood row
-def parseLikelihoodLine(f32[:, ::1] out, bytes line, u8[::1] support=None):
+def parseLikelihoodLine(f32[:, ::1] out, bytes line not None, u8[::1] support=None):
     cdef:
         Py_ssize_t N = out.shape[0]
         u8* seen = NULL
@@ -2908,19 +3720,20 @@ def parseLikelihoodLine(f32[:, ::1] out, bytes line, u8[::1] support=None):
             raise ValueError("Likelihood support does not match the sample count")
         if N:
             seen = &support[0]
-    return _parseLikelihoodRow(&out[0, 0] if N else NULL, line, N, seen, NULL)
+    return _parseLikelihoodRow(&out[0, 0] if N else NULL, line, len(line), N, seen, NULL)
 
 
 ### Hold per-row likelihood parsing input and status
 ctypedef struct _LikelihoodRow:
     char* text
+    Py_ssize_t size
     Py_ssize_t info
     int bad
 
 
 ### Parse rows in parallel and return the first invalid marker, indexed from one
 def parseLikelihoodBatch(
-        f32[:, :, ::1] out, tuple lines, u8[::1] support=None,
+        f32[:, :, ::1] out, tuple lines not None, u8[::1] support=None,
         bint prefetch=False, Py_ssize_t[::1] info=None
     ):
     cdef:
@@ -2953,10 +3766,11 @@ def parseLikelihoodBatch(
         for i in range(n):
             line = lines[i]
             rows[i].text = line
+            rows[i].size = len(line)
             rows[i].info = 0
         for i in prange(n, nogil=True, schedule="static", num_threads=nt, use_threads_if=nt > 1):
             rows[i].bad = _parseLikelihoodRow(
-                &out[i, 0, 0], rows[i].text, N,
+                &out[i, 0, 0], rows[i].text, rows[i].size, N,
                 seen + omp.omp_get_thread_num() * stride if seen != NULL else NULL,
                 &rows[i].info if count else NULL,
             )
@@ -2989,39 +3803,70 @@ cdef inline _FreqRow _likelihoodFreqRow(
         const uint64_t seed, const f32 empty
     ) noexcept nogil:
     cdef:
-        Py_ssize_t i, it, count = 0
-        uint64_t obs_n = 0
-        bint info
+        Py_ssize_t off, blk, i, it, count = 0
+        int step, bit
+        uint64_t obs_n = 0, lo = 0, span = 0, base0, keep, bits, obs_bits
+        uint64_t[128] active
+        bint has_fold
         f32 f0, f1, f2
         f64 p, p1, u, uu, pu2, pp, w0, w1, w2, den, total
-    if fold < 0:
+    if fold < 0 or folds <= 0:
         p = fm_gl_freq_row(gl, N, empty, &obs_n)
         return _FreqRow(<f32>p, <Py_ssize_t>obs_n)
+    has_fold = fm_fold_bounds(<uint64_t>fold, <uint64_t>folds, &lo, &span) != 0
+    base0 = fm_fold_base(<uint64_t>marker, 0, <uint64_t>N, seed)
     p = 0.3
     it = 0
     while it < 20:
-        # Fold counts are fused into the first posterior sweep
+        # Fold counts and informative keep masks are fused into the first sweep
         total = 0.0
         u = 1.0 - p
         uu = u * u
         pu2 = 2.0 * p * u
         pp = p * p
-        for i in range(N):
-            if heldOut(marker, i, N, fold, folds, seed):
-                continue
-            f0 = gl[3 * i]
-            f1 = gl[3 * i + 1]
-            f2 = gl[3 * i + 2]
-            info = not flatLikelihood(f0, f1, f2)
-            if it == 0:
-                count += info
-            if not info:
-                continue
-            w0 = <f64>f0 * uu
-            w1 = <f64>f1 * pu2
-            w2 = <f64>f2 * pp
-            den = fmax(w0 + w1 + w2, 1e-300)
-            total += (w1 + 2.0 * w2) / den
+        off = 0
+        blk = 0
+        while off < N:
+            step = <int>min(<Py_ssize_t>64, N - off)
+            if it == 0 or blk >= 128:
+                if has_fold:
+                    keep = fm_keep_mask64(base0 + <uint64_t>off, step, lo, span)
+                else:
+                    keep = ~(<uint64_t>0) if step == 64 else ((<uint64_t>1 << step) - 1)
+                obs_bits = 0
+                bits = keep
+                while bits:
+                    bit = fm_ctz64(bits)
+                    bits &= bits - 1
+                    i = off + bit
+                    f0 = gl[3 * i]
+                    f1 = gl[3 * i + 1]
+                    f2 = gl[3 * i + 2]
+                    if flatLikelihood(f0, f1, f2):
+                        continue
+                    if it == 0:
+                        count += 1
+                        obs_bits |= <uint64_t>1 << bit
+                    w0 = <f64>f0 * uu
+                    w1 = <f64>f1 * pu2
+                    w2 = <f64>f2 * pp
+                    den = fmax(w0 + w1 + w2, 1e-300)
+                    total += (w1 + 2.0 * w2) / den
+                if it == 0 and blk < 128:
+                    active[blk] = obs_bits
+            else:
+                bits = active[blk]
+                while bits:
+                    bit = fm_ctz64(bits)
+                    bits &= bits - 1
+                    i = off + bit
+                    w0 = <f64>gl[3 * i] * uu
+                    w1 = <f64>gl[3 * i + 1] * pu2
+                    w2 = <f64>gl[3 * i + 2] * pp
+                    den = fmax(w0 + w1 + w2, 1e-300)
+                    total += (w1 + 2.0 * w2) / den
+            off += 64
+            blk += 1
         if count == 0:
             return _FreqRow(empty, 0)
         p1 = clampP(total / (2.0 * count))
@@ -3056,27 +3901,28 @@ cdef inline f64 _likelihoodLogRow(
         const f32* gl, const f64* p, const f64* Q, f64* h, f64* v,
         const Py_ssize_t N, const Py_ssize_t K, const Py_ssize_t blk,
         const Py_ssize_t j, const Py_ssize_t fold,
-        const Py_ssize_t folds, const uint64_t seed
+        const Py_ssize_t folds, const uint64_t seed,
+        bint q_bad
     ) noexcept nogil:
     cdef:
         Py_ssize_t b = 0, n
         f64 r = 0.0, val
-        int tag, n_nan = 0, n_ninf = 0, n_pinf = 0
+        int tag, nf = 0
+        bint check = q_bad or fm_any_nonfinite(p, <size_t>K) != 0
     while b < N:
         n = min(blk, N - b)
         fm_h_row(&Q[b * K], p, h, n, K)
-        fm_fix_h_nonfinite(p, &Q[b * K], h, 1, <int>n, <int>K)
+        if check:
+            fm_fix_h_nonfinite(p, &Q[b * K], h, 1, <int>n, <int>K)
         val = _scoreLikelihoodSpan(&gl[3 * b], h, v, j, b, n, N, fold, folds, seed)
         tag = fm_nonfinite_tag(val)
         if tag:
-            n_nan += (tag >> 2) & 1
-            n_ninf += tag & 1
-            n_pinf += (tag >> 1) & 1
+            nf |= tag
         else:
             r = r + val
         b += blk
-    if n_nan or n_ninf or n_pinf:
-        return fm_nonfinite_value(n_nan, n_ninf, n_pinf)
+    if nf:
+        return fm_nonfinite_mask(nf)
     return r
 
 
@@ -3087,13 +3933,14 @@ cpdef f64 loglikeLikelihood(
         Py_ssize_t folds=1, uint64_t seed=0, Py_ssize_t m0=0
     ) except? -1:
     cdef:
-        Py_ssize_t M = L.shape[0]
-        Py_ssize_t N = L.shape[1]
-        Py_ssize_t K = Q.shape[1]
-        Py_ssize_t blk = min(N, LIKELIHOOD_SAMPLE_BLOCK)
-        Py_ssize_t stride = (blk + 15) & ~15
+        Py_ssize_t M = 0
+        Py_ssize_t N = 0
+        Py_ssize_t K = 0
+        Py_ssize_t blk = 0
+        Py_ssize_t stride = 0
         Py_ssize_t j, b
         int n_thr, tag = 0, n_nan = 0, n_ninf = 0, n_pinf = 0
+        bint q_bad = False
         size_t mem = 0
         f64* h_all = NULL
         f64* v_all = NULL
@@ -3101,8 +3948,17 @@ cpdef f64 loglikeLikelihood(
         f64* v = NULL
         f64 t, val = 0.0
         f64 r = 0.0
-    if M == 0 or N == 0:
+    if L is None or P is None or Q is None:
+        raise ValueError("Missing likelihood objective inputs")
+    M = L.shape[0]
+    N = L.shape[1]
+    K = Q.shape[1]
+    if M <= 0 or N <= 0:
         return 0.0
+    if L.shape[2] != 3 or K < 1 or P.shape[0] < M or P.shape[1] != K or Q.shape[0] < N:
+        raise ValueError("Invalid likelihood objective dimensions")
+    blk = min(N, LIKELIHOOD_SAMPLE_BLOCK)
+    stride = (blk + 15) & ~15
     if (K >= 4 or (K >= 2 and N >= 8192)) and M >= 16 and N >= 64:
         return _loglikeGemm(
             None, L, None, P, Q, M, N, False, False, None, None, fold, folds, seed, m0
@@ -3115,6 +3971,8 @@ cpdef f64 loglikeLikelihood(
         free(h_all)
         free(v_all)
         _memoryError()
+    with nogil:
+        q_bad = fm_any_nonfinite_mt(&Q[0, 0], <size_t>N * <size_t>K, n_thr) != 0
     with nogil, parallel(num_threads=n_thr):
         h = &h_all[omp.omp_get_thread_num() * stride]
         v = &v_all[omp.omp_get_thread_num() * stride]
@@ -3124,7 +3982,8 @@ cpdef f64 loglikeLikelihood(
             t = 0.0
             for j in range(b, min(b + 256, M)):
                 val = _likelihoodLogRow(
-                    &L[j, 0, 0], &P[j, 0], &Q[0, 0], h, v, N, K, blk, m0 + j, fold, folds, seed
+                    &L[j, 0, 0], &P[j, 0], &Q[0, 0], h, v, N, K, blk,
+                    m0 + j, fold, folds, seed, q_bad
                 )
                 tag = fm_nonfinite_tag(val)
                 if tag:
@@ -3149,38 +4008,57 @@ cdef _FoldDeviance _likelihoodDevianceRow(
     ) noexcept nogil:
     cdef:
         _FoldDeviance z = _FoldDeviance(0.0, 0)
-        int terms = 0
+        f64 prods[64]
+        f64 logs[64]
+        int terms = 0, np_log = 0, m, tag
         bint bad = False
-        Py_ssize_t i
+        Py_ssize_t pos = 0, i
+        uint64_t lo = 0, span = 0, base, mask
         f32 f0, f1, f2
-        f64 h, u, den, prod = 1.0
-    for i in range(N):
-        if not heldOut(j, i, N, fold, folds, seed):
-            continue
-        f0 = gl[3 * i]
-        f1 = gl[3 * i + 1]
-        f2 = gl[3 * i + 2]
-        if flatLikelihood(f0, f1, f2):
-            continue
-        z.count += 1
-        h = dotRow(p, &Q[i, 0], K)
-        if not fm_isfinite64(h):
-            bad = True
-            continue
-        h = clampP(h)
-        u = 1.0 - h
-        den = fmax(<f64>f0 * u * u + 2.0 * <f64>f1 * h * u + <f64>f2 * h * h, 1e-300)
-        if den < 1e-35:
-            z.dev -= log(den)
-        else:
-            prod *= den
-            terms += 1
-            if terms == 8:
-                z.dev -= log(prod)
-                prod = 1.0
-                terms = 0
+        f64 h, u, raw, den, prod = 1.0
+    if N <= 0 or fold < 0 or folds <= 0 or not fm_fold_bounds(
+        <uint64_t>fold, <uint64_t>folds, &lo, &span
+    ):
+        return z
+    base = fm_fold_base(<uint64_t>j, 0, <uint64_t>N, seed)
+    while pos < N:
+        m = <int>min(<Py_ssize_t>64, N - pos)
+        mask = fm_held_mask64(base + <uint64_t>pos, m, lo, span)
+        while mask:
+            i = pos + fm_ctz64(mask)
+            mask &= mask - 1
+            f0 = gl[3 * i]
+            f1 = gl[3 * i + 1]
+            f2 = gl[3 * i + 2]
+            if flatLikelihood(f0, f1, f2):
+                continue
+            z.count += 1
+            h = dotRow(p, &Q[i, 0], K)
+            if not fm_isfinite64(h):
+                bad = True
+                continue
+            h = clampP(h)
+            u = 1.0 - h
+            raw = <f64>f0 * u * u + 2.0 * <f64>f1 * h * u + <f64>f2 * h * h
+            tag = fm_nonfinite_tag(raw)
+            if tag & 6:
+                bad = True
+                continue
+            den = 1e-300 if tag == 1 else fmax(raw, 1e-300)
+            if den < 1e-35:
+                z.dev += _pushNegLog(prods, logs, &np_log, den)
+            else:
+                prod *= den
+                terms += 1
+                if terms == 8:
+                    z.dev += _pushNegLog(prods, logs, &np_log, prod)
+                    prod = 1.0
+                    terms = 0
+        pos += 64
     if terms != 0:
-        z.dev -= log(prod)
+        z.dev += _pushNegLog(prods, logs, &np_log, prod)
+    if np_log != 0:
+        z.dev += _flushNegLogs(prods, logs, np_log)
     if bad:
         z.dev = fm_qnan()
     return z
@@ -3194,14 +4072,30 @@ cpdef void likelihoodFold(
         const uint64_t seed, Py_ssize_t m0=0
     ) noexcept nogil:
     cdef:
-        Py_ssize_t M = L.shape[0]
-        Py_ssize_t N = L.shape[1]
-        Py_ssize_t K = Q.shape[1]
+        Py_ssize_t M = 0
+        Py_ssize_t N = 0
+        Py_ssize_t K = 0
         Py_ssize_t j, count = 0
         int bad = 0
         f64 r = 0.0
         _FoldDeviance z
-    for j in prange(M, schedule="guided", chunksize=64):
+    if res is None or res.shape[0] < 2:
+        return
+    if L is None or P is None or Q is None:
+        res[0] = 0.0
+        res[1] = 0.0
+        return
+    M = L.shape[0]
+    N = L.shape[1]
+    K = Q.shape[1]
+    if (
+        M <= 0 or N <= 0 or K <= 0 or L.shape[2] != 3
+        or P.shape[0] < M or P.shape[1] != K or Q.shape[0] < N
+    ):
+        res[0] = 0.0
+        res[1] = 0.0
+        return
+    for j in prange(M, schedule="static"):
         z = _likelihoodDevianceRow(&L[j, 0, 0], &P[j, 0], Q, m0 + j, N, K, fold, folds, seed)
         if not fm_isfinite64(z.dev):
             bad += 1
@@ -3216,12 +4110,13 @@ cpdef void likelihoodFold(
 cdef inline f64 _weightedLikelihoodRow(
         const f32* gl, const f64* p, const f64* Q,
         const Py_ssize_t N, const Py_ssize_t K, const Py_ssize_t j,
-        const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
+        const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed,
+        bint q_bad
     ) noexcept nogil:
     cdef:
         f64[512] h
         f64[512] v
-    return _likelihoodLogRow(gl, p, Q, h, v, N, K, 512, j, fold, folds, seed)
+    return _likelihoodLogRow(gl, p, Q, h, v, N, K, 512, j, fold, folds, seed, q_bad)
 
 
 ### Score one genotype row with bounded vector buffers
@@ -3229,15 +4124,16 @@ cdef inline f64 _weightedCallRow(
         const u8* row, const f64* p, const f64* Q,
         const Py_ssize_t N, const Py_ssize_t K, const Py_ssize_t j,
         const Py_ssize_t fold,
-        const Py_ssize_t folds, const uint64_t seed
+        const Py_ssize_t folds, const uint64_t seed,
+        bint q_bad
     ) noexcept nogil:
     cdef:
         f64[512] h
-        f64[512] a
+        u8[512] mask
         f64[512] c
         bint vec = N >= 64
     return _packedLoglikeBlocked(
-        row, Q, p, h, a, c, j, N, K, 512, vec, True, True, fold, folds, seed
+        row, Q, p, h, mask, c, j, N, K, 512, vec, True, True, fold, folds, seed, q_bad
     )
 
 
@@ -3251,31 +4147,56 @@ cpdef f64 loglikeWeighted(
         const uintptr_t[::1] rows=None
     ) except? -1:
     cdef:
-        Py_ssize_t U = markers.shape[0]
-        Py_ssize_t N = Q.shape[0]
-        Py_ssize_t K = Q.shape[1]
+        Py_ssize_t U = 0
+        Py_ssize_t N = 0
+        Py_ssize_t K = 0
+        Py_ssize_t panel = 0
         Py_ssize_t z, j
-        bint vec = N >= 64
+        bint vec = False, q_bad = False
         int tag = 0, n_nan = 0, n_ninf = 0, n_pinf = 0
         f64 total = 0.0, val = 0.0
-    if U == 0 or N == 0:
+    if markers is None or weights is None or P is None or Q is None:
+        raise ValueError("Missing weighted likelihood inputs")
+    U = markers.shape[0]
+    N = Q.shape[0]
+    K = Q.shape[1]
+    if weights.shape[0] != U:
+        raise ValueError("Marker indices and weights must have matching lengths")
+    if U <= 0 or N <= 0:
         return 0.0
+    if K < 1 or P.shape[1] != K:
+        raise ValueError("Invalid weighted likelihood dimensions")
+    if L is not None:
+        if L.shape[1] < N or L.shape[2] != 3:
+            raise ValueError("Invalid weighted likelihood panel dimensions")
+        panel = L.shape[0]
+    else:
+        if B is None and rows is None:
+            raise ValueError("Missing weighted genotype panel")
+        if rows is None and B.shape[1] < (N + 3) // 4:
+            raise ValueError("Packed genotype row width is too small")
+        panel = packedCount(B, rows)
+    for z in range(U):
+        if <Py_ssize_t>markers[z] >= panel or <Py_ssize_t>markers[z] >= P.shape[0]:
+            raise ValueError("Weighted marker index is outside the panel")
+    vec = N >= 64
     if (K >= 4 or (K >= 2 and N >= 8192)) and U >= 16 and N >= 64:
         return _loglikeGemm(
             B, L, rows, P, Q, U, N, vec, True, markers, weights, fold, folds, seed
         )
     with nogil:
+        q_bad = fm_any_nonfinite_mt(&Q[0, 0], <size_t>N * <size_t>K, omp.omp_get_max_threads()) != 0
         for z in prange(U, schedule="static"):
             if weights[z] == 0:
                 continue
             j = markers[z]
             if L is not None:
                 val = _weightedLikelihoodRow(
-                    &L[j, 0, 0], &P[j, 0], &Q[0, 0], N, K, j, fold, folds, seed
+                    &L[j, 0, 0], &P[j, 0], &Q[0, 0], N, K, j, fold, folds, seed, q_bad
                 )
             else:
                 val = _weightedCallRow(
-                    packedRow(B, rows, j), &P[j, 0], &Q[0, 0], N, K, j, fold, folds, seed
+                    packedRow(B, rows, j), &P[j, 0], &Q[0, 0], N, K, j, fold, folds, seed, q_bad
                 )
             tag = fm_nonfinite_tag(val)
             if tag:
@@ -3319,39 +4240,49 @@ ctypedef struct _ProjectionRow:
     const u8* e
 
 
-### Parse one bounded ASCII projection block into preallocated frequencies
-def projectionBlock(str text, f64[:, ::1] P, bint info):
+### Locate line spans inside one ASCII text block
+cdef inline Py_ssize_t _scanProjectionRows(
+        const u8* p, const u8* end, _ProjectionRow* out, Py_ssize_t cap,
+        bint skip_blank=True, bint skip_comments=False
+    ) noexcept nogil:
     cdef:
-        Py_ssize_t K = P.shape[1], size = len(text), cap, n = 0, i
-        const u8* p
+        Py_ssize_t n = 0
         const u8* e
-        const u8* end
+    while p < end:
+        e = <const u8*>memchr(p, 10, end - p)
+        if e == NULL:
+            e = end
+        if skip_blank:
+            while p < e and fm_projection_space(p[0]):
+                p += 1
+        if (not skip_blank) or (p < e and (not skip_comments or p[0] != 35)):
+            if n == cap:
+                return -1
+            out[n].b = p
+            out[n].e = e
+            n += 1
+        p = e + (e < end)
+    return n
+
+
+### Parse one bounded ASCII projection block into preallocated frequencies
+def projectionBlock(str text not None, f64[:, ::1] P not None, bint info):
+    cdef:
+        Py_ssize_t K = P.shape[1], size = len(text), min_row, cap, n, i, bad = 0
+        const u8* p
         _ProjectionRow* rows
-        int bad = 0
     if not text.isascii() or K < 1:
         return -1
     p = PyUnicode_1BYTE_DATA(text)
-    end = p + size
-    cap = min(P.shape[0], size // (13 * K - 1) + 1)
+    min_row = 2 * K + (6 if info else 0)
+    cap = min(P.shape[0], size // min_row + 1)
     rows = <_ProjectionRow*>malloc(max(1, cap) * sizeof(_ProjectionRow))
     if rows == NULL:
         raise MemoryError()
     try:
-        while p < end:
-            e = <const u8*>memchr(p, 10, end - p)
-            if e == NULL:
-                e = end
-            while p < e and fm_projection_space(p[0]):
-                p += 1
-            if p < e and (info or p[0] != 35):
-                if n == cap:
-                    return -1
-                rows[n].b = p
-                rows[n].e = e
-                n += 1
-            p = e + (e < end)
-        if n == 0:
-            return 0
+        n = _scanProjectionRows(p, p + size, rows, cap, True, not info)
+        if n <= 0:
+            return n
         for i in prange(
             n, nogil=True, schedule="static", num_threads=min(n, omp.omp_get_max_threads()),
             use_threads_if=n * K >= 8192 and n > 1 and omp.omp_get_max_threads() > 1,
@@ -3362,11 +4293,134 @@ def projectionBlock(str text, f64[:, ::1] P, bint info):
         free(rows)
 
 
+### Flip allele-swapped projection rows in place across worker threads
+cdef inline void _flipProjectionRows(
+        f64[:, ::1] P, const signed char* flags, Py_ssize_t M, Py_ssize_t K
+    ) noexcept nogil:
+    cdef Py_ssize_t i, k
+    for i in prange(
+        M, schedule="static", num_threads=min(M, omp.omp_get_max_threads()),
+        use_threads_if=M * K >= 16384 and omp.omp_get_max_threads() > 1,
+    ):
+        if flags[i] & 1:
+            for k in range(K):
+                P[i, k] = 1.0 - P[i, k]
+
+
+### Validate and flip annotated projection frequencies against raw BIM/meta text
+def alignProjectionText(
+        str text not None, str ref_text not None, f64[:, ::1] P not None,
+        bint bim, bint allow_ambiguous):
+    cdef:
+        Py_ssize_t M = P.shape[0], K = P.shape[1], i
+        Py_ssize_t flips = 0, n_amb = 0, bad = 0
+        int res, allow = 1 if allow_ambiguous else 0, is_bim = 1 if bim else 0
+        const u8* p
+        _ProjectionRow* p_rows = NULL
+        _ProjectionRow* r_rows = NULL
+        signed char* flags = NULL
+    if M == 0 or not text.isascii() or not ref_text.isascii() or K < 1:
+        return None
+    p_rows = <_ProjectionRow*>malloc(<size_t>M * sizeof(_ProjectionRow))
+    r_rows = <_ProjectionRow*>malloc(<size_t>M * sizeof(_ProjectionRow))
+    flags = <signed char*>malloc(<size_t>M)
+    if p_rows == NULL or r_rows == NULL or flags == NULL:
+        free(p_rows)
+        free(r_rows)
+        free(flags)
+        raise MemoryError()
+    try:
+        p = PyUnicode_1BYTE_DATA(text)
+        if _scanProjectionRows(p, p + len(text), p_rows, M) != M:
+            return None
+        p = PyUnicode_1BYTE_DATA(ref_text)
+        if _scanProjectionRows(p, p + len(ref_text), r_rows, M, False) != M:
+            return None
+        for i in prange(
+            M, nogil=True, schedule="static", num_threads=min(M, omp.omp_get_max_threads()),
+            use_threads_if=M >= 1024 and omp.omp_get_max_threads() > 1,
+        ):
+            res = fm_align_projection_line(
+                p_rows[i].b, p_rows[i].e, r_rows[i].b, r_rows[i].e, is_bim, allow
+            )
+            if res < 0:
+                bad += 1
+            else:
+                flags[i] = <signed char>res
+                flips += res & 1
+                n_amb += (res >> 1) & 1
+        if bad:
+            return None
+        if flips:
+            with nogil:
+                _flipProjectionRows(P, flags, M, K)
+        return flips, n_amb
+    finally:
+        free(p_rows)
+        free(r_rows)
+        free(flags)
+
+
+### Validate and flip annotated projection frequencies against pre-parsed metadata rows
+def alignProjectionRows(
+        str text not None, list rows not None, f64[:, ::1] P not None, bint allow_ambiguous):
+    cdef:
+        Py_ssize_t M = P.shape[0], K = P.shape[1], i
+        Py_ssize_t flips = 0, n_amb = 0
+        int res, allow = 1 if allow_ambiguous else 0
+        const u8* p
+        _ProjectionRow* p_rows = NULL
+        signed char* flags = NULL
+        object item, s_snp, s_a1, s_a2
+    if M == 0 or len(rows) != M or not text.isascii() or K < 1:
+        return None
+    p_rows = <_ProjectionRow*>malloc(<size_t>M * sizeof(_ProjectionRow))
+    flags = <signed char*>malloc(<size_t>M)
+    if p_rows == NULL or flags == NULL:
+        free(p_rows)
+        free(flags)
+        raise MemoryError()
+    try:
+        p = PyUnicode_1BYTE_DATA(text)
+        if _scanProjectionRows(p, p + len(text), p_rows, M) != M:
+            return None
+        for i in range(M):
+            item = rows[i]
+            if not isinstance(item, (tuple, list)) or len(item) != 3:
+                return None
+            s_snp, s_a1, s_a2 = item[0], item[1], item[2]
+            if (
+                not isinstance(s_snp, str) or not isinstance(s_a1, str)
+                or not isinstance(s_a2, str) or not s_snp.isascii()
+                or not s_a1.isascii() or not s_a2.isascii()
+            ):
+                return None
+            res = fm_align_projection_tokens(
+                p_rows[i].b, p_rows[i].e,
+                PyUnicode_1BYTE_DATA(s_snp), len(s_snp),
+                PyUnicode_1BYTE_DATA(s_a1), len(s_a1),
+                PyUnicode_1BYTE_DATA(s_a2), len(s_a2),
+                allow,
+            )
+            if res < 0:
+                return None
+            flags[i] = <signed char>res
+            flips += res & 1
+            n_amb += (res >> 1) & 1
+        if flips:
+            with nogil:
+                _flipProjectionRows(P, flags, M, K)
+        return flips, n_amb
+    finally:
+        free(p_rows)
+        free(flags)
+
+
 FIXED_TEXT = bool(fm_fixed_supported())
 
 
 ### Format nonnegative unit doubles with exact fixed precision
-def fixedText(const f64[:, ::1] X, bint tab=False):
+def fixedText(const f64[:, ::1] X not None, bint tab=False):
     cdef:
         Py_ssize_t M = X.shape[0], K = X.shape[1]
         Py_ssize_t size, i
@@ -3389,3 +4443,71 @@ def fixedText(const f64[:, ::1] X, bint tab=False):
     for i in prange(M, nogil=True, schedule="static", num_threads=nt, use_threads_if=nt > 1):
         fm_fixed_row(&X[i, 0], out + i * 13 * K, K, sep)
     return text
+
+
+### Format nonnegative unit doubles with raw FAM/BIM/meta prefixes
+def fixedAnnotatedText(str ref_text not None, const f64[:, ::1] X not None, int mode):
+    cdef:
+        Py_ssize_t M = X.shape[0], K = X.shape[1], i, row_num, total = 0, lim = 64 << 20
+        Py_ssize_t bad = 0
+        int nt
+        const u8* p
+        _ProjectionRow* r_rows = NULL
+        fm_meta_span* spans = NULL
+        Py_ssize_t* offs = NULL
+        unicode text
+        u8* out
+    if (
+        not FIXED_TEXT or M < 1 or K < 1 or mode < 0 or mode > 2
+        or not ref_text.isascii() or K > lim // 13
+    ):
+        return None
+    row_num = 13 * K
+    if M > lim // row_num:
+        return None
+    if not fm_fixed_valid(&X[0, 0], M * K):
+        return None
+    r_rows = <_ProjectionRow*>malloc(<size_t>M * sizeof(_ProjectionRow))
+    spans = <fm_meta_span*>malloc(<size_t>M * sizeof(fm_meta_span))
+    offs = <Py_ssize_t*>malloc(<size_t>M * sizeof(Py_ssize_t))
+    if r_rows == NULL or spans == NULL or offs == NULL:
+        free(r_rows)
+        free(spans)
+        free(offs)
+        raise MemoryError()
+    try:
+        p = PyUnicode_1BYTE_DATA(ref_text)
+        if _scanProjectionRows(p, p + len(ref_text), r_rows, M, False) != M:
+            return None
+        nt = omp.omp_get_max_threads() if M >= 1024 else 1
+        if nt > M:
+            nt = <int>M
+        for i in prange(
+            M, nogil=True, schedule="static", num_threads=nt, use_threads_if=nt > 1
+        ):
+            if fm_parse_meta_line(r_rows[i].b, r_rows[i].e, mode, &spans[i]) != 0:
+                bad += 1
+        if bad:
+            return None
+        for i in range(M):
+            if (
+                spans[i].prefix > <size_t>(lim - total)
+                or row_num > lim - total - <Py_ssize_t>spans[i].prefix
+            ):
+                return None
+            offs[i] = total
+            total += <Py_ssize_t>spans[i].prefix + row_num
+        text = PyUnicode_New(total, 127)
+        out = <u8*>PyUnicode_1BYTE_DATA(text)
+        nt = omp.omp_get_max_threads() if M * K >= 8192 or M >= 1024 else 1
+        if nt > M:
+            nt = <int>M
+        for i in prange(
+            M, nogil=True, schedule="static", num_threads=nt, use_threads_if=nt > 1
+        ):
+            fm_write_annotated_row(r_rows[i].b, &spans[i], &X[i, 0], out + offs[i], K, mode)
+        return text
+    finally:
+        free(r_rows)
+        free(spans)
+        free(offs)

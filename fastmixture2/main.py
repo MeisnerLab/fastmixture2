@@ -5,6 +5,7 @@ __author__ = "Jonas Meisner"
 import argparse
 import os
 import sys
+from numbers import Integral
 
 from fastmixture2 import __version__, defaults
 
@@ -26,8 +27,11 @@ THREAD_ENV = (
 
 ### Set thread limits before imports and update already loaded runtimes
 def setThreads(n):
-    if n <= 0:
+    if not isinstance(n, Integral) or isinstance(n, bool) or n < 1:
         raise ValueError("Please select at least one thread")
+    if n > 0x7FFFFFFF:
+        raise ValueError("Please select at most 2147483647 threads")
+    n = int(n)
     val = str(n)
     for key in THREAD_ENV:
         os.environ[key] = val

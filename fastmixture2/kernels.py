@@ -29,6 +29,8 @@ def packedGenotypes(B, N, mapped=False):
             B = np.ascontiguousarray(B)
             mapped = False
     shape, _, _ = plink.layout(B)
+    if isinstance(N, (bool, np.bool_)) or not isinstance(N, (int, np.integer)):
+        raise ValueError("Packed genotype sample count must be an integer")
     N = int(N)
     if shape[0] == 0 or N <= 0:
         raise ValueError("Packed genotype dimensions must be positive")
@@ -51,7 +53,10 @@ def packedRows(G):
 
 ### Validate and wrap marker-major likelihood triplets
 def likelihoodData(L, mapped=False, check=True):
-    L = np.asarray(L)
+    raw = L
+    if not isinstance(raw, np.ndarray) or raw.dtype != np.float32:
+        mapped = False
+    L = np.asarray(raw)
     if L.dtype != np.float32 or L.ndim != 3 or L.shape[2] != 3:
         raise ValueError("Likelihood storage must have shape (M, N, 3)")
     if L.shape[0] == 0 or L.shape[1] == 0:
@@ -113,6 +118,7 @@ def _validateFold(G, label):
             for x in (f, n, s)
         )
         or n < 2
+        or n > np.iinfo(np.int32).max
         or f < 0
         or f >= n
         or s < 0
@@ -354,40 +360,54 @@ def _maskFoldFile(G, f, n, s, out):
     X, rows = nativeData(G), packedRows(G)
     B = np.empty((c, L), dtype=dt)
     q_nrm, t = np.zeros(N), np.empty(N)
+    scratch = _shared.inspectScratch(N)
     release = isMemoryMapped(G) and plink.mappedExceedsRam(G["data"], np=np)
     ram = plink._hostRamBytes()
     drop = ram > 0 and size > ram // 2
+    dropped = 0
     out.seek(0)
     with _stream(G):
         for b in range(0, M, c):
             e = min(b + c, M)
             x = B[: e - b]
             _shared.maskFoldPacked(X, x, N, f, n, s, b, rows=rows)
-            _shared.countPackedRows(x, t, N)
+            _shared.countPackedRows(x, t, N, scratch=scratch)
             q_nrm += t
             x.tofile(out)
             if release:
                 plink.mappedRelease(G["data"], b, e, np, checked=True)
             if drop:
-                _fadviseDrop(out.fileno(), e * L)
+                out.flush()
+                dropped = _fadviseDrop(out.fileno(), e * L, dropped)
+        out.flush()
+        if drop:
+            _fadviseDrop(out.fileno(), size, dropped, final=True)
     B = np.memmap(out, dtype=dt, mode="r", shape=(M, L))
     return packedGenotypes(B, N, mapped=True), q_nrm
 
 
-### Validate fold indices shared by copied and lazy CV views
-def _checkFold(f, n):
-    f, n = int(f), int(n)
-    if n < 2:
-        raise ValueError("Entry-masked CV requires at least two folds")
+### Validate fold parameters shared by copied and lazy CV views
+def _checkFold(f, n, s=0):
+    if any(
+        isinstance(x, (bool, np.bool_)) or not isinstance(x, (int, np.integer)) for x in (f, n, s)
+    ):
+        raise ValueError("CV fold parameters must be integers")
+    f, n, s = int(f), int(n), int(s)
+    if n < 2 or n > np.iinfo(np.int32).max:
+        raise ValueError("Entry-masked CV requires at least two folds within the 32-bit limit")
     if f < 0 or f >= n:
         raise ValueError("CV fold index is outside [0, folds)")
-    return f, n
+    if s < 0 or s > np.iinfo(np.uint64).max:
+        raise ValueError("CV fold seed must fit in an unsigned 64-bit integer")
+    return f, n, s
 
 
 ### Mask one reproducible fold of observed entries
 def maskFold(G, f, n, s, lazy=False, out=None):
-    f, n = _checkFold(f, n)
+    f, n, s = _checkFold(f, n, s)
     if out is not None:
+        if isLikelihood(G) or isFoldMasked(G):
+            raise ValueError("File-backed fold masking requires unmasked packed genotypes")
         return _maskFoldFile(G, f, n, s, out)
 
     N = genotypeShape(G)[1]
@@ -401,11 +421,14 @@ def maskFold(G, f, n, s, lazy=False, out=None):
             if release:
                 q_nrm.fill(0.0)
                 tmp = np.empty(N)
+                scratch = _shared.inspectScratch(N, gl)
                 for b, _, B, L, rows in _mappedSlabs(X, genotypeShape(X)[0]):
                     if gl:
-                        _shared.countLikelihoodFold(L, tmp, f, n, s, m0=b)
+                        _shared.countLikelihoodFold(L, tmp, f, n, s, m0=b, scratch=scratch)
                     else:
-                        _shared.countPackedRowsFold(B, tmp, N, f, n, s, rows=rows, m0=b)
+                        _shared.countPackedRowsFold(
+                            B, tmp, N, f, n, s, rows=rows, m0=b, scratch=scratch
+                        )
                     q_nrm += tmp
             elif gl:
                 _shared.countLikelihoodFold(G["data"], q_nrm, f, n, s)
@@ -423,12 +446,12 @@ def maskFold(G, f, n, s, lazy=False, out=None):
 def foldView(G, f, n, s):
     if not (isPacked(G) or isLikelihood(G)):
         raise ValueError("Lazy CV folds require packed genotypes or likelihoods")
-    f, n = _checkFold(f, n)
+    f, n, s = _checkFold(f, n, s)
     if isLikelihood(G):
         X = likelihoodData(G["data"], mapped=isMemoryMapped(G), check=False)
     else:
         X = packedGenotypes(G["data"], G["samples"], mapped=isMemoryMapped(G))
-    X.update(fold=f, folds=n, fold_seed=int(s))
+    X.update(fold=f, folds=n, fold_seed=s)
     return X
 
 
@@ -546,7 +569,7 @@ def _dispatchEM(G, P, P1, Q, T, s=None, w=None, em=None):
         )
     )
 
-    ### Run the native EM fallback on one panel or slab
+    # Run the native EM fallback on one panel or slab
     def fallback(B, L, p, p1, u, wt, fold_mask, rows):
         if gl:
             fn = _em.tiledLikelihood if tiled else _em.accelLikelihood
@@ -558,13 +581,20 @@ def _dispatchEM(G, P, P1, Q, T, s=None, w=None, em=None):
         if release:
             if em is None:
                 em = {}
-            T.fill(0.0)
+            stride = (G["samples"] + 3) // 4
             for b, e, B, L, rows in _mappedSlabs(G, P.shape[0]):
                 slab_g = (
                     likelihoodData(L, check=False)
                     if gl
                     else {
-                        "data": B if rows is None else {"rows": rows},
+                        "data": B
+                        if rows is None
+                        else {
+                            "rows": rows,
+                            "shape": (e - b, stride),
+                            "dtype": np.dtype(np.uint8),
+                            "size": (e - b) * stride,
+                        },
                         "samples": G["samples"],
                         "mapped": False,
                     }
@@ -576,7 +606,6 @@ def _dispatchEM(G, P, P1, Q, T, s=None, w=None, em=None):
         if release_w:
             if em is None:
                 em = {}
-            T.fill(0.0)
             M = P.shape[0]
             step = plink.mappedSlabRows(G["data"], max_rows=max(defaults.SQP_MARKER_CHUNK, 65_536))
             raw = None if gl else nativeData(G)

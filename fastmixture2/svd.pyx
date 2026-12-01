@@ -8,12 +8,14 @@ __author__ = "Jonas Meisner"
 cimport openmp as omp
 from cython.parallel import parallel, prange
 from libc.math cimport sqrt
+from libc.stddef cimport size_t
 from libc.stdint cimport uint8_t, uint32_t, uint64_t, uintptr_t
+from libc.stdlib cimport free, malloc
 
 from fastmixture2.packed cimport (
-    BlasApi, bindBlas, blasGemm, clampP32, fm_barrier, fm_blas_restore,
+    BlasApi, bindBlas, blasGemm, clampP, clampP32, fm_barrier, fm_blas_restore,
     fm_blas_serial, fm_fold_zero_f32, fm_fold_zero_f64, fm_simd_init,
-    packedRow, real
+    packedCount, packedRow, real
 )
 
 ctypedef uint8_t u8
@@ -369,11 +371,27 @@ cdef extern from *:
     static inline void fm_gl_center64(const float *gl, double *out, ptrdiff_t n, float p) {
         fm_gl_center_impl(gl, NULL, out, n, p);
     }
+
+    // Widen float32 ALS tiles into L1-resident float64 buffers across SIMD tiers
+    #define FM_DEFINE_WIDEN32(SFX, ATTR)                                            \
+    static inline ATTR void fm_widen_f32_f64##SFX(                                  \
+            const float *__restrict src, double *__restrict dst, ptrdiff_t n) {     \
+        FM_OMP_SIMD(omp simd)                                                       \
+        for (ptrdiff_t i = 0; i < n; ++i) dst[i] = (double)src[i];                  \
+    }
+
+    FM_INSTANTIATE_X86(FM_DEFINE_WIDEN32)
+    #undef FM_DEFINE_WIDEN32
+
+    static inline void fm_widen_f32_f64(const float *src, double *dst, ptrdiff_t n) {
+        FM_DISPATCH_X86_VOID(fm_widen_f32_f64, src, dst, n);
+    }
     """
     void fm_packed_center(const u8*, f32*, Py_ssize_t, f32) noexcept nogil
     void fm_packed_center64(const u8*, double*, Py_ssize_t, f32) noexcept nogil
     void fm_gl_center(const f32*, f32*, Py_ssize_t, f32) noexcept nogil
     void fm_gl_center64(const f32*, double*, Py_ssize_t, f32) noexcept nogil
+    void fm_widen_f32_f64(const f32*, f64*, Py_ssize_t) noexcept nogil
 
 PACKED_SIMD = bool(fm_simd_init())
 
@@ -409,14 +427,14 @@ cdef inline void _plinkChunkPacked(
         center = 2.0 * f[marker]
         if real is f32:
             fm_packed_center(packedRow(B, rows, marker), &X[j, 0], N, center)
-            if fold >= 0:
+            if fold >= 0 and folds > 0:
                 fm_fold_zero_f32(
                     &X[j, 0], N, <uint64_t>marker, <uint64_t>N,
                     <uint64_t>fold, <uint64_t>folds, seed
                 )
         else:
             fm_packed_center64(packedRow(B, rows, marker), &X[j, 0], N, center)
-            if fold >= 0:
+            if fold >= 0 and folds > 0:
                 fm_fold_zero_f64(
                     &X[j, 0], N, <uint64_t>marker, <uint64_t>N,
                     <uint64_t>fold, <uint64_t>folds, seed
@@ -470,14 +488,14 @@ cdef inline void _likelihoodChunk(
         p = f[marker]
         if real is f32:
             fm_gl_center(&L[marker, 0, 0], &X[j, 0], N, p)
-            if fold >= 0:
+            if fold >= 0 and folds > 0:
                 fm_fold_zero_f32(
                     &X[j, 0], N, <uint64_t>marker, <uint64_t>N,
                     <uint64_t>fold, <uint64_t>folds, seed
                 )
         else:
             fm_gl_center64(&L[marker, 0, 0], &X[j, 0], N, p)
-            if fold >= 0:
+            if fold >= 0 and folds > 0:
                 fm_fold_zero_f64(
                     &X[j, 0], N, <uint64_t>marker, <uint64_t>N,
                     <uint64_t>fold, <uint64_t>folds, seed
@@ -515,13 +533,17 @@ cpdef void likelihoodChunkIndexed(
 ### Compute Q root-mean-square error
 cpdef f32 rmseQ(const f32[:, ::1] A, const f32[:, ::1] B) noexcept nogil:
     cdef:
-        const f32* a = &A[0, 0]
-        const f32* b = &B[0, 0]
+        const f32* a
+        const f32* b
         Py_ssize_t N = A.shape[0]
         Py_ssize_t K = A.shape[1]
         Py_ssize_t i
         f64 r = 0.0
         f64 d
+    if N <= 0 or K <= 0 or B.shape[0] < N or B.shape[1] != K:
+        return 0.0
+    a = &A[0, 0]
+    b = &B[0, 0]
     for i in prange(N * K, schedule="static"):
         d = <f64>a[i] - <f64>b[i]
         r += d * d
@@ -551,6 +573,23 @@ cpdef void projectP(f32[:, ::1] P) noexcept nogil:
             p[k] = clampP32(p[k])
 
 
+### Scale, shift, and clamp projected frequencies in one parallel pass
+cpdef void finishProjectP(f64[:, ::1] P, const f32[::1] f) noexcept nogil:
+    cdef:
+        f64* p
+        Py_ssize_t M = P.shape[0]
+        Py_ssize_t K = P.shape[1]
+        Py_ssize_t j, k
+        f64 fj
+    if M <= 0 or K <= 0 or f.shape[0] < M:
+        return
+    for j in prange(M, schedule="static", use_threads_if=M * K >= 65536):
+        p = &P[j, 0]
+        fj = <f64>f[j]
+        for k in range(K):
+            p[k] = clampP(0.5 * p[k] + fj)
+
+
 cdef BlasApi _blas
 cdef object _pool = None
 
@@ -574,18 +613,21 @@ def packedWorkspace(int M, int N, int K, bint double, Py_ssize_t dense,
         raise ValueError("Invalid packed product dimensions")
     cdef:
         int tj = min(M, 128 if double else 64)
-        int ti = min(N, 1024)
+        int ti = min(N, 1024 if double else 512)
         int nt = min(omp.omp_get_max_threads(), 1 + (M - 1) // tj)
         int ns = 1 + (N - 1) // ti
         int direct = 0
         Py_ssize_t tile = <Py_ssize_t>tj * ti
+        Py_ssize_t a_loc = <Py_ssize_t>tj * K
         Py_ssize_t item = 8 if double else 4
-        Py_ssize_t width = tile + (<Py_ssize_t>N * K if both else 0)
+        Py_ssize_t width = tile + (a_loc + <Py_ssize_t>N * K if both else 0)
         Py_ssize_t cap = min(dense - 1, limit)
-    if nt * width * item > cap:
+    if cap <= 0:
+        return None
+    if width > cap // item or nt > cap // (width * item):
         if both:
             direct = min(<Py_ssize_t>nt, cap // (tile * item))
-        nt = min(<Py_ssize_t>nt, cap // (width * item))
+        nt = 0 if width > cap // item else min(<Py_ssize_t>nt, cap // (width * item))
         if both and min(direct, ns) > nt:
             width = tile
             nt = direct
@@ -623,19 +665,19 @@ cdef inline void _decodeTile(
 ### Form X Q, X' A or both without a dense marker panel
 cdef inline void _packedTile(
         const u8[:, ::1] B, const f32[:, :, ::1] L, const f32[::1] f,
-        real[:, ::1] A, const real[:, ::1] Q, const u32[::1] idx,
+        real* a_tile, const real[:, ::1] Q, const u32[::1] idx,
         const uintptr_t[::1] rows, real* x, real* h, int j0, int jm,
-        int ti, int stage
+        int N, int K, int ti, int stage
     ) noexcept nogil:
     cdef:
         Py_ssize_t i0 = 0
-        int ni, N = Q.shape[0], K = Q.shape[1]
+        int ni
         real beta = 0.0
     if stage > 0:
         while i0 < N:
             ni = <int>min(<Py_ssize_t>ti, N - i0)
             _decodeTile[real](B, L, f, idx, rows, x, j0, jm, <int>i0, ni)
-            blasGemm[real](&_blas, b'N', b'N', jm, K, ni, x, ni, &Q[i0, 0], K, beta, &A[j0, 0], K)
+            blasGemm[real](&_blas, b'N', b'N', jm, K, ni, x, ni, &Q[i0, 0], K, beta, a_tile, K)
             beta = 1.0
             i0 += ti
         if stage < 2:
@@ -644,7 +686,7 @@ cdef inline void _packedTile(
             while i0 >= 0:
                 ni = <int>min(<Py_ssize_t>ti, N - i0)
                 blasGemm[real](
-                    &_blas, b'T', b'N', ni, K, jm, x, ni, &A[j0, 0], K,
+                    &_blas, b'T', b'N', ni, K, jm, x, ni, a_tile, K,
                     1.0, h + i0 * K, K
                 )
                 i0 -= ti
@@ -655,7 +697,7 @@ cdef inline void _packedTile(
             ni = <int>min(<Py_ssize_t>ti, N - i0)
             _decodeTile[real](B, L, f, idx, rows, x, j0, jm, <int>i0, ni)
             blasGemm[real](
-                &_blas, b'T', b'N', ni, K, jm, x, ni, &A[j0, 0], K,
+                &_blas, b'T', b'N', ni, K, jm, x, ni, a_tile, K,
                 1.0, h + i0 * K, K
             )
             i0 += ti
@@ -688,26 +730,70 @@ cdef void _packedProducts(
         const f32[:, :, ::1] L=None
     ) except *:
     cdef:
-        int M = A.shape[0], N = Q.shape[0], K = A.shape[1]
-        int tj = min(M, 64 if real is f32 else 128), ti = min(N, 1024)
-        int nt = min(work.shape[0], omp.omp_get_max_threads()) if _blas.parallel else 1
+        int M = 0, N = 0, K = 0
+        int tj = 0, ti = 0, nt = 0
         int j0 = 0, jm = 0, t = 0, mode = 0, s = 0, b = 0, e = 0
         int nt_m = 0, tj_m = 0, ns = 0, slab = 0, slabs = 0, cap_slab = 0
-        Py_ssize_t i = 0, b_i = 0, e_i = 0, z = <Py_ssize_t>N * K
-        Py_ssize_t offset = tj * ti, row_bytes = 0, cap_bytes = 0
-        bint direct = stage < 2 and work.shape[1] < offset + z
+        Py_ssize_t i = 0, b_i = 0, e_i = 0, z = 0, panel_rows = 0, pos = 0
+        Py_ssize_t tile = 0, a_off = 0, offset = 0, row_bytes = 0, cap_bytes = 0
+        bint direct = False
         real* x = NULL
+        real* a_loc = NULL
+        real* a_ptr = NULL
         real* h = NULL
         real* dst = NULL
-    if (_pool is None or M < 1 or N < 1 or nt < 1 or K < 1 or Q.shape[1] != K
-            or stage < 0 or stage > 2 or (idx is not None and idx.shape[0] != M)
-            or (L is None and B is None and rows is None)
-            or (L is not None and (L.shape[1] != N or L.shape[2] != 3))
-            or work.shape[1] < offset):
+    if (
+        _pool is None or f is None or work is None or stage < 0 or stage > 2
+        or (L is None and B is None and rows is None)
+    ):
         raise ValueError("Invalid packed product workspace")
-    if stage < 2:
-        if H is None or H.shape[0] != N or H.shape[1] != K:
-            raise ValueError("Invalid packed product output")
+    if stage != 1 and A is None:
+        raise ValueError("Invalid packed product workspace")
+    if stage > 0 and Q is None:
+        raise ValueError("Invalid packed product workspace")
+    if stage < 2 and H is None:
+        raise ValueError("Invalid packed product output")
+    panel_rows = L.shape[0] if L is not None else packedCount(B, rows)
+    if A is not None:
+        M = A.shape[0]
+        K = A.shape[1]
+    else:
+        M = <int>(idx.shape[0] if idx is not None else panel_rows)
+        K = Q.shape[1]
+    N = H.shape[0] if stage == 0 else Q.shape[0]
+    if (
+        M < 1 or N < 1 or K < 1
+        or (idx is not None and idx.shape[0] != M)
+        or (idx is None and (panel_rows < M or f.shape[0] < M))
+        or (stage > 0 and Q.shape[1] != K)
+        or (L is not None and (L.shape[1] != N or L.shape[2] != 3))
+        or (L is None and rows is None and (B is None or B.shape[1] < (N + 3) // 4))
+    ):
+        raise ValueError("Invalid packed product workspace")
+    if idx is not None:
+        for pos in range(M):
+            if <Py_ssize_t>idx[pos] >= panel_rows or <Py_ssize_t>idx[pos] >= f.shape[0]:
+                raise ValueError("Marker index is outside the genotype panel")
+    if stage < 2 and (H.shape[0] != N or H.shape[1] != K):
+        raise ValueError("Invalid packed product output")
+    tj = min(M, 64 if real is f32 else 128)
+    ti = min(N, 512 if real is f32 else 1024)
+    nt = min(work.shape[0], omp.omp_get_max_threads()) if _blas.parallel else 1
+    tile = <Py_ssize_t>tj * ti
+    a_off = <Py_ssize_t>tj * K
+    offset = tile + a_off
+    if nt < 1 or work.shape[1] < tile:
+        raise ValueError("Invalid packed product workspace")
+    z = <Py_ssize_t>N * K
+    if (
+        stage == 1
+        and <uintptr_t>&Q[0, 0] < <uintptr_t>&H[0, 0] + <size_t>z * sizeof(real)
+        and <uintptr_t>&H[0, 0] < <uintptr_t>&Q[0, 0] + <size_t>z * sizeof(real)
+    ):
+        raise ValueError("Packed product Q and H buffers must not overlap")
+    direct = stage < 2 and work.shape[1] < offset + z
+    if direct and A is None:
+        raise ValueError("Direct packed product requires an explicit A buffer")
     from fastmixture2.kernels import serialBlas
     if direct:
         ns = 1 + (N - 1) // ti
@@ -728,14 +814,16 @@ cdef void _packedProducts(
                     b = s * slab
                     e = b + min(slab, M - b)
                     if stage > 0:
-                        tj_m = max(1, min(tj, <int>((<Py_ssize_t>e - b + nt - 1) // nt)))
+                        tj_m = max(1, min(tj, <int>((<Py_ssize_t>e - b + 2 * nt - 1) // (2 * nt))))
                         nt_m = <int>((<Py_ssize_t>e - b + tj_m - 1) // tj_m)
-                        for t in prange(nt_m, schedule="static"):
+                        for t in prange(nt_m, schedule="dynamic", chunksize=1):
                             j0 = b + t * tj_m
                             jm = min(tj_m, e - j0)
-                            _packedTile[real](B, L, f, A, Q, idx, rows, x, NULL, j0, jm, ti, 2)
+                            _packedTile[real](
+                                B, L, f, &A[j0, 0], Q, idx, rows, x, NULL, j0, jm, N, K, ti, 2
+                            )
                         fm_barrier()
-                    for t in prange(ns, schedule="static"):
+                    for t in prange(ns, schedule="dynamic", chunksize=1):
                         _directSampleTile[real](
                             B, L, f, A, H, idx, rows, x, b, e, tj, t * ti, min(ti, N - t * ti)
                         )
@@ -748,6 +836,7 @@ cdef void _packedProducts(
         with nogil, parallel(num_threads=nt):
             mode = fm_blas_serial()
             x = &work[omp.omp_get_thread_num(), 0]
+            a_loc = x + tile
             h = x + offset
             if stage < 2:
                 for i in range(z):
@@ -755,7 +844,8 @@ cdef void _packedProducts(
             for t in prange(1 + (M - 1) // tj, schedule="static"):
                 j0 = t * tj
                 jm = min(tj, M - j0)
-                _packedTile[real](B, L, f, A, Q, idx, rows, x, h, j0, jm, ti, stage)
+                a_ptr = a_loc if A is None else &A[j0, 0]
+                _packedTile[real](B, L, f, a_ptr, Q, idx, rows, x, h, j0, jm, N, K, ti, stage)
             fm_blas_restore(mode)
             if stage < 2:
                 fm_barrier()
@@ -770,7 +860,356 @@ cdef void _packedProducts(
 
 ### Share packed and likelihood products across both precisions
 def packedProducts(B, f, A, Q, H, work, int stage, idx=None, rows=None, L=None):
-    if A.dtype.char == "f":
+    if A is None and Q is None:
+        raise ValueError("Invalid packed product workspace")
+    dt = A.dtype.char if A is not None else Q.dtype.char
+    if dt == "f":
         _packedProducts[f32](B, f, A, Q, H, work, stage, idx, rows, L)
     else:
         _packedProducts[f64](B, f, A, Q, H, work, stage, idx, rows, L)
+
+
+### Accumulate one L1-resident tile into thread-local ALS normal equations
+cdef inline void _alsGramTile(
+        const f32* a32, const f64* a64, const f32* b32, const f64* b64,
+        f64* ta, f64* tb, f64* laa, f64* lab,
+        Py_ssize_t row, int m, int Ka, int Kb
+    ) noexcept nogil:
+    cdef:
+        const f64* pa
+        const f64* pb
+    if a32 != NULL:
+        fm_widen_f32_f64(a32 + row * Ka, ta, <Py_ssize_t>m * Ka)
+        pa = ta
+    else:
+        pa = a64 + row * Ka
+    blasGemm[f64](&_blas, b'T', b'N', Ka, Ka, m, pa, Ka, pa, Ka, 1.0, laa, Ka)
+    if lab != NULL:
+        if b32 != NULL:
+            fm_widen_f32_f64(b32 + row * Kb, tb, <Py_ssize_t>m * Kb)
+            pb = tb
+        else:
+            pb = b64 + row * Kb
+        blasGemm[f64](&_blas, b'T', b'N', Ka, Kb, m, pa, Ka, pb, Kb, 1.0, lab, Kb)
+
+
+### Run L1-tiled ALS Gram accumulation or fused apply/project/Gram/RMSE update
+cdef f32 _alsRun(
+        const f32* a32, const f64* a64, const f32* b32, const f64* b64,
+        const f64* C, f32* out_ptr, const f32* prev_ptr,
+        Py_ssize_t M, int K1, int K2, bint q_side, bint gram,
+        f64[:, ::1] AA, f64[:, ::1] AB
+    ) except? -1.0:
+    cdef:
+        int kmax = K1 if K1 >= K2 else K2
+        int blk = max(32, min(256, 4096 // max(1, kmax)))
+        Py_ssize_t nb = (M + blk - 1) // blk
+        Py_ssize_t t1_sz = <Py_ssize_t>blk * K1 if a32 != NULL else 0
+        Py_ssize_t t2_sz = (
+            <Py_ssize_t>blk * K2 if (out_ptr != NULL or b32 != NULL) else 0
+        )
+        Py_ssize_t aa_sz = (
+            <Py_ssize_t>K1 * K1 if out_ptr == NULL
+            else (<Py_ssize_t>K2 * K2 if gram else 0)
+        )
+        Py_ssize_t ab_sz = (
+            <Py_ssize_t>K1 * K2 if (AB is not None and (out_ptr == NULL or gram)) else 0
+        )
+        Py_ssize_t rmse_off = t1_sz + t2_sz + aa_sz + ab_sz
+        Py_ssize_t stride = (rmse_off + (1 if out_ptr != NULL else 0) + 15) & ~15
+        int nt = (
+            min(omp.omp_get_max_threads(), <int>min(<Py_ssize_t>65536, nb))
+            if _blas.parallel else 1
+        )
+        int max_nt = <int>max(
+            <Py_ssize_t>1, (64 << 20) // max(<Py_ssize_t>1, stride * <Py_ssize_t>sizeof(f64))
+        )
+        int mode = 0, tid = 0, s = 0, n_act = 0
+        Py_ssize_t t = 0, i = 0
+        f64* buf = NULL
+        f64* base = NULL
+        f64* t1 = NULL
+        f64* t2 = NULL
+        f64* laa = NULL
+        f64* lab = NULL
+        f64* lr_ptr = NULL
+        f64* dst_aa = &AA[0, 0] if (out_ptr == NULL or gram) else NULL
+        f64* dst_ab = &AB[0, 0] if ab_sz > 0 else NULL
+        bint do_gram = out_ptr == NULL or gram
+        f64 total = 0.0
+    if nt > max_nt:
+        nt = max_nt
+    if nt < 1:
+        nt = 1
+    buf = <f64*>malloc(<size_t>nt * <size_t>stride * sizeof(f64))
+    if buf is NULL:
+        raise MemoryError("Unable to allocate ALS workspace")
+    try:
+        from fastmixture2.kernels import serialBlas
+        with serialBlas(_pool):
+            with nogil, parallel(num_threads=nt):
+                mode = fm_blas_serial()
+                tid = omp.omp_get_thread_num()
+                base = buf + <Py_ssize_t>tid * stride
+                t1 = base
+                t2 = t1 + t1_sz
+                laa = t2 + t2_sz
+                lab = laa + aa_sz if ab_sz > 0 else NULL
+                if do_gram:
+                    for i in range(aa_sz):
+                        laa[i] = 0.0
+                    for i in range(ab_sz):
+                        lab[i] = 0.0
+                if out_ptr == NULL:
+                    for t in prange(nb, schedule="static"):
+                        _alsGramTile(
+                            a32, a64, b32, b64, t1, t2, laa, lab,
+                            t * blk, <int>min(<Py_ssize_t>blk, M - t * blk), K1, K2
+                        )
+                else:
+                    lr_ptr = base + rmse_off
+                    lr_ptr[0] = 0.0
+                    for t in prange(nb, schedule="static"):
+                        _alsUpdateTile(
+                            a32, a64, C, out_ptr, prev_ptr, t1, t2, laa, lab, lr_ptr,
+                            t * blk, <int>min(<Py_ssize_t>blk, M - t * blk), K1, K2, q_side, gram
+                        )
+                fm_blas_restore(mode)
+                fm_barrier()
+                if tid == 0:
+                    n_act = omp.omp_get_num_threads()
+                    if do_gram:
+                        for i in range(aa_sz):
+                            dst_aa[i] = buf[t1_sz + t2_sz + i]
+                        for i in range(ab_sz):
+                            dst_ab[i] = buf[t1_sz + t2_sz + aa_sz + i]
+                        for s in range(1, n_act):
+                            laa = buf + <Py_ssize_t>s * stride + t1_sz + t2_sz
+                            lab = laa + aa_sz
+                            for i in range(aa_sz):
+                                dst_aa[i] += laa[i]
+                            for i in range(ab_sz):
+                                dst_ab[i] += lab[i]
+                    if prev_ptr != NULL:
+                        for s in range(1, n_act):
+                            buf[rmse_off] += buf[<Py_ssize_t>s * stride + rmse_off]
+        if prev_ptr != NULL:
+            total = buf[rmse_off]
+            return <f32>sqrt(total / (<f64>M * <f64>K2))
+        return 0.0
+    finally:
+        free(buf)
+
+
+### Form float64 ALS normal equations for contiguous float32 or float64 inputs
+def alsGram(A, B):
+    import numpy as np
+
+    if (
+        not isinstance(A, np.ndarray)
+        or not isinstance(B, np.ndarray)
+        or A.ndim != 2
+        or B.ndim != 2
+        or A.shape[0] != B.shape[0]
+        or not A.flags.c_contiguous
+        or not B.flags.c_contiguous
+        or A.dtype not in (np.float32, np.float64)
+        or B.dtype not in (np.float32, np.float64)
+    ):
+        raise ValueError("ALS Gram inputs must be contiguous 2D float32/float64 arrays")
+    cdef:
+        Py_ssize_t M = A.shape[0], ka = A.shape[1], kb = B.shape[1]
+        int Ka, Kb
+        const f32[:, ::1] a32_mv
+        const f64[:, ::1] a64_mv
+        const f32[:, ::1] b32_mv
+        const f64[:, ::1] b64_mv
+        const f32* a32 = NULL
+        const f64* a64 = NULL
+        const f32* b32 = NULL
+        const f64* b64 = NULL
+    if ka < 1 or kb < 1 or ka > 0x7fffffff or kb > 0x7fffffff:
+        raise ValueError("ALS Gram inputs must have positive widths")
+    Ka = <int>ka
+    Kb = <int>kb
+    AA = np.zeros((Ka, Ka), dtype=np.float64)
+    AB = np.zeros((Ka, Kb), dtype=np.float64)
+    if M == 0:
+        return AA, AB
+    _bindProducts()
+    if A.dtype == np.float32:
+        a32_mv = A
+        a32 = &a32_mv[0, 0]
+    else:
+        a64_mv = A
+        a64 = &a64_mv[0, 0]
+    if B.dtype == np.float32:
+        b32_mv = B
+        b32 = &b32_mv[0, 0]
+    else:
+        b64_mv = B
+        b64 = &b64_mv[0, 0]
+    _alsRun(a32, a64, b32, b64, NULL, NULL, NULL, M, Ka, Kb, False, True, AA, AB)
+    return AA, AB
+
+
+### Fuse apply, projection, RMSE, and Gram accumulation for one L1-resident tile
+cdef inline void _alsUpdateTile(
+        const f32* x32, const f64* x64, const f64* C, f32* out_ptr, const f32* prev_ptr,
+        f64* xb, f64* yb, f64* laa, f64* lab, f64* lr_ptr,
+        Py_ssize_t row, int m, int Kx, int Ko, bint q_side, bint gram
+    ) noexcept nogil:
+    cdef:
+        const f64* px
+        f32* o_blk = out_ptr + row * Ko
+        f32* o_row
+        const f32* p_blk = prev_ptr + row * Ko if prev_ptr != NULL else NULL
+        const f32* p_row
+        f64* y_row
+        int r, k
+        Py_ssize_t i, cnt
+        f32 v32, sumQ
+        f64 d, lr = lr_ptr[0]
+    if x32 != NULL:
+        fm_widen_f32_f64(x32 + row * Kx, xb, <Py_ssize_t>m * Kx)
+        px = xb
+    else:
+        px = x64 + row * Kx
+    blasGemm[f64](&_blas, b'N', b'T', m, Ko, Kx, px, Kx, C, Kx, 0.0, yb, Ko)
+    if q_side:
+        for r in range(m):
+            o_row = o_blk + <Py_ssize_t>r * Ko
+            y_row = yb + <Py_ssize_t>r * Ko
+            sumQ = 0.0
+            for k in range(Ko):
+                v32 = clampP32(<f32>y_row[k])
+                sumQ += v32
+                o_row[k] = v32
+            if p_blk != NULL:
+                p_row = p_blk + <Py_ssize_t>r * Ko
+                if gram:
+                    for k in range(Ko):
+                        v32 = o_row[k] / sumQ
+                        o_row[k] = v32
+                        y_row[k] = <f64>v32
+                        d = <f64>v32 - <f64>p_row[k]
+                        lr += d * d
+                else:
+                    for k in range(Ko):
+                        v32 = o_row[k] / sumQ
+                        o_row[k] = v32
+                        d = <f64>v32 - <f64>p_row[k]
+                        lr += d * d
+            elif gram:
+                for k in range(Ko):
+                    v32 = o_row[k] / sumQ
+                    o_row[k] = v32
+                    y_row[k] = <f64>v32
+            else:
+                for k in range(Ko):
+                    o_row[k] = o_row[k] / sumQ
+    else:
+        cnt = <Py_ssize_t>m * Ko
+        if gram:
+            for i in range(cnt):
+                v32 = clampP32(<f32>yb[i])
+                o_blk[i] = v32
+                yb[i] = <f64>v32
+        else:
+            for i in range(cnt):
+                o_blk[i] = clampP32(<f32>yb[i])
+        if p_blk != NULL:
+            for i in range(cnt):
+                d = <f64>o_blk[i] - <f64>p_blk[i]
+                lr += d * d
+    lr_ptr[0] = lr
+    if gram:
+        blasGemm[f64](&_blas, b'T', b'N', Ko, Ko, m, yb, Ko, yb, Ko, 1.0, laa, Ko)
+        blasGemm[f64](&_blas, b'T', b'N', Ko, Kx, m, yb, Ko, px, Kx, 1.0, lab, Kx)
+
+
+### Apply ALS coefficients, project in float32, and accumulate next Gram/RMSE
+def alsUpdate(X, const f64[:, ::1] C not None, f32[:, ::1] out not None,
+        const f32[:, ::1] prev=None, bint q_side=False, bint gram=True):
+    import numpy as np
+
+    if (
+        not isinstance(X, np.ndarray)
+        or X.ndim != 2
+        or not X.flags.c_contiguous
+        or X.dtype not in (np.float32, np.float64)
+    ):
+        raise ValueError("ALS update factor must be a contiguous 2D float32/float64 array")
+    cdef:
+        Py_ssize_t M = X.shape[0], kx = X.shape[1], ko = C.shape[0]
+        int Kx, Ko
+        const f32[:, ::1] x32_mv
+        const f64[:, ::1] x64_mv
+        const f32* x32 = NULL
+        const f64* x64 = NULL
+        const f32* prev_ptr = NULL
+        f32 rmse = 0.0
+    if (
+        kx < 1 or ko < 1 or kx > 0x7fffffff or ko > 0x7fffffff
+        or C.shape[1] != kx or out.shape[0] != M or out.shape[1] != ko
+    ):
+        raise ValueError("Invalid ALS update dimensions")
+    Kx = <int>kx
+    Ko = <int>ko
+    if M > 0 and (np.shares_memory(X, out) or np.shares_memory(C, out)):
+        raise ValueError("ALS update output must not alias inputs")
+    if prev is not None:
+        if prev.shape[0] != M or prev.shape[1] != Ko:
+            raise ValueError("Invalid previous ALS factor dimensions")
+        if M > 0 and np.shares_memory(prev, out):
+            raise ValueError("ALS update output and previous factor must not alias")
+        if M > 0:
+            prev_ptr = &prev[0, 0]
+    AA = np.zeros((Ko, Ko), dtype=np.float64) if gram else None
+    AB = np.zeros((Ko, Kx), dtype=np.float64) if gram else None
+    if M == 0:
+        return AA, AB, rmse
+    _bindProducts()
+    if X.dtype == np.float32:
+        x32_mv = X
+        x32 = &x32_mv[0, 0]
+    else:
+        x64_mv = X
+        x64 = &x64_mv[0, 0]
+    rmse = _alsRun(
+        x32, x64, NULL, NULL, &C[0, 0], &out[0, 0], prev_ptr, M, Kx, Ko, q_side, gram, AA, AB
+    )
+    return AA, AB, rmse
+
+
+### Compute C' C in float64 using L1-resident widened tiles
+def gram64(C):
+    import numpy as np
+
+    if (
+        not isinstance(C, np.ndarray)
+        or C.ndim != 2
+        or not C.flags.c_contiguous
+        or C.dtype not in (np.float32, np.float64)
+    ):
+        raise ValueError("Gram input must be a contiguous 2D float32/float64 array")
+    cdef:
+        Py_ssize_t M = C.shape[0], k = C.shape[1]
+        const f32[:, ::1] c32_mv
+        const f64[:, ::1] c64_mv
+        const f32* c32 = NULL
+        const f64* c64 = NULL
+    if k < 1 or k > 0x7fffffff:
+        raise ValueError("Gram input must have positive width")
+    G = np.zeros((k, k), dtype=np.float64)
+    if M == 0:
+        return G
+    _bindProducts()
+    if C.dtype == np.float32:
+        c32_mv = C
+        c32 = &c32_mv[0, 0]
+    else:
+        c64_mv = C
+        c64 = &c64_mv[0, 0]
+    _alsRun(c32, c64, NULL, NULL, NULL, NULL, NULL, M, <int>k, 0, False, True, G, None)
+    return G

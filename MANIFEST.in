@@ -7,4 +7,4 @@ prune releases
 prune tmp
 prune .agents
 prune .codex
-global-exclude .DS_Store *.py[cod] *.so
+global-exclude .DS_Store *.py[cod] *.so *.pyd *.dylib

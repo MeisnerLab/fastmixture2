@@ -482,7 +482,8 @@ class SvdProductsTest(unittest.TestCase):
                 parts = plink.packedFiles((b[:63], b[63:128], b[128:]))
                 for dtype in (np.float32, np.float64):
                     double = dtype == np.float64
-                    tile = (128 if double else 64) * 1024
+                    ti = 1024 if double else 512
+                    tile = (128 if double else 64) * ti
                     item = 8 if double else 4
                     limit = 2 * tile * item + n * k * item if direct else 64 << 20
                     for indexed in (False, True):
@@ -498,7 +499,7 @@ class SvdProductsTest(unittest.TestCase):
                         self.assertIsNotNone(work)
                         if direct:
                             self.assertEqual(
-                                work.shape, (min(2, 1 + (size - 1) // (tile // 1024)), tile)
+                                work.shape, (min(2, 1 + (size - 1) // (tile // ti)), tile)
                             )
                         for partitioned in (False, True):
                             data = {**g, "data": parts} if partitioned else g
@@ -560,7 +561,7 @@ class SvdProductsTest(unittest.TestCase):
             workers, width = empty.call_args.args[0]
             raw_lim = os.environ.get("OMP_THREAD_LIMIT")
             want = min(32, max(1, int(raw_lim))) if raw_lim and raw_lim.isdigit() else 32
-            self.assertEqual((workers, width), (want, 64 * 1024))
+            self.assertEqual((workers, width), (want, 64 * 512))
             self.assertLess(4 * width * workers, limit)
         finally:
             shared.setThreads(old)
@@ -635,7 +636,7 @@ class SvdProductsTest(unittest.TestCase):
             shared.setThreads(2)
             for dtype in (np.float32, np.float64):
                 double = dtype == np.float64
-                tile = (128 if double else 64) * 1024
+                tile = (128 if double else 64) * (1024 if double else 512)
                 item = 8 if double else 4
                 for direct in (False, True):
                     limit = 2 * tile * item + n * k * item if direct else 64 << 20
@@ -689,6 +690,96 @@ class SvdProductsTest(unittest.TestCase):
         sign = np.where(np.sum(v * v0, axis=0) < 0, -1, 1)
         for a, b in ((s, s0), (u * sign, u0), (v * sign, v0)):
             np.testing.assert_allclose(a, b, atol=2e-5, rtol=2e-5)
+
+    def test_packed_products_stage1_accepts_none_a_and_matches_explicit_a(self):
+        rng = np.random.default_rng(8761)
+        m, n, k = 257, 1_031, 7
+        g = rng.integers(0, 3, (m, n), dtype=np.uint8)
+        g[::9, ::13] = 9
+        packed = packGenotypes(g)
+        L = rng.uniform(0.01, 1.0, (m, n, 3)).astype(np.float32)
+        L /= L.sum(axis=2, keepdims=True)
+        L[::9, ::13] = np.float32(1 / 3)
+        gl = kernels.likelihoodData(L)
+        idx = np.arange(m - 1, -1, -2, dtype=np.uint32)
+        old = shared.getThreads()
+        try:
+            shared.setThreads(2)
+            for data, is_gl in ((packed, False), (gl, True)):
+                f = np.empty(m, np.float32)
+                kernels.estimateFreq(data, f)
+                B = None if is_gl else kernels.nativeData(data)
+                L_arg = L if is_gl else None
+                for dtype in (np.float32, np.float64):
+                    double = dtype == np.float64
+                    for s in (None, idx):
+                        size = m if s is None else len(s)
+                        q = rng.normal(size=(n, k)).astype(dtype)
+                        a = np.empty((size, k), dtype=dtype)
+                        h_ref = np.empty((n, k), dtype=dtype)
+                        h_no_a = np.empty((n, k), dtype=dtype)
+                        work = svd.packedWorkspace(size, n, k, double, 1 << 30, 64 << 20, True)
+                        svd.packedProducts(B, f, a, q, h_ref, work, 1, idx=s, L=L_arg)
+                        svd.packedProducts(B, f, None, q, h_no_a, work, 1, idx=s, L=L_arg)
+                        tol = 2e-5 if dtype == np.float32 else 2e-11
+                        np.testing.assert_allclose(h_no_a, h_ref, atol=tol, rtol=tol)
+
+            # Direct mode and non-stage-1 calls reject A=None
+            f = np.empty(m, np.float32)
+            kernels.estimateFreq(packed, f)
+            q = rng.normal(size=(n, k)).astype(np.float32)
+            h = np.empty((n, k), dtype=np.float32)
+            direct_work = svd.packedWorkspace(m, n, k, False, 1 << 30, 64 * 512 * 4 * 2, True)
+            with self.assertRaisesRegex(ValueError, "explicit A"):
+                svd.packedProducts(kernels.nativeData(packed), f, None, q, h, direct_work, 1)
+            tiled_work = svd.packedWorkspace(m, n, k, False, 1 << 30, 64 << 20, True)
+            with self.assertRaises(ValueError):
+                svd.packedProducts(kernels.nativeData(packed), f, None, q, h, tiled_work, 0)
+            with self.assertRaises(ValueError):
+                svd.packedProducts(kernels.nativeData(packed), f, None, q, None, tiled_work, 2)
+        finally:
+            shared.setThreads(old)
+
+    def test_gram64_and_eig_svd_preserve_fp64_gram_precision_on_fp32(self):
+        rng = np.random.default_rng(8765)
+        for dtype in (np.float32, np.float64):
+            for shape in ((0, 5), (17, 4), (1024, 16)):
+                C = np.ascontiguousarray(rng.standard_normal(shape), dtype=dtype)
+                got = svd.gram64(C)
+                ref = C.astype(np.float64).T @ C.astype(np.float64)
+                self.assertEqual(got.dtype, np.float64)
+                np.testing.assert_allclose(got, ref, atol=1e-11, rtol=1e-12)
+
+        # Ill-conditioned FP32 matrix (cond=1e4) stays on the Gram route without SVD fallback
+        Q1, _ = np.linalg.qr(rng.standard_normal((1024, 8)))
+        Q2, _ = np.linalg.qr(rng.standard_normal((8, 8)))
+        S_true = np.geomspace(1.0, 1e-4, 8)
+        X = np.ascontiguousarray((Q1 * S_true) @ Q2.T, dtype=np.float32)
+        with patch.object(np.linalg, "svd", side_effect=AssertionError("Fell back to SVD")):
+            U, S, V = utils.eigSVD(X, 8)
+        self.assertEqual((U.dtype, S.dtype, V.dtype), (np.float32, np.float32, np.float32))
+        np.testing.assert_allclose(S, S_true, atol=2e-6, rtol=5e-4)
+        np.testing.assert_allclose(U.T @ U, np.eye(8), atol=2e-4, rtol=0)
+        np.testing.assert_allclose(V.T @ V, np.eye(8), atol=1e-5, rtol=0)
+
+    def test_eig_svd_detects_rank_deficiency_and_nonfinite_inputs(self):
+        rng = np.random.default_rng(8766)
+        for dtype in (np.float32, np.float64):
+            A = rng.standard_normal((200, 2))
+            B = rng.standard_normal((2, 10))
+            C = np.ascontiguousarray(A @ B, dtype=dtype)
+            with self.assertRaisesRegex(ValueError, "rank deficient"):
+                utils.eigSVD(C, 5)
+            # Full thin SVD (K=None) falls back cleanly and keeps orthonormal factors
+            U, S, V = utils.eigSVD(C)
+            np.testing.assert_allclose(U.T @ U, np.eye(10), atol=1e-4, rtol=0)
+            np.testing.assert_allclose(V.T @ V, np.eye(10), atol=1e-4, rtol=0)
+            self.assertLess(float(S[2]) / float(S[0]), 1e-6)
+        # NaN eigenvalues must trigger fallback rather than bypassing the guard
+        X = np.ascontiguousarray(rng.standard_normal((64, 4)), dtype=np.float64)
+        X[0, 0] = np.nan
+        with self.assertRaises((ValueError, np.linalg.LinAlgError)):
+            utils.eigSVD(X, 2)
 
 
 if __name__ == "__main__":

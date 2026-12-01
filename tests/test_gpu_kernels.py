@@ -530,7 +530,7 @@ class StatisticsCudaTest(unittest.TestCase):
                     with self.subTest(K=K, cooperative=solve is not None):
                         W["solve"] = solve
                         gpu._residentQMap(D, D["P"], D["Q"], out)
-                        np.testing.assert_array_equal(out.get(), ref.get())
+                        np.testing.assert_allclose(out.get(), ref.get(), atol=2e-12, rtol=2e-12)
                         np.testing.assert_array_equal(out[-3:].get(), q[-3:])
 
     def test_cuda_exact_phase_releases_mixed_storage_without_changing_maps(self):
@@ -589,8 +589,8 @@ class StatisticsCudaTest(unittest.TestCase):
                 states, prev = [], None
 
                 def record(grid, block, args):
-                    tiled = len(args) == 8
-                    i = 4 if tiled else 3
+                    tiled = len(args) == 7
+                    i = 3 if tiled else 2
                     states.append((args[i].copy(), args[i + 1].copy()))
                     (tile if tiled else solve)(grid, block, args)
 
@@ -1291,8 +1291,8 @@ class GlPrecisionCudaTest(unittest.TestCase):
                             np.testing.assert_allclose(a, ar, atol=2e-4, rtol=2e-4)
                             np.testing.assert_allclose(b, br, atol=2e-4, rtol=2e-4)
                         else:
-                            np.testing.assert_array_equal(a, ar)
-                            np.testing.assert_array_equal(b, br)
+                            np.testing.assert_allclose(a, ar, atol=2e-12, rtol=2e-12)
+                            np.testing.assert_allclose(b, br, atol=2e-12, rtol=2e-12)
                             pr, qr = None if fixed else np.empty_like(p), np.empty_like(q0)
                             functions.sqpMap(
                                 G, p, q0, pr, qr, functions.sqpState(p, q0, fixed=fixed), y
@@ -1496,7 +1496,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
                                 D["q_sqp"](
                                     (D["N"],),
                                     (D["block"],),
-                                    (D["G"], *D["dims"], D["P"], D["Q"], D["V"], qn),
+                                    (D["G"], *D["dims"], D["P"], D["Q"], qn),
                                     shared_mem=D["sqp_mem"],
                                 )
                                 gpu._superQ(D, qn)
@@ -1507,7 +1507,7 @@ class GlPrecisionCudaTest(unittest.TestCase):
                                     shared_mem=D["sqp_mem"],
                                 )
                                 a, b = po.get(), qo.get()
-                                np.testing.assert_array_equal(b, qn.get())
+                                np.testing.assert_allclose(b, qn.get(), atol=2e-12, rtol=2e-12)
                                 np.testing.assert_allclose(a, pn.get(), atol=2e-10, rtol=2e-10)
                                 L = D["likelihood"](D, po, qo)
                             pr, qr = np.empty_like(p), np.empty_like(q0)
@@ -2133,6 +2133,509 @@ class CudaEmAndBootstrapTest(unittest.TestCase):
                             got = out.get()
                             np.testing.assert_array_equal(got, ref)
                             self.assertEqual(got.tobytes(), ref.tobytes())
+
+    def test_packed_loglike_and_shared_handle_extreme_underflow_missing_and_nonfinite(self):
+        with cudaSession() as cp:
+            rng = np.random.default_rng(2026)
+            for K in (1, 5, 16, 24):
+                block, _, mem = gpu._kernelConfiguration(K)
+                names = ["packed_loglike"]
+                if K >= 16:
+                    names.append("packed_loglike_shared")
+                kern, _ = gpu._compileKernels(cp, K, block, names)
+                for N in (1, 31, 128, 4200):
+                    M = 8
+                    P = rng.uniform(0.1, 0.9, (M, K))
+                    Q = rng.dirichlet(np.ones(K), N)
+                    geno = rng.integers(0, 3, (M, N), dtype=np.uint8)
+                    # Row 0: 30+ homozygotes at h=1e-10 (p2^2 underflow fallback)
+                    P[0] = 0.0
+                    geno[0] = 2
+                    # Row 1: 30+ heterozygotes at h=1e-10 (p1 underflow fallback)
+                    P[1] = 0.0
+                    geno[1] = 1
+                    # Row 2: alternating hom + het at h=1e-10
+                    P[2] = 0.0
+                    geno[2, 0::2] = 2
+                    geno[2, 1::2] = 1
+                    # Row 3: all missing -> exact 0.0
+                    geno[3] = 9
+                    # Row 4: non-finite P -> NaN without poisoning neighboring rows
+                    P[4, 0] = np.nan
+                    P[5, 0] = np.inf
+                    geno[4], geno[5] = 1, 0
+                    G = packGenotypes(geno)
+                    B = cp.asarray(G["data"])
+                    Pd, Qd = cp.asarray(P), cp.asarray(Q)
+                    h = np.clip(P[:4] @ Q.T, 1e-10, 1.0 - 1e-10)
+                    v = np.where(
+                        geno[:4] == 0,
+                        (1.0 - h) ** 2,
+                        np.where(geno[:4] == 2, h * h, np.where(geno[:4] == 1, h * (1.0 - h), 1.0)),
+                    )
+                    ref = np.log(v).sum(axis=1)
+                    ref_tail = kernels.loglikeMissing(
+                        kernels.packedGenotypes(np.ascontiguousarray(G["data"][6:]), N),
+                        np.ascontiguousarray(P[6:]),
+                        Q,
+                    )
+                    for name, rows in (("packed_loglike", 1), ("packed_loglike_shared", 4)):
+                        if name not in kern:
+                            continue
+                        out = cp.empty(M, dtype=cp.float64)
+                        args = (
+                            B,
+                            np.int32(M),
+                            np.int32(N),
+                            np.int32(G["data"].shape[1]),
+                            Pd,
+                            Qd,
+                            out,
+                        )
+                        kern[name](((M + rows - 1) // rows,), (block * rows,), args, shared_mem=mem)
+                        got = out.get()
+                        with self.subTest(kernel=name, K=K, N=N):
+                            np.testing.assert_allclose(got[:4], ref, rtol=1e-12, atol=1e-8)
+                            self.assertEqual(got[3], 0.0)
+                            self.assertTrue(np.isnan(got[4]) and np.isnan(got[5]))
+                            np.testing.assert_allclose(
+                                got[6:].sum(), ref_tail, rtol=1e-12, atol=1e-8
+                            )
+
+    def test_single_launch_fused_stats_and_high_k_resident_tiles_match_reference(self):
+        with cudaSession() as cp:
+            rng = np.random.default_rng(2027)
+            for K in (2, 5, 8, 9):
+                M, N = 1029, 1100
+                P = rng.uniform(0.1, 0.9, (M, K))
+                Q = rng.dirichlet(np.ones(K), N)
+                geno = rng.binomial(2, np.clip(P @ Q.T, 0.05, 0.95)).astype(np.uint8)
+                geno[::23, ::17] = 9
+                G = packGenotypes(geno)
+                with patch.object(gpu, "_useFused", return_value=True):
+                    D = gpu._residentBackend(cp, np, G, P, Q, mixed=True)
+                W = D["blas"]
+                P_sub, Q_sub, g_sub = P[5:], Q[7:], geno[5:, 7:]
+                pt, qt = cp.asarray(P_sub, dtype=cp.float32), cp.asarray(Q_sub, dtype=cp.float32)
+                for q_side in (True, False):
+                    grad, hess = referenceSqpStats(g_sub, P_sub, Q_sub, q_side)
+                    g = cp.full(grad.shape, cp.nan, dtype=cp.float64)
+                    h = cp.full(hess.shape, cp.nan, dtype=cp.float64)
+                    with self.subTest(K=K, q_side=q_side):
+                        gpu._fusedStats(D, W, D["G"], pt, qt, 5, 7, g, h, q_side, first=True)
+                        np.testing.assert_allclose(g.get(), grad, atol=5e-4, rtol=1e-4)
+                        np.testing.assert_allclose(h.get(), hess, atol=5e-4, rtol=1e-4)
+                        gpu._fusedStats(D, W, D["G"], pt, qt, 5, 7, g, h, q_side, first=False)
+                        np.testing.assert_allclose(g.get(), 2.0 * grad, atol=1e-3, rtol=1e-4)
+                        np.testing.assert_allclose(h.get(), 2.0 * hess, atol=1e-3, rtol=1e-4)
+                del D
+
+            # Resident K=24 with m32=2048, n32=2048 active matches exact reference maps
+            M, N, K = 2100, 1200, 24
+            P = rng.uniform(0.1, 0.9, (M, K))
+            Q = rng.dirichlet(np.ones(K), N)
+            geno = rng.binomial(2, np.clip(P @ Q.T, 0.05, 0.95)).astype(np.uint8)
+            geno[::31, ::29] = 9
+            G = packGenotypes(geno)
+            D = gpu._residentBackend(cp, np, G, P, Q, mixed=True)
+            W = D["tiled"]
+            self.assertEqual((W.get("m32"), W.get("n32")), (2048, 1200))
+            self.assertEqual((W["m"], W["n"]), (512, 512))
+            p_mix, q_mix = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
+            p_ref, q_ref = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
+            D["map"](D, D["P"], D["Q"], p_mix, q_mix, True)
+            D["map"](D, D["P"], D["Q"], p_ref, q_ref, False)
+            np.testing.assert_allclose(q_mix.get(), q_ref.get(), atol=5e-5, rtol=5e-5)
+            np.testing.assert_allclose(p_mix.get(), p_ref.get(), atol=5e-5, rtol=5e-5)
+            del D
+
+    def test_gpu_supervised_skipping_matches_cpu_across_layouts_and_modes(self):
+        with cudaSession() as cp:
+            rng = np.random.default_rng(2029)
+            M, N = 280, 131
+            for K in (3, 5, 12, 24):
+                P = rng.uniform(0.1, 0.9, (M, K))
+                Q0 = rng.dirichlet(np.ones(K), N)
+                geno = rng.binomial(2, np.clip(P @ Q0.T, 0.05, 0.95)).astype(np.uint8)
+                geno[::19, ::13] = 9
+                G = packGenotypes(geno)
+                lbl = (np.arange(N, dtype=np.uint8) % K) + 1
+                layouts = (
+                    ("prefix", np.concatenate([lbl[:65], np.zeros(N - 65, np.uint8)])),
+                    ("suffix", np.concatenate([np.zeros(66, np.uint8), lbl[66:]])),
+                    ("interlv", np.where(np.arange(N) % 5 != 0, lbl, 0).astype(np.uint8)),
+                    ("full", lbl.copy()),
+                )
+                for name, y in layouts:
+                    Q = Q0.copy()
+                    kernels.initQ(Q, y)
+                    pr, qr = np.empty_like(P), np.empty_like(Q)
+                    functions.sqpMap(G, P, Q, pr, qr, functions.sqpState(P, Q), y)
+                    pe_r, qe_r = np.empty_like(P), np.empty_like(Q)
+                    functions._emMap(G, P, pe_r, Q, qe_r, np.zeros_like(Q), y)
+                    for mode in ("resident", "streamed"):
+                        with patch.object(gpu, "_useFused", return_value=(K == 5)):
+                            if mode == "resident":
+                                D = gpu._residentBackend(cp, np, G, P, Q, mixed=True, fixed=False)
+                            else:
+                                D = gpu._streamedBackend(
+                                    cp,
+                                    np,
+                                    G,
+                                    P,
+                                    Q,
+                                    max_bytes=96 * G["data"][0].nbytes,
+                                    exact=True,
+                                    mixed=True,
+                                    fixed=False,
+                                    prefetch=False,
+                                )
+                        gpu._prepareSupervision(D, y)
+                        po, qo = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
+                        for mixed in (True, False):
+                            with self.subTest(K=K, layout=name, mode=mode, mixed=mixed):
+                                qo.fill(cp.nan)
+                                po.fill(cp.nan)
+                                D["map"](D, D["P"], D["Q"], po, qo, mixed)
+                                got_q, got_p = qo.get(), po.get()
+                                np.testing.assert_allclose(
+                                    got_q[y > 0], Q[y > 0], atol=2e-15, rtol=0
+                                )
+                                tol = 1e-4 if mixed else 1e-9
+                                np.testing.assert_allclose(got_q, qr, atol=tol, rtol=tol)
+                                np.testing.assert_allclose(got_p, pr, atol=tol, rtol=tol)
+                        # Also verify resident mixed indexed Q when q32 is absent
+                        if mode == "resident" and K == 3 and name == "interlv":
+                            D["q32"] = None
+                            qo.fill(cp.nan)
+                            po.fill(cp.nan)
+                            D["map"](D, D["P"], D["Q"], po, qo, True)
+                            got_q = qo.get()
+                            np.testing.assert_allclose(got_q[y > 0], Q[y > 0], atol=2e-15, rtol=0)
+                            np.testing.assert_allclose(got_q, qr, atol=1e-4, rtol=1e-4)
+                        # Verify GPU EM maps skip fixed samples cleanly too
+                        D["em"] = gpu._emBackend(D, fixed=False)
+                        qo.fill(cp.nan)
+                        po.fill(cp.nan)
+                        D["em"]["map"](D, D["P"], D["Q"], po, qo)
+                        gpu._superQ(D, qo)
+                        with self.subTest(K=K, layout=name, mode=mode, em=True):
+                            np.testing.assert_allclose(
+                                qo.get()[y > 0], Q[y > 0], atol=2e-15, rtol=0
+                            )
+                            np.testing.assert_allclose(qo.get(), qe_r, atol=1e-11, rtol=1e-11)
+                            np.testing.assert_allclose(po.get(), pe_r, atol=1e-11, rtol=1e-11)
+                        del D
+
+    def test_double_float_packed_loglike_matches_exact_across_edge_cases(self):
+        with cudaSession() as cp:
+            rng = np.random.default_rng(7711)
+            M, N = 521, 509
+            raw = rng.integers(0, 3, (M, N), dtype=np.uint8)
+            raw[::17, ::13] = 9
+            G = packGenotypes(raw)
+            for K in (2, 4, 8, 12, 16, 32, 64, 128):
+                P = rng.uniform(0.05, 0.95, (M, K))
+                Q = rng.dirichlet(np.ones(K), N)
+                if K == 12:
+                    # Include extreme discordant probabilities inside the [1e-10, 1-1e-10] domain
+                    P[0] = 1e-9
+                    P[1] = 1.0 - 1e-9
+                    P[2] = 1e-5
+                    P[3] = 1.0 - 1e-5
+                ref = kernels.loglikeMissing(G, P, Q)
+                for mode in ("resident", "streamed"):
+                    with patch.object(gpu, "_lowFp64", return_value=True):
+                        if mode == "resident":
+                            D = gpu._makeResidentBackend(cp, np, G, P, Q, mixed=False)
+                        elif K > 16:
+                            D = gpu._tiledBackend(
+                                cp,
+                                np,
+                                G,
+                                P,
+                                Q,
+                                max_bytes=96 * G["data"][0].nbytes,
+                                exact=True,
+                                mixed=False,
+                                prefetch=False,
+                            )
+                        else:
+                            D = gpu._streamedBackend(
+                                cp,
+                                np,
+                                G,
+                                P,
+                                Q,
+                                max_bytes=96 * G["data"][0].nbytes,
+                                exact=True,
+                                mixed=False,
+                                prefetch=False,
+                            )
+                        got = D["likelihood"](D, D["P"], D["Q"])
+                        self.assertIsInstance(D.get("like_df"), dict)
+                        D["like_df"] = False
+                        ref_gpu = D["likelihood"](D, D["P"], D["Q"])
+                        with self.subTest(K=K, mode=mode):
+                            np.testing.assert_allclose(got, ref_gpu, rtol=1e-13, atol=1e-10)
+                            np.testing.assert_allclose(got, ref, rtol=1e-12, atol=1e-8)
+                        del D
+
+            # Verify clamped 0/1e-12/1 bounds, out-of-range fallback (1e100 * 0.0), and NaN
+            K = 4
+            P = rng.uniform(0.1, 0.9, (M, K))
+            Q = rng.dirichlet(np.ones(K), N)
+            P[0], P[1], P[2], P[3] = 0.0, 1.0, 1e-12, 1.0 - 1e-12
+            with patch.object(gpu, "_lowFp64", return_value=True):
+                D_df = gpu._makeResidentBackend(cp, np, G, P, Q, mixed=False)
+                got01 = D_df["likelihood"](D_df, D_df["P"], D_df["Q"])
+                D_df["like_df"] = False
+                ref01 = D_df["likelihood"](D_df, D_df["P"], D_df["Q"])
+                np.testing.assert_allclose(got01, ref01, rtol=1e-13, atol=1e-10)
+                del D_df
+            P = rng.uniform(0.1, 0.9, (M, K))
+            P[0, 0] = 1e100
+            Q[:, 0] = 0.0
+            with patch.object(gpu, "_lowFp64", return_value=True):
+                D = gpu._makeResidentBackend(cp, np, G, P, Q, mixed=False)
+                got = D["likelihood"](D, D["P"], D["Q"])
+                np.testing.assert_allclose(
+                    got, kernels.loglikeMissing(G, P, Q), rtol=1e-13, atol=1e-10
+                )
+                D["P"][5, 1] = np.nan
+                self.assertTrue(np.isnan(D["likelihood"](D, D["P"], D["Q"])))
+                del D
+
+            # Rare-variant panel near P = 1e-5 stays accurate and _releaseMixed disables like_df
+            P_rare = np.full((M, 4), 1e-5, dtype=np.float64)
+            Q_rare = rng.dirichlet(np.ones(4), N)
+            with patch.object(gpu, "_lowFp64", return_value=True):
+                D_r = gpu._makeResidentBackend(cp, np, G, P_rare, Q_rare, mixed=False)
+                got_r = D_r["likelihood"](D_r, D_r["P"], D_r["Q"])
+                self.assertIsInstance(D_r.get("like_df"), dict)
+                gpu._releaseMixed(D_r)
+                self.assertIs(D_r.get("like_df"), False)
+                ref_r = D_r["likelihood"](D_r, D_r["P"], D_r["Q"])
+                np.testing.assert_allclose(got_r, ref_r, rtol=1e-13, atol=1e-12)
+                del D_r
+
+    def test_fused_k10_to_k12_and_flipped_pmap_match_exact_references(self):
+        with cudaSession() as cp:
+            rng = np.random.default_rng(8821)
+            M, N = 263, 257
+            raw = rng.integers(0, 3, (M, N), dtype=np.uint8)
+            raw[::19, ::11] = 9
+            G = packGenotypes(raw)
+            for K in (10, 11, 12):
+                self.assertTrue(gpu._useFused(2048, 1024, K))
+                P = rng.uniform(0.05, 0.95, (M, K))
+                Q = rng.dirichlet(np.ones(K), N)
+                with patch.object(gpu, "_useFused", return_value=True):
+                    D = gpu._makeResidentBackend(cp, np, G, P, Q, mixed=True, fixed=False)
+                po_m, qo_m = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
+                po_e, qo_e = cp.empty_like(D["P"]), cp.empty_like(D["Q"])
+                D["map"](D, D["P"], D["Q"], po_m, qo_m, True)
+                D["map"](D, D["P"], D["Q"], po_e, qo_e, False)
+                with self.subTest(fused_k=K):
+                    np.testing.assert_allclose(qo_m.get(), qo_e.get(), rtol=5e-5, atol=5e-5)
+                    np.testing.assert_allclose(po_m.get(), po_e.get(), rtol=5e-5, atol=5e-5)
+                del D
+
+            # Verify flipped _tiledPMap super-block loop matches standard _tiledPBlock
+            K = 32
+            Mf, Nf = 387, 1029
+            raw_f = rng.integers(0, 3, (Mf, Nf), dtype=np.uint8)
+            raw_f[::23, ::19] = 9
+            G_f = packGenotypes(raw_f)
+            P = rng.uniform(0.05, 0.95, (Mf, K))
+            Q = rng.dirichlet(np.ones(K), Nf)
+            D = gpu._tiledBackend(
+                cp,
+                np,
+                G_f,
+                P,
+                Q,
+                max_bytes=Mf * G_f["data"][0].nbytes,
+                exact=True,
+                mixed=True,
+                prefetch=False,
+            )
+            W = D["tiled"]
+            W.pop("prod", None)
+            W.pop("q_full", None)
+            W["m"], W["n"] = 128, 256
+            W["m32"], W["n32"] = 128, 256
+            W["g"] = cp.empty((384, K), dtype=cp.float64)
+            W["h"] = cp.empty((384, K * (K + 1) // 2), dtype=cp.float64)
+            p_flip = cp.empty_like(D["P"])
+            p_ref = cp.empty_like(D["P"])
+            gpu._tiledPMap(D, D["P"], D["Q"], p_flip, mixed=True)
+            W["g"] = W["g"][:128]
+            W["h"] = W["h"][:128]
+            gpu._tiledPMap(D, D["P"], D["Q"], p_ref, mixed=True)
+            np.testing.assert_allclose(p_flip.get(), p_ref.get(), rtol=1e-12, atol=1e-12)
+            del D
+
+            # packed_loglike_df rejects negative inputs to avoid cancellation and falls back
+            K_df = 8
+            M_df, N_df = 16, 37
+            raw_df = rng.integers(0, 3, (M_df, N_df), dtype=np.uint8)
+            G_df = packGenotypes(raw_df)
+            P_neg = rng.uniform(0.1, 0.9, (M_df, K_df))
+            Q_neg = rng.dirichlet(np.ones(K_df), N_df)
+            P_neg[0, 0] = 1e6
+            P_neg[0, 1] = -1e6 + 0.4
+            Q_neg[0, 0] = 0.5
+            Q_neg[0, 1] = 0.5
+            P_d, Q_d = cp.asarray(P_neg), cp.asarray(Q_neg)
+            B_d = cp.asarray(G_df["data"])
+            df_kern = gpu._auxKernels(cp)
+            q_df = cp.empty(Q_d.size * 2, dtype=cp.float32)
+            q_bad = cp.zeros(1, dtype=cp.int32)
+            df_kern["split_f64_df"]((1,), (256,), (Q_d, q_df, np.int64(Q_d.size), q_bad))
+            out_df = cp.empty(M_df, dtype=cp.float64)
+            df_kern["packed_loglike_df"](
+                ((M_df + 3) // 4,),
+                (512,),
+                (
+                    B_d,
+                    np.int32(M_df),
+                    np.int32(N_df),
+                    np.int32(G_df["data"].shape[1]),
+                    np.int32(K_df),
+                    P_d,
+                    Q_d,
+                    q_df,
+                    q_bad,
+                    out_df,
+                ),
+                shared_mem=4 * K_df * 8,
+            )
+            H_ref = np.clip(P_neg @ Q_neg.T, 1e-10, 1.0 - 1e-10)
+            ref_row0 = np.sum(
+                np.where(
+                    raw_df[0] == 2,
+                    2.0 * np.log(H_ref[0]),
+                    np.where(
+                        raw_df[0] == 0,
+                        2.0 * np.log(1.0 - H_ref[0]),
+                        np.log(H_ref[0] * (1.0 - H_ref[0])),
+                    ),
+                )
+            )
+            self.assertAlmostEqual(float(out_df[0].get()), float(ref_row0), delta=1e-11)
+
+    def test_tile_pdqp_fallback_sync_fitstart_and_fused_split_guards(self):
+        with cudaSession() as cp:
+            # _fusedSplit clamps per_split to extent when split == 1 without int32 wrap
+            self.assertEqual(
+                gpu._fusedSplit(cp, 2_147_483_647, 1000, 1024, 128, 1024, {}, "k"),
+                (1, 2_147_483_647, None),
+            )
+            # _fitStart ignores stale cached informative count on writable likelihood arrays
+            L_rw = np.tile(np.array([0.8, 0.1, 0.1], dtype=np.float32), (8, 5, 1))
+            G_rw = kernels.likelihoodData(L_rw, check=False)
+            G_rw["informative"] = 999
+            D_mock = {
+                "cp": cp,
+                "np": np,
+                "gl": True,
+                "mode": "resident",
+                "fold_count": True,
+                "M": 8,
+                "N": 5,
+                "P": cp.full((8, 2), 0.5),
+                "Q": cp.full((5, 2), 0.5),
+                "likelihood": lambda *_: -1.0,
+            }
+            with patch.object(gpu, "_foldCounts", return_value=cp.full(5, 16.0)) as fc:
+                nrm_rw, _ = gpu._fitStart(D_mock, np.full(5, 16.0), {}, -1.0, G=G_rw)
+                self.assertEqual(nrm_rw, 40.0)
+                self.assertEqual(fc.call_count, 1)
+                L_rw.setflags(write=False)
+                nrm_ro, _ = gpu._fitStart(D_mock, np.full(5, 16.0), {}, -1.0, G=G_rw)
+                self.assertEqual(nrm_ro, 999.0)
+                self.assertEqual(fc.call_count, 1)
+
+            # Stress tile_pdqp -> tableau fallback with singular/indefinite Hessians at K=16,32,64
+            rng = np.random.default_rng(2029)
+            n_rows = 256
+            for K in (16, 32, 64):
+                block, _, _ = gpu._kernelConfiguration(K)
+                names = (
+                    ("tile_solve", "solve_q_statistics", "solve_p_statistics")
+                    if K <= 16
+                    else ("tile_solve",)
+                )
+                kern, _ = gpu._compileKernels(cp, K, block, names)
+                kp = K * (K + 1) // 2
+                iu, ju = np.triu_indices(K)
+                H_host = np.zeros((n_rows, kp), dtype=np.float64)
+                G_host = rng.normal(0.0, 2.0, (n_rows, K))
+                for r in range(n_rows):
+                    kind = r % 5
+                    if kind == 0:
+                        # Rank-1 singular positive semidefinite Hessian
+                        v = rng.normal(size=K)
+                        A = np.outer(v, v)
+                    elif kind == 1:
+                        # Strongly indefinite Hessian with negative diagonal
+                        A = rng.normal(size=(K, K))
+                        A = 0.5 * (A + A.T)
+                        np.fill_diagonal(A, -5.0)
+                    elif kind == 2:
+                        # All-zero Hessian (triggers pivot failure on first factor step)
+                        A = np.zeros((K, K))
+                    elif kind == 3:
+                        # Near-singular with repeated columns (triggers late pivot failure)
+                        B = rng.normal(size=(K, max(2, K // 4)))
+                        A = B @ B.T
+                    else:
+                        # Well-conditioned SPD Hessian (stays on fast tile_pdqp path)
+                        B = rng.normal(size=(K, K))
+                        A = B @ B.T + np.eye(K)
+                    H_host[r] = A[iu, ju]
+                H_d = cp.asarray(H_host)
+                G_d = cp.asarray(G_host)
+                tab_d = cp.empty(1, dtype=cp.float64)
+                for q_side in (1, 0):
+                    with self.subTest(K=K, q_side=q_side):
+                        X_host = (
+                            rng.dirichlet(np.ones(K), n_rows)
+                            if q_side
+                            else rng.uniform(1e-4, 1.0 - 1e-4, (n_rows, K))
+                        )
+                        X_d = cp.asarray(X_host)
+                        out_tile = cp.empty_like(X_d)
+                        out_rep = cp.empty_like(X_d)
+                        kern["tile_solve"](
+                            (n_rows,),
+                            (64,),
+                            (np.int32(n_rows), np.int32(q_side), X_d, G_d, H_d, tab_d, out_tile),
+                        )
+                        kern["tile_solve"](
+                            (n_rows,),
+                            (128,),
+                            (np.int32(n_rows), np.int32(q_side), X_d, G_d, H_d, tab_d, out_rep),
+                        )
+                        got = out_tile.get()
+                        rep = out_rep.get()
+                        self.assertTrue(np.all(np.isfinite(got)))
+                        np.testing.assert_allclose(got, rep, atol=1e-12, rtol=1e-12)
+                        if q_side:
+                            self.assertTrue(np.all(got >= 0.0))
+                            np.testing.assert_allclose(got.sum(axis=1), 1.0, atol=1e-12, rtol=0.0)
+                        else:
+                            self.assertTrue(np.all((got >= 1e-5) & (got <= 1.0 - 1e-5)))
+                        if K <= 16:
+                            out_ref = cp.empty_like(X_d)
+                            ref_name = "solve_q_statistics" if q_side else "solve_p_statistics"
+                            kern[ref_name](
+                                ((n_rows + 63) // 64,),
+                                (64,),
+                                (np.int32(n_rows), X_d, G_d, H_d, out_ref),
+                            )
+                            np.testing.assert_allclose(got, out_ref.get(), atol=1e-10, rtol=1e-10)
 
 
 if __name__ == "__main__":

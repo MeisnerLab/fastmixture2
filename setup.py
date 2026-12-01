@@ -3,6 +3,7 @@
 __author__ = "Jonas Meisner"
 
 import os
+import platform
 import sys
 import tempfile
 from pathlib import Path
@@ -63,21 +64,32 @@ class BuildExt(build_ext):
             # Locate libomp for Clang from an explicit prefix, host env, or Homebrew
             cargs += ["-Xpreprocessor", "-fopenmp"]
             largs.append("-lomp")
-            prefixes = [
-                os.environ.get("LIBOMP_PREFIX"),
-                os.environ.get("PREFIX"),
-                sys.prefix,
-                os.environ.get("CONDA_PREFIX"),
-                "/opt/homebrew/opt/libomp",
-                "/usr/local/opt/libomp",
-            ]
-            dirs = [(Path(p) / "include", Path(p) / "lib") for p in prefixes if p]
-            dirs.append((Path("/opt/local/include/libomp"), Path("/opt/local/lib/libomp")))
-            for inc, lib in dirs:
-                if (inc / "omp.h").is_file():
-                    cargs.append(f"-I{inc}")
-                    largs += [f"-L{lib}", f"-Wl,-rpath,{lib}"]
-                    break
+            explicit = os.environ.get("LIBOMP_PREFIX")
+            if explicit:
+                root = Path(os.path.abspath(explicit))
+                if not (root / "include" / "omp.h").is_file():
+                    raise RuntimeError(f"LIBOMP_PREFIX does not contain include/omp.h: {explicit}")
+                cargs.append(f"-I{root / 'include'}")
+                largs += [f"-L{root / 'lib'}", f"-Wl,-rpath,{root / 'lib'}"]
+            else:
+                brew = (
+                    ("/usr/local/opt/libomp", "/opt/homebrew/opt/libomp")
+                    if platform.machine() == "x86_64"
+                    else ("/opt/homebrew/opt/libomp", "/usr/local/opt/libomp")
+                )
+                prefixes = [
+                    os.environ.get("PREFIX"),
+                    sys.prefix,
+                    os.environ.get("CONDA_PREFIX"),
+                    *brew,
+                ]
+                dirs = [(Path(p) / "include", Path(p) / "lib") for p in prefixes if p]
+                dirs.append((Path("/opt/local/include/libomp"), Path("/opt/local/lib/libomp")))
+                for inc, lib in dirs:
+                    if (inc / "omp.h").is_file():
+                        cargs.append(f"-I{inc}")
+                        largs += [f"-L{lib}", f"-Wl,-rpath,{lib}"]
+                        break
         else:
             cargs.append("-fopenmp")
             largs.append("-fopenmp")

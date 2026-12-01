@@ -70,7 +70,7 @@ cdef extern from *:
     #define FM_AVX512 1
     #define FM_AVX512_NATIVE 0
     #define FM_TARGET_AVX512 \
-        __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2,fma")))
+        __attribute__((target("avx512f,avx512bw,avx512dq,avx512vl,avx2,fma,popcnt")))
     static int fm_avx512 = 0;
     #else
     #define FM_AVX512 0
@@ -86,7 +86,7 @@ cdef extern from *:
     #elif FM_X86_DISPATCH
     #define FM_AVX2_FMA 1
     #define FM_AVX2_FMA_NATIVE 0
-    #define FM_TARGET_AVX2_FMA __attribute__((target("avx2,fma")))
+    #define FM_TARGET_AVX2_FMA __attribute__((target("avx2,fma,popcnt")))
     static int fm_avx2_fma = 0;
     #else
     #define FM_AVX2_FMA 0
@@ -102,7 +102,7 @@ cdef extern from *:
     #elif FM_X86_DISPATCH
     #define FM_AVX2 1
     #define FM_AVX2_NATIVE 0
-    #define FM_TARGET_AVX2 __attribute__((target("avx2")))
+    #define FM_TARGET_AVX2 __attribute__((target("avx2,popcnt")))
     static int fm_avx2 = 0;
     #else
     #define FM_AVX2 0
@@ -282,12 +282,13 @@ cdef extern from *:
             const int osxsave = (c & (1U << 27)) != 0;
             const int has_avx = (c & (1U << 28)) != 0;
             const int has_fma = (c & (1U << 12)) != 0;
+            const int has_popcnt = (c & (1U << 23)) != 0;
             if (osxsave && has_avx) {
                 const uint32_t xcr0 = fm_xgetbv0();
                 const int os_avx = (xcr0 & 0x6U) == 0x6U;
                 const int os_avx512 = (xcr0 & 0xe6U) == 0xe6U;
                 __cpuid_count(7, 0, a, b, c, d);
-                const int has_avx2 = (b & (1U << 5)) != 0;
+                const int has_avx2 = (b & (1U << 5)) != 0 && has_popcnt;
                 const int has_512 = (b & (1U << 16)) != 0
                     && (b & (1U << 17)) != 0
                     && (b & (1U << 30)) != 0
@@ -312,6 +313,16 @@ cdef extern from *:
         return fm_avx512 || fm_avx2_fma || fm_avx2 || FM_NEON;
     }
 
+    typedef int (*fm_mkl_local_fn)(int);
+    static fm_mkl_local_fn fm_mkl_local = NULL;
+
+    // Serialize Intel MKL on every OpenMP worker thread when linked against another runtime
+    static inline FM_UNUSED void fm_blas_set_mkl(uintptr_t ptr) {
+        fm_mkl_local_fn fn = NULL;
+        memcpy(&fn, &ptr, sizeof(fn));
+        fm_mkl_local = fn;
+    }
+
     #ifdef __APPLE__
     #include <dlfcn.h>
     #include <pthread.h>
@@ -324,8 +335,12 @@ cdef extern from *:
             "/System/Library/Frameworks/Accelerate.framework/Accelerate",
             RTLD_LAZY | RTLD_LOCAL);
         if (lib == NULL) return;
-        int (*get_fn)(void) = (int (*)(void))dlsym(lib, "BLASGetThreading");
-        int (*set_fn)(int) = (int (*)(int))dlsym(lib, "BLASSetThreading");
+        void *get_sym = dlsym(lib, "BLASGetThreading");
+        void *set_sym = dlsym(lib, "BLASSetThreading");
+        int (*get_fn)(void) = NULL;
+        int (*set_fn)(int) = NULL;
+        memcpy(&get_fn, &get_sym, sizeof(get_fn));
+        memcpy(&set_fn, &set_sym, sizeof(set_fn));
         if (get_fn != NULL && set_fn != NULL) {
             fm_apple_get_fn = get_fn;
             fm_apple_set_fn = set_fn;
@@ -351,20 +366,18 @@ cdef extern from *:
     }
 
     static inline FM_UNUSED int fm_blas_init(void) { return fm_blas_ctrl(0, 0); }
-    static inline FM_UNUSED int fm_blas_serial(void) { return fm_blas_ctrl(1, 0); }
-    static inline FM_UNUSED void fm_blas_restore(int old) { (void)fm_blas_ctrl(2, old); }
-    static inline FM_UNUSED void fm_blas_set_mkl(uintptr_t ptr) { (void)ptr; }
-    #else
-    typedef int (*fm_mkl_local_fn)(int);
-    static fm_mkl_local_fn fm_mkl_local = NULL;
-
-    // Serialize Intel MKL on every OpenMP worker thread when linked against another runtime
-    static inline FM_UNUSED void fm_blas_set_mkl(uintptr_t ptr) {
-        fm_mkl_local_fn fn = NULL;
-        memcpy(&fn, &ptr, sizeof(fn));
-        fm_mkl_local = fn;
+    static inline FM_UNUSED int fm_blas_serial(void) {
+        const int a = fm_blas_ctrl(1, 0);
+        const int m = fm_mkl_local != NULL ? fm_mkl_local(1) : -1;
+        return (int)(((unsigned int)(a + 1) << 24) | ((unsigned int)(m + 1) & 0xffffffu));
     }
-
+    static inline FM_UNUSED void fm_blas_restore(int old) {
+        const int a = (int)((unsigned int)old >> 24) - 1;
+        const int m = (old & 0xffffff) - 1;
+        (void)fm_blas_ctrl(2, a);
+        if (m >= 0 && fm_mkl_local != NULL) (void)fm_mkl_local(m);
+    }
+    #else
     static inline FM_UNUSED int fm_blas_init(void) { return 1; }
     static inline FM_UNUSED int fm_blas_serial(void) {
         return fm_mkl_local != NULL ? fm_mkl_local(1) : -1;
@@ -375,7 +388,9 @@ cdef extern from *:
     #endif
 
     static inline FM_UNUSED void fm_barrier(void) {
+        #ifdef _OPENMP
         #pragma omp barrier
+        #endif
     }
 
     // Read raw IEEE-754 bits across an optimizer barrier so -ffast-math cannot fold NaN/Inf
@@ -412,63 +427,191 @@ cdef extern from *:
     #endif
     }
 
+    static inline FM_UNUSED uint64_t fm_splitmix64(uint64_t x) {
+        x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+        x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
+        return x ^ (x >> 31);
+    }
+
+    static inline FM_UNUSED int fm_ctz64(uint64_t x) {
+    #if defined(__GNUC__) || defined(__clang__)
+        return __builtin_ctzll(x);
+    #else
+        int c = 0;
+        while ((x & 1U) == 0) { x >>= 1; ++c; }
+        return c;
+    #endif
+    }
+
+    static inline FM_UNUSED int fm_ctz32(unsigned int x) {
+    #if defined(__GNUC__) || defined(__clang__)
+        return __builtin_ctz(x);
+    #else
+        int c = 0;
+        while ((x & 1U) == 0) { x >>= 1; ++c; }
+        return c;
+    #endif
+    }
+
+    static inline FM_UNUSED uint64_t fm_fold_base(
+            uint64_t marker, uint64_t start, uint64_t samples, uint64_t seed) {
+        return marker * samples + start + seed + UINT64_C(0x9e3779b97f4a7c15);
+    }
+
+    // Convert fm_fold_reduce(x, folds) == fold into an exact unsigned range test
+    static inline FM_UNUSED int fm_fold_bounds(
+            uint64_t fold, uint64_t folds, uint64_t *lo_out, uint64_t *span_out) {
+        if (folds == 0 || fold >= folds) {
+            *lo_out = 0;
+            *span_out = 0;
+            return 0;
+        }
+    #if defined(__SIZEOF_INT128__)
+        const __uint128_t num_lo = (__uint128_t)fold << 64;
+        const uint64_t lo = fold == 0 ? 0 : (uint64_t)((num_lo + (folds - 1)) / folds);
+        const uint64_t hi = fold + 1 == folds ? UINT64_MAX
+            : (uint64_t)((((__uint128_t)(fold + 1) << 64) - 1) / folds);
+        *lo_out = lo;
+        *span_out = hi - lo;
+    #else
+        *lo_out = fold;
+        *span_out = folds;
+    #endif
+        return 1;
+    }
+
+    #if FM_AVX512 && defined(__SIZEOF_INT128__)
+    static FM_UNUSED FM_TARGET_AVX512 uint64_t fm_held_mask64_avx512(
+            uint64_t base, int n, uint64_t lo, uint64_t span) {
+        const __m512i c1 = _mm512_set1_epi64((long long)UINT64_C(0xbf58476d1ce4e5b9));
+        const __m512i c2 = _mm512_set1_epi64((long long)UINT64_C(0x94d049bb133111eb));
+        const __m512i vlo = _mm512_set1_epi64((long long)lo);
+        const __m512i vspan = _mm512_set1_epi64((long long)span);
+        const __m512i inc = _mm512_set1_epi64(8);
+        __m512i vx = _mm512_add_epi64(
+            _mm512_set1_epi64((long long)base), _mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0));
+        uint64_t mask = 0;
+        int j = 0;
+        for (; j + 8 <= n; j += 8) {
+            __m512i x = vx;
+            x = _mm512_mullo_epi64(_mm512_xor_si512(x, _mm512_srli_epi64(x, 30)), c1);
+            x = _mm512_mullo_epi64(_mm512_xor_si512(x, _mm512_srli_epi64(x, 27)), c2);
+            x = _mm512_xor_si512(x, _mm512_srli_epi64(x, 31));
+            const uint64_t m8 = (uint64_t)_mm512_cmp_epu64_mask(
+                _mm512_sub_epi64(x, vlo), vspan, _MM_CMPINT_LE);
+            mask |= m8 << j;
+            vx = _mm512_add_epi64(vx, inc);
+        }
+        for (; j < n; ++j) {
+            const uint64_t h = fm_splitmix64(base + (uint64_t)j);
+            mask |= (uint64_t)((uint64_t)(h - lo) <= span) << j;
+        }
+        return mask;
+    }
+    #endif
+
+    // Compute held-out membership bitmask for up to 64 contiguous sample indices
+    static inline FM_UNUSED uint64_t fm_held_mask64(
+            uint64_t base, int n, uint64_t lo, uint64_t span) {
+    #if defined(__SIZEOF_INT128__)
+        #if FM_AVX512
+        if (fm_avx512 && n >= 8) return fm_held_mask64_avx512(base, n, lo, span);
+        #endif
+        uint64_t mask = 0;
+        int j = 0;
+        for (; j + 4 <= n; j += 4) {
+            const uint64_t h0 = fm_splitmix64(base + (uint64_t)j);
+            const uint64_t h1 = fm_splitmix64(base + (uint64_t)(j + 1));
+            const uint64_t h2 = fm_splitmix64(base + (uint64_t)(j + 2));
+            const uint64_t h3 = fm_splitmix64(base + (uint64_t)(j + 3));
+            const uint64_t m4 = (uint64_t)((uint64_t)(h0 - lo) <= span)
+                | ((uint64_t)((uint64_t)(h1 - lo) <= span) << 1)
+                | ((uint64_t)((uint64_t)(h2 - lo) <= span) << 2)
+                | ((uint64_t)((uint64_t)(h3 - lo) <= span) << 3);
+            mask |= m4 << j;
+        }
+        for (; j < n; ++j) {
+            const uint64_t h = fm_splitmix64(base + (uint64_t)j);
+            mask |= (uint64_t)((uint64_t)(h - lo) <= span) << j;
+        }
+        return mask;
+    #else
+        uint64_t mask = 0;
+        for (int j = 0; j < n; ++j) {
+            const uint64_t h = fm_splitmix64(base + (uint64_t)j);
+            mask |= (uint64_t)(fm_fold_reduce(h, span) == lo) << j;
+        }
+        return mask;
+    #endif
+    }
+
+    static inline FM_UNUSED uint64_t fm_keep_mask64(
+            uint64_t base, int n, uint64_t lo, uint64_t span) {
+        const uint64_t valid = n == 64 ? ~UINT64_C(0) : ((UINT64_C(1) << n) - 1);
+        return valid & ~fm_held_mask64(base, n, lo, span);
+    }
+
     static inline FM_UNUSED int fm_held_out(
             uint64_t marker, uint64_t sample, uint64_t samples,
             uint64_t fold, uint64_t folds, uint64_t seed) {
-        uint64_t x = marker * samples + sample + seed + UINT64_C(0x9e3779b97f4a7c15);
-        x = (x ^ (x >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
-        x = (x ^ (x >> 27)) * UINT64_C(0x94d049bb133111eb);
-        x ^= x >> 31;
+        if (folds == 0 || fold >= folds) return 0;
+        const uint64_t x = fm_splitmix64(fm_fold_base(marker, sample, samples, seed));
         return fm_fold_reduce(x, folds) == fold;
     }
 
-    // Zero held-out pairs or rows branchlessly while preserving non-held IEEE-754 bits
-    #define FM_DEFINE_FOLD_MASK(SFX, REAL, BITS)                                     \
+    // Apply BODY at each held-out index j in [0, n) using exact unsigned range tests
+    #define FM_FOR_HELD(N, MARKER, START, SAMPLES, FOLD, FOLDS, SEED, BODY)          \
+        do {                                                                         \
+            uint64_t lo, span;                                                       \
+            if (!fm_fold_bounds((FOLD), (FOLDS), &lo, &span)) return;                \
+            const uint64_t base = fm_fold_base((MARKER), (START), (SAMPLES), (SEED)); \
+            for (ptrdiff_t b = 0; b < (N); b += 64) {                                \
+                const int m = (int)((N) - b < 64 ? (N) - b : 64);                    \
+                uint64_t mask = fm_held_mask64(base + (uint64_t)b, m, lo, span);     \
+                while (mask) {                                                       \
+                    const ptrdiff_t j = b + fm_ctz64(mask);                          \
+                    mask &= mask - 1;                                                \
+                    BODY;                                                            \
+                }                                                                    \
+            }                                                                        \
+        } while (0)
+
+    // Zero held-out pairs or rows via 64-entry range-tested bitmasks
+    #define FM_DEFINE_FOLD_MASK(SFX, REAL)                                           \
     static inline FM_UNUSED void fm_fold_mask_pair_##SFX(                            \
             REAL *t, REAL *w, int n, uint64_t marker, uint64_t start,                \
             uint64_t samples, uint64_t fold, uint64_t folds, uint64_t seed) {        \
-        for (int i = 0; i < n; ++i) {                                                \
-            const BITS keep = -(BITS)(                                               \
-                !fm_held_out(marker, start + (uint64_t)i, samples, fold, folds, seed)); \
-            BITS bt, bw;                                                             \
-            memcpy(&bt, t + i, sizeof(bt));                                          \
-            memcpy(&bw, w + i, sizeof(bw));                                          \
-            bt &= keep;                                                              \
-            bw &= keep;                                                              \
-            memcpy(t + i, &bt, sizeof(bt));                                          \
-            memcpy(w + i, &bw, sizeof(bw));                                          \
-        }                                                                            \
+        FM_FOR_HELD(n, marker, start, samples, fold, folds, seed,                    \
+                    t[j] = (REAL)0; w[j] = (REAL)0);                                 \
     }                                                                                \
     static inline FM_UNUSED void fm_fold_zero_##SFX(                                 \
             REAL *x, ptrdiff_t n, uint64_t marker, uint64_t samples,                 \
             uint64_t fold, uint64_t folds, uint64_t seed) {                          \
-        for (ptrdiff_t i = 0; i < n; ++i) {                                          \
-            const BITS keep = -(BITS)(                                               \
-                !fm_held_out(marker, (uint64_t)i, samples, fold, folds, seed));      \
-            BITS bx;                                                                 \
-            memcpy(&bx, x + i, sizeof(bx));                                          \
-            bx &= keep;                                                              \
-            memcpy(x + i, &bx, sizeof(bx));                                          \
-        }                                                                            \
+        FM_FOR_HELD(n, marker, 0, samples, fold, folds, seed, x[j] = (REAL)0);       \
     }
-    FM_DEFINE_FOLD_MASK(f64, double, uint64_t)
-    FM_DEFINE_FOLD_MASK(f32, float, uint32_t)
+    FM_DEFINE_FOLD_MASK(f64, double)
+    FM_DEFINE_FOLD_MASK(f32, float)
     #undef FM_DEFINE_FOLD_MASK
 
-    // Set held-out likelihood factors to 1.0 branchlessly
+    // Set held-out likelihood factors to 1.0 via 64-entry range-tested bitmasks
     static inline FM_UNUSED void fm_fold_mask_one_f64(
             double *h, ptrdiff_t n, uint64_t marker, uint64_t start,
             uint64_t samples, uint64_t fold, uint64_t folds, uint64_t seed) {
-        const uint64_t one = UINT64_C(0x3ff0000000000000);
-        for (ptrdiff_t i = 0; i < n; ++i) {
-            const uint64_t mask = -(uint64_t)(
-                fm_held_out(marker, start + (uint64_t)i, samples, fold, folds, seed));
-            uint64_t bh;
-            memcpy(&bh, h + i, sizeof(bh));
-            bh = (bh & ~mask) | (one & mask);
-            memcpy(h + i, &bh, sizeof(bh));
-        }
+        FM_FOR_HELD(n, marker, start, samples, fold, folds, seed, h[j] = 1.0);
     }
+
+    // Populate held-out mask and neutral values via 64-entry range-tested bitmasks
+    static inline FM_UNUSED void fm_fold_mask_scored(
+            uint8_t *held, double *c, double *t, double *w, ptrdiff_t n,
+            uint64_t marker, uint64_t start, uint64_t samples,
+            uint64_t fold, uint64_t folds, uint64_t seed) {
+        if (n <= 0) return;
+        memset(held, 0, (size_t)n);
+        FM_FOR_HELD(
+            n, marker, start, samples, fold, folds, seed,
+            held[j] = 1; c[j] = 1.0; if (t != NULL) { t[j] = 0.0; w[j] = 0.0; });
+    }
+    #undef FM_FOR_HELD
 
     // Materialize a double from raw IEEE-754 bits across an optimizer barrier
     static inline FM_UNUSED double fm_bits_double(uint64_t bits) {
@@ -507,6 +650,10 @@ cdef extern from *:
         return fm_bits_double(bits);
     }
 
+    static inline FM_UNUSED double fm_nonfinite_mask(int nf) {
+        return fm_nonfinite_value(nf & 4, nf & 1, nf & 2);
+    }
+
     // Check a matrix slice for NaN or Inf via raw IEEE-754 bits
     static inline FM_UNUSED int fm_any_nonfinite(const double *x, size_t n) {
         #if defined(__GNUC__) || defined(__clang__)
@@ -519,6 +666,26 @@ cdef extern from *:
             uint64_t bits;
             memcpy(&bits, x + i, sizeof(bits));
             bad |= ((bits & exp_mask) == exp_mask);
+        }
+        return bad != 0;
+    }
+
+    // Check a matrix slice for NaN or Inf across OpenMP worker threads
+    static inline FM_UNUSED int fm_any_nonfinite_mt(const double *x, size_t n, int n_thr) {
+        if (n == 0) return 0;
+        if (n < 65536 || n_thr <= 1) return fm_any_nonfinite(x, n);
+        const size_t blk = 16384;
+        const size_t nb = (n + blk - 1) / blk;
+        const int thr = nb < (size_t)n_thr ? (int)nb : n_thr;
+        (void)thr;
+        int bad = 0;
+        #ifdef _OPENMP
+        #pragma omp parallel for schedule(static) reduction(|:bad) num_threads(thr)
+        #endif
+        for (ptrdiff_t b = 0; b < (ptrdiff_t)nb; ++b) {
+            const size_t off = (size_t)b * blk;
+            const size_t len = n - off < blk ? n - off : blk;
+            bad |= fm_any_nonfinite(x + off, len);
         }
         return bad != 0;
     }
@@ -578,7 +745,15 @@ cdef extern from *:
     double fm_qnan() noexcept nogil
     int fm_nonfinite_tag(double) noexcept nogil
     double fm_nonfinite_value(int, int, int) noexcept nogil
+    double fm_nonfinite_mask(int) noexcept nogil
+    int fm_any_nonfinite(const double*, size_t) noexcept nogil
+    int fm_any_nonfinite_mt(const double*, size_t, int) noexcept nogil
     void fm_fix_h_nonfinite(const double*, const double*, double*, int, int, int) noexcept nogil
+    int fm_ctz64(uint64_t) noexcept nogil
+    uint64_t fm_fold_base(uint64_t, uint64_t, uint64_t, uint64_t) noexcept nogil
+    int fm_fold_bounds(uint64_t, uint64_t, uint64_t*, uint64_t*) noexcept nogil
+    uint64_t fm_held_mask64(uint64_t, int, uint64_t, uint64_t) noexcept nogil
+    uint64_t fm_keep_mask64(uint64_t, int, uint64_t, uint64_t) noexcept nogil
     int fm_held_out(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) noexcept nogil
     void fm_fold_mask_pair_f64(
         double*, double*, int, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
@@ -588,6 +763,10 @@ cdef extern from *:
     ) noexcept nogil
     void fm_fold_mask_one_f64(
         double*, Py_ssize_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
+    ) noexcept nogil
+    void fm_fold_mask_scored(
+        uint8_t*, double*, double*, double*, Py_ssize_t,
+        uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
     ) noexcept nogil
     void fm_fold_zero_f32(
         f32*, Py_ssize_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t
@@ -740,6 +919,8 @@ cdef inline bint heldOut(
         const Py_ssize_t j, const Py_ssize_t i, const Py_ssize_t N,
         const Py_ssize_t fold, const Py_ssize_t folds, const uint64_t seed
     ) noexcept nogil:
+    if fold < 0 or folds <= 0:
+        return False
     return fm_held_out(
         <uint64_t>j, <uint64_t>i, <uint64_t>N, <uint64_t>fold, <uint64_t>folds, seed
     ) != 0
@@ -758,4 +939,8 @@ cdef inline const u8* packedRow(
 cdef inline Py_ssize_t packedCount(
         const u8[:, ::1] B, const uintptr_t[::1] rows
     ) noexcept nogil:
-    return B.shape[0] if rows is None else rows.shape[0]
+    if rows is not None:
+        return rows.shape[0]
+    if B is not None:
+        return B.shape[0]
+    return 0

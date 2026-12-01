@@ -10,7 +10,7 @@ import unittest
 import weakref
 import zipfile
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -992,7 +992,7 @@ class AdversarialIoTest(unittest.TestCase):
             pth = Path(dr) / "fit.Q"
             pth.write_text("original\n")
 
-            ### Interrupt after writing part of the staged output
+            # Interrupt after writing part of the staged output
             def write(out):
                 out.write("partial\n")
                 raise KeyboardInterrupt
@@ -1138,7 +1138,7 @@ class AdversarialIoTest(unittest.TestCase):
             changed = {**src, "mtime_ns": src["mtime_ns"] + 1}
             calls = 0
 
-            ### Return the changed identity after the initial source snapshot
+            # Return the changed identity after the initial source snapshot
             def key(_pth, _mounts=None):
                 nonlocal calls
                 calls += 1
@@ -1309,7 +1309,7 @@ class AdversarialIoTest(unittest.TestCase):
             true = kernels.loglike(packGenotypes(G), P, Q)
             seen = {}
 
-            ### Capture the recomputed resumed likelihood
+            # Capture the recomputed resumed likelihood
             def fit(_G, _P, _Q, _nrm, _y, run, fixed=False):
                 seen["L"] = run["L0"]
                 return {"like": run["L0"], "iter": 0, "status": "converged"}
@@ -1401,7 +1401,7 @@ class AdversarialIoTest(unittest.TestCase):
 
             write_section = app._writeSection
 
-            ### Fail while appending the final runtime section
+            # Fail while appending the final runtime section
             def failFinal(out, name, rows):
                 if name == "Runtime":
                     raise OSError("disk full")
@@ -1509,7 +1509,7 @@ class AdversarialIoTest(unittest.TestCase):
 
         # Partial commit rolls back cleanly and removes transaction file
         with tempfile.TemporaryDirectory() as dr:
-            root = Path(dr)
+            root = Path(dr).resolve()
             old = [root / f"old-{i}" for i in range(3)]
             new = [root / f"new-{i}" for i in range(3)]
             for i, (o, n) in enumerate(zip(old, new, strict=True)):
@@ -1531,7 +1531,7 @@ class AdversarialIoTest(unittest.TestCase):
 
         # Failed rollback retains backup until explicit recovery completes
         with tempfile.TemporaryDirectory() as dr:
-            root = Path(dr)
+            root = Path(dr).resolve()
             old = [root / f"old-{i}" for i in range(3)]
             new = [root / f"new-{i}" for i in range(3)]
             for i, (o, n) in enumerate(zip(old, new, strict=True)):
@@ -1564,7 +1564,7 @@ class AdversarialIoTest(unittest.TestCase):
 
         # Recovered state retries cleanup without replaying restore
         with tempfile.TemporaryDirectory() as dr:
-            root = Path(dr)
+            root = Path(dr).resolve()
             old = [root / f"old-{i}" for i in range(2)]
             new = [root / f"new-{i}" for i in range(2)]
             for i, (o, n) in enumerate(zip(old, new, strict=True)):
@@ -1588,6 +1588,41 @@ class AdversarialIoTest(unittest.TestCase):
                 app._recoverOutputs(txn, old)
             self.assertEqual([p.read_text() for p in old], [f"old {i}\n" for i in range(2)])
             self.assertFalse(Path(txn).exists())
+
+        # Leaf symlinks are replaced and rolled back without modifying their target
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr).resolve()
+            ext = root / "external"
+            ext.mkdir()
+            target = ext / "keep.txt"
+            target.write_text("protected\n")
+            out0, out1 = root / "fit.Q", root / "fit.log"
+            os.symlink(target, out0)
+            out1.write_text("old log\n")
+            stg0, stg1 = root / "new.Q", root / "new.log"
+            stg0.write_text("new q\n")
+            stg1.write_text("new log\n")
+
+            def failLog(src, dst):
+                if Path(src) == stg1 and Path(dst) == out1:
+                    raise OSError("publish failed")
+                replace(src, dst)
+
+            with (
+                patch.object(app.os, "replace", side_effect=failLog),
+                self.assertRaisesRegex(OSError, "publish failed"),
+            ):
+                app._publishOutputs([(stg0, out0), (stg1, out1)])
+            self.assertTrue(out0.is_symlink())
+            self.assertEqual(os.readlink(out0), os.fspath(target))
+            self.assertEqual(target.read_text(), "protected\n")
+            self.assertEqual(out1.read_text(), "old log\n")
+
+            stg0.write_text("final q\n")
+            app._publishOutputs([(stg0, out0), (stg1, out1)])
+            self.assertFalse(out0.is_symlink())
+            self.assertEqual(out0.read_text(), "final q\n")
+            self.assertEqual(target.read_text(), "protected\n")
 
     def test_output_transaction_durable_states_validation_and_cleanup_warning(self):
         with tempfile.TemporaryDirectory() as dr:
@@ -1895,6 +1930,377 @@ class AdversarialIoTest(unittest.TestCase):
         for G_cur in (G_p, G_l):
             A, C = utils._sampleData(G_cur, s64, i64, r64, 1 << 20)
             self.assertEqual((kernels.genotypeShape(A), kernels.genotypeShape(C)), ((3, 3), (3, 2)))
+
+    def test_fast_projection_alignment_matches_python_and_preserves_errors(self):
+        bim_lines = [
+            "1 rs1 0 100 A G\n",
+            "1 rs2 0 200 A G\n",
+            "1 rs3 0 300 A G\n",
+            "1 rs4 0 400 A G\n",
+            "1 rs5 0 500 A T\n",
+            "1 rs6 0 600 C G\n",
+        ]
+        proj_rows = [
+            "rs1 A G 0.2000000000 0.8000000000\n",
+            "rs2 G A 0.3000000000 0.7000000000\n",
+            "rs3 T C 0.4000000000 0.6000000000\n",
+            "rs4 C T 0.1000000000 0.9000000000\n",
+            "rs5 T A 0.2500000000 0.7500000000\n",
+            "rs6 C G 0.3500000000 0.6500000000\n",
+        ]
+        text = "".join(proj_rows)
+        ref_rows = [
+            ("rs1", "A", "G"),
+            ("rs2", "A", "G"),
+            ("rs3", "A", "G"),
+            ("rs4", "A", "G"),
+            ("rs5", "A", "T"),
+            ("rs6", "C", "G"),
+        ]
+        base = np.array(
+            [[0.2, 0.8], [0.3, 0.7], [0.4, 0.6], [0.1, 0.9], [0.25, 0.75], [0.35, 0.65]],
+            dtype=np.float64,
+        )
+        expected = base.copy()
+        expected[[1, 3, 4]] = 1.0 - expected[[1, 3, 4]]
+
+        # Ambiguous reversed SNP (rs5: A/T vs T/A) must flip when allowed and fail cleanly otherwise
+        p_txt = base.copy()
+        self.assertEqual(
+            shared.alignProjectionText(text, "".join(bim_lines), p_txt, True, True), (3, 2)
+        )
+        np.testing.assert_allclose(p_txt, expected, atol=0, rtol=0)
+        p_row = base.copy()
+        self.assertEqual(shared.alignProjectionRows(text, ref_rows, p_row, True), (3, 2))
+        np.testing.assert_allclose(p_row, expected, atol=0, rtol=0)
+
+        # Error or disallowed ambiguous fallback leaves P unmodified
+        for bad_bim, allow in (
+            ("".join(bim_lines), False),
+            ("".join(bim_lines[:5] + ["1 rs6 0 600 A G\n"]), True),
+            ("".join(bim_lines[:5] + ["1 rs6 0 600\n"]), True),
+        ):
+            p_chk = base.copy()
+            self.assertIsNone(shared.alignProjectionText(text, bad_bim, p_chk, True, allow))
+            np.testing.assert_array_equal(p_chk, base)
+
+        with tempfile.TemporaryDirectory() as dr:
+            pfx = Path(dr) / "panel"
+            (Path(dr) / "panel.bim").write_text("".join(bim_lines), encoding="utf-8")
+            proj = Path(dr) / "ref.P"
+            proj.write_text("SNP A1 A2 P1 P2\n" + text, encoding="utf-8")
+            with (
+                open(proj, "r", encoding="utf-8") as src,
+                patch.object(
+                    shared, "alignProjectionText", wraps=shared.alignProjectionText
+                ) as spy_text,
+            ):
+                head = utils._readTextHeader(src)
+                got, flips, amb, pops = utils._readProjection(
+                    src, head, 6, 2, None, True, ref_src={"bfile": str(pfx)}
+                )
+            spy_text.assert_called_once()
+            np.testing.assert_allclose(got, expected, atol=0, rtol=0)
+            self.assertEqual((flips, amb, pops), (3, 2, ("P1", "P2")))
+            with (
+                open(proj, "r", encoding="utf-8") as src,
+                patch.object(
+                    shared, "alignProjectionRows", wraps=shared.alignProjectionRows
+                ) as spy_rows,
+            ):
+                head = utils._readTextHeader(src)
+                got_rows, flips_r, amb_r, pops_r = utils._readProjection(
+                    src, head, 6, 2, ref_rows, True
+                )
+            spy_rows.assert_called_once()
+            np.testing.assert_allclose(got_rows, expected, atol=0, rtol=0)
+            self.assertEqual((flips_r, amb_r, pops_r), (3, 2, ("P1", "P2")))
+            with open(proj, "r", encoding="utf-8") as src:
+                head = utils._readTextHeader(src)
+                with self.assertRaisesRegex(ValueError, "Strand-ambiguous projection variant rs5"):
+                    utils._readProjection(src, head, 6, 2, None, False, ref_src={"bfile": str(pfx)})
+
+            # One non-fast block falls back without disabling alignProjectionText on later blocks
+            mixed_proj = Path(dr) / "mixed.P"
+            mixed_text = (
+                "SNP A1 A2 P1 P2\n"
+                "rs1 A G 2e-1 8e-1\n"
+                "rs2 G A 0.3000000000 0.7000000000\n"
+                "rs3 T C 0.4000000000 0.6000000000\n"
+                "rs4 C T 0.1000000000 0.9000000000\n"
+                "rs5 T A 0.2500000000 0.7500000000\n"
+                "rs6 C G 0.3500000000 0.6500000000\n"
+            )
+            mixed_proj.write_text(mixed_text, encoding="utf-8")
+            with (
+                patch.object(defaults, "PROJECTION_BLOCK_BYTES", 32),
+                patch.object(
+                    shared, "alignProjectionText", wraps=shared.alignProjectionText
+                ) as fast_align,
+                patch.object(utils, "_alignProjection", wraps=utils._alignProjection) as slow_align,
+                open(mixed_proj, "r", encoding="utf-8") as src,
+            ):
+                head = utils._readTextHeader(src)
+                got2, flips2, amb2, _ = utils._readProjection(
+                    src, head, 6, 2, None, True, ref_src={"bfile": str(pfx)}
+                )
+            self.assertGreaterEqual(fast_align.call_count, 1)
+            self.assertGreaterEqual(slow_align.call_count, 1)
+            np.testing.assert_allclose(got2, expected, atol=0, rtol=0)
+            self.assertEqual((flips2, amb2), (3, 2))
+
+    def test_beagle_subnormals_supervision_overflow_and_bucket_symlinks(self):
+        # Negative underflowing Beagle values are rejected while positive subnormals normalize
+        out = np.zeros((1, 1, 3), dtype=np.float32)
+        for bad in (b"m1 A G -1e-309 0.5 0.5\n", b"m1 A G -1e-400 0.5 0.5\n"):
+            self.assertEqual(shared.parseLikelihoodBatch(out, (bad,)), 1)
+        self.assertEqual(shared.parseLikelihoodBatch(out, (b"m1 A G 1e-312 2e-312 7e-312\n",)), 0)
+        np.testing.assert_allclose(out[0, 0], [0.1, 0.2, 0.7], atol=1e-6)
+
+        # Annotated supervision rejects out-of-int64 labels with ValueError, not OverflowError
+        with tempfile.TemporaryDirectory() as dr:
+            sup = Path(dr) / "sup.txt"
+            sup.write_text("FID IID POP\nf1 i1 999999999999999999999999\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid annotated supervision row"):
+                utils.readSupervision(sup, 1, rows=[("f1", "i1")])
+
+            # Symlink-aliased BED files are rejected even when reported on a bucket mount
+            p1 = Path(dr) / "a"
+            p2 = Path(dr) / "b"
+            writePlink(p1, np.zeros((4, 3), dtype=np.uint8))
+            os.symlink(f"{p1}.bed", f"{p2}.bed")
+            shutil.copyfile(f"{p1}.bim", f"{p2}.bim")
+            shutil.copyfile(f"{p1}.fam", f"{p2}.fam")
+            with patch.object(utils, "_bucketPath", return_value=True):
+                with self.assertRaisesRegex(ValueError, "distinct files"):
+                    utils.readPlink([str(p1), str(p2)])
+
+            # Embedded NUL in Beagle rows is rejected instead of truncating trailing garbage
+            nul_row = b"m1 A G 0.2 0.3 0.5\n\x00garbage"
+            self.assertEqual(shared.parseLikelihoodLine(out[0], nul_row), 1)
+            self.assertEqual(shared.parseLikelihoodBatch(out, (nul_row,)), 1)
+
+            # Non-NPZ files report Invalid checkpoint file instead of NumPy's pickle error
+            bad_ckpt = Path(dr) / "manifest.json"
+            bad_ckpt.write_text('{"version": 1}\n', encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Invalid checkpoint file"):
+                app.loadCheckpoint(bad_ckpt, 2, 2, 2, "unsupervised", 42)
+
+            # Failed os.fdopen closes the raw descriptor and removes the temp file
+            fd, tmp = utils._tempFile(Path(dr) / "out.txt")
+            with (
+                patch.object(utils.os, "fdopen", side_effect=MemoryError("oom")),
+                self.assertRaises(MemoryError),
+            ):
+                utils._fdopenTemp(fd, tmp, "w")
+            self.assertFalse(os.path.exists(tmp))
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
+            # Bool threads and invalid output matrix dimensions/chunks are rejected cleanly
+            from fastmixture2.main import setThreads
+
+            with self.assertRaisesRegex(ValueError, "at least one thread"):
+                setThreads(True)
+            with self.assertRaisesRegex(ValueError, "chunk size must be positive"):
+                utils.saveQ(Path(dr) / "bad.Q", np.ones((2, 2)), chunk=0)
+            with self.assertRaisesRegex(ValueError, "two-dimensional"):
+                utils.saveQ(Path(dr) / "bad.Q", np.ones((2, 2, 1)), rows=[("f1", "i1")])
+
+            # Cached Beagle metadata rejects whitespace inside tab-delimited tokens
+            c_pth = Path(dr) / "gl.npy"
+            c_pth.write_bytes(b"x")
+            m_pth = Path(dr) / "gl.npy.meta"
+            m_pth.write_text("S1\nrs1 bad\tA\tG\n", encoding="utf-8")
+            key = utils._likelihoodCacheKey(c_pth)
+            saved = {**key, "metadata": utils._likelihoodCacheKey(m_pth)}
+            self.assertFalse(
+                utils._readCachedBeagleMeta(str(c_pth), key, BytesIO(), [], 1, 1, None, saved)
+            )
+
+    def test_bom_symlinks_batch_validation_and_long_basename_guards(self):
+        with tempfile.TemporaryDirectory() as dr:
+            root = Path(dr)
+            rng = np.random.default_rng(2028)
+            geno = rng.integers(0, 3, (12, 6), dtype=np.uint8)
+            pfx = root / "bom"
+            writePlink(pfx, geno)
+
+            # UTF-8 BOM in .fam, .bim, .pop, and .P parses cleanly without breaking chromosomes
+            fam_raw = pfx.with_suffix(".fam").read_text(encoding="utf-8")
+            bim_raw = pfx.with_suffix(".bim").read_text(encoding="utf-8")
+            pfx.with_suffix(".fam").write_text(fam_raw, encoding="utf-8-sig")
+            pfx.with_suffix(".bim").write_text(bim_raw, encoding="utf-8-sig")
+            G, _, M, N = utils.readPlink(pfx)
+            self.assertEqual((M, N), (12, 6))
+            bim_lines = list(utils._bimLines(pfx))
+            self.assertEqual(len(bim_lines), 12)
+            self.assertFalse(bim_lines[0].startswith("\ufeff"))
+
+            pop_bom = root / "bom.pop"
+            pop_bom.write_text("1\n2\n0\n1\n2\n0\n", encoding="utf-8-sig")
+            y, _ = utils.readSupervision(pop_bom, 6, 2)
+            np.testing.assert_array_equal(y, [1, 2, 0, 1, 2, 0])
+
+            # Single-row N-column plain supervision file is rejected
+            pop_row = root / "row.pop"
+            pop_row.write_text("1 2 0 1 2 0\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "sample count"):
+                utils.readSupervision(pop_row, 6, 2)
+
+            # Plain and annotated projection files with UTF-8 BOM load cleanly
+            P_ref = rng.uniform(0.1, 0.9, (12, 2))
+            p_plain = root / "plain_bom.P"
+            utils.saveP(p_plain, P_ref)
+            p_plain.write_text(p_plain.read_text(encoding="utf-8"), encoding="utf-8-sig")
+            P_got, _, _, _ = utils.readProjection(p_plain, 12, 2)
+            np.testing.assert_allclose(P_got, P_ref, atol=1e-9, rtol=0.0)
+
+            # Symlinked output paths resolve to the exact same transaction and .fit.npz paths
+            real_dir = root / "real_out"
+            real_dir.mkdir()
+            link_dir = root / "link_out"
+            os.symlink(real_dir, link_dir)
+            self.assertEqual(
+                app._transactionPath(link_dir / "fit.K2.s1.Q"),
+                app._transactionPath(real_dir / "fit.K2.s1.Q"),
+            )
+            self.assertEqual(
+                app._batchFitCheckpointPath(link_dir / "batch.ckpt"),
+                app._batchFitCheckpointPath(real_dir / "batch.ckpt"),
+            )
+
+            # Unsupported ZIP compression method in checkpoint raises ValueError cleanly
+            bad_zip = root / "unsupported.ckpt"
+            app.saveCheckpoint(bad_zip, P_ref, np.full((6, 2), 0.5), -10.0, 1, "unsupervised", 1)
+            raw_zip = bytearray(bad_zip.read_bytes())
+            # Patch first entry's compression method (LFH +8, CDH +10) to unsupported method 99
+            raw_zip[8:10] = (99).to_bytes(2, "little")
+            cd_pos = raw_zip.index(b"PK\x01\x02")
+            raw_zip[cd_pos + 10 : cd_pos + 12] = (99).to_bytes(2, "little")
+            bad_zip.write_bytes(raw_zip)
+            with self.assertRaisesRegex(ValueError, "Invalid checkpoint file"):
+                app.loadCheckpoint(bad_zip, 12, 6, 2, "unsupervised", 1)
+
+            # Thread count and CV fold count reject values exceeding signed 32-bit int
+            from fastmixture2.main import setThreads
+
+            with self.assertRaisesRegex(ValueError, "2147483647"):
+                setThreads(1 << 31)
+            with self.assertRaisesRegex(ValueError, "2147483647"):
+                app._validateArgs(
+                    buildParser().parse_args(
+                        ["--bfile", str(pfx), "-k", "2", "--threads", str(1 << 31)]
+                    )
+                )
+            with self.assertRaisesRegex(ValueError, "32-bit"):
+                kernels.maskFold(G, 0, 1 << 31, 0)
+            with self.assertRaisesRegex(ValueError, "fold"):
+                kernels._validateFold({**G, "fold": 0, "folds": 1 << 31, "seed": 0}, "Fold")
+
+            # Deferred batch manifest preserves prior checkpoint if Fit 1 fails validation
+            b_ckpt = root / "batch.ckpt"
+            fit_ckpt = Path(app._batchFitCheckpointPath(b_ckpt))
+            b_ckpt.write_text('{"sentinel": true}\n', encoding="utf-8")
+            fit_ckpt.write_bytes(b"keep-me")
+            bad_pop = root / "bad_k.pop"
+            bad_pop.write_text("1\n2\n3\n1\n2\n3\n", encoding="utf-8")
+            b_args = buildParser().parse_args(
+                [
+                    "--bfile",
+                    str(pfx),
+                    "-k",
+                    "2",
+                    "3",
+                    "--seed",
+                    "1",
+                    "--threads",
+                    "1",
+                    "--iter",
+                    "2",
+                    "--supervised",
+                    str(bad_pop),
+                    "--checkpoint",
+                    str(b_ckpt),
+                    "--out",
+                    str(root / "bfail"),
+                ]
+            )
+            with redirect_stdout(StringIO()), self.assertRaises(ValueError):
+                app.main(b_args)
+            self.assertEqual(b_ckpt.read_text(encoding="utf-8"), '{"sentinel": true}\n')
+            self.assertEqual(fit_ckpt.read_bytes(), b"keep-me")
+
+            # Resuming an already-completed batch removes any orphaned .fit.npz file
+            b_done = root / "done.ckpt"
+            b_done_fit = Path(app._batchFitCheckpointPath(b_done))
+            run_args = buildParser().parse_args(
+                [
+                    "--bfile",
+                    str(pfx),
+                    "-k",
+                    "2",
+                    "3",
+                    "--seed",
+                    "1",
+                    "--threads",
+                    "1",
+                    "--iter",
+                    "2",
+                    "--checkpoint",
+                    str(b_done),
+                    "--out",
+                    str(root / "bdone"),
+                ]
+            )
+            with redirect_stdout(StringIO()):
+                app.main(run_args)
+            b_done_fit.write_bytes(b"orphan")
+            res_args = buildParser().parse_args(
+                [
+                    "--bfile",
+                    str(pfx),
+                    "-k",
+                    "2",
+                    "3",
+                    "--seed",
+                    "1",
+                    "--threads",
+                    "1",
+                    "--iter",
+                    "2",
+                    "--resume",
+                    str(b_done),
+                    "--out",
+                    str(root / "bdone"),
+                ]
+            )
+            with redirect_stdout(StringIO()):
+                app.main(res_args)
+            self.assertFalse(b_done_fit.exists())
+
+            # Single-stage matrix output succeeds with a 195-character output basename
+            long_out = root / ("x" * 195)
+            long_args = buildParser().parse_args(
+                [
+                    "--bfile",
+                    str(pfx),
+                    "-k",
+                    "2",
+                    "--seed",
+                    "1",
+                    "--threads",
+                    "1",
+                    "--iter",
+                    "2",
+                    "--out",
+                    str(long_out),
+                ]
+            )
+            with redirect_stdout(StringIO()):
+                app.main(long_args)
+            self.assertTrue(Path(f"{long_out}.K2.s1.Q").exists())
+            self.assertTrue(Path(f"{long_out}.K2.s1.P").exists())
 
 
 if __name__ == "__main__":

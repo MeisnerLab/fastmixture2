@@ -1,7 +1,7 @@
-# fastmixture2 (v2.2.0)
+# fastmixture2 (v2.3.0)
 
 <p align="center">
-  <img src="assets/fastmixture2-logo-small-wordmark.png" alt="fastmixture2 logo" width="300">
+  <img src="https://raw.githubusercontent.com/MeisnerLab/fastmixture2/main/assets/fastmixture2-logo-small-wordmark.png" alt="fastmixture2 logo" width="300">
 </p>
 
 <p align="center">
@@ -14,6 +14,9 @@
 frequencies (`P`) by maximum likelihood from PLINK genotypes or ANGSD Beagle
 genotype likelihoods. It supports unsupervised, supervised and projection modes
 on CPU and NVIDIA CUDA.
+
+## Citation
+Please cite our preprint on [BioRxiv](https://www.biorxiv.org/content/10.64898/2026.11.30.770199v1).
 
 ## Installation
 
@@ -63,10 +66,26 @@ contribute no information. Unsupervised fits use SVD/ALS by default.
 `--random-init` uses random P/Q starts for the fit and any `--exact-cv` folds.
 
 Defaults are `--threads 1`, `--seed 42`, `--iter 1000` and `--tole 1e-10`.
-Match `--threads` to your CPU allocation; on streamed `--gpu` runs, extra
+Match `--threads` to your CPU allocation. On streamed `--gpu` runs, extra
 threads also stage host tiles asynchronously. Iteration limits and likelihood
 tolerances apply per fit stage. The tolerance is mean likelihood gain per
 informative entry. See `fastmixture2 --help` for all options.
+
+## Modes and options
+
+`fastmixture2` runs in one of three mutually exclusive estimation modes (unsupervised
+by default), with optional cross-validation, bootstrap standard errors and
+checkpointing.
+
+| Mode | Trigger | Mode-specific options | Compatible add-ons |
+| --- | --- | --- | --- |
+| **Unsupervised** | *(default)* | `--random-init`, `--restarts`, `--cv`, `--exact-cv`, `--cv-tole` | `--bootstrap`, `--checkpoint` / `--resume` |
+| **Supervised** | `--supervised FILE` | — | `--bootstrap`, `--checkpoint` / `--resume` |
+| **Projection** | `--projection FILE` | `--allow-ambiguous` | `--bootstrap`, `--checkpoint` / `--resume` |
+
+All modes accept `--bfile` or `--beagle`, `--K` (`1`–`128`), `--threads`, `--seed`,
+`--gpu`, `--iter`, `--tole`, `--out`, `--write-info` and `--no-freqs` (projection
+always omits `P`).
 
 ### Scratch and Beagle caches
 
@@ -76,11 +95,12 @@ node-local disk and use its local prefixes. Recognized bucket mounts stage
 mapped input once per command and publish each fit's outputs after it finishes.
 Bucket output requires file replacement support.
 
-Use `--gl-cache FILE` to reuse parsed Beagle data across commands or
-`--save-gl-cache` to use `OUTPUT.gl.npy`. The cache uses about
-`12 × variants × samples` bytes and stores sample and variant metadata
-alongside it so `--write-info`, `--supervised` and `--projection` avoid
-rereading the gzipped Beagle input. Invalid caches are rebuilt.
+- `--gl-cache FILE` — Read or write an explicit parsed Beagle cache (`--beagle` only).
+- `--save-gl-cache` — Reuse or create `OUTPUT.gl.npy` as the Beagle cache (`--beagle` only).
+
+The cache uses about `12 × variants × samples` bytes and stores sample, variant
+and pooled-frequency metadata alongside it so `--write-info`, `--supervised` and
+`--projection` avoid rereading the gzipped Beagle input. Invalid caches are rebuilt.
 
 ### Supervised estimation
 
@@ -91,16 +111,18 @@ fastmixture2 --bfile cohort --K 5 --threads 8 \
   --supervised populations.txt --out cohort.supervised
 ```
 
-Use labels `1` through `K` for references and `0` for unassigned samples.
-Provide at least one reference. Supply labels in sample order or use
-`FID IID POP` columns to validate the order. Use each Beagle sample label
-as both FID and IID.
+- `--supervised FILE` — Population assignment file with labels `1`..`K` for
+  references and `0` for unassigned samples (at least one reference required).
+- Supply labels in sample order or use `FID IID POP` columns to validate order
+  (use each Beagle sample label as both `FID` and `IID`).
+- Supports `--bootstrap` (fixed reference rows have zero standard error) and
+  `--checkpoint` / `--resume`. Not compatible with `--random-init`, `--restarts`
+  or `--cv`.
 
 ### Projection
 
-Estimate Q for new samples with fixed reference P. Use `--write-info` when
+Estimate Q for new samples against fixed reference P. Use `--write-info` when
 fitting the reference panel so projection can check marker IDs and alleles.
-Projection accepts multiple seeds with the K of the reference P.
 
 ```bash
 fastmixture2 --bfile reference --K 5 --threads 8 --write-info --out reference
@@ -108,60 +130,85 @@ fastmixture2 --bfile new_samples --K 5 --threads 8 \
   --projection reference.K5.s42.P --out new_samples.projected
 ```
 
-Use the same markers in order. Annotated P files include `SNP A1 A2` and
-support allele swaps and strand complements. Remove ambiguous A/T and C/G
-variants or use `--allow-ambiguous` when both panels share a strand convention.
-Numeric P files assume matching alleles.
+- `--projection FILE` — Fixed reference P file matching the target markers in
+  order. Accepts multiple `--seed` values at the single `K` of `P`.
+- `--allow-ambiguous` — Trust listed allele order for strand-ambiguous A/T and
+  C/G variants in annotated `P` files (otherwise remove them).
+- Annotated `P` files (`SNP A1 A2`) handle allele swaps and strand complements,
+  while plain numeric `P` files assume matching counted alleles.
+- Omits `P` output and supports `--bootstrap` (conditioned on `P`) and
+  `--checkpoint` / `--resume`. Not compatible with `--random-init`, `--restarts`
+  or `--cv`.
 
 ### Cross-validation
 
-Compare K values using the same seed and number of folds. Lower scores are better.
+Compare K values in unsupervised mode using the same seed and number of folds.
+Lower scores are better.
 
 ```bash
 fastmixture2 --bfile cohort --K 4 5 6 --threads 8 --seed 42 --cv 5 --out cohort.cv
 ```
 
-CV for unsupervised fits starts from the full-data estimates by default.
-Use `--exact-cv` for independent training-only starts, `--cv-tole` for fold
-tolerance and `--K 1` for a pooled-frequency baseline. PLINK scores use half
-binomial deviance and Beagle scores use mean negative log marginal likelihood.
-Check fold convergence in the log. Mapped CPU CV can use an extra BED-sized
-scratch file.
+- `--cv INT` — Number of entry-masked folds (at least `2`, unsupervised only,
+  cannot be combined with `--bootstrap`). Starts from full-data estimates by default.
+- `--exact-cv` — Fit each fold independently from training-only starts instead of
+  warm-starting from the full-data fit (respects `--random-init`).
+- `--cv-tole FLOAT` — Fold convergence tolerance (default `1e-7`).
+
+Use `--K 1` for a pooled-frequency baseline. PLINK scores use half binomial
+deviance and Beagle scores use mean negative log marginal likelihood. Check fold
+convergence in the log. Mapped CPU CV can use an extra BED-sized scratch file.
 
 ### Bootstrap uncertainty
 
-Estimate Q standard errors by resampling blocks of neighboring SNPs.
+Estimate Q standard errors in any mode by resampling blocks of neighboring SNPs.
 
 ```bash
 fastmixture2 --bfile cohort --K 5 --threads 8 \
   --bootstrap 200 --bootstrap-block 1500 --out cohort
 ```
 
-`--bootstrap` defaults to 200 replicates with up to three iterations each.
-Use `--bootstrap-iter` and `--bootstrap-tole` to control refits. PLINK blocks
-stay within chromosomes and average 10 cM with a usable BIM map.
-`--bootstrap-block` sets the length in SNPs and is required for PLINK without
-a usable map and for Beagle. Projection conditions on P. Fixed reference
-rows have zero standard error. Run bootstrap and CV separately.
+- `--bootstrap [INT]` — Number of moving-block replicates (default `200`, at
+  least `2`, cannot be combined with `--cv`).
+- `--bootstrap-block INT` — Block length in SNPs. Defaults to ~10 cM within
+  chromosomes when PLINK `.bim` has a usable genetic map, and is required for
+  unmapped PLINK and for `--beagle`.
+- `--bootstrap-iter INT` — Maximum SQP/ZAL iterations per replicate (default `3`).
+- `--bootstrap-tole FLOAT` — Optional early-stopping likelihood tolerance per
+  replicate (disabled by default).
+
+Projection conditions on fixed `P`. Fixed supervised reference rows have zero
+standard error.
 
 ### Restarts
 
-`--restarts N` (default 0) applies independently to every unsupervised K and
-seed. Each round tries a Q permutation and, at K ≥ 3, a merge/split proposal.
-K = 1 skips restarts. Each fit keeps its best full-data likelihood and records
-the choice in its log.
+Escape local optima in unsupervised fits by running structured perturbation rounds.
+
+- `--restarts INT` — Restart rounds per unsupervised `K` and seed (default `0`,
+  skipped at `K = 1`, unsupervised only).
+- Each round tests a `Q` permutation and, at `K ≥ 3`, a merge/split proposal,
+  keeping the highest full-data log-likelihood and recording the selection in the log.
 
 ### Checkpointing
 
-Save accepted estimates and resume an interrupted fit.
+Save accepted optimizer states and resume an interrupted single fit or
+multi-K/multi-seed batch.
 
 ```bash
-fastmixture2 --bfile cohort --K 5 --threads 8 --checkpoint run.ckpt --out cohort
-fastmixture2 --bfile cohort --K 5 --threads 8 --resume run.ckpt --out cohort
+fastmixture2 --bfile cohort --K 4 5 --seed 42 43 --threads 8 \
+  --checkpoint run.ckpt --out cohort
+fastmixture2 --bfile cohort --K 4 5 --seed 42 43 --threads 8 \
+  --resume run.ckpt --out cohort
 ```
 
-Checkpoint and resume require one K and seed. Resume with the same input files,
-mode, K and seed. Use `--restarts` to add rounds after the resumed fit.
+- `--checkpoint FILE` — Atomically save accepted state every `25` iterations or
+  `10` minutes. Multi-fit batches store a manifest in `FILE` and active fit state
+  in `FILE.fit.npz`.
+- `--resume FILE` — Continue from a saved checkpoint or batch manifest (skipping
+  verified completed fits) using the same inputs, mode, options, `--K` and `--seed`.
+  Updates `FILE` in place unless a new `--checkpoint` path is also given.
+- Use `--restarts` on a single resumed fit to run additional restart rounds after
+  convergence.
 
 ## Output
 

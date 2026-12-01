@@ -6,6 +6,7 @@ import mmap
 import os
 import sys
 from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from itertools import accumulate
 
@@ -19,12 +20,8 @@ def _minLimit(cap, val):
 
 ### Read one positive integer limit below the unlimited sentinel
 def _readLimit(pth):
-    try:
-        with open(pth, encoding="utf-8", errors="surrogateescape") as src:
-            val = int(src.read().strip())
-        return val if 0 < val < (1 << 60) else 0
-    except (OSError, UnicodeError, ValueError):
-        return 0
+    val = _readNonNeg(pth)
+    return val if val else 0
 
 
 ### Yield one cgroup path and its ancestors up to the hierarchy root
@@ -86,16 +83,15 @@ def _cgroupRelative(rel, mroot):
     return rel[len(pref) :] if rel.startswith(pref) else rel
 
 
-### Query Linux cgroup v2 or v1 memory limits for the active process
-def _cgroupRamBytes():
+### Yield active Linux cgroup memory hierarchy version and ancestor paths
+def _cgroupDirs():
     if not sys.platform.startswith("linux"):
-        return 0
-    cap = 0
+        return
     try:
         with open("/proc/self/cgroup", encoding="utf-8", errors="surrogateescape") as src:
             lines = src.read().splitlines()
     except (OSError, UnicodeError):
-        return 0
+        return
     v2_mounts, v1_mounts = _cgroupMounts()
     for line in lines:
         parts = line.split(":", 2)
@@ -105,27 +101,38 @@ def _cgroupRamBytes():
         rel = rel.lstrip("/")
         if ctrl == "":
             # Walk cgroup v2 ancestors to capture parent slice caps
-            for mount, mroot in v2_mounts:
-                for cur in _cgroupAncestors(mount, _cgroupRelative(rel, mroot)):
-                    for name in ("memory.max", "memory.high"):
-                        cap = _minLimit(cap, _readLimit(os.path.join(cur, name)))
+            ver, mounts = 2, v2_mounts
         elif "memory" in ctrl.split(","):
             # Walk cgroup v1 ancestors so container root mounts still report their cap
-            for mount, mroot in v1_mounts:
-                for cur in _cgroupAncestors(mount, _cgroupRelative(rel, mroot)):
-                    cap = _minLimit(cap, _readLimit(os.path.join(cur, "memory.limit_in_bytes")))
-                    try:
-                        with open(
-                            os.path.join(cur, "memory.stat"),
-                            encoding="utf-8",
-                            errors="surrogateescape",
-                        ) as src:
-                            for row in src:
-                                if row.startswith("hierarchical_memory_limit "):
-                                    cap = _minLimit(cap, int(row.split()[1]))
-                                    break
-                    except (OSError, UnicodeError, ValueError):
-                        pass
+            ver, mounts = 1, v1_mounts
+        else:
+            continue
+        for mount, mroot in mounts:
+            sub = _cgroupRelative(rel, mroot)
+            if (
+                mroot
+                and rel
+                and rel != mroot
+                and not rel.startswith(mroot + "/")
+                and not os.path.isdir(os.path.join(mount, sub))
+            ):
+                continue
+            for cur in _cgroupAncestors(mount, sub):
+                yield ver, cur
+
+
+### Query Linux cgroup v2 or v1 memory limits for the active process
+def _cgroupRamBytes():
+    cap = 0
+    for ver, cur in _cgroupDirs():
+        if ver == 2:
+            for name in ("memory.max", "memory.high"):
+                cap = _minLimit(cap, _readLimit(os.path.join(cur, name)))
+        else:
+            cap = _minLimit(cap, _readLimit(os.path.join(cur, "memory.limit_in_bytes")))
+            st = _readStatValues(os.path.join(cur, "memory.stat"), ("hierarchical_memory_limit",))
+            if "hierarchical_memory_limit" in st:
+                cap = _minLimit(cap, st["hierarchical_memory_limit"])
     return cap
 
 
@@ -159,7 +166,7 @@ def _parseBytes(raw, scale):
             break
     if not s:
         return 0
-    if s.isdigit():
+    if s.isascii() and s.isdigit():
         val = int(s) * scale
     else:
         try:
@@ -179,7 +186,7 @@ def _parseCount(raw):
     s = raw.strip()
     digits = []
     for ch in s:
-        if ch.isdigit():
+        if ch.isascii() and ch.isdigit():
             digits.append(ch)
         else:
             break
@@ -279,56 +286,37 @@ def _procRssBytes(pth="/proc/self/status"):
 
 ### Query live available memory inside Linux cgroup v2 or v1 limits
 def _cgroupAvailableBytes():
-    if not sys.platform.startswith("linux"):
-        return None
-    try:
-        with open("/proc/self/cgroup", encoding="utf-8", errors="surrogateescape") as src:
-            lines = src.read().splitlines()
-    except (OSError, UnicodeError):
-        return None
-    v2_mounts, v1_mounts = _cgroupMounts()
     avail = None
-    for line in lines:
-        parts = line.split(":", 2)
-        if len(parts) != 3:
-            continue
-        _, ctrl, rel = parts
-        rel = rel.lstrip("/")
-        if ctrl == "":
-            for mount, mroot in v2_mounts:
-                for cur in _cgroupAncestors(mount, _cgroupRelative(rel, mroot)):
-                    lim = 0
-                    for name in ("memory.max", "memory.high"):
-                        lim = _minLimit(lim, _readLimit(os.path.join(cur, name)))
-                    if lim <= 0:
-                        continue
-                    use = _readNonNeg(os.path.join(cur, "memory.current"))
-                    if use is None:
-                        continue
-                    st = _readStatValues(
-                        os.path.join(cur, "memory.stat"), ("inactive_file", "slab_reclaimable")
-                    )
-                    reclaim = min(use, st.get("inactive_file", 0) + st.get("slab_reclaimable", 0))
-                    free = max(0, lim - (use - reclaim))
-                    avail = free if avail is None else min(avail, free)
-        elif "memory" in ctrl.split(","):
-            for mount, mroot in v1_mounts:
-                for cur in _cgroupAncestors(mount, _cgroupRelative(rel, mroot)):
-                    lim = _readLimit(os.path.join(cur, "memory.limit_in_bytes"))
-                    st = _readStatValues(
-                        os.path.join(cur, "memory.stat"),
-                        ("hierarchical_memory_limit", "total_inactive_file", "inactive_file"),
-                    )
-                    if "hierarchical_memory_limit" in st:
-                        lim = _minLimit(lim, st["hierarchical_memory_limit"])
-                    if lim <= 0:
-                        continue
-                    use = _readNonNeg(os.path.join(cur, "memory.usage_in_bytes"))
-                    if use is None:
-                        continue
-                    reclaim = min(use, st.get("total_inactive_file", st.get("inactive_file", 0)))
-                    free = max(0, lim - (use - reclaim))
-                    avail = free if avail is None else min(avail, free)
+    for ver, cur in _cgroupDirs():
+        if ver == 2:
+            lim = 0
+            for name in ("memory.max", "memory.high"):
+                lim = _minLimit(lim, _readLimit(os.path.join(cur, name)))
+            if lim <= 0:
+                continue
+            use = _readNonNeg(os.path.join(cur, "memory.current"))
+            if use is None:
+                continue
+            st = _readStatValues(
+                os.path.join(cur, "memory.stat"), ("inactive_file", "slab_reclaimable")
+            )
+            reclaim = min(use, st.get("inactive_file", 0) + st.get("slab_reclaimable", 0))
+        else:
+            lim = _readLimit(os.path.join(cur, "memory.limit_in_bytes"))
+            st = _readStatValues(
+                os.path.join(cur, "memory.stat"),
+                ("hierarchical_memory_limit", "total_inactive_file", "inactive_file"),
+            )
+            if "hierarchical_memory_limit" in st:
+                lim = _minLimit(lim, st["hierarchical_memory_limit"])
+            if lim <= 0:
+                continue
+            use = _readNonNeg(os.path.join(cur, "memory.usage_in_bytes"))
+            if use is None:
+                continue
+            reclaim = min(use, st.get("total_inactive_file", st.get("inactive_file", 0)))
+        free = max(0, lim - (use - reclaim))
+        avail = free if avail is None else min(avail, free)
     return avail
 
 
@@ -422,16 +410,36 @@ def mappedAdvice(X, np, name):
                 pass
 
 
+### Compute the byte stride of one leading-axis row
+def _rowBytes(shape, dt):
+    row = dt.itemsize
+    for dim in shape[1:]:
+        row *= dim
+    return row
+
+
 ### Hint sequential or sparse-random access over readonly file-backed arrays
 @contextmanager
 def mappedStream(X, np=None, random=False):
     if np is None:
         import numpy as np
-    mappedAdvice(X, np, "MADV_RANDOM" if random else "MADV_SEQUENTIAL")
+    advise = True
+    if random:
+        shape, dt, _ = layout(X)
+        row = _rowBytes(shape, dt)
+        page = getattr(mmap, "PAGESIZE", 4096) or 4096
+        if row <= page:
+            mappedAdvice(X, np, "MADV_RANDOM")
+        else:
+            # Keep normal intra-row readahead when each marker row spans multiple OS pages
+            advise = False
+    else:
+        mappedAdvice(X, np, "MADV_SEQUENTIAL")
     try:
         yield
     finally:
-        mappedAdvice(X, np, "MADV_NORMAL")
+        if advise:
+            mappedAdvice(X, np, "MADV_NORMAL")
 
 
 ### Check whether an array or partitioned panel is strictly readonly file-mapped
@@ -566,27 +574,110 @@ def _takeSorted(src, idx, out, np):
     return np.take(src, idx, axis=0, out=out)
 
 
+### Determine bounded worker threads for concurrent mapped row gathers
+def _gatherWorkers(n):
+    try:
+        from fastmixture2 import shared
+
+        workers = max(1, int(shared.getThreads()))
+    except Exception:
+        raw = os.environ.get("OMP_NUM_THREADS", "1").split(",", 1)[0].strip()
+        try:
+            workers = max(1, int(raw))
+        except ValueError:
+            workers = 1
+    return min(8, workers, n // 32)
+
+
+### Check whether a readonly mapped gather warrants concurrent workers
+def _useParallelGather(X, n, row, np):
+    return n >= 256 and row >= 4096 and n * row >= (16 << 20) and isReadonlyMapped(X, np)
+
+
+### Gather large readonly mapped row sets concurrently across storage queue depth
+def _takeMappedParallel(tasks, np, sorted_idx=False):
+    total = sum(len(idx) for _, idx, _ in tasks)
+    workers = _gatherWorkers(total)
+    if workers <= 1:
+        for src, idx, dst in tasks:
+            if sorted_idx:
+                _takeSorted(src, idx, dst, np)
+            else:
+                np.take(src, idx, axis=0, out=dst)
+        return
+    step = max(32, (total + workers - 1) // workers)
+    jobs = []
+
+    def run(src, idx, dst):
+        if sorted_idx:
+            _takeSorted(src, idx, dst, np)
+        else:
+            np.take(src, idx, axis=0, out=dst)
+
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        for src, idx, dst in tasks:
+            n = len(idx)
+            for b in range(0, n, step):
+                e = min(b + step, n)
+                jobs.append(pool.submit(run, src, idx[b:e], dst[b:e]))
+        for job in jobs:
+            job.result()
+
+
 ### Gather selected rows directly into an optional output buffer
-def takeRows(X, idx, out=None):
+def takeRows(X, idx, out=None, parallel=True):
     import numpy as np
 
     if not isinstance(X, dict):
-        if out is not None:
-            if type(X) not in (np.ndarray, np.memmap):
-                np.copyto(out, X[idx])
-                return out
-            arr = np.asarray(idx)
+        if out is not None and type(X) not in (np.ndarray, np.memmap):
+            np.copyto(out, X[idx])
+            return out
+        if out is None:
+            if isinstance(X, np.memmap) and isReadonlyMapped(X, np):
+                arr = np.asarray(idx)
+                row = _rowBytes(X.shape, X.dtype)
+                if (
+                    parallel
+                    and arr.ndim == 1
+                    and arr.dtype.kind in "iu"
+                    and _useParallelGather(X, len(arr), row, np)
+                    and (arr.dtype.kind == "u" or int(np.min(arr)) >= 0)
+                    and int(np.max(arr)) < len(X)
+                ):
+                    out = np.empty((len(arr), *X.shape[1:]), dtype=X.dtype)
+                    sorted_idx = bool(np.all(arr[1:] >= arr[:-1]))
+                    _takeMappedParallel(((X, arr, out),), np, sorted_idx=sorted_idx)
+                    return out
+            return X[idx]
+        arr = np.asarray(idx)
+        if (
+            isinstance(out, np.ndarray)
+            and arr.ndim == 1
+            and arr.dtype.kind in "iu"
+            and len(arr) > 4
+            and out.shape == (len(arr), *X.shape[1:])
+            and out.flags.writeable
+            and not np.may_share_memory(X, out)
+            and not np.may_share_memory(arr, out)
+        ):
+            sorted_idx = bool(np.all(arr[1:] >= arr[:-1]))
+            in_bounds = (
+                (arr.dtype.kind == "u" or int(arr[0]) >= 0) and int(arr[-1]) < len(X)
+                if sorted_idx
+                else (arr.dtype.kind == "u" or int(np.min(arr)) >= 0) and int(np.max(arr)) < len(X)
+            )
+            row = _rowBytes(X.shape, X.dtype)
             if (
-                arr.ndim == 1
-                and arr.dtype.kind in "iu"
-                and len(arr) > 4
-                and np.all(arr[1:] >= arr[:-1])
-                and (arr.dtype.kind == "u" or arr[0] >= 0)
-                and int(arr[-1]) < len(X)
+                parallel
+                and in_bounds
+                and out.flags.c_contiguous
+                and _useParallelGather(X, len(arr), row, np)
             ):
+                _takeMappedParallel(((X, arr, out),), np, sorted_idx=sorted_idx)
+                return out
+            if sorted_idx and in_bounds:
                 return _takeSorted(X, arr, out, np)
-            return np.take(X, idx, axis=0, out=out)
-        return X[idx]
+        return np.take(X, idx, axis=0, out=out)
     shape, dt, _ = layout(X)
     off = X["off"]
     idx = np.asarray(idx)
@@ -605,10 +696,21 @@ def takeRows(X, idx, out=None):
     elif out.shape != shape or out.dtype != dt:
         raise ValueError("Packed row output has incompatible dimensions or dtype")
     if np.all(idx[1:] >= idx[:-1]):
+        tasks = []
         for k, x in enumerate(X["parts"]):
             b, e = np.searchsorted(idx, off[k : k + 2])
             if b < e:
-                _takeSorted(x, idx[b:e] - off[k], out[b:e], np)
+                tasks.append((x, idx[b:e] - off[k], out[b:e]))
+        if (
+            parallel
+            and out.flags.c_contiguous
+            and not np.may_share_memory(idx, out)
+            and _useParallelGather(X, len(idx), shape[1], np)
+        ):
+            _takeMappedParallel(tasks, np, sorted_idx=True)
+        else:
+            for x, sub, dst in tasks:
+                _takeSorted(x, sub, dst, np)
         return out
     part = np.searchsorted(off, idx, side="right") - 1
     for k in np.unique(part):

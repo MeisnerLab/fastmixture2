@@ -292,19 +292,29 @@ class CpuScalingTest(unittest.TestCase):
                         p_out, pr = np.empty_like(P_s), np.empty_like(P_s)
                         q_out, qr = np.full_like(Q_s, np.nan), np.empty_like(Q_s)
                         functions.sqpMap(G, P_s, Q_s, pr, qr, functions.sqpState(P_s, Q_s), y_s)
-                        qs, ps = [], []
+                        qs, q_idxs, ps = [], [], []
                         fn = sqp.updateBlas
 
                         def update(*args, **kwargs):
                             if args[9]:
                                 qs.append((kwargs["n0"], args[3].shape[0]))
+                                q_idxs.append(kwargs.get("q_idx"))
                             else:
                                 ps.append(args[3].copy())
                             return fn(*args, **kwargs)
 
                         with patch.object(sqp, "updateBlas", side_effect=update):
                             functions.sqpMap(G, P_s, Q_s, p_out, q_out, S, y_s)
-                        self.assertEqual(qs, [] if full else [(33, 31)])
+                        if full:
+                            self.assertEqual(qs, [])
+                        elif kind == "packed":
+                            self.assertEqual(qs, [(0, 16)])
+                            np.testing.assert_array_equal(
+                                q_idxs[0], np.flatnonzero(y_s == 0).astype(np.int32)
+                            )
+                        else:
+                            self.assertEqual(qs, [(33, 31)])
+                            self.assertIsNone(q_idxs[0])
                         self.assertEqual(len(ps), 3)
                         np.testing.assert_array_equal(q_out[y_s > 0], Q_s[y_s > 0])
                         np.testing.assert_allclose(q_out, qr, atol=2e-11, rtol=2e-10)
@@ -2478,7 +2488,7 @@ class BlasTest(unittest.TestCase):
                     patch.object(plink, "mappedSlabRows", return_value=20),
                 ):
                     for panel in (G_mm, G_part):
-                        P_got, T_got = np.empty_like(P_em), np.full_like(Q_em, np.nan)
+                        P_got, T_got = np.empty_like(P_em), np.zeros_like(Q_em)
                         em_cache = {}
                         kernels.accelP(panel, P_em, P_got, Q_em, T_got, em=em_cache)
                         np.testing.assert_allclose(P_got, P_ref, rtol=1e-12, atol=1e-12)
@@ -2488,7 +2498,7 @@ class BlasTest(unittest.TestCase):
                     Pf_ref, Tf_ref = np.empty_like(P_em), np.zeros_like(Q_em)
                     kernels.accelP(kernels.foldView(G_mem, 1, 5, 7), P_em, Pf_ref, Q_em, Tf_ref)
                     for panel in (G_mm, G_part):
-                        Pf_got, Tf_got = np.empty_like(P_em), np.full_like(Q_em, np.nan)
+                        Pf_got, Tf_got = np.empty_like(P_em), np.zeros_like(Q_em)
                         with patch.object(
                             plink, "mappedRelease", wraps=plink.mappedRelease
                         ) as rel_em:
@@ -2532,7 +2542,7 @@ class BlasTest(unittest.TestCase):
                         patch.object(plink, "mappedExceedsRam", return_value=True),
                         patch.object(plink, "mappedSlabRows", return_value=64),
                     ):
-                        Pb_got, Tb_got = np.empty_like(P_big), np.full_like(Q_big, np.nan)
+                        Pb_got, Tb_got = np.empty_like(P_big), np.zeros_like(Q_big)
                         kernels.accelP(big_part, P_big, Pb_got, Q_big, Tb_got, em={})
                         np.testing.assert_allclose(Pb_got, Pb_ref, rtol=1e-11, atol=1e-11)
                         np.testing.assert_allclose(Tb_got, Tb_ref, rtol=1e-11, atol=1e-11)
@@ -2705,10 +2715,10 @@ class BlasTest(unittest.TestCase):
                 with ctx:
                     self.assertEqual(workers, want)
 
-        def fail_compile():
+        def failCompile():
             raise RuntimeError("NVRTC syntax error")
 
-        cp_bad = SimpleNamespace(RawModule=lambda **kw: SimpleNamespace(compile=fail_compile))
+        cp_bad = SimpleNamespace(RawModule=lambda **kw: SimpleNamespace(compile=failCompile))
         key_bad = ("portability-test", id(cp_bad))
         with self.assertRaisesRegex(ValueError, "NVRTC syntax error"):
             gpu._rawModule(cp_bad, key_bad, lambda: "")
@@ -2838,19 +2848,19 @@ class BlasTest(unittest.TestCase):
         # _bootBackend OOM fallback preserves max(r, qn) workspace rows
         fail_oom = {"active": False}
 
-        def _fake_empty(shape, dtype=None):
+        def fakeEmpty(shape, dtype=None):
             if fail_oom["active"]:
                 fail_oom["active"] = False
                 raise MemoryError("oom")
             return np.empty(shape, dtype=dtype)
 
-        cp_oom, _, _ = fakeCupy(1 << 30, 1 << 30, empty=_fake_empty)
+        cp_oom, _, _ = fakeCupy(1 << 30, 1 << 30, empty=fakeEmpty)
         r_tile, n_tot, k_b = 16, 32, 3
         kp_b = k_b * (k_b + 1) // 2
         G_oom, P_oom, Q_oom, _ = makeEmFixture("packed", 40, n_tot, k_b)
         W_oom = {"n": r_tile, "qn": 8, "g": np.empty((r_tile, k_b)), "h": np.empty((r_tile, kp_b))}
 
-        def _make_tiled(*_a, **_kw):
+        def makeTiled(*_a, **_kw):
             fail_oom["active"] = True
             return W_oom
 
@@ -2859,7 +2869,7 @@ class BlasTest(unittest.TestCase):
             patch.object(gpu, "_rawModule", return_value=mod_oom),
             patch.object(gpu, "_auxKernels", return_value={}),
             patch.object(gpu, "_residentInput", return_value=G_oom["data"]),
-            patch.object(gpu, "_tiledWorkspace", side_effect=_make_tiled),
+            patch.object(gpu, "_tiledWorkspace", side_effect=makeTiled),
             patch.object(gpu, "_deviceReserve", return_value=(1 << 30, 0)),
         ):
             out_D = gpu._bootBackend(
@@ -2936,25 +2946,25 @@ class BlasTest(unittest.TestCase):
         p_bs, q_bs = np.full((3, 2), 0.5), np.full((4, 2), 0.5)
         q_out_bs = np.empty_like(q_bs)
 
-        def _fake_boot_tiles(_D):
+        def fakeBootTiles(_D):
             seen_t["tiles"] += 1
             yield 0, 3, np.zeros((3, 1), np.uint8), np.arange(3, dtype=np.uint32)
 
-        def _fake_boot_score(D, _p, _q, b, e, _G, _s):
+        def fakeBootScore(D, _p, _q, b, e, _G, _s):
             D["L_row"][b:e] = -1.0
 
-        def _fake_bs_stats(_D, _B, _pt, _qx, _m0, _n0, g, h, *_a, **_kw):
+        def fakeBsStats(_D, _B, _pt, _qx, _m0, _n0, g, h, *_a, **_kw):
             g[:] = 0.0
             h[:] = 1.0
 
-        def _fake_bs_solve(_D, qx, out, *_a):
+        def fakeBsSolve(_D, qx, out, *_a):
             out[:] = qx
 
         with (
-            patch.object(gpu, "_bootTiles", side_effect=_fake_boot_tiles),
-            patch.object(gpu, "_bootScoreTile", side_effect=_fake_boot_score),
-            patch.object(gpu, "_tiledStats", side_effect=_fake_bs_stats),
-            patch.object(gpu, "_tiledSolve", side_effect=_fake_bs_solve),
+            patch.object(gpu, "_bootTiles", side_effect=fakeBootTiles),
+            patch.object(gpu, "_bootScoreTile", side_effect=fakeBootScore),
+            patch.object(gpu, "_tiledStats", side_effect=fakeBsStats),
+            patch.object(gpu, "_tiledSolve", side_effect=fakeBsSolve),
             patch.object(gpu, "_superQ"),
         ):
             L_bs = gpu._bootScoreQ(D_bs, p_bs, q_bs, False)
@@ -3050,7 +3060,7 @@ class BlasTest(unittest.TestCase):
                                     nt=nt, panel=name, fold=fold, mixed=mixed, ws=work_score
                                 ):
                                     if nt == 1 and mixed and not work_score:
-                                        self.assertIn("single", cache)
+                                        self.assertNotIn("single", cache)
                                     np.testing.assert_allclose(
                                         ll_slab, ll_ref, rtol=1e-12, atol=2e-8
                                     )
@@ -3160,13 +3170,13 @@ class BlasTest(unittest.TestCase):
                     p_got, q_got = p0.copy(), q0.copy()
                     orig_state = functions.sqpState
 
-                    def _no_score(*a, **kw):
+                    def noScore(*a, **kw):
                         kw["score"] = False
                         return orig_state(*a, **kw)
 
                     with (
                         patch.object(plink, "mappedExceedsRam", return_value=True),
-                        patch.object(functions, "sqpState", side_effect=_no_score),
+                        patch.object(functions, "sqpState", side_effect=noScore),
                     ):
                         r_ref = functions._optimizeRun(
                             panel, p_ref, q_ref, q_nrm, None, run, fixed=fixed
@@ -3174,13 +3184,13 @@ class BlasTest(unittest.TestCase):
                     scored_calls = []
                     orig_slab = sqp.updateSlabQ
 
-                    def _track_slab(*a, **kw):
+                    def trackSlab(*a, **kw):
                         scored_calls.append(bool(kw.get("score", False)))
                         return orig_slab(*a, **kw)
 
                     with (
                         patch.object(plink, "mappedExceedsRam", return_value=True),
-                        patch.object(sqp, "updateSlabQ", side_effect=_track_slab),
+                        patch.object(sqp, "updateSlabQ", side_effect=trackSlab),
                     ):
                         r_got = functions._optimizeRun(
                             panel, p_got, q_got, q_nrm, None, run, fixed=fixed
@@ -3286,7 +3296,7 @@ class BlasTest(unittest.TestCase):
         orig_empty = np.empty
         calls = []
 
-        def _fail_large(shape, *a, **kw):
+        def failLarge(shape, *a, **kw):
             calls.append(shape)
             if isinstance(shape, tuple) and shape[0] > 40:
                 raise MemoryError("simulated")
@@ -3295,7 +3305,7 @@ class BlasTest(unittest.TestCase):
         s_fb = {}
         with (
             patch.object(defaults, "SQP_PAIR_WORKSPACE_BYTES", 40 * row),
-            patch.object(np, "empty", side_effect=_fail_large),
+            patch.object(np, "empty", side_effect=failLarge),
         ):
             pair = functions._slabAccumulators(s_fb, 100, k, limit=100 * row)
         self.assertIsNotNone(pair)
@@ -3357,14 +3367,14 @@ class BlasTest(unittest.TestCase):
             )
             orig_open = open
 
-            def _open_cg2(pth, *a, **kw):
+            def openCg2(pth, *a, **kw):
                 if pth == "/proc/self/cgroup":
                     return io.StringIO("0::/job\n")
                 return orig_open(pth, *a, **kw)
 
             with (
                 patch.object(plink.sys, "platform", "linux"),
-                patch("builtins.open", side_effect=_open_cg2),
+                patch("builtins.open", side_effect=openCg2),
                 patch.object(plink, "_cgroupMounts", return_value=([(str(cg2), "")], [])),
             ):
                 self.assertEqual(plink._cgroupAvailableBytes(), 6 * gib)
@@ -3382,14 +3392,14 @@ class BlasTest(unittest.TestCase):
                 f"hierarchical_memory_limit {8 * gib}\ntotal_inactive_file {2 * gib}\n"
             )
 
-            def _open_cg1(pth, *a, **kw):
+            def openCg1(pth, *a, **kw):
                 if pth == "/proc/self/cgroup":
                     return io.StringIO("4:memory:/slice\n")
                 return orig_open(pth, *a, **kw)
 
             with (
                 patch.object(plink.sys, "platform", "linux"),
-                patch("builtins.open", side_effect=_open_cg1),
+                patch("builtins.open", side_effect=openCg1),
                 patch.object(plink, "_cgroupMounts", return_value=([], [(str(cg1), "")])),
             ):
                 self.assertEqual(plink._cgroupAvailableBytes(), 3 * gib)
@@ -3445,14 +3455,14 @@ class BlasTest(unittest.TestCase):
                 panel = kernels.packedGenotypes(raw, n, mapped=True)
                 budget_calls = []
 
-                def _changing_budget(*a, **kw):
+                def changingBudget(*a, **kw):
                     budget_calls.append(len(budget_calls))
                     return 1 << 30 if len(budget_calls) == 1 else 1
 
                 run = {"iter": 3, "tole": 0.0, "check": 10, "n_chunk": 64, "quiet": True}
                 with (
                     patch.object(plink, "mappedExceedsRam", return_value=False),
-                    patch.object(functions, "_pairBudget", side_effect=_changing_budget),
+                    patch.object(functions, "_pairBudget", side_effect=changingBudget),
                 ):
                     functions._optimizeRun(panel, p0.copy(), q0.copy(), q_nrm, None, run)
                 self.assertEqual(len(budget_calls), 1)
@@ -3463,7 +3473,7 @@ class BlasTest(unittest.TestCase):
         saved_iters = []
         clock = iter([0.0, 5.0, 12.0, 12.0, 15.0, 25.0, 25.0, 30.0])
 
-        def _fake_time():
+        def fakeTime():
             return next(clock, 30.0)
 
         run_t = {
@@ -3476,10 +3486,771 @@ class BlasTest(unittest.TestCase):
         with (
             patch.object(defaults, "CHECKPOINT_INTERVAL", 100),
             patch.object(defaults, "CHECKPOINT_SECONDS", 10.0),
-            patch.object(functions, "time", side_effect=_fake_time),
+            patch.object(functions, "time", side_effect=fakeTime),
         ):
             functions._optimizeRun(g, p0.copy(), q0.copy(), q_nrm, None, run_t)
         self.assertEqual(saved_iters, [0, 2, 4])
+
+    def test_cgroup_bind_mounts_fadvise_lag_and_ram_headroom_guards(self):
+        # Unrelated sibling cgroup bind-mounts are ignored while matching mounts are walked
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            own = root / "host_cg" / "slurm" / "job_42"
+            other = root / "sibling_cg"
+            own.mkdir(parents=True)
+            other.mkdir(parents=True)
+            gib = 1 << 30
+            (own / "memory.max").write_text(str(16 * gib), encoding="utf-8")
+            (other / "memory.max").write_text(str(1 * gib), encoding="utf-8")
+            real_open = open
+            with (
+                patch.object(plink.sys, "platform", "linux"),
+                patch(
+                    "builtins.open",
+                    side_effect=lambda p, *a, **kw: (
+                        io.StringIO("0::/slurm/job_42\n")
+                        if p == "/proc/self/cgroup"
+                        else real_open(p, *a, **kw)
+                    ),
+                ),
+                patch.object(
+                    plink,
+                    "_cgroupMounts",
+                    return_value=(
+                        [(str(root / "host_cg"), ""), (str(other), "machine.slice/other.scope")],
+                        [],
+                    ),
+                ),
+            ):
+                self.assertEqual(plink._cgroupRamBytes(), 16 * gib)
+
+        # Non-ASCII Unicode digits do not raise in scheduler env-var parsers
+        self.assertEqual(plink._parseBytes("²G", 1), 0)
+        self.assertEqual(plink._parseCount("²4"), 0)
+
+        # Page-aligned 1-chunk-lag fadvise drops previous pages before evicting and flushes tail
+        calls = []
+        with (
+            patch.object(os, "POSIX_FADV_DONTNEED", 4, create=True),
+            patch.object(
+                os,
+                "posix_fadvise",
+                side_effect=lambda fd, o, n, a: calls.append((o, n)),
+                create=True,
+            ),
+            patch.object(utils.mmap, "PAGESIZE", 4096),
+        ):
+            st = utils._fadviseDrop(7, 5000, 0)
+            st = utils._fadviseDrop(7, 10000, st)
+            utils._fadviseDrop(7, 10000, st, final=True)
+        self.assertEqual(calls, [(0, 4096), (0, 4096), (4096, 4096), (4096, 4096), (8192, 1808)])
+
+        # Zero live host headroom blocks tmpfs caching and tmpfs scratch fallback
+        with tempfile.TemporaryDirectory() as td:
+            cache = {"peers": 2}
+            with (
+                patch.object(plink, "availableHostRamBytes", return_value=0),
+                patch.object(shutil, "disk_usage", return_value=SimpleNamespace(free=16 << 30)),
+            ):
+                self.assertFalse(utils._canCacheMappedPanel(cache, 1 << 20, [(td, True)]))
+                with (
+                    patch.object(utils, "_mountTable", return_value={}),
+                    patch.object(utils, "_scratchKind", return_value="tmpfs tmpfs"),
+                    patch.object(utils.tempfile, "gettempdir", return_value=td),
+                    patch.object(os, "getcwd", return_value=td),
+                    patch.object(os.path, "expanduser", return_value=td),
+                ):
+                    with self.assertRaises(OSError):
+                        utils._scratchFile(128 << 20, {})
+
+        # Slab accumulator OOM fallback releases prior buffers and pins pair_limit
+        S = {"pair": (np.empty((4, 3)), np.empty((4, 2)))}
+        real_empty = np.empty
+        allocs = []
+
+        def failLarge(shape, *a, **kw):
+            allocs.append(shape)
+            if isinstance(shape, tuple) and shape[0] > 8:
+                raise MemoryError("too big")
+            return real_empty(shape, *a, **kw)
+
+        row = 8 * (3 + 2)
+        with (
+            patch.object(defaults, "SQP_PAIR_WORKSPACE_BYTES", 8 * row),
+            patch.object(functions.np, "empty", side_effect=failLarge),
+        ):
+            p1 = functions._slabAccumulators(S, 16, 2, limit=16 * row)
+            self.assertIsNotNone(p1)
+            self.assertEqual(p1[0].shape, (8, 3))
+            self.assertEqual(S["pair_limit"], 8 * row)
+            n_before = len(allocs)
+            p2 = functions._slabAccumulators(S, 16, 2, limit=S["pair_limit"])
+            self.assertIs(p2, p1)
+            self.assertEqual(len(allocs), n_before)
+
+        # updateBlas handles empty Q (N == 0) with M >= 4096 without division by zero
+        with threadLimit(2):
+            pool, work = sqp.blasWorkspace(2, 4096, 1, fixed=True)
+            with kernels.serialBlas(pool):
+                res_empty = sqp.updateBlas(
+                    np.zeros((4096, 0), dtype=np.uint8),
+                    None,
+                    np.full((4096, 2), 0.5),
+                    np.empty((0, 2)),
+                    np.empty((0, 2)),
+                    None,
+                    None,
+                    functions.simplexBasis(2),
+                    work,
+                    True,
+                    False,
+                    0,
+                    score=True,
+                )
+            self.assertEqual(res_empty, 0.0)
+
+        # zalProducts rejects oversized Gram widths instead of writing with stride mismatch
+        z2 = np.ones((2, 8), dtype=np.float32)
+        gram_bad = np.full((3, 3), -1.0)
+        self.assertFalse(shared.zalProducts(z2, z2, z2, z2, gram_bad, np.zeros(3), 0))
+        np.testing.assert_array_equal(gram_bad, -1.0)
+
+        # prefetch validates L.shape[2] == 3 and accepts wider backing rows cleanly
+        with self.assertRaises(ValueError):
+            sqp.prefetch(None, np.zeros((4, 8, 2), dtype=np.float32), True, 8, 0, 4, 0, 8, 4096)
+        self.assertGreaterEqual(
+            sqp.prefetch(None, np.zeros((4, 12, 3), dtype=np.float32), True, 8, 0, 4, 0, 8, 4096), 0
+        )
+        self.assertGreaterEqual(
+            sqp.prefetch(np.zeros((4, 4), dtype=np.uint8), None, False, 8, 0, 4, 0, 8, 4096), 0
+        )
+
+        # Capacity-backed _cacheBuf reuses buffers across alternating full and tail shards
+        G_sh, P_sh, Q_sh, _ = makeEmFixture("packed", 128, 36, 4)
+        pool, work = sqp.blasWorkspace(4, 128, 36, fixed=True)
+        basis = functions.simplexBasis(4)
+        cache = {}
+        out_full, out_tail = np.empty((24, 4)), np.empty((12, 4))
+        with kernels.serialBlas(pool):
+            sqp.updateBlas(
+                G_sh["data"],
+                None,
+                P_sh,
+                Q_sh[:24],
+                out_full,
+                None,
+                None,
+                basis,
+                work,
+                True,
+                False,
+                36,
+                n0=0,
+                mixed=True,
+                cache=cache,
+            )
+            with patch.object(np, "empty", side_effect=AssertionError("Reallocated tail cache")):
+                sqp.updateBlas(
+                    G_sh["data"],
+                    None,
+                    P_sh,
+                    Q_sh[24:],
+                    out_tail,
+                    None,
+                    None,
+                    basis,
+                    work,
+                    True,
+                    False,
+                    36,
+                    n0=24,
+                    mixed=True,
+                    cache=cache,
+                )
+                sqp.updateBlas(
+                    G_sh["data"],
+                    None,
+                    P_sh,
+                    Q_sh[:24],
+                    out_full,
+                    None,
+                    None,
+                    basis,
+                    work,
+                    True,
+                    False,
+                    36,
+                    n0=0,
+                    mixed=True,
+                    cache=cache,
+                )
+
+    def test_called_unsupervised_slab_preference_svd_cap_and_scored_f32_edge_cases(self):
+        # _preferSlab enables sequential slabs only for mapped or large in-memory called panels
+        G_small, P_s, Q_s, _ = makeEmFixture("packed", 128, 36, 4)
+        self.assertFalse(functions._preferSlab(G_small, Q_s, False))
+        self.assertTrue(functions._preferSlab({**G_small, "mapped": True}, Q_s, False))
+        Q_big = np.empty((4096, 4))
+        big_layout = ((65536, 1024), np.uint8, 64 << 20)
+        small_layout = ((65536, 1024), np.uint8, (64 << 20) - 1)
+        with patch.object(functions.plink, "layout", return_value=big_layout):
+            self.assertTrue(functions._preferSlab(G_small, Q_big, False))
+            self.assertFalse(functions._preferSlab(G_small, Q_big, True))
+        with patch.object(functions.plink, "layout", return_value=small_layout):
+            self.assertFalse(functions._preferSlab(G_small, Q_big, False))
+
+        # In-memory slab mode matches direct BLAS mode on unsupervised sqpRun
+        rng = np.random.default_rng(1204)
+        M, N, K = 160, 72, 5
+        P0 = rng.uniform(0.1, 0.9, (M, K))
+        Q0 = rng.dirichlet(np.ones(K), N)
+        geno = rng.binomial(2, np.clip(P0 @ Q0.T, 0.05, 0.95)).astype(np.uint8)
+        geno[::19, ::13] = 9
+        G = packGenotypes(geno)
+        q_nrm = (2.0 * (geno != 9).sum(axis=0)).astype(np.float64)
+        run = {"iter": 4, "tole": 0.0, "check": 100, "off": 0, "quiet": True, "log": None}
+        p_blas, q_blas = P0.copy(), Q0.copy()
+        p_slab, q_slab = P0.copy(), Q0.copy()
+        with patch.object(functions, "_preferSlab", return_value=False):
+            r_blas = functions.sqpRun(G, p_blas, q_blas, q_nrm, None, run)
+        with patch.object(functions, "_preferSlab", return_value=True):
+            r_slab = functions.sqpRun(G, p_slab, q_slab, q_nrm, None, run)
+        np.testing.assert_allclose(r_slab["like"], r_blas["like"], rtol=1e-12, atol=1e-8)
+        np.testing.assert_allclose(q_slab, q_blas, rtol=2e-6, atol=2e-6)
+        np.testing.assert_allclose(p_slab, p_blas, rtol=2e-6, atol=2e-6)
+
+        # Unmasked called _svdSketch streams packed genotypes above the 32 MiB dense cache cap
+        f = np.full(M, 0.5, dtype=np.float32)
+        with (
+            patch.object(defaults, "SVD_WORKSPACE_BYTES", 64 << 20),
+            patch.object(utils.svd, "packedWorkspace", wraps=utils.svd.packedWorkspace) as pws,
+        ):
+            utils._svdSketch(G, f, M, N, K + 2, 64, 1, np.random.default_rng(7), None)
+            self.assertEqual(pws.call_count, 0)
+        # Simulate >32 MiB dense footprint via patched chunk/cap on small data
+        with (
+            patch.object(defaults, "SVD_WORKSPACE_BYTES", 1024),
+            patch.object(utils.svd, "packedWorkspace", wraps=utils.svd.packedWorkspace) as pws,
+        ):
+            A_pk, Q_pk = utils._svdSketch(G, f, M, N, K + 2, 64, 1, np.random.default_rng(7), None)
+            self.assertEqual(pws.call_count, 1)
+        A_ref, Q_ref = utils._svdSketch(G, f, M, N, K + 2, 64, 1, np.random.default_rng(7), None)
+        np.testing.assert_allclose(A_pk, A_ref, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(Q_pk, Q_ref, rtol=1e-5, atol=1e-5)
+
+        # Mixed scored updateBlas avoids spillover and matches exact reference at K=5 and K=12
+        basis = functions.simplexBasis(K)
+        pool, work = sqp.blasWorkspace(K, M, N, fixed=True, score=True)
+        q_out, q_ref = np.empty_like(Q0), np.empty_like(Q0)
+        hq, gq = np.empty((N, K, K)), np.empty((N, K))
+        cache = {}
+        with threadLimit(1), kernels.serialBlas(pool):
+            ll_ref = sqp.updateBlas(
+                G["data"],
+                None,
+                P0,
+                Q0,
+                q_ref,
+                hq,
+                gq,
+                basis,
+                work,
+                True,
+                False,
+                N,
+                mixed=True,
+                score=True,
+            )
+            ll_got = sqp.updateBlas(
+                G["data"],
+                None,
+                P0,
+                Q0,
+                q_out,
+                hq,
+                gq,
+                basis,
+                work,
+                True,
+                False,
+                N,
+                mixed=True,
+                score=True,
+                cache=cache,
+            )
+        self.assertNotIn("single", cache)
+        np.testing.assert_allclose(ll_got, ll_ref, rtol=1e-12, atol=1e-8)
+        np.testing.assert_allclose(q_out, q_ref, rtol=1e-12, atol=1e-12)
+
+        K12 = 12
+        P12 = rng.uniform(0.1, 0.9, (M, K12))
+        Q12 = rng.dirichlet(np.ones(K12), N)
+        pool12, work12 = sqp.blasWorkspace(K12, M, N, fixed=True, score=True)
+        basis12 = functions.simplexBasis(K12)
+        q12_out, q12_ref = np.empty_like(Q12), np.empty_like(Q12)
+        cache12 = {}
+        with threadLimit(1), kernels.serialBlas(pool12):
+            ll12_ref = sqp.updateBlas(
+                G["data"],
+                None,
+                P12,
+                Q12,
+                q12_ref,
+                None,
+                None,
+                basis12,
+                work12,
+                True,
+                False,
+                N,
+                mixed=False,
+                score=True,
+            )
+            ll12_got = sqp.updateBlas(
+                G["data"],
+                None,
+                P12,
+                Q12,
+                q12_out,
+                None,
+                None,
+                basis12,
+                work12,
+                True,
+                False,
+                N,
+                mixed=True,
+                score=True,
+                cache=cache12,
+            )
+        self.assertNotIn("single", cache12)
+        np.testing.assert_allclose(ll12_got, ll12_ref, rtol=1e-12, atol=1e-8)
+        np.testing.assert_allclose(q12_out, q12_ref, rtol=2e-5, atol=2e-5)
+
+    def test_supervised_init_p_and_q_skip_paths_match_reference(self):
+        rng = np.random.default_rng(1903)
+        # Verify initPPacked across contiguous, interleaved, empty, and missing edge cases
+        M, N, K = 47, 53, 5
+        geno = rng.integers(0, 3, (M, N), dtype=np.uint8)
+        geno[::7, ::5] = 9
+        geno[3, :] = 9
+        geno[5, :] = 0
+        geno[6, :] = 2
+        G = packGenotypes(geno)
+        lbl = (np.arange(N, dtype=np.uint8) % K) + 1
+        layouts = {
+            "empty": np.zeros(N, dtype=np.uint8),
+            "prefix": np.concatenate([lbl[:26], np.zeros(N - 26, np.uint8)]),
+            "suffix": np.concatenate([np.zeros(27, np.uint8), lbl[27:]]),
+            "mid": np.concatenate([np.zeros(7, np.uint8), lbl[7:26], np.zeros(N - 26, np.uint8)]),
+            "interlv": np.where(np.arange(N) % 5 != 0, lbl, 0).astype(np.uint8),
+            "full": lbl.copy(),
+        }
+        for name, y in layouts.items():
+            P_got = rng.uniform(0.2, 0.8, (M, K))
+            P_ref = P_got.copy()
+            kernels.initP(G, P_got, y)
+            for k in range(K):
+                idx = np.flatnonzero(y == k + 1)
+                if idx.size == 0:
+                    continue
+                sub = geno[:, idx]
+                obs = (sub != 9).sum(axis=1)
+                alt = np.where(sub != 9, sub, 0).sum(axis=1)
+                has = obs > 0
+                P_ref[has, k] = np.clip(alt[has] / (2.0 * obs[has]), 1e-5, 1.0 - 1e-5)
+            with self.subTest(initP=name):
+                np.testing.assert_allclose(P_got, P_ref, rtol=1e-14, atol=1e-14)
+
+        # Verify CPU supervised Q skipping (updateBlas, slab_q, and _sqpPair) on all layouts
+        M, N, K = 96, 65, 5
+        P0 = rng.uniform(0.1, 0.9, (M, K))
+        Q0 = rng.dirichlet(np.ones(K), N)
+        geno = rng.binomial(2, np.clip(P0 @ Q0.T, 0.05, 0.95)).astype(np.uint8)
+        geno[::13, ::11] = 9
+        G = packGenotypes(geno)
+        lbl = (np.arange(N, dtype=np.uint8) % K) + 1
+        for name, y in (
+            ("prefix", np.concatenate([lbl[:33], np.zeros(N - 33, np.uint8)])),
+            ("suffix", np.concatenate([np.zeros(33, np.uint8), lbl[33:]])),
+            ("interlv", np.where(np.arange(N) % 5 != 0, lbl, 0).astype(np.uint8)),
+            ("full", lbl.copy()),
+        ):
+            Q = Q0.copy()
+            kernels.initQ(Q, y)
+            # Exact reference without skipping
+            P_ref, Q_ref = np.empty_like(P0), np.empty_like(Q)
+            S_ref = functions.sqpState(P0, Q, fixed=False, markers=M)
+            functions.sqpMap(G, P0, Q, None, Q_ref, S_ref)
+            kernels.superQ(Q_ref, y)
+            functions._sqpPMarkers(G, P0, Q_ref, P_ref, S_ref)
+            for slab in (False, True):
+                for mixed in (False, True):
+                    with self.subTest(layout=name, slab=slab, mixed=mixed):
+                        P_out, Q_out = np.empty_like(P0), np.full_like(Q, np.nan)
+                        S = functions.sqpState(P0, Q, fixed=False, markers=M)
+                        S["slab_q"] = slab
+                        if mixed:
+                            S["mixed"] = True
+                        functions.sqpMap(G, P0, Q, P_out, Q_out, S, y)
+                        np.testing.assert_array_equal(Q_out[y > 0], Q[y > 0])
+                        tol = 5e-5 if mixed else 1e-11
+                        np.testing.assert_allclose(Q_out, Q_ref, rtol=tol, atol=tol)
+                        np.testing.assert_allclose(P_out, P_ref, rtol=tol, atol=tol)
+                        if slab:
+                            P1, P2 = np.empty_like(P0), np.empty_like(P0)
+                            Q1, Q2 = np.full_like(Q, np.nan), np.full_like(Q, np.nan)
+                            with patch.object(functions, "_preferSlab", return_value=True):
+                                ok = functions._sqpPair(G, P0, Q, P1, P2, Q1, Q2, S, y)
+                            self.assertEqual(ok, name != "full")
+                            if ok:
+                                P1r, P2r = np.empty_like(P0), np.empty_like(P0)
+                                Q1r, Q2r = np.empty_like(Q), np.empty_like(Q)
+                                S2 = functions.sqpState(P0, Q, fixed=False, markers=M)
+                                if mixed:
+                                    S2["mixed"] = True
+                                functions.sqpMap(G, P0, Q, P1r, Q1r, S2, y)
+                                functions.sqpMap(G, P1r, Q1r, P2r, Q2r, S2, y)
+                                np.testing.assert_array_equal(Q1[y > 0], Q[y > 0])
+                                np.testing.assert_array_equal(Q2[y > 0], Q[y > 0])
+                                np.testing.assert_allclose(Q2, Q2r, rtol=tol, atol=tol)
+                                np.testing.assert_allclose(P2, P2r, rtol=tol, atol=tol)
+
+        # Verify CPU updateSlabQ fixed_p marker cache matches uncached path
+        for mixed in (False, True):
+            Q_c, Q_u = np.empty_like(Q0), np.empty_like(Q0)
+            Sc = functions.sqpState(P0[:0], Q0, fixed=True, markers=M)
+            Su = functions.sqpState(P0[:0], Q0, fixed=True, markers=M)
+            Sc["slab_q"] = Su["slab_q"] = True
+            Sc["fixed_p"] = True
+            if mixed:
+                Sc["mixed"] = Su["mixed"] = True
+            functions.sqpMap(G, P0, Q0, None, Q_c, Sc)
+            functions.sqpMap(G, P0, Q0, None, Q_c, Sc)
+            functions.sqpMap(G, P0, Q0, None, Q_u, Su)
+            np.testing.assert_allclose(Q_c, Q_u, rtol=1e-13, atol=1e-13)
+
+    def test_balanced_q_batches_and_reusable_scratch(self):
+        # Multi-batch slab Q updates split samples into balanced batches
+        m, n, k = 64, 120, 4
+        G, P, Q, _ = makeEmFixture("packed", m, n, k)
+        S = functions.sqpState(P, Q, fixed=True, markers=m)
+        S["slab_q"] = True
+        batches = []
+        orig_slab = functions._updateSlabQ
+
+        def recordSlab(*a, **kw):
+            batches.append(a[3].shape[0])
+            return orig_slab(*a, **kw)
+
+        kp = k * (k + 1) // 2
+        row = 8 * (kp + k)
+        with (
+            patch.object(functions, "_preferSlab", return_value=True),
+            patch.object(functions, "_statePairLimit", return_value=70 * row),
+            patch.object(functions, "_updateSlabQ", side_effect=recordSlab),
+        ):
+            functions.sqpMap(G, P, Q, None, np.empty_like(Q), S)
+        self.assertEqual(batches, [60, 60])
+
+        # Reusable inspectScratch produces identical counts and frequencies across chunks
+        scr_p = shared.inspectScratch(n)
+        scr_l = shared.inspectScratch(n, True)
+        self.assertIsNotNone(scr_p)
+        self.assertIsNotNone(scr_l)
+        G_l, _, _, _ = makeEmFixture("likelihood", m, n, k)
+        B = G["data"]
+        L = G_l["data"]
+        for c0, c1 in ((0, 29), (29, 64)):
+            f_ref, f_got = np.empty(c1 - c0, np.float32), np.empty(c1 - c0, np.float32)
+            n_ref, n_got = np.empty(n), np.empty(n)
+            shared.inspectPackedRows(B[c0:c1], f_ref, n_ref, n, -1.0)
+            shared.inspectPackedRows(B[c0:c1], f_got, n_got, n, -1.0, scratch=scr_p)
+            np.testing.assert_array_equal(f_got, f_ref)
+            np.testing.assert_array_equal(n_got, n_ref)
+
+            cf_ref, cf_got = np.empty(n), np.empty(n)
+            shared.countPackedRowsFold(B[c0:c1], cf_ref, n, 1, 3, 77, m0=c0)
+            shared.countPackedRowsFold(B[c0:c1], cf_got, n, 1, 3, 77, m0=c0, scratch=scr_p)
+            np.testing.assert_array_equal(cf_got, cf_ref)
+
+            lf_ref, lf_got = np.empty(n), np.empty(n)
+            shared.countLikelihoodFold(L[c0:c1], lf_ref, 1, 3, 77, m0=c0)
+            shared.countLikelihoodFold(L[c0:c1], lf_got, 1, 3, 77, m0=c0, scratch=scr_l)
+            np.testing.assert_array_equal(lf_got, lf_ref)
+
+    def test_dispatch_em_accumulation_sqp_src_invalidation_and_cython_guards(self):
+        # Over-RAM _dispatchEM accumulates (+=) into pre-existing T instead of clobbering it
+        G, P, Q, _ = makeEmFixture("packed", 48, 37, 4)
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = readonlyMemmap(G["data"], tmp)
+            Gm = kernels.packedGenotypes(raw, Q.shape[0], mapped=True)
+            for masked in (False, True):
+                X = kernels.foldView(Gm, 1, 3, 77) if masked else Gm
+                base = np.full_like(Q, 3.25)
+                T_ref, P1_ref = base.copy(), np.empty_like(P)
+                T_got, P1_got = base.copy(), np.empty_like(P)
+                kernels.accelP(X, P, P1_ref, Q, T_ref)
+                with (
+                    patch.object(plink, "mappedExceedsRam", return_value=True),
+                    patch.object(plink, "mappedSlabRows", return_value=16),
+                ):
+                    kernels.accelP(X, P, P1_got, Q, T_got)
+                np.testing.assert_allclose(P1_got, P1_ref, atol=1e-13, rtol=0)
+                np.testing.assert_allclose(T_got, T_ref, atol=1e-13, rtol=0)
+            raw._mmap.close()
+
+        # _sqpPMarkers clears stale S["src"] when clobbering aliased stats workspace
+        S = functions.sqpState(P, Q, score=True)
+        S["src"] = (P, Q)
+        functions._sqpPMarkers(G, P, Q, np.empty_like(P), S)
+        self.assertNotIn("src", S)
+
+        # Sample gathers validate None inputs and OOB indices before entering nogil prange
+        B = G["data"]
+        out_p = np.empty((2, 1), dtype=np.uint8)
+        s_ok = np.array([0, 1], dtype=np.uint32)
+        i_ok = np.array([0, 1], dtype=np.uint32)
+        with self.assertRaises(ValueError):
+            shared.selectSamples(None, out_p, s_ok, i_ok)
+        with self.assertRaises(ValueError):
+            shared.selectSamples(B, out_p, np.array([0, B.shape[0]], dtype=np.uint32), i_ok)
+        with self.assertRaises(ValueError):
+            shared.selectSamples(B, out_p, s_ok, np.array([0, 4 * B.shape[1]], dtype=np.uint32))
+        G_l, _, _, _ = makeEmFixture("likelihood", 16, 11, 3)
+        L = G_l["data"]
+        out_l = np.empty((2, 2, 3), dtype=np.float32)
+        with self.assertRaises(ValueError):
+            shared.selectLikelihoodSamples(L, out_l, np.array([0, 16], dtype=np.uint32), i_ok)
+        with self.assertRaises(ValueError):
+            shared.selectLikelihoodSamples(L, out_l, s_ok, np.array([0, 11], dtype=np.uint32))
+
+        # Aliasing scratch with q_nrm falls back cleanly; empty M/N fill outputs deterministically
+        alias_l = np.empty(max(64, shared.inspectScratch(11, True).shape[0]), dtype=np.float64)
+        q_alias = alias_l[:11]
+        q_ref = np.empty(11, dtype=np.float64)
+        shared.countLikelihoodFold(L, q_ref, 1, 3, 77)
+        shared.countLikelihoodFold(L, q_alias, 1, 3, 77, scratch=alias_l)
+        np.testing.assert_array_equal(q_alias, q_ref)
+        f_empty = np.zeros(4, dtype=np.float32)
+        shared.inspectPackedRows(B[:4], f_empty, np.empty(0), 0, -1.0)
+        np.testing.assert_array_equal(f_empty, np.full(4, -1.0, dtype=np.float32))
+        q_zero = np.ones(11, dtype=np.float64)
+        shared.countLikelihoodFold(L[:0], q_zero, 1, 3, 77)
+        np.testing.assert_array_equal(q_zero, np.zeros(11))
+
+        # sqp.updateBlas rejects negative m0; updateSlabQ/updatePairBlas reject OOB sample slices
+        pool, work = sqp.blasWorkspace(4, 32, 16, defaults.SQP_BLAS_WORKSPACE_BYTES)
+        kp = 10
+        basis = functions.simplexBasis(4)
+        with kernels.serialBlas(pool):
+            with self.assertRaisesRegex(ValueError, "non-negative"):
+                sqp.updateBlas(
+                    B,
+                    None,
+                    P,
+                    Q,
+                    np.empty_like(Q),
+                    None,
+                    None,
+                    basis,
+                    work,
+                    True,
+                    False,
+                    Q.shape[0],
+                    m0=-1,
+                    markers=np.array([0], np.uint32),
+                    weights=np.array([1], np.uint32),
+                )
+            with self.assertRaisesRegex(ValueError, "Q slice is outside"):
+                sqp.updateSlabQ(
+                    B,
+                    None,
+                    P,
+                    Q,
+                    np.empty_like(Q),
+                    np.empty((Q.shape[0], kp)),
+                    np.empty_like(Q),
+                    basis,
+                    work,
+                    False,
+                    Q.shape[0],
+                    n0=1,
+                )
+            with self.assertRaisesRegex(ValueError, "exceeds the genotype panel"):
+                sqp.updatePairBlas(
+                    B,
+                    None,
+                    P,
+                    Q,
+                    np.empty_like(P),
+                    np.empty_like(Q),
+                    np.empty((Q.shape[0], kp)),
+                    np.empty_like(Q),
+                    basis,
+                    work,
+                    False,
+                    Q.shape[0] - 1,
+                )
+
+    def test_native_bounds_and_aliasing_guards_round2(self):
+        from fastmixture2 import svd
+
+        G, P, Q, _ = makeEmFixture("packed", 32, 16, 4)
+        B = G["data"]
+
+        # inspectPackedRows falls back safely when scratch overlaps f in memory
+        buf = np.empty(max(64, shared.inspectScratch(16).shape[0]), dtype=np.uint32)
+        f_alias = buf[:32].view(np.float32)
+        f_ref = np.empty(32, dtype=np.float32)
+        q_ref = np.empty(16, dtype=np.float64)
+        q_got = np.empty(16, dtype=np.float64)
+        shared.inspectPackedRows(B, f_ref, q_ref, 16)
+        shared.inspectPackedRows(B, f_alias, q_got, 16, scratch=buf)
+        np.testing.assert_array_equal(f_alias, f_ref)
+        np.testing.assert_array_equal(q_got, q_ref)
+
+        # loglikePacked handles negative N safely and rejects mismatched dimensions
+        self.assertEqual(shared.loglikePacked(B, P, Q, -1), 0.0)
+        with self.assertRaises(ValueError):
+            shared.loglikePacked(B, P[:, :3].copy(), Q, 16)
+        with self.assertRaises(ValueError):
+            shared.loglikeWeighted(
+                B, None, P, Q, np.array([32], np.uint32), np.array([1], np.uint32)
+            )
+
+        # noexcept helpers safely no-op on out-of-range offsets or undersized outputs
+        shared.prefaultPacked(B, -4, 8)
+        shared.maskFoldPacked(B, np.empty((4, 4), np.uint8), 16, 0, 2, 0, m0=30)
+        shared.initQ(Q.copy(), np.zeros(2, np.uint8))
+        shared.devianceFoldPacked(B, P, Q, np.empty(1), 16, 0, 2, 0)
+
+        # svd.rmseQ rejects wider B; svd.packedProducts rejects None and Q/H aliasing on stage=1
+        a32 = Q.astype(np.float32)
+        b32_wide = np.zeros((16, 5), dtype=np.float32)
+        self.assertEqual(svd.rmseQ(a32, b32_wide), 0.0)
+        with self.assertRaises(ValueError):
+            svd.packedProducts(B, f_ref, None, None, None, None, 1)
+        work_s = svd.packedWorkspace(32, 16, 4, False, 1 << 20, 1 << 20, True)
+        q32 = np.ascontiguousarray(Q, dtype=np.float32)
+        a_out = np.empty((32, 4), dtype=np.float32)
+        with self.assertRaisesRegex(ValueError, "must not overlap"):
+            svd.packedProducts(B, f_ref, a_out, q32, q32, work_s, 1)
+        with self.assertRaises(ValueError):
+            svd.packedProducts(
+                B,
+                f_ref,
+                a_out[:2].copy(),
+                q32,
+                np.empty_like(q32),
+                work_s,
+                1,
+                idx=np.array([0, 32], np.uint32),
+            )
+
+        # sqp.updateBlas, updateEm, and em.accelPacked/tiledPacked reject OOB and duplicate markers
+        pool, work = sqp.blasWorkspace(4, 32, 16, defaults.SQP_BLAS_WORKSPACE_BYTES)
+        basis = functions.simplexBasis(4)
+        with kernels.serialBlas(pool):
+            with self.assertRaisesRegex(ValueError, "outside"):
+                sqp.updateBlas(
+                    B, None, P, Q, np.empty_like(Q), None, None, basis, work, True, False, 16, n0=1
+                )
+            with self.assertRaises(ValueError):
+                sqp.updateBlas(
+                    B,
+                    None,
+                    P[:, :3].copy(),
+                    Q,
+                    np.empty_like(Q),
+                    None,
+                    None,
+                    basis,
+                    work,
+                    True,
+                    False,
+                    16,
+                )
+            em_work = np.empty((2, 3 * 128 * 128 + 3 * 128 * 4 + 128), dtype=np.float64)
+            sums = np.empty((2, 16), dtype=np.float64)
+            qc = np.empty(16, dtype=np.float64)
+            with self.assertRaisesRegex(ValueError, "unique"):
+                sqp.updateEm(
+                    B,
+                    None,
+                    P,
+                    P.copy(),
+                    Q,
+                    np.zeros_like(Q),
+                    em_work,
+                    sums,
+                    qc,
+                    markers=np.array([2, 1, 2], np.uint32),
+                    weights=np.ones(3, np.uint32),
+                )
+            with self.assertRaisesRegex(ValueError, "outside"):
+                sqp.updateEm(
+                    B,
+                    None,
+                    P,
+                    P.copy(),
+                    Q,
+                    np.zeros_like(Q),
+                    em_work,
+                    sums,
+                    qc,
+                    markers=np.array([0, 32], np.uint32),
+                    weights=np.ones(2, np.uint32),
+                )
+            with self.assertRaisesRegex(ValueError, "unweighted"):
+                sqp.updateBlas(
+                    B,
+                    None,
+                    P,
+                    Q,
+                    np.empty_like(Q),
+                    None,
+                    None,
+                    basis,
+                    work,
+                    True,
+                    False,
+                    16,
+                    markers=np.array([0, 1], np.uint32),
+                    weights=np.ones(2, np.uint32),
+                    q_idx=np.arange(16, dtype=np.int32),
+                )
+        with self.assertRaisesRegex(ValueError, "unique"):
+            em.accelPacked(
+                B,
+                P,
+                P.copy(),
+                Q,
+                np.zeros_like(Q),
+                16,
+                s=np.array([3, 1, 3], np.uint32),
+                w=np.ones(3, np.uint32),
+            )
+        with self.assertRaisesRegex(ValueError, "EM dimensions must be positive"):
+            em.tiledPacked(B, P, P.copy(), Q, np.zeros_like(Q), -1)
+        with self.assertRaisesRegex(ValueError, "Invalid likelihood panel dimensions"):
+            em.accelLikelihood(
+                np.zeros((32, 8, 3), dtype=np.float32), P, P.copy(), Q, np.zeros_like(Q)
+            )
+        with self.assertRaisesRegex(ValueError, "Invalid EM dimensions"):
+            em.tiledPacked(B, P, P.copy(), Q, np.zeros((8, 4)), 16)
+        with self.assertRaisesRegex(ValueError, "Frequency buffer"):
+            shared.inspectPackedRows(B, np.empty(0, dtype=np.float32), np.empty(16), 16)
+        with self.assertRaisesRegex(ValueError, "likelihood panel"):
+            shared.countLikelihoodFold(None, np.empty(4), -1, 1, 0)
+        with self.assertRaisesRegex(ValueError, "sample count"):
+            shared.countLikelihoodFold(np.zeros((2, 4, 3), dtype=np.float32), np.empty(2), -1, 1, 0)
+        with self.assertRaises(TypeError):
+            svd.alsUpdate(np.zeros((4, 2), dtype=np.float32), None, np.zeros((4, 2), np.float32))
+        with self.assertRaises(TypeError):
+            sqp.prepareProd64(None, 1 << 20)
+        with self.assertRaises(TypeError):
+            shared.fixedText(None)
 
 
 if __name__ == "__main__":

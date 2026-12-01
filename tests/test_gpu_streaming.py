@@ -789,7 +789,7 @@ class StreamedCudaTest(unittest.TestCase):
                 G["mapped"] = True
                 data = G["data"].copy()
                 y = np.zeros(Q.shape[0], dtype=np.uint8)
-                y[::17] = 128
+                y[1::17] = 128
                 kernels.superQ(Q, y)
                 for fixed in (False, True):
                     pr, qr = None if fixed else np.empty_like(P), np.empty_like(Q)
